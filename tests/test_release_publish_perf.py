@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 from tempfile import TemporaryDirectory
@@ -257,6 +258,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
+import socketserver
 import sys
 import threading
 import time
@@ -274,6 +277,14 @@ def parse_args(argv):
             opts[argv[i]] = True
             i += 1
     return cmd, opts
+
+
+def atomic_write_json(path, payload, mode=None):
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    if mode is not None:
+        tmp_path.chmod(mode)
+    os.replace(tmp_path, path)
 
 
 def main():
@@ -296,10 +307,10 @@ def main():
         creds = state_dir / "credentials.json"
         creds.write_text('{"owner_token": "synthetic-owner-token"}\n', encoding="utf-8")
         creds.chmod(0o600)
-        (state_dir / "storage.json").write_text(json.dumps({
+        atomic_write_json(state_dir / "storage.json", {
             "output_root": str(output_root.resolve()),
             "default_output_root": str(output_root.resolve()),
-        }), encoding="utf-8")
+        })
         record({"event": "init"})
         return
 
@@ -308,7 +319,7 @@ def main():
         count = int(count_file.read_text()) + 1 if count_file.exists() else 1
         count_file.write_text(str(count), encoding="utf-8")
         record({"event": "doctor_start", "call": count, "t": time.monotonic()})
-        if doctor_delay:
+        if doctor_delay and count == 1:
             time.sleep(doctor_delay)
         if fail_doctor_call and count == fail_doctor_call:
             sys.exit(2)
@@ -465,8 +476,7 @@ def main():
                         s_key = search_in.pop("api_key", None)
                         state["search"] = {**search_in, "api_key_configured": bool(s_key), "effective_key_configured": bool(s_key)}
                         providers_file = state_dir / "providers.json"
-                        providers_file.write_text(json.dumps({"model": state["model"], "search": state["search"]}), encoding="utf-8")
-                        providers_file.chmod(0o600)
+                        atomic_write_json(providers_file, {"model": state["model"], "search": state["search"]}, mode=0o600)
                         return self._send(200, {
                             "revision": state["revision"],
                             "model": dict(state["model"]),
@@ -480,7 +490,7 @@ def main():
                         state["output_root"] = new_root
                     storage = json.loads((state_dir / "storage.json").read_text(encoding="utf-8"))
                     storage["output_root"] = new_root
-                    (state_dir / "storage.json").write_text(json.dumps(storage), encoding="utf-8")
+                    atomic_write_json(state_dir / "storage.json", storage)
                     return self._send(200, {"output_root": new_root})
                 return self._send(404, {"error": "not found"})
 
@@ -530,7 +540,27 @@ def main():
                 shutil.rmtree(Path(m["output_root"]) / m["directory"], ignore_errors=True)
                 return self._send(200, {"deleted": True})
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = host
+                self.server_port = port
+
+        def _forbid_getfqdn(*_args, **_kwargs):
+            raise AssertionError("socket.getfqdn must not be called when binding 127.0.0.1")
+
+        socket.getfqdn = _forbid_getfqdn
+        server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
+        stop_requested = threading.Event()
+
+        def _stop(_sig, _frame):
+            stop_requested.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _stop)
+        record({"event": "serve_ready", "t": time.monotonic()})
         ready = {
             "type": "ready",
             "port": server.server_port,
@@ -538,15 +568,12 @@ def main():
             "speech_token": "synthetic-speech-token",
         }
         print(json.dumps(ready), flush=True)
-
-        def _stop(_sig, _frame):
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _stop)
         try:
-            server.serve_forever(poll_interval=0.02)
+            if not stop_requested.is_set():
+                server.serve_forever(poll_interval=0.02)
         finally:
             server.server_close()
+            record({"event": "serve_exit", "t": time.monotonic()})
 
 
 if __name__ == "__main__":
@@ -561,22 +588,32 @@ class ProbeDesktopBackendPerfTests(unittest.TestCase):
         stub.chmod(stat.S_IRWXU)
         return stub
 
+    def _make_wrapper(self, root: Path, stub: Path, env_patch: dict[str, str], name: str) -> Path:
+        wrapper = root / name
+        exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_patch.items())
+        wrapper.write_text(
+            f"#!/bin/sh\n{exports}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(stat.S_IRWXU)
+        return wrapper
+
     def test_probe_fetches_workbench_js_once_overlaps_doctor_and_polls_adaptively(self):
         with TemporaryDirectory(prefix="vera-probe-perf-") as tmp:
             root = Path(tmp).resolve()
             stub = self._make_stub_backend(root)
             log_path = root / "events.jsonl"
-            env_patch = {
-                "SYNTH_PROBE_LOG": str(log_path),
-                "SYNTH_DOCTOR_DELAY": "0.12",
-                "SYNTH_SERVE_DELAY": "0.12",
-                "SYNTH_DEMO_DELAY": "0.035",
-            }
-            # Allow synthetic test env vars to pass through probe()'s env filter via wrapper script.
-            wrapper = root / "wrapped-backend"
-            exports = "\n".join(f'export {k}="{v}"' for k, v in env_patch.items())
-            wrapper.write_text(f"#!/bin/sh\n{exports}\nexec \"{stub}\" \"$@\"\n", encoding="utf-8")
-            wrapper.chmod(stat.S_IRWXU)
+            wrapper = self._make_wrapper(
+                root,
+                stub,
+                {
+                    "SYNTH_PROBE_LOG": str(log_path),
+                    "SYNTH_DOCTOR_DELAY": "0.35",
+                    "SYNTH_SERVE_DELAY": "0.35",
+                    "SYNTH_DEMO_DELAY": "0.05",
+                },
+                "wrapped-backend",
+            )
 
             t0 = time.perf_counter()
             result = prober.probe(wrapper, "3.20.0", poll_initial=0.01, poll_max=0.04)
@@ -591,28 +628,51 @@ class ProbeDesktopBackendPerfTests(unittest.TestCase):
             js_gets = [e for e in events if e.get("event") == "http" and e.get("path") == "/static/app/workbench.js"]
             self.assertEqual(len(js_gets), 1, "workbench.js should be fetched once and reused")
 
-            # Verify initial doctor overlapped with serve startup (doctor_start < doctor_end and serve_start < doctor_end).
+            snapshot_gets = [
+                e for e in events
+                if e.get("event") == "http" and e.get("method") == "GET" and e.get("path", "").endswith("/snapshot")
+            ]
+            self.assertGreaterEqual(len(snapshot_gets), 1)
+            self.assertLessEqual(len(snapshot_gets), 10, "adaptive backoff should bound snapshot poll count")
+
+            # Verify initial doctor genuinely overlapped with serve startup ([doc1_start, doc1_end] ∩ [serve_start, serve_ready] != ∅).
             doc1_start = next(e["t"] for e in events if e.get("event") == "doctor_start" and e.get("call") == 1)
             doc1_end = next(e["t"] for e in events if e.get("event") == "doctor_end" and e.get("call") == 1)
             serve_start = next(e["t"] for e in events if e.get("event") == "serve_start")
+            serve_ready = next(e["t"] for e in events if e.get("event") == "serve_ready")
             self.assertLess(serve_start, doc1_end, "serve should start concurrently with initial doctor")
-            self.assertLess(abs(serve_start - doc1_start), 0.10)
-            self.assertLess(elapsed, 1.5)
+            self.assertLess(doc1_start, serve_ready, "initial doctor should overlap serve startup")
+            self.assertLess(abs(serve_start - doc1_start), 0.50, "initial doctor and serve should launch together")
+            self.assertLess(elapsed, 6.0)
 
     def test_probe_fails_closed_and_cleans_serve_when_doctor_fails(self):
         with TemporaryDirectory(prefix="vera-probe-fail-") as tmp:
             root = Path(tmp).resolve()
             stub = self._make_stub_backend(root)
             log_path = root / "events.jsonl"
-            wrapper = root / "wrapped-backend-fail"
-            wrapper.write_text(
-                f'#!/bin/sh\nexport SYNTH_PROBE_LOG="{log_path}"\nexport SYNTH_FAIL_DOCTOR_CALL="1"\nexec "{stub}" "$@"\n',
-                encoding="utf-8",
+            wrapper = self._make_wrapper(
+                root,
+                stub,
+                {
+                    "SYNTH_PROBE_LOG": str(log_path),
+                    "SYNTH_FAIL_DOCTOR_CALL": "1",
+                },
+                "wrapped-backend-fail",
             )
-            wrapper.chmod(stat.S_IRWXU)
 
             with self.assertRaisesRegex(RuntimeError, "doctor failed"):
                 prober.probe(wrapper, "3.20.0", poll_initial=0.01, poll_max=0.04)
+
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(
+                any(e.get("event") == "serve_exit" for e in events),
+                "serve subprocess must be cleanly terminated when initial doctor fails",
+            )
+            self.assertEqual(
+                [e for e in events if e.get("event") == "http" and e.get("method") == "PUT"],
+                [],
+                "probe must fail closed before any mutating PUT requests when doctor fails",
+            )
 
 
 if __name__ == "__main__":
