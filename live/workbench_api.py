@@ -334,40 +334,7 @@ def register_workbench(app, store):
     from live.speaker_local import register_speaker_local
 
     register_speaker_cleanup(app, wb, body)
-    speaker_local_service = register_speaker_local(app, wb, body)
-    if speaker_local_service is not None and "speaker_local_meeting_view" in app.view_functions:
-        from live.speaker_local import UNAVAILABLE as _SL_UNAVAILABLE
-
-        _orig_sl_view = app.view_functions["speaker_local_meeting_view"]
-        _sl_etag_lock = threading.Lock()
-        _sl_etag_cache = {}
-
-        def _speaker_local_meeting_view_with_etag(mid):
-            require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", _SL_UNAVAILABLE, 404)
-            ver_before = wb._home_version
-            cache_key = (ver_before, g.member["project_id"], g.member["id"], mid)
-            inm = request.headers.get("If-None-Match")
-            now_ts = speaker_local_service.now()
-            if inm:
-                with _sl_etag_lock:
-                    cached = _sl_etag_cache.get(cache_key)
-                if cached is not None and cached[0] == inm and cached[1] <= now_ts < cached[2]:
-                    return "", 304, {"ETag": inm, "Cache-Control": "no-store"}
-            resp = app.make_response(_orig_sl_view(mid))
-            if resp.status_code == 200 and wb._home_version == ver_before:
-                data = resp.get_json(silent=True) or {}
-                analysis_state = (data.get("analysis") or {}).get("state")
-                ttl = 10.0 if analysis_state in {"queued", "running"} else 60.0
-                etag = f'"sl:{wb.boot_id}:{ver_before}:{g.member["id"]}:{mid}:{data.get("version", 0)}"'
-                resp.headers["ETag"] = etag
-                resp.headers["Cache-Control"] = "no-store"
-                with _sl_etag_lock:
-                    if len(_sl_etag_cache) >= 64:
-                        _sl_etag_cache.clear()
-                    _sl_etag_cache[cache_key] = (etag, now_ts, now_ts + ttl)
-            return resp
-
-        app.view_functions["speaker_local_meeting_view"] = _speaker_local_meeting_view_with_etag
+    register_speaker_local(app, wb, body)
 
     def question_write_body(contract):
         # Keep this strictly outside wb.edit/action. A later index export may
