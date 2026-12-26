@@ -633,7 +633,9 @@ class SpeakerLocalService:
         self.on_work_available: Callable[[], None] | None = None
         self._verified_imports: dict[tuple[str, str], list[int]] = {}
         self._vault_health: dict[tuple[str, str], dict] = {}
-        self._cache_lock = threading.Lock()
+        # GC during a cache update may run an old reader's cohort finalizer
+        # on the same thread. It needs the same lock to evict that reader.
+        self._cache_lock = threading.RLock()
         self._cache_version = -1
         self._reconcile_boot = getattr(wb, "boot_id", None) or secrets.token_hex(16)
         self._sample_cohort_cache: dict[tuple[int, str, str], tuple[int, dict]] = {}
