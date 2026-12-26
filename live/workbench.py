@@ -15,7 +15,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -259,6 +259,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._legacy_failure_cache = {}
         self._retrans_token_cache = {}
         self._home_version = store.write_version
+        self._home_cache_lock = threading.Lock()
+        self._home_cache = OrderedDict()
+        self._home_cache_version = (-1, -1)
         self._interim_write_local = threading.local()
 
         def _on_store_invalidate(external=False):
@@ -268,6 +271,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if external:
                         self._etag_cache_version = -1
                         self._etag_meetings.clear()
+                with self._home_cache_lock:
+                    self._home_cache.clear()
+                    self._home_cache_version = (-1, -1)
 
         store.add_invalidation_listener(_on_store_invalidate)
         configured_root = str(Path(root).expanduser().resolve())
@@ -592,68 +598,147 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                          public_query_origin=query_origin, auto_query_pending=bool(pending))
             yield q
 
+    _HOME_CACHE_MAXSIZE = 32
+
+    @staticmethod
+    def _clone_json(val):
+        t = type(val)
+        if t is dict:
+            return {k: Workbench._clone_json(v) for k, v in val.items()}
+        if t is list:
+            return [Workbench._clone_json(v) for v in val]
+        return val
+
     def home(self, principal):
+        store_ver = self.store.sync_external_version()
+        home_ver = self._home_version
+        project_id = principal["project_id"]
+        actor_id = principal["id"]
+        role = principal.get("role")
+        caps_sig = digest(encode(self._public_capabilities(principal)))[:16] if role is not None else None
+        cache_key = (
+            (store_ver, home_ver, project_id, actor_id, role, caps_sig)
+            if caps_sig is not None
+            else None
+        )
+        if cache_key is not None:
+            with self._home_cache_lock:
+                cached_payload = self._home_cache.get(cache_key)
+                if cached_payload is not None:
+                    self._home_cache.move_to_end(cache_key)
+            if cached_payload is not None:
+                return self._clone_json(cached_payload)
         with self.store.read_transaction() as db:
-            member = self.store._acl(db, principal, principal["project_id"])
-            all_meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
+            member = self.store._acl(db, principal, project_id)
+            all_meetings = [
+                json.loads(r[0])
+                for r in db.execute(
+                    "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.project_id')=?",
+                    (project_id,),
+                )
+            ]
             deletion_status = ([self._deletion_status(m) for m in all_meetings if m["state"] in DELETION_FENCED_STATES]
                                if member["role"] == "owner" else [])
             meetings = [m for m in all_meetings if m["state"] not in DELETION_FENCED_STATES]
             mid_list = [m["id"] for m in meetings]
-            questions = {}
-            documents = []
+            mid_set = set(mid_list)
+            q_stats_by_mid = {}
+            saved_docs_by_mid = {}
+            has_unsaved_doc = False
+            materials = []
             for offset in range(0, len(mid_list), 200):
                 chunk = mid_list[offset:offset + 200]
                 placeholders = ",".join("?" for _ in chunk)
-                for q in self._question_summaries(db, chunk):
-                    questions[q["id"]] = q
-                for (did, mid, qid, qver, state, basis_stale, created_at) in db.execute(
-                    f"SELECT id, meeting_id, question_id, question_version, state, basis_stale, created_at FROM wb_document_meta WHERE meeting_id IN ({placeholders})",
+                for mid, q_cnt, max_q_ts in db.execute(
+                    f"""SELECT meeting_id, COUNT(*), MAX(COALESCE(updated_at, created_at))
+                        FROM wb_question_meta
+                        WHERE meeting_id IN ({placeholders})
+                        GROUP BY meeting_id""",
                     chunk,
                 ):
-                    documents.append({
-                        "id": did, "meeting_id": mid, "question_id": qid,
-                        "question_version": qver, "state": state,
-                        "basis_stale": bool(basis_stale), "created_at": created_at,
-                    })
-            materials = []
-            for d in documents:
-                q = questions.get(d["question_id"])
-                if q and d["state"] != "superseded":
-                    materials.append({"id": d["id"], "meeting_id": d["meeting_id"], "question_id": q["id"],
-                                      "title": q["title"], "version": d["question_version"], "state": d["state"],
-                                      "basis_stale": d.get("basis_stale", False), "created_at": d["created_at"]})
-            qs_by_mid = {}
-            for q in questions.values():
-                qs_by_mid.setdefault(q["meeting_id"], []).append(q)
-            ds_by_mid = {}
-            for d in documents:
-                ds_by_mid.setdefault(d["meeting_id"], []).append(d)
+                    q_stats_by_mid[mid] = (int(q_cnt or 0), max_q_ts)
+                for mid, saved_cnt, unsaved_cnt in db.execute(
+                    f"""SELECT meeting_id,
+                               SUM(CASE WHEN state='saved' THEN 1 ELSE 0 END),
+                               SUM(CASE WHEN state IN ('pending','save_failed') THEN 1 ELSE 0 END)
+                        FROM wb_document_meta
+                        WHERE meeting_id IN ({placeholders})
+                        GROUP BY meeting_id""",
+                    chunk,
+                ):
+                    saved_docs_by_mid[mid] = int(saved_cnt or 0)
+                    if unsaved_cnt:
+                        has_unsaved_doc = True
+                for did, d_mid, qid, title, qver, d_state, basis_stale, d_created_at, q_mid in db.execute(
+                    f"""SELECT dm.id, dm.meeting_id, qm.id, qm.title, dm.question_version,
+                               dm.state, dm.basis_stale, dm.created_at, qm.meeting_id
+                        FROM wb_document_meta AS dm
+                        JOIN wb_question_meta AS qm ON qm.id = dm.question_id
+                        WHERE dm.meeting_id IN ({placeholders})
+                          AND COALESCE(dm.state, '') != 'superseded'""",
+                    chunk,
+                ):
+                    if q_mid in mid_set:
+                        materials.append({
+                            "id": did, "meeting_id": d_mid, "question_id": qid,
+                            "title": title, "version": qver, "state": d_state,
+                            "basis_stale": bool(basis_stale), "created_at": d_created_at,
+                        })
             rows = []
             for m in meetings:
-                qs = qs_by_mid.get(m["id"], ())
-                ds = ds_by_mid.get(m["id"], ())
+                q_count, max_q_ts = q_stats_by_mid.get(m["id"], (0, None))
                 base_count = sum(f["state"] == "saved" for f in m.get("base_files", {}).values())
                 audio_count = sum(r["state"] in {"saved", "partial"} for r in m.get("recordings", []))
                 row = self._redact_meeting_for_role(m, member["role"])
                 if isinstance(row.get("summary"), dict) and ("result" in row["summary"] or "result_hash" in row["summary"]):
                     row["summary"] = {k: v for k, v in row["summary"].items() if k not in {"result", "result_hash"}}
-                row["question_count"] = len(qs)
-                row["document_count"] = sum(d["state"] == "saved" for d in ds) + base_count + audio_count
-                row["updated_at"] = max(
-                    [m["created_at"], m.get("renamed_at", 0), m.get("ended_at", 0), m.get("capture", {}).get("updated_at", 0)]
-                    + [q["updated_at"] if q.get("updated_at") is not None else q["created_at"] for q in qs]
-                )
+                row["question_count"] = q_count
+                row["document_count"] = saved_docs_by_mid.get(m["id"], 0) + base_count + audio_count
+                ts_candidates = [
+                    m["created_at"], m.get("renamed_at", 0), m.get("ended_at", 0),
+                    m.get("capture", {}).get("updated_at", 0),
+                ]
+                if max_q_ts is not None:
+                    ts_candidates.append(max_q_ts)
+                row["updated_at"] = max(ts_candidates)
                 rows.append(row)
-            payload = {"member": member, "project": self.store._get(db, "project", principal["project_id"]),
+            meeting_readiness = self._update_readiness(all_meetings, (), ())
+            if not meeting_readiness["can_install"]:
+                readiness = meeting_readiness
+            else:
+                readiness_questions = []
+                for offset in range(0, len(mid_list), 200):
+                    chunk = mid_list[offset:offset + 200]
+                    readiness_questions.extend(self._question_summaries(db, chunk, readiness_only=True))
+                readiness = self._update_readiness(
+                    all_meetings,
+                    readiness_questions,
+                    ({"state": "pending"},) if has_unsaved_doc else (),
+                )
+            payload = {"member": member, "project": self.store._get(db, "project", project_id),
                        "meetings": sorted(rows, key=lambda m: m["updated_at"], reverse=True),
                        "materials": sorted(materials, key=lambda d: d["created_at"], reverse=True),
                        "deletion_status": sorted(deletion_status, key=lambda m: m["created_at"], reverse=True),
                        "capabilities": self._public_capabilities(member),
-                       "update_readiness": self._update_readiness(all_meetings, questions.values(), documents)}
+                       "update_readiness": readiness}
             if member["role"] == "owner":
                 payload["feishu_needs_confirmation"] = project_home_confirmation(db, member)
-            return payload
+        if (cache_key is not None
+                and member["role"] == role
+                and self.store.sync_external_version() == store_ver
+                and self._home_version == home_ver
+                and digest(encode(self._public_capabilities(principal)))[:16] == caps_sig):
+            snapshot_copy = self._clone_json(payload)
+            with self._home_cache_lock:
+                if self.store.write_version == store_ver and self._home_version == home_ver:
+                    if self._home_cache_version != (store_ver, home_ver):
+                        self._home_cache.clear()
+                        self._home_cache_version = (store_ver, home_ver)
+                    self._home_cache[cache_key] = snapshot_copy
+                    self._home_cache.move_to_end(cache_key)
+                    while len(self._home_cache) > self._HOME_CACHE_MAXSIZE:
+                        self._home_cache.popitem(last=False)
+        return payload
 
     def update_readiness(self, principal):
         pid = principal["project_id"]

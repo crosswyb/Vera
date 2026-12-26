@@ -25,6 +25,7 @@ import threading
 import time
 import unicodedata
 from bisect import bisect_left
+from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
 from typing import Literal
@@ -632,7 +633,18 @@ class SpeakerLocalService:
         self._cache_version = -1
         self._reconcile_boot = getattr(wb, "boot_id", None) or secrets.token_hex(16)
         self._sample_cohort_cache: dict[tuple[sqlite3.Connection, str, str], tuple[int, dict]] = {}
+        self._meeting_view_cache: OrderedDict[tuple, tuple[dict, float, float, int]] = OrderedDict()
         self._ensure_indexes()
+
+    _MEETING_VIEW_CACHE_MAXSIZE = 32
+
+    @staticmethod
+    def _clone_meeting_view(view: dict) -> dict:
+        out = view.copy()
+        out["analysis"] = view["analysis"].copy()
+        out["groups"] = [g.copy() for g in view["groups"]]
+        out["segments"] = {k: s.copy() for k, s in view["segments"].items()}
+        return out
 
     def _ensure_indexes(self) -> None:
         store = getattr(self.wb, "store", None)
@@ -640,6 +652,7 @@ class SpeakerLocalService:
             return
         needed = {
             "idx_spk_active_mtgs",
+            "idx_spk_analysis_job_id",
             "idx_spk_legacy_schema",
             "idx_spk_legacy_capture",
             "idx_spk_live_seg",
@@ -685,6 +698,12 @@ class SpeakerLocalService:
                              json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
                              OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
                          )"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
+                       ON records(json_extract(data,'$.project_id'), json_extract(data,'$.analysis_job.job_id'))
+                       WHERE kind='wb_voice_local_meeting'
+                         AND json_extract(data,'$.analysis_job.job_id') IS NOT NULL"""
                 )
                 db.execute(
                     """CREATE INDEX IF NOT EXISTS idx_spk_legacy_schema
@@ -969,8 +988,10 @@ class SpeakerLocalService:
             (LIVE_SEG_KIND, MEETING_KIND),
         )
 
-    def _meeting(self, db, project_id: str, mid: str) -> dict:
-        meeting = _get(db, "wb_meeting", mid)
+    def _meeting_with_raw(self, db, project_id: str, mid: str) -> tuple[dict, str]:
+        row = db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND id=?", (mid,)).fetchone()
+        raw = row[0] if row is not None else None
+        meeting = json.loads(raw) if raw is not None else None
         require(
             meeting and meeting.get("project_id") == project_id and meeting.get("mode") != "demo",
             "找不到可处理的会议",
@@ -985,7 +1006,10 @@ class SpeakerLocalService:
                 deletion_state=meeting["state"],
             )
         require(meeting.get("state") in {"active", "ended"}, "找不到可处理的会议", 404)
-        return meeting
+        return meeting, raw
+
+    def _meeting(self, db, project_id: str, mid: str) -> dict:
+        return self._meeting_with_raw(db, project_id, mid)[0]
 
     @staticmethod
     def _empty_meeting_state(meeting: dict, owner_id: str, settings: dict) -> dict:
@@ -2841,6 +2865,7 @@ class SpeakerLocalService:
         valid_sugg_by_group: dict[str, dict],
         profiles_by_id: dict[str, dict],
         rejection_index: dict,
+        include_tokens: bool = True,
     ) -> tuple[dict, str | None, str]:
         """Compute one projected segment row, its effective group id, and its counter category."""
         quality = (info or {}).get("quality", "unresolved")
@@ -2981,17 +3006,18 @@ class SpeakerLocalService:
                 "can_enroll": can_enroll,
             }
 
-        entry["segment_state_token"] = _sha256_json({
-            "mid": meeting_id,
-            "sid": sid,
-            **audio_stamp,
-            "track": track_token,
-            "authorization": auth_gens,
-            "effective": {key: value for key, value in entry.items() if key != "group_number"},
-            "cleared": bool(override.get("cleared")),
-            "manual_group": override.get("manual_group"),
-            "legacy_identity": [leg_seg.get("display_name"), leg_seg.get("profile_id")] if leg_seg else None,
-        })[:24]
+        if include_tokens:
+            entry["segment_state_token"] = _sha256_json({
+                "mid": meeting_id,
+                "sid": sid,
+                **audio_stamp,
+                "track": track_token,
+                "authorization": auth_gens,
+                "effective": {key: value for key, value in entry.items() if key != "group_number"},
+                "cleared": bool(override.get("cleared")),
+                "manual_group": override.get("manual_group"),
+                "legacy_identity": [leg_seg.get("display_name"), leg_seg.get("profile_id")] if leg_seg else None,
+            })[:24]
         return entry, gid, counter_kind
 
     def _build_group_summary_entry(
@@ -3110,6 +3136,9 @@ class SpeakerLocalService:
         cache_deadlines: list[float] | None = None,
         cache_meta: dict | None = None,
         out_ctx: dict | None = None,
+        cohort: dict | None = None,
+        now: float | None = None,
+        include_tokens: bool = True,
     ) -> dict:
         if mstate is None:
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=persist_migration)
@@ -3127,16 +3156,18 @@ class SpeakerLocalService:
                 audio_stamps[sid] = {"basis": basis, "acoustic_revision": s.get("acoustic_revision", 0)}
         self._reconcile_segment_basis(mstate, segs_by_id)
         enabled = settings["enabled"] and mstate["enabled"]
-        now = self.now()
-        cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=cache_version, now=now)
+        if now is None:
+            now = self.now()
+        if cohort is None:
+            cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=cache_version, now=now)
         profiles_by_id = cohort["profiles_by_id"]
         current_digest, active_samples = self._digest_from_cohort(
             cohort, settings, include_meeting_gen=True, mstate=mstate,
         )
         eligible_profile_ids = {s["profile_id"] for s in active_samples}
 
-        tracks = self._saved_tracks(meeting)
-        output_root = Path(self.wb.writer_for(meeting).root)
+        tracks = self._saved_tracks(meeting) if include_tokens else []
+        output_root = Path(self.wb.writer_for(meeting).root) if include_tokens else None
         can_analyze = enabled and bool(tracks) and 0 < len(segs_by_id) <= MAX_ANALYZE_SEGMENTS
 
         # Project expired job state cleanly even in read transactions.
@@ -3152,6 +3183,7 @@ class SpeakerLocalService:
             cache_meta.update(
                 valid_from=now, min_next_expiry_ts=min(cache_deadlines),
                 meeting_version=int(mstate.get("version", 0)), now=now,
+                job_expired=expired,
             )
         if expired:
             job_view = {
@@ -3239,7 +3271,7 @@ class SpeakerLocalService:
                 continue
             chosen_track = None
             track_tok = None
-            if enabled and tracks:
+            if include_tokens and enabled and tracks:
                 track_key = (seg["capture_epoch"], seg["source"])
                 if track_key not in selected_tracks:
                     resolved = self._resolve_track_for_segment(meeting, seg, tracks, output_root)
@@ -3256,8 +3288,12 @@ class SpeakerLocalService:
                     track_tok = track_tokens[track_key]
                     if chosen_track.get("source") == "merged" and overlap_index is None:
                         overlap_index = self._build_cross_source_overlap_index(all_segs)
-            can_enroll = self._can_enroll_on_track(
-                chosen_track, info, seg, all_segs, overlap_index=overlap_index,
+            can_enroll = (
+                self._can_enroll_on_track(
+                    chosen_track, info, seg, all_segs, overlap_index=overlap_index,
+                )
+                if include_tokens
+                else False
             )
             if can_enroll_by_sid is not None:
                 can_enroll_by_sid[sid] = can_enroll
@@ -3281,6 +3317,7 @@ class SpeakerLocalService:
                 valid_sugg_by_group=valid_sugg_by_group,
                 profiles_by_id=profiles_by_id,
                 rejection_index=rejection_index,
+                include_tokens=include_tokens,
             )
             if gid and counter_kind == "confirmed":
                 group_confirmed_counts[gid] += 1
@@ -3289,6 +3326,16 @@ class SpeakerLocalService:
             elif gid and counter_kind == "legacy":
                 group_legacy_counts[gid] += 1
             seg_view[sid] = entry
+
+        if not include_tokens:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "feature_enabled": settings["enabled"],
+                "enabled": bool(mstate.get("enabled", False)),
+                "match_enabled": bool(mstate.get("match_enabled", True)),
+                "version": int(mstate.get("version", 0)),
+                "segments": seg_view,
+            }
 
         groups_out = []
         groups_by_id: dict[str, dict] = {}
@@ -3633,21 +3680,234 @@ class SpeakerLocalService:
         view["suggestions_stale"] = has_stale_raw_sugg
         return view
 
+    def _tracks_watermark(self, meeting: dict, settings: dict, mstate_enabled: bool, output_root: Path) -> tuple:
+        if not (settings["enabled"] and mstate_enabled):
+            return (str(output_root), False, ())
+        tracks = self._saved_tracks(meeting)
+        original = meeting.get("audio_import") or {}
+        imp_digest = original.get("audio_digest")
+        items = []
+        for rec in tracks:
+            chosen = rec
+            if rec.get("source") == "file" and not rec.get("closed_identity"):
+                if original.get("original_path") == rec.get("path") and original.get("import_id") == rec.get("epoch"):
+                    receipt = original.get("verified_speaker_source") or {}
+                    verified = (
+                        receipt.get("identity")
+                        if receipt.get("digest") == imp_digest
+                        else self._verified_imports.get((meeting["id"], imp_digest))
+                    )
+                    if verified:
+                        chosen = {**rec, "closed_identity": verified}
+            ident = audio_file_identity(meeting, chosen, output_root)
+            items.append((
+                rec.get("id"),
+                rec.get("epoch"),
+                rec.get("source"),
+                tuple(ident) if ident is not None else None,
+            ))
+        merged = meeting.get("merged_audio") or {}
+        if merged.get("state") == "saved":
+            m_ident = audio_file_identity(meeting, merged, output_root)
+            items.append(("__merged__", None, "merged", tuple(m_ident) if m_ident is not None else None))
+        return (str(output_root), True, tuple(items))
+
+    def _is_read_only_tx(self, db) -> bool:
+        tx_local = getattr(self.wb.store, "_tx_local", None)
+        active = getattr(tx_local, "active", None) if tx_local is not None else None
+        if not active or db not in active:
+            return False
+        return bool(active[db][0])
+
+    def _meeting_view_watermark(
+        self,
+        db,
+        owner: dict,
+        meeting: dict,
+        raw_meeting: str,
+        settings: dict,
+        raw_mstate: str | None,
+        cohort: dict,
+        tracks_sig: tuple,
+        external_ver: int,
+        health_sig: str,
+    ) -> tuple:
+        mid = meeting["id"]
+        seg_meta = db.execute(
+            """SELECT COUNT(*),
+                      COALESCE(MAX(event_seq), 0),
+                      COALESCE(SUM(text_len), 0),
+                      COALESCE(SUM(transcript_disputed), 0),
+                      COALESCE(SUM(CASE WHEN type='transcript.retracted' THEN 1 ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN type='transcript.final' THEN 1 ELSE 0 END), 0)
+               FROM wb_segment_meta
+               WHERE meeting_id=?""",
+            (mid,),
+        ).fetchone()
+        seg_meta_sig = tuple(seg_meta) if seg_meta else (0, 0, 0, 0, 0, 0)
+        dep_row = db.execute(
+            "SELECT seq FROM wb_speaker_dep_seq WHERE scope=?",
+            (f"seg:{mid}",),
+        ).fetchone()
+        dep_seq = int(dep_row[0]) if dep_row else 0
+        overlay_row = db.execute(
+            """SELECT COUNT(*), COALESCE(MAX(id), ''), COALESCE(SUM(length(data)), 0)
+               FROM records
+               WHERE kind=? AND id>=? AND id<?""",
+            (LIVE_SEG_KIND, mid + ":", mid + ";"),
+        ).fetchone()
+        overlay_sig = tuple(overlay_row) if overlay_row else (0, "", 0)
+        meeting_sig = hashlib.blake2b(raw_meeting.encode("utf-8"), digest_size=16).digest()
+        mstate_sig = (
+            hashlib.blake2b(raw_mstate.encode("utf-8"), digest_size=16).digest()
+            if raw_mstate is not None
+            else None
+        )
+        settings_sig = (
+            settings["enabled"],
+            settings["auto_enable_new_meetings"],
+            settings["live_suggestions_enabled"],
+            settings["version"],
+            settings["match_auth_generation"],
+            settings["global_consent_gen"],
+        )
+        profiles_sig = tuple(
+            (
+                pid,
+                p.get("display_name"),
+                p.get("state"),
+                int(p.get("version", 1)),
+                float(p.get("created_at") or 0.0),
+            )
+            for pid, p in sorted(cohort["profiles_by_id"].items())
+        )
+        samples_sig = tuple(
+            (s["profile_id"], s["sample_id"], s["physical_version"], s["model_generation"])
+            for s in cohort["active_samples"]
+        )
+        fence = getattr(self.wb.store, "_speaker_restore_fence", None)
+        fence_sig = bool(fence.current(db)) if fence is not None else None
+        return (
+            external_ver,
+            owner["project_id"],
+            owner["id"],
+            mid,
+            meeting_sig,
+            mstate_sig,
+            settings_sig,
+            seg_meta_sig,
+            dep_seq,
+            overlay_sig,
+            profiles_sig,
+            samples_sig,
+            health_sig,
+            tracks_sig,
+            fence_sig,
+        )
+
     def meeting_view(
         self, actor: dict, mid: str, *, cache_deadlines: list[float] | None = None, meta_out: dict | None = None,
     ) -> dict:
         version = self.wb.store.sync_external_version()
+        external_ver = getattr(self.wb.store, "external_version", 0)
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
-            meeting = self._meeting(db, owner["project_id"], mid)
-            state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
-            if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
-                self._verify_import(meeting, self.wb.writer_for(meeting).root)
-            return self._project_meeting_view(
-                db, owner, meeting, settings, mstate=state, cache_version=version,
-                cache_deadlines=cache_deadlines, cache_meta=meta_out,
+            meeting, raw_meeting = self._meeting_with_raw(db, owner["project_id"], mid)
+            ms_row = db.execute(
+                """SELECT data,
+                          json_extract(data, '$.project_id'),
+                          json_extract(data, '$.owner_id'),
+                          json_extract(data, '$.schema_version'),
+                          json_extract(data, '$.enabled')
+                   FROM records WHERE kind=? AND id=?""",
+                (MEETING_KIND, mid),
+            ).fetchone()
+            raw_mstate = ms_row[0] if ms_row is not None else None
+            is_proj_mstate = bool(ms_row is not None and ms_row[1] == meeting["project_id"])
+            if is_proj_mstate:
+                require(ms_row[2] == owner["id"], UNAVAILABLE, 404)
+            can_cache = self._is_read_only_tx(db) and (
+                not is_proj_mstate or ms_row[3] == SCHEMA_VERSION
             )
+            mstate_enabled = bool(ms_row[4]) if is_proj_mstate else False
+            output_root = Path(self.wb.writer_for(meeting).root)
+            if settings["enabled"] and mstate_enabled and meeting.get("input_kind") == "audio_file":
+                self._verify_import(meeting, output_root)
+            now = self.now()
+            cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=version, now=now)
+            cache_key = None
+            health_sig = None
+            if can_cache:
+                health_sig = self.vault_health_signature(owner["project_id"], owner["id"])
+                tracks_sig = self._tracks_watermark(meeting, settings, mstate_enabled, output_root)
+                cache_key = self._meeting_view_watermark(
+                    db, owner, meeting, raw_meeting, settings, raw_mstate, cohort, tracks_sig, external_ver, health_sig,
+                )
+                with self._cache_lock:
+                    cached = self._meeting_view_cache.get(cache_key)
+                    if cached is not None:
+                        self._meeting_view_cache.move_to_end(cache_key)
+                if cached is not None:
+                    cached_view, valid_from, valid_until, meeting_ver = cached
+                    if valid_from <= now < valid_until:
+                        if cache_deadlines is not None:
+                            cache_deadlines.append(valid_until)
+                        if meta_out is not None:
+                            meta_out.update(
+                                valid_from=now,
+                                min_next_expiry_ts=valid_until,
+                                meeting_version=meeting_ver,
+                                now=now,
+                            )
+                        return self._clone_meeting_view(cached_view)
+
+            if is_proj_mstate:
+                parsed_mstate = json.loads(raw_mstate)
+                state = self._ensure_schema_v3(db, parsed_mstate, persist=False)
+                self._merge_live_overlays_into(db, state)
+            else:
+                state = self._empty_meeting_state(meeting, owner["id"], settings)
+            if settings["enabled"] and state["enabled"] and not mstate_enabled and meeting.get("input_kind") == "audio_file":
+                self._verify_import(meeting, output_root)
+            local_meta: dict = {}
+            view = self._project_meeting_view(
+                db, owner, meeting, settings, mstate=state, cache_version=version,
+                cache_deadlines=cache_deadlines, cache_meta=local_meta, cohort=cohort, now=now,
+            )
+            if meta_out is not None:
+                meta_out.update(
+                    valid_from=local_meta["valid_from"],
+                    min_next_expiry_ts=local_meta["min_next_expiry_ts"],
+                    meeting_version=local_meta["meeting_version"],
+                    now=local_meta["now"],
+                )
+            if (
+                can_cache
+                and cache_key is not None
+                and not local_meta.get("job_expired")
+                and not cohort["any_expired_project"]
+                and local_meta["valid_from"] < local_meta["min_next_expiry_ts"]
+            ):
+                self.wb.store.sync_external_version()
+                if (
+                    getattr(self.wb.store, "external_version", 0) == external_ver
+                    and self.vault_health_signature(owner["project_id"], owner["id"]) == health_sig
+                ):
+                    cached_copy = self._clone_meeting_view(view)
+                    valid_from = max(local_meta["valid_from"], cohort["valid_from"])
+                    with self._cache_lock:
+                        if getattr(self.wb.store, "external_version", 0) == external_ver:
+                            self._meeting_view_cache[cache_key] = (
+                                cached_copy,
+                                valid_from,
+                                local_meta["min_next_expiry_ts"],
+                                local_meta["meeting_version"],
+                            )
+                            self._meeting_view_cache.move_to_end(cache_key)
+                            while len(self._meeting_view_cache) > self._MEETING_VIEW_CACHE_MAXSIZE:
+                                self._meeting_view_cache.popitem(last=False)
+            return view
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
         if req.enabled:
@@ -4035,8 +4295,10 @@ class SpeakerLocalService:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
             meeting = self._meeting(db, owner["project_id"], mid)
-            view = self._project_meeting_view(db, owner, meeting, settings, cache_version=version)
             segs = self._meeting_segments(db, meeting)
+            view = self._project_meeting_view(
+                db, owner, meeting, settings, all_segs=segs, cache_version=version, include_tokens=False,
+            )
             offsets = self._epoch_clock_offsets(meeting, segs)
             lines = [
                 f"# {meeting.get('title') or '未命名会议'}（本机实名阅读稿）",
@@ -4316,7 +4578,16 @@ class SpeakerLocalService:
             require(settings["enabled"], "本机发言人识别已关闭", 409)
             now = self.now()
             self._sweep_stale_analysis_jobs_in(db, agent["project_id"])
-            for mid, mstate in _active_meetings_by_project(db, agent["project_id"]):
+            rows = db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_voice_local_meeting'
+                     AND json_extract(data, '$.project_id')=?
+                     AND json_extract(data, '$.analysis_job.job_id') IS NOT NULL
+                     AND json_extract(data, '$.analysis_job.job_id')=?""",
+                (agent["project_id"], job_id),
+            ).fetchall()
+            for mid, raw_state in rows:
+                mstate = json.loads(raw_state)
                 job = mstate.get("analysis_job") or {}
                 if job.get("job_id") == job_id and job.get("state") == "running":
                     require(mstate.get("enabled"), "本场发言人识别已关闭", 409)
@@ -4457,7 +4728,16 @@ class SpeakerLocalService:
 
             target_mid = None
             target_state = None
-            for mid, mstate in _active_meetings_by_project(db, agent["project_id"]):
+            rows = db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_voice_local_meeting'
+                     AND json_extract(data, '$.project_id')=?
+                     AND json_extract(data, '$.analysis_job.job_id') IS NOT NULL
+                     AND json_extract(data, '$.analysis_job.job_id')=?""",
+                (agent["project_id"], job_id),
+            ).fetchall()
+            for mid, raw_state in rows:
+                mstate = json.loads(raw_state)
                 job = mstate.get("analysis_job") or {}
                 if job.get("job_id") == job_id and job.get("state") == "queued":
                     target_mid = mid
@@ -4534,24 +4814,27 @@ class SpeakerLocalService:
 
             target_mid = None
             target_state = None
-            for mid, mstate in _active_meetings_by_project(db, agent["project_id"]):
+            rows = db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_voice_local_meeting'
+                     AND json_extract(data, '$.project_id')=?
+                     AND json_extract(data, '$.analysis_job.job_id') IS NOT NULL
+                     AND json_extract(data, '$.analysis_job.job_id')=?""",
+                (agent["project_id"], job_id),
+            ).fetchall()
+            fallback_row = None
+            for mid, raw_state in rows:
+                mstate = json.loads(raw_state)
                 job = mstate.get("analysis_job") or {}
-                if job.get("job_id") == job_id:
+                if job.get("job_id") == job_id and job.get("state") in {"queued", "running"}:
                     target_mid = mid
                     target_state = self._ensure_schema_v3(db, mstate, persist=False)
                     break
-            if target_mid is None:
-                row = db.execute(
-                    """SELECT id, data FROM records
-                       WHERE kind='wb_voice_local_meeting'
-                         AND json_extract(data, '$.project_id')=?
-                         AND json_extract(data, '$.analysis_job.job_id')=?
-                       LIMIT 1""",
-                    (agent["project_id"], job_id),
-                ).fetchone()
-                if row:
-                    target_mid = row[0]
-                    target_state = self._ensure_schema_v3(db, json.loads(row[1]), persist=False)
+                if fallback_row is None and job.get("job_id") == job_id:
+                    fallback_row = (mid, mstate)
+            if target_mid is None and fallback_row is not None:
+                target_mid = fallback_row[0]
+                target_state = self._ensure_schema_v3(db, fallback_row[1], persist=False)
             require(target_mid and target_state, "分析任务不存在或已结束", 404)
             job = target_state.get("analysis_job") or {}
 

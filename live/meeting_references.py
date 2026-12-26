@@ -72,6 +72,7 @@ _PASSAGE_META_TRIGGERS = {
     "trg_wb_local_mat_ins_dirty",
 }
 _LOCAL_SEARCH_META_CHUNK_LIMIT = 2000
+_LOCAL_SEARCH_DF_THRESHOLD = 250
 
 
 def _has_non_ascii_cased(text):
@@ -342,6 +343,96 @@ class MeetingReferences:
         return {"doc_id": doc_id, "file_name": name, "chunk_count": len(parsed.chunks),
                 "extraction_note": parsed.warning}
 
+    @staticmethod
+    def _search_passage_meta(db, mid, mat_rows, query):
+        non_ascii_cased = _has_non_ascii_cased(query)
+        q_lower = query.lower()
+        hits = []
+        idx = 0
+        total_docs = len(mat_rows)
+        while idx < total_docs and len(hits) < 31:
+            created_at = mat_rows[idx][3]
+            end = idx + 1
+            while end < total_docs and mat_rows[end][3] == created_at:
+                end += 1
+            group = mat_rows[idx:end]
+            idx = end
+            remaining = 31 - len(hits)
+            if len(group) == 1:
+                doc_id, file_name = group[0][0], group[0][1]
+                if non_ascii_cased:
+                    for r in db.execute(
+                        """SELECT doc_id, chunk_id, locator_label, text
+                           FROM wb_local_passage_meta
+                           WHERE meeting_id=? AND doc_id=?
+                           ORDER BY ordinal""",
+                        (mid, doc_id),
+                    ):
+                        if q_lower in r["text"].lower():
+                            hits.append({
+                                "doc_id": r["doc_id"],
+                                "file_name": file_name,
+                                "chunk_id": r["chunk_id"],
+                                "locator_label": r["locator_label"],
+                                "text": r["text"],
+                            })
+                            if len(hits) >= 31:
+                                break
+                else:
+                    for r in db.execute(
+                        """SELECT doc_id, chunk_id, locator_label, text
+                           FROM wb_local_passage_meta
+                           WHERE meeting_id=? AND doc_id=? AND instr(lower(text),lower(?))>0
+                           ORDER BY ordinal LIMIT ?""",
+                        (mid, doc_id, query, remaining),
+                    ):
+                        hits.append({
+                            "doc_id": r["doc_id"],
+                            "file_name": file_name,
+                            "chunk_id": r["chunk_id"],
+                            "locator_label": r["locator_label"],
+                            "text": r["text"],
+                        })
+            else:
+                doc_ids = [row[0] for row in group]
+                name_by_doc = {row[0]: row[1] for row in group}
+                placeholders = ",".join("?" for _ in doc_ids)
+                if non_ascii_cased:
+                    for r in db.execute(
+                        f"""SELECT doc_id, chunk_id, locator_label, text
+                            FROM wb_local_passage_meta
+                            WHERE meeting_id=? AND doc_id IN ({placeholders})
+                            ORDER BY ordinal""",
+                        (mid, *doc_ids),
+                    ):
+                        if q_lower in r["text"].lower():
+                            hits.append({
+                                "doc_id": r["doc_id"],
+                                "file_name": name_by_doc[r["doc_id"]],
+                                "chunk_id": r["chunk_id"],
+                                "locator_label": r["locator_label"],
+                                "text": r["text"],
+                            })
+                            if len(hits) >= 31:
+                                break
+                else:
+                    for r in db.execute(
+                        f"""SELECT doc_id, chunk_id, locator_label, text
+                            FROM wb_local_passage_meta
+                            WHERE meeting_id=? AND doc_id IN ({placeholders})
+                              AND instr(lower(text),lower(?))>0
+                            ORDER BY ordinal LIMIT ?""",
+                        (mid, *doc_ids, query, remaining),
+                    ):
+                        hits.append({
+                            "doc_id": r["doc_id"],
+                            "file_name": name_by_doc[r["doc_id"]],
+                            "chunk_id": r["chunk_id"],
+                            "locator_label": r["locator_label"],
+                            "text": r["text"],
+                        })
+        return hits
+
     def search(self, principal, mid, query):
         require(isinstance(query, str) and 0 < len(query.strip()) <= 100 and "\x00" not in query,
                 "请输入不超过 100 字的关键词", 400)
@@ -351,49 +442,42 @@ class MeetingReferences:
         # web queries or model prompts.
         with self._passage_reader(principal, mid) as db:
             mat_rows = db.execute(
-                "SELECT doc_id, chunk_count FROM wb_local_material WHERE meeting_id=?",
+                """SELECT doc_id, file_name, chunk_count, created_at
+                   FROM wb_local_material
+                   WHERE meeting_id=?
+                   ORDER BY created_at, doc_id""",
                 (mid,),
             ).fetchall()
             searched = {row[0] for row in mat_rows}
-            total_chunks = sum(int(row[1] or 0) for row in mat_rows)
+            total_chunks = sum(int(row[2] or 0) for row in mat_rows)
             if not searched:
                 hits = []
             elif len(query) < 3:
-                hits = [dict(r) for r in db.execute("""
-                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                    FROM wb_local_material d JOIN wb_local_passage_meta p
-                      ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
-                    WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
-                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
+                hits = self._search_passage_meta(db, mid, mat_rows, query)
             elif total_chunks <= _LOCAL_SEARCH_META_CHUNK_LIMIT and _has_passage_meta_table(db):
-                if _has_non_ascii_cased(query):
-                    q_lower = query.lower()
+                hits = self._search_passage_meta(db, mid, mat_rows, query)
+            else:
+                term = '"' + query.replace('"', '""') + '"'
+                has_meta = _has_passage_meta_table(db)
+                df = (
+                    db.execute(
+                        "SELECT COUNT(*) FROM (SELECT rowid FROM wb_local_passage WHERE text MATCH ? LIMIT 251)",
+                        (term,),
+                    ).fetchone()[0]
+                    if has_meta
+                    else None
+                )
+                if df == 0:
                     hits = []
-                    for r in db.execute("""
-                        SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                        FROM wb_local_material d JOIN wb_local_passage_meta p
-                          ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
-                        WHERE d.meeting_id=?
-                        ORDER BY d.created_at, p.ordinal""", (mid,)):
-                        if q_lower in r["text"].lower():
-                            hits.append(dict(r))
-                            if len(hits) >= 31:
-                                break
+                elif df is not None and df > _LOCAL_SEARCH_DF_THRESHOLD:
+                    hits = self._search_passage_meta(db, mid, mat_rows, query)
                 else:
                     hits = [dict(r) for r in db.execute("""
                         SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                        FROM wb_local_material d JOIN wb_local_passage_meta p
-                          ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
-                        WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
-                        ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
-            else:
-                term = '"' + query.replace('"', '""') + '"'
-                hits = [dict(r) for r in db.execute("""
-                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                    FROM wb_local_passage p JOIN wb_local_material d
-                      ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
-                    WHERE p.meeting_id=? AND p.text MATCH ?
-                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
+                        FROM wb_local_passage p JOIN wb_local_material d
+                          ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
+                        WHERE p.meeting_id=? AND p.text MATCH ?
+                        ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
         # Filtering after LIMIT can discard every hit while another document
         # still matches. Reject the entire stale snapshot, including its count.
         current = self.list_for_meeting(principal, mid)

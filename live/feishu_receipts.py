@@ -1,6 +1,7 @@
 """Short-lived local delivery facts after deletion. Never an outbox; no send path."""
 
 import json
+import sqlite3
 import time
 from contextlib import nullcontext
 
@@ -62,16 +63,39 @@ def finish_detached(db, job, update):
 
 
 def expire(db):
-    db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.expires_at')<=?", (RECEIPT, time.time()))
+    now = time.time()
+    try:
+        db.execute(
+            """DELETE FROM records INDEXED BY idx_feishu_receipt_exp
+               WHERE kind='wb_feishu_deleted_receipt'
+                 AND json_extract(data,'$.expires_at') IS NOT NULL
+                 AND json_extract(data,'$.expires_at')<=?""",
+            (now,),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such index" not in str(exc).lower():
+            raise
+        db.execute(
+            """DELETE FROM records
+               WHERE kind='wb_feishu_deleted_receipt'
+                 AND json_extract(data,'$.expires_at') IS NOT NULL
+                 AND json_extract(data,'$.expires_at')<=?""",
+            (now,),
+        )
 
 
 def list_receipts(store, principal, *, db=None):
     with store.read_transaction() if db is None else nullcontext(db) as db:
         pid = principal['project_id']
         store._acl(db, principal, pid, {'owner'})
-        rows = db.execute("""SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?
-                             AND json_extract(data,'$.expires_at')>? ORDER BY json_extract(data,'$.deleted_at') DESC, id""",
-                          (RECEIPT, pid, time.time()))
+        rows = db.execute(
+            """SELECT data FROM records
+               WHERE kind='wb_feishu_deleted_receipt'
+                 AND json_extract(data,'$.project_id')=?
+                 AND +json_extract(data,'$.expires_at')>?
+               ORDER BY json_extract(data,'$.deleted_at') DESC, id""",
+            (pid, time.time()),
+        )
         fields = ('id', 'document', 'message', 'deleted_at', 'expires_at', 'closed_at')
         result = []
         for (data,) in rows:
