@@ -20,11 +20,12 @@ actor SpeakerQAVaultCoordinator {
     private let output: URL
     private let graphs: URL
     private let bridge: SpeakerVaultLabBridge
+    private let pollInterval: Duration
     private var attempts: [SpeakerVaultLabBridge.Pending:Int] = [:]
     private var binding: SpeakerVaultScope?
     private var rootIdentity: SpeakerFileIdentity?
 
-    init(workspace:URL,output:URL,port:Int,agent:String,token:String) throws {
+    init(workspace:URL,output:URL,port:Int,agent:String,token:String,pollInterval:Duration = .seconds(2)) throws {
         self.root = workspace.deletingLastPathComponent()
             .appendingPathComponent(workspace.lastPathComponent.replacingOccurrences(
                 of:"vera-speaker-app-qa-",with:"vera-speaker-vault-qa-",options:.anchored),isDirectory:true)
@@ -32,6 +33,7 @@ actor SpeakerQAVaultCoordinator {
         self.output = output
         self.graphs = workspace.appendingPathComponent("tmp/pinned-enrollment",isDirectory:true)
         self.bridge = try SpeakerVaultLabBridge(port:port,agent:agent,token:token)
+        self.pollInterval = pollInterval
     }
 
     private static func identifier(_ fields:[String]) -> UUID {
@@ -264,7 +266,7 @@ actor SpeakerQAVaultCoordinator {
             } catch {
                 if Task.isCancelled { return }
             }
-            do { try await Task.sleep(for:.seconds(2)) } catch { return }
+            do { try await Task.sleep(for:pollInterval) } catch { return }
         }
     }
 }
