@@ -207,6 +207,35 @@ class ExecutionTest(unittest.TestCase):
             self.wb.commit_decisions(self.agent, work, Decisions.model_validate({"actions": actions}))
         self.assertEqual(self.wb.snapshot(self.owner, self.mid)["questions"], [])
 
+    def test_frozen_probe_checks_claim_order_even_when_searches_arrive_out_of_order(self):
+        from tools.probe_workbench_execution import verify_research_order
+
+        queries = [f"synthetic request {n}" for n in range(41)] + ["synthetic manual"]
+        questions = [{"id": str(n), "public_query": query} for n, query in enumerate(queries)]
+        running = {"0", "1"}
+        claims = [0, 1, 41, 40, *range(2, 40)]
+        arrivals = [queries[n] for n in (0, 1, 40, 2, 41, *range(3, 40))]
+
+        def check(order, searches):
+            mid = self.wb.create(self.owner, NewMeeting(title="合成领取顺序", data_scope="synthetic"))["id"]
+            with self.wb.store.transaction() as db:
+                meeting = self.wb._meeting(db, self.owner, mid)
+                for n in order:
+                    self.wb._event(db, meeting, "research.started", {"question_id": str(n)})
+                self.wb._save(db, meeting)
+            return verify_research_order(self.wb.store.path, mid, questions, running, searches)
+
+        self.assertEqual(check(claims, arrivals), [queries[n] for n in claims])
+        for index in (2, 3):
+            late = claims.copy()
+            late[index], late[4] = late[4], late[index]
+            with self.subTest(index=index), self.assertRaisesRegex(AssertionError, "claim order"):
+                check(late, [queries[n] for n in claims])
+        with self.assertRaisesRegex(AssertionError, "claimed exactly once"):
+            check([*claims[:-1], claims[-2]], arrivals)
+        with self.assertRaisesRegex(AssertionError, "search exactly once"):
+            check(claims, [*arrivals[:-1], arrivals[-2]])
+
     def test_explicit_request_passes_old_inferred_work_and_full_backlog(self):
         for n in range(21):
             self.discover(n)

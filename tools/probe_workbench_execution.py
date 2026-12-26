@@ -1,9 +1,11 @@
 """Verify the frozen scheduler against synthetic loopback model/search services."""
 
 import argparse
+from contextlib import closing
 import json
 import os
 import select
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -12,7 +14,37 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from probe_research_progress import ANSWER, QUOTE
+if __package__:
+    from .probe_research_progress import ANSWER, QUOTE
+else:
+    from probe_research_progress import ANSWER, QUOTE
+
+
+def verify_research_order(database, mid, questions, running_ids, searches):
+    # Workbench.claim records research.started in the same transaction as
+    # the lease. Two worker threads can reach the search handler out of order.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            """SELECT json_extract(data, '$.payload.question_id')
+               FROM events WHERE meeting=? AND json_extract(data, '$.type')='research.started'
+               ORDER BY seq""",
+            (mid,),
+        )
+        claimed = [row[0] for row in rows]
+    queries = {q["id"]: q["public_query"] for q in questions}
+    expected = {"synthetic manual", *(f"synthetic request {n}" for n in range(41))}
+    if len(queries) != len(expected) or set(queries.values()) != expected:
+        raise AssertionError("expected 41 distinct synthetic questions and one manual question")
+    if len(claimed) != len(expected) or set(claimed) != set(queries):
+        raise AssertionError("each synthetic question must be claimed exactly once")
+    if len(running_ids) != 2 or set(claimed[:2]) != running_ids:
+        raise AssertionError("the first two claims must match the two workers held at the search gate")
+    order = [queries[qid] for qid in claimed]
+    if order[2:4] != ["synthetic manual", "synthetic request 40"]:
+        raise AssertionError(f"unexpected research claim order: {order[:5]}")
+    if len(searches) != len(expected) or set(searches) != expected:
+        raise AssertionError("each synthetic question must reach loopback search exactly once")
+    return order
 
 
 def probe(backend, output, hold=False):
@@ -90,6 +122,7 @@ def probe(backend, output, hold=False):
     try:
         with tempfile.TemporaryDirectory(prefix="zsjh-execution-") as folder:
             root = Path(folder)
+            env.update(VERA_WORKBENCH_STATE_DIR=str(root / "state"), VERA_WORKBENCH_OUTPUT_ROOT=str(root / "meetings"))
             options = ["--state-dir", str(root / "state"), "--output-root", str(root / "meetings"),
                        "--env-file", str(root / "missing.env")]
             subprocess.run([str(backend), "init", *options], env=env, capture_output=True, check=True, timeout=30)
@@ -138,8 +171,10 @@ def probe(backend, output, hold=False):
                 for n in range(1, 41):
                     say(f"合成请求{n}")
                 release_detection.set()
-                accumulated = wait_for(lambda s: len(s["questions"]) == 41 and s["meeting"]["coordinator_state"] == "idle")
+                accumulated = wait_for(lambda s: len(s["questions"]) == 41
+                    and s["meeting"]["coordinator_state"] == "idle" and len(searches) >= 2)
                 assert any(q["state"] == "backlog" for q in accumulated["questions"])
+                running_ids = {q["id"] for q in accumulated["questions"] if q["state"] == "running"}
                 inflight = next(q for q in accumulated["questions"] if q["title"] == "合成请求0")
                 assert inflight["state"] == "running" and len(searches) == 2
                 say("补充同一问题")
@@ -151,7 +186,9 @@ def probe(backend, output, hold=False):
                 done = wait_for(lambda s: len(s["questions"]) == 42
                     and all(q["state"] == "completed" for q in s["questions"])
                     and sum(d["state"] == "saved" for d in s["documents"]) == 42, timeout=35)
-                assert set(searches[2:4]) == {"synthetic manual", "synthetic request 40"}, searches[:5]
+                claims = verify_research_order(
+                    root / "state/workbench.sqlite3", mid, done["questions"], running_ids, searches,
+                )
                 assert len(searches) == 42 and len(answers) == 42
                 assert all(d["payload"]["reasoning_effort"] == "medium" for d in detections)
                 assert all(d["payload"]["max_tokens"] == 8192 for d in detections)
@@ -175,6 +212,7 @@ def probe(backend, output, hold=False):
                     "recovery_request_budget": scan_windows * 2,
                     "no_unread_input_skipped": True, "fast_detection_payload": True, "max_answer_preserved": True,
                     "manual_and_explicit_ahead_of_full_backlog": True, "inflight_basis_preserved": True,
+                    "first_five_claims": claims[:5], "first_five_loopback_searches": searches[:5],
                     "same_scope_not_researched_twice": True, "completed_questions": len(done["questions"]),
                     "saved_documents": len(done["documents"]), "loopback_searches": len(searches), "loopback_answers": len(answers)}
                 output.parent.mkdir(parents=True, exist_ok=True)
@@ -196,6 +234,8 @@ def probe(backend, output, hold=False):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=3)
+                finally:
+                    process.stdout.close()
     finally:
         provider.shutdown()
         provider.server_close()
