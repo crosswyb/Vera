@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import threading
 import time
@@ -67,11 +66,15 @@ class CiTestShardTests(unittest.TestCase):
                     ci_test_shard.parse_shard_spec(bad)
 
     def test_native_smoke_specs_match_verify_meeting_workbench(self):
-        verify_src = (ROOT / "tools/verify_meeting_workbench.py").read_text(encoding="utf-8")
-        verify_names = set(re.findall(r'"(native_[a-z0-9_]+)"', verify_src))
-        # Exclude the optional --require-speaker-models check.
-        verify_names.discard("native_speaker_real_coreml_required")
-
+        # Independent inventory prevents a missing script from disappearing from both gates.
+        verify_names = {
+            "native_framework_free_smoke", "native_speaker_vault_and_feed",
+            "native_cloud_asr_stub", "native_realtime_asr_enhancement",
+            "native_speaker_matcher", "native_speaker_local_engine",
+            "native_speaker_vault_receipts", "native_speaker_archive_range",
+            "native_speaker_qa_vault_inventory", "native_speaker_cleanup_only",
+            "native_capture_finish_recovery", "native_release_check", "native_update_install",
+        }
         chain, independent = ci_test_shard.native_smoke_specs(ROOT)
         shard_names = [name for name, _ in chain] + [name for name, _ in independent]
         self.assertEqual(len(shard_names), 13)
@@ -146,6 +149,15 @@ class CiTestShardTests(unittest.TestCase):
             self.assertEqual(len(res["checks"]), 13)
             self.assertEqual([c["name"] for c in res["failed_checks"]], ["native_release_check"])
             self.assertTrue((Path(tmp) / "native_release_check.log").is_file())
+
+            events.clear()
+            required = ci_test_shard.run_native_smokes(
+                runner=fake_runner, require_speaker_models=True, speaker_model_dir="fixture",
+            )
+            self.assertEqual(len(required["checks"]), 14)
+            self.assertEqual(required["checks"][1]["name"], "native_speaker_real_coreml_required")
+            self.assertLess(events.index(("end", "native_speaker_local_engine")),
+                            events.index(("start", "native_speaker_real_coreml_required")))
 
 
 if __name__ == "__main__":

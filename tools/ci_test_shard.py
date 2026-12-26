@@ -164,14 +164,15 @@ def shard_modules_lpt(
     return bins[shard_index - 1]
 
 
-def _isolated_env(base_env: dict[str, str], state_dir: Path, output_root: Path) -> dict[str, str]:
+def _isolated_env(base_env: dict[str, str], state_dir: Path, output_root: Path, *, ci: bool = True) -> dict[str, str]:
     env = dict(base_env)
     for key in ("ZSJH_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_OUTPUT_ROOT"):
         env.pop(key, None)
     env["VERA_WORKBENCH_STATE_DIR"] = str(state_dir)
     env["VERA_WORKBENCH_OUTPUT_ROOT"] = str(output_root)
-    env["CI"] = "true"
-    env.setdefault("VERA_SKIP_VITEST_SUBPROCESS", "1")
+    if ci:
+        env["CI"] = "true"
+        env.setdefault("VERA_SKIP_VITEST_SUBPROCESS", "1")
     return env
 
 
@@ -183,6 +184,7 @@ def run_python_modules(
     timeout: int = 240,
     python_exe: str = sys.executable,
     base_env: dict[str, str] | None = None,
+    ci: bool = True,
 ) -> dict[str, object]:
     started = time.monotonic()
     parent_env = dict(os.environ if base_env is None else base_env)
@@ -196,7 +198,7 @@ def run_python_modules(
             result_path = tmp_root / "result.json"
             state_dir.mkdir(mode=0o700)
             out_dir.mkdir(mode=0o700)
-            env = _isolated_env(parent_env, state_dir, out_dir)
+            env = _isolated_env(parent_env, state_dir, out_dir, ci=ci)
             try:
                 proc = subprocess.run(
                     [python_exe, "-c", _PY_WORKER_CODE, mod, str(result_path)],
@@ -431,11 +433,17 @@ def run_native_smokes(
     timeout: int = 240,
     python_exe: str = sys.executable,
     speaker_model_dir: str = "",
+    require_speaker_models: bool = False,
     output_dir: Path | None = None,
     runner: Callable[[str, Sequence[str], Path, int, dict[str, str]], dict[str, object]] = _default_native_exec,
 ) -> dict[str, object]:
     started = time.monotonic()
     swiftpm_chain, independent = native_smoke_specs(repo_root, python_exe, speaker_model_dir)
+    if require_speaker_models:
+        swiftpm_chain.append(("native_speaker_real_coreml_required", [
+            "/bin/zsh", "native/scripts/test-speaker-local-engine.sh",
+            speaker_model_dir or "__MISSING_REQUIRED_MODEL_DIR__", "--require-models",
+        ]))
     base_env = dict(os.environ)
     base_env.setdefault("ZSJH_PYTHON", python_exe)
 
