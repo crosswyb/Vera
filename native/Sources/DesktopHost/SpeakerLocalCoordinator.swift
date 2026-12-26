@@ -692,31 +692,32 @@ actor SpeakerLocalCoordinator {
 
     private final class ActiveWorkerBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var proc: Process?
+        private var procs: [ObjectIdentifier: Process] = [:]
         private var terminatedByCancel = false
 
         func set(_ process: Process) {
             lock.lock()
-            proc = process
             let cancelled = terminatedByCancel
+            if !cancelled {
+                procs[ObjectIdentifier(process)] = process
+            }
             lock.unlock()
             if cancelled, process.isRunning { process.terminate() }
         }
 
         func clear(_ process: Process) {
             lock.lock()
-            if proc === process {
-                proc = nil
-            }
+            procs.removeValue(forKey: ObjectIdentifier(process))
             lock.unlock()
         }
 
         func terminateIfRunning() {
             lock.lock()
             terminatedByCancel = true
-            let p = proc
+            let running = Array(procs.values)
+            procs.removeAll()
             lock.unlock()
-            if let p, p.isRunning {
+            for p in running where p.isRunning {
                 p.terminate()
             }
         }
@@ -951,6 +952,8 @@ actor SpeakerLocalCoordinator {
         "VERA_SPEAKER_MODELS_DIR", "VERA_SPEAKER_COREML_CACHE_DIR", "VERA_SPEAKER_EPHEMERAL_SCRATCH",
     ]
 
+    static let maxOfflineTrackConcurrency = 4
+
     nonisolated private static func makeWorkerEnvironment(
         extraKeys: Set<String>,
         hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
@@ -958,6 +961,15 @@ actor SpeakerLocalCoordinator {
         let allowed = baseWorkerEnvironmentKeys.union(extraKeys)
         var values = hostEnvironment.filter { allowed.contains($0.key) }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        // Cap Accelerate/BNNS & OpenMP to 1 thread per SpeakerWorker subprocess:
+        // eliminates P-core threadpool contention across parallel workers AND reduces
+        // single-track small-matrix wakeup overhead.
+        if values["VECLIB_MAXIMUM_THREADS"] == nil {
+            values["VECLIB_MAXIMUM_THREADS"] = "1"
+        }
+        if values["OMP_NUM_THREADS"] == nil {
+            values["OMP_NUM_THREADS"] = "1"
+        }
         return values
     }
 
@@ -1255,70 +1267,107 @@ actor SpeakerLocalCoordinator {
         }
         let inputBytes = try JSONSerialization.data(withJSONObject: payload)
         let workerEnv = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let proc = Process()
-                let stdinPipe = Pipe()
-                let stdoutPipe = Pipe()
-                proc.executableURL = workerURL
-                proc.arguments = ["--production-mode"]
-                proc.environment = workerEnv
-                proc.standardInput = stdinPipe
-                proc.standardOutput = stdoutPipe
-                proc.standardError = FileHandle.nullDevice
-                let timedOutLock = NSLock()
-                var didTimeout = false
-                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    timedOutLock.lock()
-                    didTimeout = true
-                    timedOutLock.unlock()
-                    if proc.isRunning { proc.terminate() }
-                }
-                timer.resume()
-                defer {
-                    timer.cancel()
-                    trackBox.clear(proc)
-                }
-                do {
-                    guard !trackBox.wasCancelled else {
-                        continuation.resume(throwing: WorkerInvocationError.cancelled)
-                        return
+        return try await Self.runWorkerProcess(
+            workerURL: workerURL,
+            workerEnv: workerEnv,
+            inputBytes: inputBytes,
+            timeoutSeconds: timeoutSeconds,
+            trackBox: trackBox
+        )
+    }
+
+    nonisolated private static func runWorkerProcess(
+        workerURL: URL,
+        workerEnv: [String: String],
+        inputBytes: Data,
+        timeoutSeconds: Double,
+        trackBox: ActiveWorkerBox
+    ) async throws -> [String: Any] {
+        guard !Task.isCancelled, !trackBox.wasCancelled else { throw WorkerInvocationError.cancelled }
+        let localBox = ActiveWorkerBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let proc = Process()
+                    let stdinPipe = Pipe()
+                    let stdoutPipe = Pipe()
+                    proc.executableURL = workerURL
+                    proc.arguments = ["--production-mode"]
+                    proc.environment = workerEnv
+                    proc.standardInput = stdinPipe
+                    proc.standardOutput = stdoutPipe
+                    proc.standardError = FileHandle.nullDevice
+                    let timedOutLock = NSLock()
+                    var didTimeout = false
+                    var didStart = false
+                    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                    timer.schedule(deadline: .now() + timeoutSeconds)
+                    timer.setEventHandler {
+                        timedOutLock.lock()
+                        didTimeout = true
+                        timedOutLock.unlock()
+                        if proc.isRunning { proc.terminate() }
                     }
-                    try proc.run()
-                    trackBox.set(proc)
-                    if trackBox.wasCancelled {
-                        continuation.resume(throwing: WorkerInvocationError.cancelled)
-                        return
+                    timer.resume()
+                    defer {
+                        timer.cancel()
+                        localBox.clear(proc)
+                        trackBox.clear(proc)
                     }
-                    try stdinPipe.fileHandleForWriting.write(contentsOf: inputBytes)
-                    try stdinPipe.fileHandleForWriting.close()
-                    let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    timedOutLock.lock()
-                    let timedOut = didTimeout
-                    timedOutLock.unlock()
-                    if trackBox.wasCancelled {
-                        continuation.resume(throwing: WorkerInvocationError.cancelled)
-                        return
+                    do {
+                        guard !trackBox.wasCancelled, !localBox.wasCancelled else {
+                            continuation.resume(throwing: WorkerInvocationError.cancelled)
+                            return
+                        }
+                        try proc.run()
+                        didStart = true
+                        trackBox.set(proc)
+                        localBox.set(proc)
+                        if trackBox.wasCancelled || localBox.wasCancelled {
+                            if proc.isRunning { proc.terminate() }
+                            try? stdinPipe.fileHandleForWriting.close()
+                            proc.waitUntilExit()
+                            continuation.resume(throwing: WorkerInvocationError.cancelled)
+                            return
+                        }
+                        try stdinPipe.fileHandleForWriting.write(contentsOf: inputBytes)
+                        try stdinPipe.fileHandleForWriting.close()
+                        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        proc.waitUntilExit()
+                        timedOutLock.lock()
+                        let timedOut = didTimeout
+                        timedOutLock.unlock()
+                        if trackBox.wasCancelled || localBox.wasCancelled {
+                            continuation.resume(throwing: WorkerInvocationError.cancelled)
+                            return
+                        }
+                        if timedOut {
+                            continuation.resume(throwing: WorkerInvocationError.timeout)
+                            return
+                        }
+                        let obj = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
+                        guard proc.terminationStatus == 0, let obj, obj["ok"] as? Bool == true else {
+                            let errCode = obj?["error"] as? String
+                            continuation.resume(throwing: WorkerInvocationError.workerFailed(exitCode: proc.terminationStatus, errorCode: errCode))
+                            return
+                        }
+                        continuation.resume(returning: obj)
+                    } catch {
+                        try? stdinPipe.fileHandleForWriting.close()
+                        if didStart {
+                            if proc.isRunning { proc.terminate() }
+                            proc.waitUntilExit()
+                        }
+                        if trackBox.wasCancelled || localBox.wasCancelled {
+                            continuation.resume(throwing: WorkerInvocationError.cancelled)
+                        } else {
+                            continuation.resume(throwing: WorkerInvocationError.unavailable)
+                        }
                     }
-                    if timedOut {
-                        continuation.resume(throwing: WorkerInvocationError.timeout)
-                        return
-                    }
-                    let obj = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
-                    guard proc.terminationStatus == 0, let obj, obj["ok"] as? Bool == true else {
-                        let errCode = obj?["error"] as? String
-                        continuation.resume(throwing: WorkerInvocationError.workerFailed(exitCode: proc.terminationStatus, errorCode: errCode))
-                        return
-                    }
-                    continuation.resume(returning: obj)
-                } catch {
-                    if proc.isRunning { proc.terminate() }
-                    continuation.resume(throwing: WorkerInvocationError.unavailable)
                 }
             }
+        } onCancel: {
+            localBox.terminateIfRunning()
         }
     }
 
@@ -1965,7 +2014,24 @@ actor SpeakerLocalCoordinator {
             var nextGroupOffset = 0
 
             stage = "worker"
-            for track in tracks {
+            struct PreparedOfflineTrack {
+                let index: Int
+                let relPath: String
+                let trackRoot: String?
+                let audioIdentity: Any?
+                let source: String
+                let trackEpoch: String
+                let segmentsCount: Int
+                let inputBytes: Data
+            }
+            struct IndexedTrackWorkerOutput: @unchecked Sendable {
+                let index: Int
+                let output: [String: Any]
+            }
+
+            var preparedTracks: [PreparedOfflineTrack] = []
+            preparedTracks.reserveCapacity(tracks.count)
+            for (idx, track) in tracks.enumerated() {
                 if activeAnalysisCancelled || Task.isCancelled {
                     throw WorkerInvocationError.cancelled
                 }
@@ -1976,18 +2042,85 @@ actor SpeakerLocalCoordinator {
                     throw SpeakerVaultError.unavailable
                 }
                 let trackRoot = track["output_root"] as? String
+                let audioIdentity = track["audio_identity"]
                 let audioURL = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath,
-                                                       identity: track["audio_identity"])
-                let workerOut = try await runWorkerSync(payload: [
+                                                       identity: audioIdentity)
+                let inputBytes = try JSONSerialization.data(withJSONObject: [
                     "mode": "analyze_file",
                     "model_dir": modelDir,
                     "audio_path": audioURL.path,
                     "segments": segs,
                     "omit_segment_embeddings": true,
-                ], timeoutSeconds: timeoutSeconds, trackBox: worker)
-                guard !worker.wasCancelled, !Task.isCancelled else { return }
-                _ = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath, identity: track["audio_identity"])
-                guard let outSegs = workerOut["segments"] as? [[String: Any]], outSegs.count == segs.count else {
+                ] as [String: Any])
+                preparedTracks.append(PreparedOfflineTrack(
+                    index: idx,
+                    relPath: relPath,
+                    trackRoot: trackRoot,
+                    audioIdentity: audioIdentity,
+                    source: source,
+                    trackEpoch: trackEpoch,
+                    segmentsCount: segs.count,
+                    inputBytes: inputBytes
+                ))
+            }
+
+            guard let workerURL = resolveSpeakerWorkerURL() else {
+                throw WorkerInvocationError.unavailable
+            }
+            let workerEnv = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
+            let maxConcurrency = min(preparedTracks.count, Self.maxOfflineTrackConcurrency)
+            let launchPayloads: [(index: Int, inputBytes: Data)] = preparedTracks.map { ($0.index, $0.inputBytes) }
+
+            let outputsByTrackIndex: [[String: Any]?] = try await withThrowingTaskGroup(
+                of: IndexedTrackWorkerOutput.self,
+                returning: [[String: Any]?].self
+            ) { group in
+                var results = [[String: Any]?](repeating: nil, count: launchPayloads.count)
+                var nextLaunch = 0
+                for _ in 0..<maxConcurrency {
+                    let item = launchPayloads[nextLaunch]
+                    nextLaunch += 1
+                    group.addTask {
+                        let out = try await Self.runWorkerProcess(
+                            workerURL: workerURL,
+                            workerEnv: workerEnv,
+                            inputBytes: item.inputBytes,
+                            timeoutSeconds: timeoutSeconds,
+                            trackBox: worker
+                        )
+                        return IndexedTrackWorkerOutput(index: item.index, output: out)
+                    }
+                }
+                while let completed = try await group.next() {
+                    results[completed.index] = completed.output
+                    if nextLaunch < launchPayloads.count {
+                        let item = launchPayloads[nextLaunch]
+                        nextLaunch += 1
+                        group.addTask {
+                            let out = try await Self.runWorkerProcess(
+                                workerURL: workerURL,
+                                workerEnv: workerEnv,
+                                inputBytes: item.inputBytes,
+                                timeoutSeconds: timeoutSeconds,
+                                trackBox: worker
+                            )
+                            return IndexedTrackWorkerOutput(index: item.index, output: out)
+                        }
+                    }
+                }
+                return results
+            }
+
+            guard !worker.wasCancelled, !Task.isCancelled, !activeAnalysisCancelled else { return }
+
+            // Fold per-track results in strict original `tracks` index order so group IDs (`g1`, `g2`, ...),
+            // segment ordering, and normalizedQueries remain 100% byte-for-byte identical to serial execution.
+            for prepared in preparedTracks {
+                _ = try safeMeetingAudioURL(outputRootPath: prepared.trackRoot, relativePath: prepared.relPath,
+                                            identity: prepared.audioIdentity)
+                guard let workerOut = outputsByTrackIndex[prepared.index],
+                      let outSegs = workerOut["segments"] as? [[String: Any]],
+                      outSegs.count == prepared.segmentsCount else {
                     throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "incomplete_output")
                 }
                 let workerGroupQueries = workerOut["group_queries"] as? [String: [NSNumber]]
@@ -2018,8 +2151,8 @@ actor SpeakerLocalCoordinator {
                     }
                     var item: [String: Any] = [
                         "segment_id": segID,
-                        "epoch": trackEpoch,
-                        "source": source,
+                        "epoch": prepared.trackEpoch,
+                        "source": prepared.source,
                         "quality": quality,
                         "voiced_ms": voicedMS,
                     ]

@@ -342,6 +342,7 @@ def native_smoke_specs(
         ("native_speaker_vault_and_feed", ["/bin/zsh", "native/scripts/test-speaker-native.sh"]),
         ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh", python_exe, str(repo_root)]),
         ("native_speaker_cleanup_only", ["/bin/zsh", "native/scripts/test-speaker-cleanup-only.sh", python_exe, str(repo_root)]),
+        ("native_speaker_r5_parallel_offline", [python_exe, "native/scripts/test-speaker-r5-parallel-offline.py"]),
         ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"]),
         ("native_speaker_live_selection", ["/bin/zsh", "native/scripts/test-speaker-live-selection.sh"]),
         ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
