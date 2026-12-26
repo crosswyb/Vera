@@ -548,6 +548,7 @@ class BusinessMemory:
                 PRIMARY KEY (project, meeting_id, segment_id, entry_id))""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_bm_seg_ref_entry ON wb_business_memory_seg_ref(project, entry_id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_bm_seg_ref_mid ON wb_business_memory_seg_ref(meeting_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_bm_seg_ref_eid ON wb_business_memory_seg_ref(entry_id)")
             db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_seg_ref_dirty (
                 record_id TEXT PRIMARY KEY)""")
             db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_epoch (

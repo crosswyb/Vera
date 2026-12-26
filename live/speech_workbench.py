@@ -3,7 +3,9 @@
 import json
 import os
 import stat
+import threading
 import time
+import weakref
 
 from live.recording_archive import identity, same_persisted_identity
 from live.speech_settings import (
@@ -17,9 +19,32 @@ from live.store import require
 
 SPEECH_LEASE_SECONDS = 30
 CAPTURE_SAVED = {'complete', 'with_gaps', 'no_audio'}
+_VOCAB_SYNC_LOCK = threading.Lock()
 
 
 class SpeechWorkbench:
+    def _get_vocab_sync(self):
+        sync = getattr(self, '_vocab_sync', None)
+        if sync is not None:
+            return sync
+        with _VOCAB_SYNC_LOCK:
+            sync = getattr(self, '_vocab_sync', None)
+            if sync is None:
+                sync = DashScopeVocabularySync()
+                self._vocab_sync = sync
+                weakref.finalize(self, sync.close)
+                store = getattr(self, 'store', None)
+                add_close_hook = getattr(store, 'add_close_hook', None)
+                if callable(add_close_hook):
+                    add_close_hook(weakref.WeakMethod(self.close_vocab_sync))
+            return sync
+
+    def close_vocab_sync(self):
+        with _VOCAB_SYNC_LOCK:
+            sync = getattr(self, '_vocab_sync', None)
+            self._vocab_sync = None
+        if sync is not None:
+            sync.close()
     @staticmethod
     def _cloud_hotwords_for_scope(settings, provider, kind):
         if (provider == 'dashscope' and kind == 'live'
@@ -183,46 +208,83 @@ class SpeechWorkbench:
         epochs[value.recording_id] = {**speech, 'state': 'recording', 'sources': sorted(value.sources), 'gaps': [],
                                       'started_at': time.time()}
 
+    def _validate_speech_session(self, db, principal, mid, value, *, renew):
+        meeting = self._meeting(db, principal, mid, True)
+        self.store._acl(db, principal, meeting['project_id'], {'agent'})
+        require(meeting['state'] == 'active', '会议已结束', 409)
+        if value.kind == 'live':
+            task = meeting.get('capture_epochs', {}).get(value.task_id, {})
+            require(task.get('state') == 'recording' and sorted(value.sources) == task.get('sources'),
+                    '不是当前采音轮次或音源不匹配', 409)
+        else:
+            task = meeting.get('audio_import', {})
+            require(task.get('import_id') == value.task_id and task.get('state') == 'processing' and value.sources == ['file'],
+                    '不是当前音频导入任务或音源不匹配', 409)
+        require(task.get('provider') in {'dashscope', 'deepseek'}, '本任务没有云端会话', 409)
+        scope = meeting.get('speech_authorization', {})
+        require(scope.get('state') == 'authorized' and scope.get('version') == task.get('authorization_version'),
+                '音频上传授权已撤回或变更', 409)
+        if renew:
+            # Renew the exact scope originally granted, across later settings saves.
+            require(task.get('lease_until', 0) > time.time(), '音频上传授权已到期，请重新开始', 409)
+            return meeting, task, {}, False, None
+        settings = self.provider_settings.current
+        require(not task.get('lease_until'), '本任务已领取会话', 409)
+        require(settings.revision == task['settings_revision'] and settings.speech.available(task['provider'], value.kind),
+                '语音设置已更新，请重试', 409)
+        result = {**settings.speech.session(task['provider'], value.kind), 'revision': settings.revision,
+                  'fallback_to_apple': settings.speech.fallback_to_apple}
+        need_vocab = (task['provider'] == 'dashscope' and value.kind == 'live'
+                      and not result.get('vocabulary_id') and meeting.get('data_scope') == 'real')
+        return meeting, task, result, need_vocab, settings
+
     def speech_session(self, principal, mid, value, *, renew):
+        if renew:
+            with self.store.transaction() as db:
+                meeting, task, result, _, _ = self._validate_speech_session(db, principal, mid, value, renew=True)
+                task['lease_until'] = time.time() + SPEECH_LEASE_SECONDS
+                self._save(db, meeting)
+                return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
+
+        terms = []
+        base_url = api_key = target_model = ''
+        expected_revision = None
+        with self.store.read_transaction() as db:
+            meeting, _task, pre_result, need_vocab, pre_settings = self._validate_speech_session(
+                db, principal, mid, value, renew=False
+            )
+            if need_vocab:
+                terms = self._collect_hotwords(db, meeting)
+                if terms:
+                    base_url = pre_settings.speech.providers.dashscope.base_url
+                    api_key = pre_result['api_key']
+                    target_model = pre_result['model']
+                    expected_revision = pre_settings.revision
+
+        # Execute blocking DashScope vocabulary sync strictly outside SQLite locks.
+        vocab_id = ''
+        if terms:
+            sync = self._get_vocab_sync()
+            vocab_id = sync.sync(base_url, api_key, target_model, terms)
+
         with self.store.transaction() as db:
-            meeting = self._meeting(db, principal, mid, True)
-            self.store._acl(db, principal, meeting['project_id'], {'agent'})
-            require(meeting['state'] == 'active', '会议已结束', 409)
-            if value.kind == 'live':
-                task = meeting.get('capture_epochs', {}).get(value.task_id, {})
-                require(task.get('state') == 'recording' and sorted(value.sources) == task.get('sources'),
-                        '不是当前采音轮次或音源不匹配', 409)
-            else:
-                task = meeting.get('audio_import', {})
-                require(task.get('import_id') == value.task_id and task.get('state') == 'processing' and value.sources == ['file'],
-                        '不是当前音频导入任务或音源不匹配', 409)
-            require(task.get('provider') in {'dashscope', 'deepseek'}, '本任务没有云端会话', 409)
-            scope = meeting.get('speech_authorization', {})
-            require(scope.get('state') == 'authorized' and scope.get('version') == task.get('authorization_version'),
-                    '音频上传授权已撤回或变更', 409)
-            if renew:
-                # Renew the exact scope originally granted, across later settings saves.
-                require(task.get('lease_until', 0) > time.time(), '音频上传授权已到期，请重新开始', 409)
-                result = {}
-            else:
-                settings = self.provider_settings.current
-                require(not task.get('lease_until'), '本任务已领取会话', 409)
-                require(settings.revision == task['settings_revision'] and settings.speech.available(task['provider'], value.kind),
-                        '语音设置已更新，请重试', 409)
-                result = {**settings.speech.session(task['provider'], value.kind), 'revision': settings.revision,
-                          'fallback_to_apple': settings.speech.fallback_to_apple}
-                if (task['provider'] == 'dashscope' and value.kind == 'live'
-                        and not result.get('vocabulary_id') and meeting.get('data_scope') == 'real'):
-                    terms = self._collect_hotwords(db, meeting)
-                    if terms:
-                        sync = getattr(self, '_vocab_sync', None)
-                        if sync is None:
-                            sync = DashScopeVocabularySync()
-                            self._vocab_sync = sync
-                        base_url = settings.speech.providers.dashscope.base_url
-                        vocab_id = sync.sync(base_url, result['api_key'], result['model'], terms)
-                        if vocab_id:
-                            result['vocabulary_id'] = vocab_id
+            meeting, task, result, need_vocab, settings = self._validate_speech_session(
+                db, principal, mid, value, renew=False
+            )
+            if terms:
+                require(
+                    need_vocab
+                    and settings.revision == expected_revision
+                    and result.get('api_key') == api_key
+                    and result.get('model') == target_model
+                    and self._collect_hotwords(db, meeting) == terms,
+                    '语音设置已更新，请重试',
+                    409,
+                )
+                if vocab_id:
+                    result['vocabulary_id'] = vocab_id
+            elif need_vocab and self._collect_hotwords(db, meeting):
+                require(False, '语音设置已更新，请重试', 409)
             task['lease_until'] = time.time() + SPEECH_LEASE_SECONDS
             self._save(db, meeting)
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}

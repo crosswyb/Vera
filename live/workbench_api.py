@@ -1,9 +1,11 @@
 """Register v2 routes under the existing authentication/Origin boundary."""
 
+import hashlib
 import os
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from typing import Literal
 
 from flask import Response, g, jsonify, render_template, request
@@ -18,7 +20,7 @@ from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
-from live.store import LiveError, match_if_none_match, require
+from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
@@ -578,8 +580,25 @@ def register_workbench(app, store):
             return None
         return etag_before if etag_after == etag_before else None
 
+    home_json_cache_lock = threading.Lock()
+    home_json_cache = OrderedDict()
+    home_json_cache_version = (-1, -1)
+    HOME_JSON_CACHE_MAXSIZE = 16
+
+    def _clear_home_json_cache(_external=False):
+        nonlocal home_json_cache_version
+        with home_json_cache_lock:
+            home_json_cache.clear()
+            home_json_cache_version = (-1, -1)
+
+    store.add_invalidation_listener(_clear_home_json_cache)
+
+    def _home_caps_sig(member):
+        return hashlib.sha256(encode(wb._public_capabilities(member)).encode("utf-8")).hexdigest()[:16]
+
     @app.get("/live/v2/home")
     def workbench_home():
+        nonlocal home_json_cache_version
         profiles = getattr(wb, "speaker_profiles", None)
         local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
         review = bool(local_owner and profiles and profiles.can_review(g.member))
@@ -588,30 +607,69 @@ def register_workbench(app, store):
         speaker_local = getattr(wb, "speaker_local", None)
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
-        if review:
-            payload = wb.home(g.member)
-            payload["capabilities"]["speaker_profiles_review"] = True
-            if cleanup_available:
-                payload["capabilities"]["speaker_cleanup_available"] = True
-            if speaker_local_available:
-                payload["capabilities"]["speaker_local_available"] = True
-                payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
-            return jsonify(payload), 200, {"Cache-Control": "no-store"}
+        extra_caps = (cleanup_available, speaker_local_available, speaker_local_enabled)
         extra_tag = ""
-        if local_owner:
-            extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
-        etag_base = wb.state_etag(g.member, "home")
-        etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
-            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+        etag_base = None
+        if not review:
+            if local_owner:
+                extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
+            etag_base = wb.state_etag(g.member, "home")
+            etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
+            if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+            store_ver = store.write_version
+        else:
+            store_ver = store.sync_external_version()
+        home_ver = wb._home_version
+        caps_sig = _home_caps_sig(g.member)
+        cache_key = (
+            store_ver,
+            home_ver,
+            g.member["project_id"],
+            g.member["id"],
+            g.member.get("role"),
+            caps_sig,
+            extra_caps,
+            review,
+        )
+        with home_json_cache_lock:
+            cached_bytes = home_json_cache.get(cache_key)
+            if cached_bytes is not None:
+                home_json_cache.move_to_end(cache_key)
+        if cached_bytes is not None:
+            response = Response(cached_bytes, status=200, mimetype="application/json")
+            if review:
+                response.headers["Cache-Control"] = "no-store"
+            elif etag := _verified_etag(etag_base, "home"):
+                response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
+            return response
         payload = wb.home(g.member)
+        if review:
+            payload["capabilities"]["speaker_profiles_review"] = True
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:
             payload["capabilities"]["speaker_local_available"] = True
             payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
         response = jsonify(payload)
-        if etag := _verified_etag(etag_base, "home"):
+        raw_bytes = response.get_data()
+        if (
+            store.sync_external_version() == store_ver
+            and wb._home_version == home_ver
+            and _home_caps_sig(g.member) == caps_sig
+        ):
+            with home_json_cache_lock:
+                if store.write_version == store_ver and wb._home_version == home_ver:
+                    if home_json_cache_version != (store_ver, home_ver):
+                        home_json_cache.clear()
+                        home_json_cache_version = (store_ver, home_ver)
+                    home_json_cache[cache_key] = raw_bytes
+                    home_json_cache.move_to_end(cache_key)
+                    while len(home_json_cache) > HOME_JSON_CACHE_MAXSIZE:
+                        home_json_cache.popitem(last=False)
+        if review:
+            response.headers["Cache-Control"] = "no-store"
+        elif etag := _verified_etag(etag_base, "home"):
             response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
         return response
 
