@@ -2,8 +2,9 @@ import Darwin
 import Foundation
 
 /// Pure Foundation Byte-Level BPE tokenizer for Qwen2 / Qwen3-ASR checkpoints.
-/// Eagerly loads vocab.json (into a flat UTF-8 open-addressing table) and tokenizer_config.json
-/// read-only without mutating disk; lazily parses merges.txt on first non-static encode.
+/// Eagerly loads vocab.json (dense span index), reads and validates merges.txt UTF-8, and loads
+/// tokenizer_config.json read-only without mutating disk; lazily builds full 151k BPE tables on
+/// first non-static encode while verifying static prompt words with exact mini-BPE over merges.txt.
 final class QwenBPETokenizer: @unchecked Sendable {
     private static let unknownSymbolID: UInt32 = UInt32.max
     private static let extraSymbolBase: UInt32 = 0x8000_0000
@@ -11,11 +12,11 @@ final class QwenBPETokenizer: @unchecked Sendable {
     private static let escapedSpanFlag: UInt64 = 1 << 63
 
     /// Flat contiguous UTF-8 arena + power-of-2 open-addressing table mapping raw UTF-8 byte spans to UInt32 IDs.
-    /// Built lazily inside `buildBPEState()` on first non-static encode; cold init never builds this table.
-    private struct FlatUTF8Table {
+    /// Built lazily inside `buildBPEState(mergesData:)` on first non-static encode; cold init never builds this table.
+    private struct FlatUTF8Table: Sendable {
         static let emptyLength: UInt32 = UInt32.max
 
-        struct Slot {
+        struct Slot: Sendable {
             var offset: UInt32
             var length: UInt32
             var value: UInt32
@@ -275,7 +276,7 @@ final class QwenBPETokenizer: @unchecked Sendable {
         let lastByte: UInt8
     }
 
-    private struct ByteBitmap256 {
+    private struct ByteBitmap256: Sendable {
         var w0: UInt64 = 0
         var w1: UInt64 = 0
         var w2: UInt64 = 0
@@ -317,6 +318,122 @@ final class QwenBPETokenizer: @unchecked Sendable {
         let rightVer: UInt32
     }
 
+    private struct StaticWordVerifySpec: Sendable {
+        let bit: UInt32
+        let initialSymbols: [UInt32]
+        let targetSymbol: UInt32
+    }
+
+    private struct StaticPairTarget: Sendable {
+        let pairKey: UInt64
+        let mergedSymbol: UInt32
+    }
+
+    private struct StaticVerifySpec: Sendable {
+        let words: [StaticWordVerifySpec]
+        let lineToPairIndex: FlatUTF8Table
+        let pairTargets: [StaticPairTarget]
+        let firstByteMask: ByteBitmap256
+        let lastByteMask: ByteBitmap256
+        let minLineLen: Int
+        let maxLineLen: Int
+
+        init() {
+            var symToID: [[UInt8]: UInt32] = [:]
+            var nextSymID: UInt32 = 0
+            func intern(_ bytes: [UInt8]) -> UInt32 {
+                if let existing = symToID[bytes] { return existing }
+                let id = nextSymID
+                symToID[bytes] = id
+                nextSymID += 1
+                return id
+            }
+
+            var builtWords: [StaticWordVerifySpec] = []
+            var seenLines: [[UInt8]: UInt32] = [:]
+            var targets: [StaticPairTarget] = []
+            var firstMask = ByteBitmap256()
+            var lastMask = ByteBitmap256()
+            var minLen = Int.max
+            var maxLen = 0
+
+            for (wordIdx, entry) in QwenBPETokenizer.staticPromptWords.enumerated() {
+                // Split into initial BPE byte-symbols: optional leading 2-byte 'Ġ' (0xC4 0xA0)
+                // followed by 1-byte ASCII symbols.
+                var pieces: [[UInt8]] = []
+                let bytes = entry.bytes
+                var bIdx = 0
+                while bIdx < bytes.count {
+                    if bIdx + 1 < bytes.count && bytes[bIdx] == 0xC4 && bytes[bIdx + 1] == 0xA0 {
+                        pieces.append([0xC4, 0xA0])
+                        bIdx += 2
+                    } else {
+                        pieces.append([bytes[bIdx]])
+                        bIdx += 1
+                    }
+                }
+                let m = pieces.count
+                let initialIDs = pieces.map { intern($0) }
+                let targetID = intern(bytes)
+                builtWords.append(StaticWordVerifySpec(
+                    bit: UInt32(1) << UInt32(wordIdx),
+                    initialSymbols: initialIDs,
+                    targetSymbol: targetID
+                ))
+
+                for i in 0..<m {
+                    var leftBytes: [UInt8] = []
+                    for k in i..<(m - 1) {
+                        leftBytes.append(contentsOf: pieces[k])
+                        let leftID = intern(leftBytes)
+                        var rightBytes: [UInt8] = []
+                        for j in (k + 1)..<m {
+                            rightBytes.append(contentsOf: pieces[j])
+                            let rightID = intern(rightBytes)
+                            var mergedBytes = leftBytes
+                            mergedBytes.append(contentsOf: rightBytes)
+                            let mergedID = intern(mergedBytes)
+
+                            var lineBytes: [UInt8] = []
+                            lineBytes.reserveCapacity(leftBytes.count + 1 + rightBytes.count)
+                            lineBytes.append(contentsOf: leftBytes)
+                            lineBytes.append(0x20)
+                            lineBytes.append(contentsOf: rightBytes)
+
+                            if seenLines[lineBytes] == nil {
+                                let pairIdx = UInt32(targets.count)
+                                seenLines[lineBytes] = pairIdx
+                                targets.append(StaticPairTarget(
+                                    pairKey: QwenBPETokenizer.packPair(leftID, rightID),
+                                    mergedSymbol: mergedID
+                                ))
+                                firstMask.insert(lineBytes[0])
+                                lastMask.insert(lineBytes[lineBytes.count - 1])
+                                if lineBytes.count < minLen { minLen = lineBytes.count }
+                                if lineBytes.count > maxLen { maxLen = lineBytes.count }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var lineTable = FlatUTF8Table(estimatedEntries: max(64, seenLines.count), estimatedArenaBytes: seenLines.count * 12)
+            for (lineBytes, pairIdx) in seenLines {
+                lineBytes.withUnsafeBufferPointer { buf in
+                    lineTable.insertUnique(bytes: buf.baseAddress, count: buf.count, value: pairIdx)
+                }
+            }
+
+            self.words = builtWords
+            self.lineToPairIndex = lineTable
+            self.pairTargets = targets
+            self.firstByteMask = firstMask
+            self.lastByteMask = lastMask
+            self.minLineLen = minLen
+            self.maxLineLen = maxLen
+        }
+    }
+
     private let vocabData: Data
     private let escapedVocabArena: [UInt8]
     private let fallbackVocab: [String: Int]?
@@ -325,9 +442,9 @@ final class QwenBPETokenizer: @unchecked Sendable {
     private let staticPromptVocabIDs: [String: Int]
     private let newlineVocabID: Int?
     private let useVocabSymbolIDs: Bool
-    private let mergesURL: URL
-    private let mergesByteSize: Int64
     private let mergesLock = NSLock()
+    private var _mergesData: Data?
+    private var _verifiedStaticMask: UInt32?
     private var _bpeState: LazyBPEState?
     private let byteToUnicodeUTF8: [[UInt8]]
     private let addedByContent: [String: AddedToken]
@@ -349,13 +466,28 @@ final class QwenBPETokenizer: @unchecked Sendable {
         "Portuguese", "Arabic", "Thai", "Vietnamese", "Indonesian",
     ]
 
-    private static let staticPromptVocabKeys: [(key: String, bytes: [UInt8])] = {
-        var keys = ["system", "user", "assistant", "language", "\u{010A}"]
+    private static let staticPromptWords: [(key: String, bytes: [UInt8])] = {
+        var words = ["system", "user", "assistant", "language"]
         for lang in knownStaticLanguages.sorted() {
-            keys.append("\u{0120}" + lang)
+            words.append("\u{0120}" + lang)
         }
-        return keys.map { ($0, Array($0.utf8)) }
+        return words.map { ($0, Array($0.utf8)) }
     }()
+
+    private static let staticPromptWordBit: [String: UInt32] = {
+        var map: [String: UInt32] = [:]
+        map.reserveCapacity(staticPromptWords.count)
+        for (idx, item) in staticPromptWords.enumerated() {
+            map[item.key] = UInt32(1) << UInt32(idx)
+        }
+        return map
+    }()
+
+    private static let staticPromptVocabKeys: [(key: String, bytes: [UInt8])] = {
+        staticPromptWords + [("\u{010A}", Array("\u{010A}".utf8))]
+    }()
+
+    private static let staticVerifySpec = StaticVerifySpec()
 
     @inline(__always)
     private static func packPair(_ first: UInt32, _ second: UInt32) -> UInt64 {
@@ -375,19 +507,17 @@ final class QwenBPETokenizer: @unchecked Sendable {
         let mergesURL = modelDirectory.appendingPathComponent("merges.txt")
         let configURL = modelDirectory.appendingPathComponent("tokenizer_config.json")
 
-        // Verify merges.txt exists & is readable without reading/parsing it eagerly.
-        let mergesFD = Darwin.open(mergesURL.path, O_RDONLY)
-        guard mergesFD >= 0 else {
-            throw CocoaError(.fileReadNoSuchFile)
+        // Read merges.txt once and validate RFC-3629 UTF-8 eagerly without allocating a String
+        // or building the full 151k merge table; keeps init fast and prevents lazy I/O failures.
+        let mergesData = try Data(contentsOf: mergesURL)
+        let mergesUTF8Valid = mergesData.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+            return Self.isValidUTF8(base, count: raw.count)
         }
-        var mergesStat = stat()
-        let statOK = Darwin.fstat(mergesFD, &mergesStat) == 0
-        _ = Darwin.close(mergesFD)
-        guard statOK, (mergesStat.st_mode & S_IFMT) == S_IFREG else {
-            throw CocoaError(.fileReadNoSuchFile)
+        guard mergesUTF8Valid else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        self.mergesURL = mergesURL
-        self.mergesByteSize = Int64(mergesStat.st_size)
+        self._mergesData = mergesData
 
         let vocabData = try Data(contentsOf: vocabURL)
         self.vocabData = vocabData
@@ -486,13 +616,14 @@ final class QwenBPETokenizer: @unchecked Sendable {
 
     private func ensureBPEState() -> LazyBPEState {
         mergesLock.lock()
+        defer { mergesLock.unlock() }
         if let existing = _bpeState {
-            mergesLock.unlock()
             return existing
         }
-        let built = buildBPEState()
+        let data = _mergesData ?? Data()
+        let built = buildBPEState(mergesData: data)
         _bpeState = built
-        mergesLock.unlock()
+        _mergesData = nil
         return built
     }
 
@@ -547,9 +678,8 @@ final class QwenBPETokenizer: @unchecked Sendable {
         return (FlatUTF8Table(estimatedEntries: 64, estimatedArenaBytes: 256), [:])
     }
 
-    private func buildBPEState() -> LazyBPEState {
+    private func buildBPEState(mergesData: Data) -> LazyBPEState {
         let (vocabTable, vocabOverflowByString) = buildLazyVocabTable()
-        let mergesData = (try? Data(contentsOf: mergesURL)) ?? Data()
         let uniqueIDs = useVocabSymbolIDs
         let estimatedLines = Self.countNewlines(in: mergesData) + 1
         var table = FlatMergeTable(estimatedCount: estimatedLines)
@@ -730,25 +860,172 @@ final class QwenBPETokenizer: @unchecked Sendable {
         return idToVocabOverflow[id]
     }
 
+    /// Verifies with exact rank-ordered BPE semantics which of the 19 constant static prompt words
+    /// reduce to their single whole-word token under `mergesData`, without building the 151k tables.
+    private static func verifyStaticPromptWords(in mergesData: Data) -> UInt32 {
+        let spec = staticVerifySpec
+        var matchedRanks = [UInt64](repeating: UInt64.max, count: spec.pairTargets.count)
+        var matchedCount = 0
+
+        spec.lineToPairIndex.slots.withUnsafeBufferPointer { lSlots in
+            spec.lineToPairIndex.arena.withUnsafeBufferPointer { lArena in
+                let lArenaBase = lArena.baseAddress
+                let lMask = spec.lineToPairIndex.mask
+                let firstMask = spec.firstByteMask
+                let lastMask = spec.lastByteMask
+                let minLen = spec.minLineLen
+                let maxLen = spec.maxLineLen
+
+                mergesData.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    let count = raw.count
+                    var pos = raw.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+                    var rankIndex: UInt32 = 0
+
+                    while pos < count {
+                        let lineStart = pos
+                        var lineEnd = pos
+                        var separatorLength = 0
+                        scanLine: while lineEnd < count {
+                            switch base[lineEnd] {
+                            case 0x0A:
+                                separatorLength = 1
+                            case 0x0D:
+                                separatorLength = lineEnd + 1 < count && base[lineEnd + 1] == 0x0A ? 2 : 1
+                            case 0xC2 where lineEnd + 1 < count && base[lineEnd + 1] == 0x85:
+                                separatorLength = 2
+                            case 0xE2 where lineEnd + 2 < count && base[lineEnd + 1] == 0x80
+                                && (base[lineEnd + 2] == 0xA8 || base[lineEnd + 2] == 0xA9):
+                                separatorLength = 3
+                            default:
+                                lineEnd += 1
+                                continue
+                            }
+                            break scanLine
+                        }
+                        pos = lineEnd + separatorLength
+
+                        let lineLen = lineEnd - lineStart
+                        if lineLen == 0 || base[lineStart] == 0x23 { continue }
+                        var spacePos = lineStart
+                        while spacePos < lineEnd && base[spacePos] != 0x20 {
+                            spacePos += 1
+                        }
+                        if spacePos <= lineStart || spacePos + 1 >= lineEnd { continue }
+
+                        if lineLen >= minLen && lineLen <= maxLen
+                            && firstMask.contains(base[lineStart])
+                            && lastMask.contains(base[lineEnd - 1]) {
+                            if let pairIdx = FlatUTF8Table.lookupRaw(
+                                slots: lSlots, mask: lMask, arenaBase: lArenaBase,
+                                ptr: base.advanced(by: lineStart), count: lineLen
+                            ) {
+                                let idx = Int(pairIdx)
+                                if matchedRanks[idx] == UInt64.max {
+                                    matchedCount += 1
+                                }
+                                matchedRanks[idx] = UInt64(rankIndex)
+                            }
+                        }
+                        rankIndex &+= 1
+                    }
+                }
+            }
+        }
+
+        guard matchedCount > 0 else { return 0 }
+
+        var miniTable = FlatMergeTable(estimatedCount: max(32, matchedCount))
+        for idx in 0..<matchedRanks.count {
+            let rank = matchedRanks[idx]
+            if rank != UInt64.max {
+                let target = spec.pairTargets[idx]
+                miniTable.insert(key: target.pairKey, rank: UInt32(truncatingIfNeeded: rank), mergedID: target.mergedSymbol)
+            }
+        }
+
+        var verifiedMask: UInt32 = 0
+        for word in spec.words {
+            var syms = word.initialSymbols
+            while syms.count > 1 {
+                var bestRank = UInt32.max
+                var found = false
+                for i in 0..<(syms.count - 1) {
+                    if let entry = miniTable.lookup(packPair(syms[i], syms[i + 1])) {
+                        if !found || entry.rank < bestRank {
+                            bestRank = entry.rank
+                            found = true
+                        }
+                    }
+                }
+                guard found else { break }
+                var nextSyms: [UInt32] = []
+                nextSyms.reserveCapacity(syms.count)
+                var i = 0
+                while i < syms.count {
+                    if i + 1 < syms.count,
+                       let entry = miniTable.lookup(packPair(syms[i], syms[i + 1])),
+                       entry.rank == bestRank {
+                        nextSyms.append(entry.mergedID)
+                        i += 2
+                    } else {
+                        nextSyms.append(syms[i])
+                        i += 1
+                    }
+                }
+                syms = nextSyms
+            }
+            if syms.count == 1 && syms[0] == word.targetSymbol {
+                verifiedMask |= word.bit
+            }
+        }
+        return verifiedMask
+    }
+
+    private func verifiedStaticPromptMaskIfLazy() -> UInt32? {
+        mergesLock.lock()
+        defer { mergesLock.unlock() }
+        if _bpeState != nil {
+            return nil
+        }
+        if let cached = _verifiedStaticMask {
+            return cached
+        }
+        guard let mergesData = _mergesData else {
+            return nil
+        }
+        let mask = Self.verifyStaticPromptWords(in: mergesData)
+        _verifiedStaticMask = mask
+        return mask
+    }
+
     /// Resolves constant chat-template and standard language-prefix spans directly from `vocab.json`
-    /// without parsing `merges.txt`, returning `nil` on any non-static, aliased, or missing entry.
+    /// without building full 151k BPE tables, only when exact mini-BPE verification against
+    /// `merges.txt` proves each static word reduces to its single whole-word vocab token.
     private func resolveStaticPromptSpan(_ span: String) -> [Int]? {
         if span == "\n" {
             guard let nl = newlineVocabID else { return nil }
             return [nl]
         }
-        guard useVocabSymbolIDs, mergesByteSize >= 32 else { return nil }
+        guard useVocabSymbolIDs, let verifiedMask = verifiedStaticPromptMaskIfLazy() else { return nil }
         if span == "system\n" || span == "user\n" || span == "assistant\n" {
             let word = String(span.dropLast())
-            guard let wordID = staticPromptVocabIDs[word],
+            guard let bit = Self.staticPromptWordBit[word],
+                  (verifiedMask & bit) != 0,
+                  let wordID = staticPromptVocabIDs[word],
                   let nlID = newlineVocabID else { return nil }
             return [wordID, nlID]
         }
         if span.hasPrefix("language ") {
             let lang = String(span.dropFirst("language ".count))
+            let langKey = "\u{0120}" + lang
             guard Self.knownStaticLanguages.contains(lang),
+                  let langWordBit = Self.staticPromptWordBit["language"],
+                  let langValBit = Self.staticPromptWordBit[langKey],
+                  (verifiedMask & langWordBit) != 0,
+                  (verifiedMask & langValBit) != 0,
                   let langWordID = staticPromptVocabIDs["language"],
-                  let langValID = staticPromptVocabIDs["\u{0120}" + lang] else {
+                  let langValID = staticPromptVocabIDs[langKey] else {
                 return nil
             }
             return [langWordID, langValID]
@@ -1125,6 +1402,14 @@ final class QwenBPETokenizer: @unchecked Sendable {
     private static func isValidUTF8(_ ptr: UnsafePointer<UInt8>, count: Int) -> Bool {
         var i = 0
         while i < count {
+            if i + 8 <= count {
+                var word: UInt64 = 0
+                memcpy(&word, ptr.advanced(by: i), 8)
+                if (word & 0x8080_8080_8080_8080) == 0 {
+                    i += 8
+                    continue
+                }
+            }
             let b0 = ptr[i]
             if b0 < 0x80 {
                 i += 1

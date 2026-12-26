@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Darwin
 import Foundation
+import os
 import XCTest
 @testable import AudioCore
 
@@ -134,7 +135,8 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
         to scriptURL: URL,
         spawnLogURL: URL,
         delayMilliseconds: Int = 0,
-        startedMarkerURL: URL? = nil
+        startedMarkerURL: URL? = nil,
+        failOnCallIndices: Set<Int> = []
     ) throws {
         let markerBlock: String
         if let marker = startedMarkerURL {
@@ -142,11 +144,14 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
         } else {
             markerBlock = ""
         }
+        let failList = failOnCallIndices.sorted().map(String.init).joined(separator: ", ")
         let body = """
         #!/usr/bin/env python3
         import json, os, sys, time
         with open(\(String(reflecting: spawnLogURL.path)), 'a', encoding='utf-8') as f:
             f.write(f"{os.getpid()}\\n")
+        fail_indices = {\(failList)}
+        call_index = 0
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
@@ -161,6 +166,12 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
             if op == 'transcribe':
         \(markerBlock)        if \(delayMilliseconds) > 0:
                     time.sleep(\(delayMilliseconds) / 1000.0)
+                idx = call_index
+                call_index += 1
+                if idx in fail_indices:
+                    sys.stdout.write(json.dumps({'id': req_id, 'ok': False, 'error': f'synthetic_relisten_failure_{idx}'}) + '\\n')
+                    sys.stdout.flush()
+                    continue
                 start_ms = req.get('start_ms') or 0
                 end_ms = req.get('end_ms') or 1000
                 text = f"relisten-pid-{os.getpid()}-{start_ms}-{end_ms}"
@@ -248,8 +259,8 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
         let socket = try XCTUnwrap(capturedSocket)
         try socket.deliverTaskStarted()
 
-        // Wait for batched pump to drain the 4.8s replay backlog (~150 buffers) without dropping anything.
-        for _ in 0..<200 where cloudRecog.nextFrameForTesting < cloudRecog.capturedFramesForTesting {
+        // Wait for batched pump + DashScopeRecognition.sendPending() to drain the 4.8s replay backlog (~150 buffers).
+        for _ in 0..<200 where cloudRecog.nextFrameForTesting < cloudRecog.capturedFramesForTesting || socket.pcmBytesReceived <= 140_000 {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertEqual(cloudRecog.nextFrameForTesting, cloudRecog.capturedFramesForTesting)
@@ -390,7 +401,8 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
             .filter { (s: Substring) -> Bool in !s.isEmpty }
         XCTAssertEqual(burstSpawns.count, 1, "10-job relisten burst must spawn only 1 warm worker, got \(burstSpawns.count)")
 
-        // 2. Standalone caller with explicit deferShutdownIfIdle=true shuts down after each call.
+        // 2. Standalone caller with localWindowMS != nil omitting deferShutdownIfIdle (default=true)
+        //    AND explicit deferShutdownIfIdle=true BOTH shut down the idle worker after each call.
         let standaloneLog = root.appendingPathComponent("spawns-standalone.log")
         let standaloneScript = root.appendingPathComponent("mock-qwen-standalone.py")
         try Self.writeMockRelistenWorker(to: standaloneScript, spawnLogURL: standaloneLog, delayMilliseconds: 0)
@@ -402,20 +414,31 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
         )
         for idx in 0..<3 {
             let worker = FileTranscription(qwenClient: standaloneClient, qwenInstalledOverride: true)
-            try await worker.run(
-                url: cafURL,
-                meetingID: "m-standalone",
-                epoch: "s-\(idx)",
-                speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
-                localWindowMS: 0..<1_000,
-                deferShutdownIfIdle: true
-            )
+            if idx < 2 {
+                // Omit deferShutdownIfIdle with localWindowMS != nil: default must be true (shutdown on exit).
+                try await worker.run(
+                    url: cafURL,
+                    meetingID: "m-standalone",
+                    epoch: "s-\(idx)",
+                    speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+                    localWindowMS: 0..<1_000
+                )
+            } else {
+                try await worker.run(
+                    url: cafURL,
+                    meetingID: "m-standalone",
+                    epoch: "s-\(idx)",
+                    speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+                    localWindowMS: 0..<1_000,
+                    deferShutdownIfIdle: true
+                )
+            }
             for _ in 0..<100 {
                 if !(await standaloneClient.isWorkerRunning) { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
             let stillRunning = await standaloneClient.isWorkerRunning
-            XCTAssertFalse(stillRunning, "deferShutdownIfIdle=true must shut down idle worker after standalone call")
+            XCTAssertFalse(stillRunning, "Omitting deferShutdownIfIdle (default=true) with localWindowMS != nil must shut down idle worker after standalone call")
         }
         let standaloneSpawns = (try String(contentsOf: standaloneLog, encoding: .utf8))
             .split(separator: "\n")
@@ -467,5 +490,149 @@ final class NativePerfR6CaptureQwenTests: XCTestCase {
         }
         let runningAfterCancel = await cancelClient.isWorkerRunning
         XCTAssertFalse(runningAfterCancel, "Worker must shut down cleanly after mid-burst interruption")
+    }
+
+    @MainActor
+    func testRelistenBurstStopsAfterFailingJobAndShutsDownIdleWorker() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("vera-r6-relisten-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cafURL = root.appendingPathComponent("meeting_10s.caf")
+        try Self.writePCMCAF(url: cafURL, sampleRate: 48_000, durationSeconds: 10)
+
+        // 1. Failing first relisten job reports its empty finish, stops the burst after 1 job
+        //    (does NOT claim job 2), and still invokes shutdownIfIdle() to terminate the warm worker.
+        let failFirstLog = root.appendingPathComponent("spawns-fail-first.log")
+        let failFirstScript = root.appendingPathComponent("mock-qwen-fail-first.py")
+        try Self.writeMockRelistenWorker(to: failFirstScript, spawnLogURL: failFirstLog, failOnCallIndices: [0])
+        let failFirstClient = QwenASRClient(
+            binaryOverride: failFirstScript,
+            modelDirectoryOverride: root,
+            idleTimeoutSeconds: 45,
+            maxLiveBacklog: 4
+        )
+        var pendingQueue = ["lease-0", "lease-1", "lease-2"]
+        var claimedLeases: [String] = []
+        var finishedJobs: [(lease: String, text: String)] = []
+        let shutdownCounter = OSAllocatedUnfairLock(initialState: 0)
+
+        await FileTranscription.runRelistenBurst(
+            maxJobs: 16,
+            canContinue: { true },
+            shutdownIfIdle: {
+                shutdownCounter.withLock { $0 += 1 }
+                await failFirstClient.shutdownIfIdle()
+            }
+        ) { markUsedQwen in
+            guard !pendingQueue.isEmpty else { return .stop }
+            let lease = pendingQueue.removeFirst()
+            claimedLeases.append(lease)
+            var text = ""
+            var jobFailed = false
+            do {
+                let worker = FileTranscription(qwenClient: failFirstClient, qwenInstalledOverride: true)
+                worker.onEvent = { (event: AudioEvent) async throws -> Void in
+                    if event.type == "transcript.final", let words = event.text {
+                        text.append(words)
+                    }
+                }
+                markUsedQwen()
+                try await worker.run(
+                    url: cafURL,
+                    meetingID: "m-fail-first",
+                    epoch: lease,
+                    speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+                    localWindowMS: 0..<1_000,
+                    deferShutdownIfIdle: false
+                )
+            } catch {
+                text = ""
+                jobFailed = true
+            }
+            finishedJobs.append((lease: lease, text: text))
+            return jobFailed ? .failedAfterFinish : .completed
+        }
+
+        XCTAssertEqual(claimedLeases, ["lease-0"], "Failing first job must stop burst immediately without claiming job 2")
+        XCTAssertEqual(pendingQueue, ["lease-1", "lease-2"], "Remaining jobs must stay unclaimed in backend queue")
+        XCTAssertEqual(finishedJobs.count, 1)
+        XCTAssertEqual(finishedJobs.first?.lease, "lease-0")
+        XCTAssertEqual(finishedJobs.first?.text, "")
+
+        for _ in 0..<150 {
+            let running = await failFirstClient.isWorkerRunning
+            if shutdownCounter.withLock({ $0 }) > 0 && !running { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(shutdownCounter.withLock { $0 }, 1, "shutdownIfIdle() must be invoked once after failing first job")
+        let runningAfterFailFirst = await failFirstClient.isWorkerRunning
+        XCTAssertFalse(runningAfterFailFirst, "Idle worker must be shut down after failing first relisten job")
+
+        // 2. Job 1 succeeds and Job 2 fails: burst stops after Job 2 (never claims Job 3) and shuts down warm worker.
+        let failSecondLog = root.appendingPathComponent("spawns-fail-second.log")
+        let failSecondScript = root.appendingPathComponent("mock-qwen-fail-second.py")
+        try Self.writeMockRelistenWorker(to: failSecondScript, spawnLogURL: failSecondLog, failOnCallIndices: [1])
+        let failSecondClient = QwenASRClient(
+            binaryOverride: failSecondScript,
+            modelDirectoryOverride: root,
+            idleTimeoutSeconds: 45,
+            maxLiveBacklog: 4
+        )
+        var queue2 = ["job-0", "job-1", "job-2", "job-3"]
+        var claimed2: [String] = []
+        var finished2: [(lease: String, text: String)] = []
+        let shutdownCounter2 = OSAllocatedUnfairLock(initialState: 0)
+
+        await FileTranscription.runRelistenBurst(
+            maxJobs: 16,
+            canContinue: { true },
+            shutdownIfIdle: {
+                shutdownCounter2.withLock { $0 += 1 }
+                await failSecondClient.shutdownIfIdle()
+            }
+        ) { markUsedQwen in
+            guard !queue2.isEmpty else { return .stop }
+            let lease = queue2.removeFirst()
+            claimed2.append(lease)
+            var text = ""
+            var jobFailed = false
+            do {
+                let worker = FileTranscription(qwenClient: failSecondClient, qwenInstalledOverride: true)
+                worker.onEvent = { (event: AudioEvent) async throws -> Void in
+                    if event.type == "transcript.final", let words = event.text {
+                        text.append(words)
+                    }
+                }
+                markUsedQwen()
+                try await worker.run(
+                    url: cafURL,
+                    meetingID: "m-fail-second",
+                    epoch: lease,
+                    speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+                    localWindowMS: 0..<1_000,
+                    deferShutdownIfIdle: false
+                )
+            } catch {
+                text = ""
+                jobFailed = true
+            }
+            finished2.append((lease: lease, text: text))
+            return jobFailed ? .failedAfterFinish : .completed
+        }
+
+        XCTAssertEqual(claimed2, ["job-0", "job-1"], "Burst must stop after job 2 fails without claiming job 3")
+        XCTAssertEqual(queue2, ["job-2", "job-3"])
+        XCTAssertEqual(finished2.count, 2)
+        XCTAssertFalse(finished2[0].text.isEmpty)
+        XCTAssertEqual(finished2[1].text, "")
+        for _ in 0..<150 {
+            let running = await failSecondClient.isWorkerRunning
+            if shutdownCounter2.withLock({ $0 }) > 0 && !running { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(shutdownCounter2.withLock { $0 }, 1)
+        let runningAfterFailSecond = await failSecondClient.isWorkerRunning
+        XCTAssertFalse(runningAfterFailSecond)
     }
 }

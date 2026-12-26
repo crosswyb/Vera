@@ -3311,17 +3311,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func claimRelistenIfIdle() {
         guard canRelisten, relistenTask == nil else { return }
         relistenTask = Task(priority: .utility) { [self] in
-            var usedQwenInBurst = false
             defer {
                 relistenWorker = nil
                 relistenTask = nil
-                if usedQwenInBurst {
-                    Task { await QwenASRClient.shared.shutdownIfIdle() }
-                }
             }
-            let maxBurstJobs = 16
-            burst: for _ in 0..<maxBurstJobs {
-                guard canRelisten, !Task.isCancelled else { break burst }
+            await FileTranscription.runRelistenBurst(
+                maxJobs: 16,
+                canContinue: { [self] in canRelisten },
+                shutdownIfIdle: { await QwenASRClient.shared.shutdownIfIdle() }
+            ) { [self] markUsedQwen in
                 guard let claim = try? await request("/internal/live/v2/transcript-relisten/claim",
                                                       body: Data("{}".utf8), speech: true),
                       let job = try? JSONSerialization.jsonObject(with: claim) as? [String: Any],
@@ -3330,16 +3328,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                       let start = job["start_ms"] as? Int, let end = job["end_ms"] as? Int,
                       let from = job["from_ms"] as? Int, let until = job["until_ms"] as? Int,
                       0 <= from, from <= start, start < end, end <= until, until - from <= 34_000,
-                      canRelisten, !Task.isCancelled else { break burst }
+                      canRelisten, !Task.isCancelled else { return .stop }
                 var text = ""
                 var relistenProvider = "apple_local"
+                var jobFailed = false
                 do {
                     let snapshot = try await meetingSnapshot(meeting)
                     guard let info = snapshot["meeting"] as? [String: Any],
                           let records = info["recordings"] as? [[String: Any]],
                           let record = records.first(where: { $0["id"] as? String == recording }),
                           ["saved", "partial"].contains(record["state"] as? String ?? ""),
-                          let path = record["path"] as? String, canRelisten, !Task.isCancelled else { break burst }
+                          let path = record["path"] as? String, canRelisten, !Task.isCancelled else { return .stop }
                     let url = try meetingFileURL(path, meeting: info)
                     let worker = FileTranscription()
                     relistenWorker = worker
@@ -3369,9 +3368,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     if relistenSpeech != nil {
                         let qLow = max(from, max(0, start - 120))
                         let qHigh = min(until, end + 120)
-                        guard qLow < qHigh else { break burst }
+                        guard qLow < qHigh else { return .stop }
                         targetWindow = qLow..<qHigh
-                        usedQwenInBurst = true
+                        markUsedQwen()
                     } else {
                         targetWindow = from..<until
                     }
@@ -3379,14 +3378,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                                          localWindowMS: targetWindow, deferShutdownIfIdle: false)
                 } catch {
                     text = ""
+                    jobFailed = true
                 }
-                guard canRelisten, !Task.isCancelled else { break burst }
+                guard canRelisten, !Task.isCancelled else { return .stop }
                 guard let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text, "provider": relistenProvider]),
                       (try? await request("/internal/live/v2/meetings/\(meeting)/transcript-relisten/finish",
                                           body: body, speech: true)) != nil else {
-                    break burst
+                    return .stop
                 }
-                await Task.yield()
+                return jobFailed ? .failedAfterFinish : .completed
             }
         }
     }

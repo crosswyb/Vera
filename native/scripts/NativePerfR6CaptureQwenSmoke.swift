@@ -364,7 +364,7 @@ struct NativePerfR6CaptureQwenSmoke {
         for _ in 0..<320 { cloudRecog.receive(b16, voiced: false) }
         for _ in 0..<100 where sock?.taskID == nil { try await Task.sleep(for: .milliseconds(5)) }
         try sock!.sendTaskStarted()
-        for _ in 0..<200 where cloudRecog.nextFrameForTesting < cloudRecog.capturedFramesForTesting {
+        for _ in 0..<200 where cloudRecog.nextFrameForTesting < cloudRecog.capturedFramesForTesting || (sock?.pcmBytes ?? 0) <= 140_000 {
             try await Task.sleep(for: .milliseconds(5))
         }
         try require(cloudRecog.nextFrameForTesting == cloudRecog.capturedFramesForTesting && (sock?.pcmBytes ?? 0) > 140_000,
@@ -500,7 +500,117 @@ struct NativePerfR6CaptureQwenSmoke {
         group.wait()
         try require(failures.withLock { $0 } == 0 && tokRace.hasLoadedMergesForTesting, "Concurrent lazy merges race failed")
 
-        return String(format: "Tokenizer151k(coldInit=%.2fms, staticZeroMerges=OK, 16-thread-race=PASS)", initMS)
+        // Soundness & error-handling tests (P1 #3 & #4):
+        // (a) Invalid UTF-8 merges.txt MUST throw CocoaError(.fileReadInapplicableStringEncoding) in init.
+        let badUTF8Dir = root.appendingPathComponent("tok-bad-utf8")
+        try FileManager.default.createDirectory(at: badUTF8Dir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("vocab.json"), to: badUTF8Dir.appendingPathComponent("vocab.json"))
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("tokenizer_config.json"), to: badUTF8Dir.appendingPathComponent("tokenizer_config.json"))
+        try Data([0x23, 0x76, 0x0A, 0xFF, 0xFE, 0x0A]).write(to: badUTF8Dir.appendingPathComponent("merges.txt"))
+        var threwEncodingError = false
+        do {
+            _ = try QwenBPETokenizer(modelDirectory: badUTF8Dir)
+        } catch let err as CocoaError where err.code == .fileReadInapplicableStringEncoding {
+            threwEncodingError = true
+        }
+        try require(threwEncodingError, "Invalid UTF-8 merges.txt must throw CocoaError(.fileReadInapplicableStringEncoding) in init")
+
+        // (b) Removing merges.txt on disk after init must NEVER poison lazy BPE state with empty merges.
+        let unlinkedDir = root.appendingPathComponent("tok-unlinked-after-init")
+        try FileManager.default.createDirectory(at: unlinkedDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("vocab.json"), to: unlinkedDir.appendingPathComponent("vocab.json"))
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("merges.txt"), to: unlinkedDir.appendingPathComponent("merges.txt"))
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("tokenizer_config.json"), to: unlinkedDir.appendingPathComponent("tokenizer_config.json"))
+        let tokUnlinked = try QwenBPETokenizer(modelDirectory: unlinkedDir)
+        try FileManager.default.removeItem(at: unlinkedDir.appendingPathComponent("merges.txt"))
+        try require(tokUnlinked.encode("催化裂化, 安全分析, Hello 🚀") == expectedHotwords,
+                    "Lazy BPE build must use init-validated in-memory mergesData without poisoning state")
+
+        // (c) Truncated/custom merges.txt >= 32 bytes that omits static-word merges must NOT falsely
+        //     use single-token vocab IDs; must fall back and match eager BPE bit-for-bit!
+        let truncMergesDir = root.appendingPathComponent("tok-trunc-merges")
+        try FileManager.default.createDirectory(at: truncMergesDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("vocab.json"), to: truncMergesDir.appendingPathComponent("vocab.json"))
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("tokenizer_config.json"), to: truncMergesDir.appendingPathComponent("tokenizer_config.json"))
+        // >100 bytes of competing/unrelated merges: merges "s y", "s t", "e m", "sy st" (leaving "system" as ["syst", "em"] != 1 token),
+        // and omits "ĠChinese" merges entirely.
+        let customMerges = """
+        #version: 0.2
+        s y
+        s t
+        e m
+        sy st
+        A B
+        C D
+        E F
+        G H
+        I J
+        K L
+        M N
+        O P
+        Q R
+        """ + "\n"
+        try Data(customMerges.utf8).write(to: truncMergesDir.appendingPathComponent("merges.txt"))
+        let tokCustomLazy = try QwenBPETokenizer(modelDirectory: truncMergesDir)
+        let tokCustomEager = try QwenBPETokenizer(modelDirectory: truncMergesDir)
+        tokCustomEager.forceLoadMergesForTesting()
+        let customLazyPrompt = tokCustomLazy.encodePrompt(
+            systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "language Chinese<asr_text>"
+        )
+        let customEagerPrompt = tokCustomEager.encodePrompt(
+            systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "language Chinese<asr_text>"
+        )
+        try require(customLazyPrompt == customEagerPrompt,
+                    "Custom/truncated merges.txt must match eager BPE bit-for-bit: lazy=\(customLazyPrompt) eager=\(customEagerPrompt)")
+        try require(tokCustomLazy.hasLoadedMergesForTesting,
+                    "Unverified static words under custom merges.txt must fall back to full BPE")
+
+        // (d) Partial static merges: system/user/assistant/language merge cleanly, but ĠChinese does NOT.
+        //     Empty-prefix prompt stays zero-merges; language Chinese prompt falls back cleanly and matches eager!
+        let partialDir = root.appendingPathComponent("tok-partial-static")
+        try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("vocab.json"), to: partialDir.appendingPathComponent("vocab.json"))
+        try FileManager.default.copyItem(at: tokDir.appendingPathComponent("tokenizer_config.json"), to: partialDir.appendingPathComponent("tokenizer_config.json"))
+        let partialMerges = """
+        #version: 0.2
+        s y
+        sy s
+        sys t
+        syst e
+        syste m
+        u s
+        us e
+        use r
+        a s
+        as s
+        ass i
+        assi s
+        assis t
+        assist a
+        assista n
+        assistan t
+        l a
+        la n
+        lan g
+        lang u
+        langu a
+        langua g
+        languag e
+        """ + "\n"
+        try Data(partialMerges.utf8).write(to: partialDir.appendingPathComponent("merges.txt"))
+        let tokPartialLazy = try QwenBPETokenizer(modelDirectory: partialDir)
+        let tokPartialEager = try QwenBPETokenizer(modelDirectory: partialDir)
+        tokPartialEager.forceLoadMergesForTesting()
+        let partialAutoLazy = tokPartialLazy.encodePrompt(systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "")
+        try require(!tokPartialLazy.hasLoadedMergesForTesting, "Verified system/user/assistant must stay zero-full-merges")
+        let partialAutoEager = tokPartialEager.encodePrompt(systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "")
+        try require(partialAutoLazy == partialAutoEager, "Partial static auto prompt parity mismatch")
+        let partialZhLazy = tokPartialLazy.encodePrompt(systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "language Chinese<asr_text>")
+        let partialZhEager = tokPartialEager.encodePrompt(systemContext: "", numAudioTokens: 4, audioTokenID: 151676, assistantPrefix: "language Chinese<asr_text>")
+        try require(partialZhLazy == partialZhEager && tokPartialLazy.hasLoadedMergesForTesting,
+                    "Missing ĠChinese merge must fall back to full BPE with exact parity")
+
+        return String(format: "Tokenizer151k(coldInit=%.2fms, staticZeroMerges=OK, exactVerify+UTF8+16-thread-race=PASS)", initMS)
     }
 
     @MainActor
@@ -544,7 +654,71 @@ struct NativePerfR6CaptureQwenSmoke {
         try require(!(await client.isWorkerRunning), "Post-burst shutdownIfIdle must terminate idle worker")
         let spawns = (try String(contentsOf: spawnLog, encoding: .utf8)).split(separator: "\n").filter { !$0.isEmpty }
         try require(spawns.count == 1, "8-job relisten burst spawned \(spawns.count) workers instead of 1")
-        return "RelistenBurst(8-jobs=1-spawn, postBurstShutdown=OK)"
+
+        // Omitting deferShutdownIfIdle with localWindowMS != nil must default to true (shutdown on exit).
+        let defaultWorker = FileTranscription(qwenClient: client, qwenInstalledOverride: true)
+        try await defaultWorker.run(
+            url: cafURL,
+            meetingID: "smoke-default-shutdown",
+            epoch: "d-0",
+            speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+            localWindowMS: 0..<1_000
+        )
+        for _ in 0..<100 {
+            if !(await client.isWorkerRunning) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(!(await client.isWorkerRunning), "Omitting deferShutdownIfIdle with localWindowMS != nil must shut down idle worker")
+
+        // Failing first relisten job must stop the burst after 1 job (never claim job 2) and still invoke shutdownIfIdle().
+        let failScriptURL = root.appendingPathComponent("mock-relisten-fail-worker.py")
+        let failBody = """
+        #!/usr/bin/env python3
+        import json, sys
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line: continue
+            req = json.loads(line)
+            if req.get('op') == 'shutdown':
+                sys.stdout.write(json.dumps({'id': req.get('id'), 'ok': True, 'status': 'shutdown'}) + '\\n')
+                sys.stdout.flush()
+                break
+            sys.stdout.write(json.dumps({'id': req.get('id'), 'ok': False, 'error': 'synthetic_fail'}) + '\\n')
+            sys.stdout.flush()
+        """
+        try Data(failBody.utf8).write(to: failScriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failScriptURL.path)
+        let failClient = QwenASRClient(binaryOverride: failScriptURL, modelDirectoryOverride: root, idleTimeoutSeconds: 45, maxLiveBacklog: 4)
+        var queued = ["l-0", "l-1", "l-2"]
+        var claimed = 0
+        await FileTranscription.runRelistenBurst(
+            maxJobs: 16,
+            canContinue: { true },
+            shutdownIfIdle: { await failClient.shutdownIfIdle() }
+        ) { markUsedQwen in
+            guard !queued.isEmpty else { return .stop }
+            let lease = queued.removeFirst()
+            claimed += 1
+            var jobFailed = false
+            do {
+                let w = FileTranscription(qwenClient: failClient, qwenInstalledOverride: true)
+                markUsedQwen()
+                try await w.run(url: cafURL, meetingID: "smoke-fail", epoch: lease,
+                                speech: .localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+                                localWindowMS: 0..<1_000, deferShutdownIfIdle: false)
+            } catch {
+                jobFailed = true
+            }
+            return jobFailed ? .failedAfterFinish : .completed
+        }
+        for _ in 0..<100 {
+            if !(await failClient.isWorkerRunning) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let failStillRunning = await failClient.isWorkerRunning
+        try require(claimed == 1 && queued.count == 2 && !failStillRunning,
+                    "Failing first relisten job must stop burst after 1 job and shut down idle worker")
+        return "RelistenBurst(8-jobs=1-spawn, defaultShutdown=OK, failStopBurst=OK)"
     }
 
     static func main() async throws {

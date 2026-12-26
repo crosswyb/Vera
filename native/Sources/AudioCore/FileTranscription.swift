@@ -317,7 +317,7 @@ public final class FileTranscription {
                     speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil,
                     startMS: Int = 0, revision: Int = 1, initialSequence: Int = 0,
                     localWindowMS: Range<Int>? = nil,
-                    deferShutdownIfIdle: Bool? = nil) async throws {
+                    deferShutdownIfIdle: Bool = true) async throws {
         guard !running else { throw AudioCoreError.alreadyRunning }
         running = true
         let activity = ProcessInfo.processInfo.beginActivity(options: localWindowMS == nil ? .userInitiatedAllowingIdleSystemSleep : .background,
@@ -335,11 +335,10 @@ public final class FileTranscription {
             }
         }
         if let speech, speech.provider == "qwen_local" {
-            let shouldShutdownIfIdle = deferShutdownIfIdle ?? (localWindowMS == nil)
             try await runQwenLocal(url: url, info: info, meetingID: meetingID, epoch: epoch,
                                    config: speech, startMS: startMS, revision: revision,
                                    initialSequence: initialSequence, localWindowMS: localWindowMS,
-                                   deferShutdownIfIdle: shouldShutdownIfIdle)
+                                   deferShutdownIfIdle: deferShutdownIfIdle)
             return
         }
         if let speech, speech.provider != "apple_local" {
@@ -884,6 +883,47 @@ public final class FileTranscription {
         guard !cancelled else { throw CancellationError() }
         if publishedMS < info.durationMS {
             try await publishProgress(info.durationMS)
+        }
+    }
+
+    /// Outcome of one claimed relisten burst iteration.
+    public enum RelistenBurstStepOutcome: Equatable, Sendable {
+        /// No claimable job or interrupted before finishing; exit burst immediately.
+        case stop
+        /// Claimed job completed cleanly; proceed to the next claim up to `maxJobs`.
+        case completed
+        /// Claimed job failed (crash/OOM/timeout/snapshot error) and already reported its finish;
+        /// stop the burst immediately so a broken worker does not burn remaining queue entries.
+        case failedAfterFinish
+    }
+
+    /// Drives a bounded relisten burst with shared warm Qwen worker lifecycle cleanup.
+    /// Stops immediately on `.stop`, `.failedAfterFinish`, cancellation, or `canContinue() == false`,
+    /// and invokes `shutdownIfIdle()` whenever any iteration marked `usedQwen = true`.
+    @MainActor
+    public static func runRelistenBurst(
+        maxJobs: Int = 16,
+        canContinue: @MainActor () -> Bool,
+        shutdownIfIdle: @escaping @Sendable () async -> Void,
+        runNextJob: @MainActor (_ markUsedQwen: @MainActor () -> Void) async -> RelistenBurstStepOutcome
+    ) async {
+        var usedQwenInBurst = false
+        defer {
+            if usedQwenInBurst {
+                Task { await shutdownIfIdle() }
+            }
+        }
+        burst: for _ in 0..<max(0, maxJobs) {
+            guard canContinue(), !Task.isCancelled else { break burst }
+            let outcome = await runNextJob {
+                usedQwenInBurst = true
+            }
+            switch outcome {
+            case .completed:
+                await Task.yield()
+            case .failedAfterFinish, .stop:
+                break burst
+            }
         }
     }
 
