@@ -225,6 +225,24 @@ extension DesktopController {
         try input.fileHandleForWriting.close()
         process.waitUntilExit()
         print("Host speaker grant, permission wait (> attach timeout), partial ACK, 2 retries, wrong epoch, degraded status PASS")
+
+        // Cancel before the first drain enters the main actor, then replace
+        // it immediately. The stale task must leave the next session intact.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let coord = SpeakerLocalCoordinator(vaultRoot: root, outputRoot: root, port: 0,
+                                            agentToken: "", localSpeakerToken: "",
+                                            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in })
+        host.enqueueLiveSegmentClassification(.init(coord: coord, meetingID: "m", epoch: "e", sessionID: sid,
+                                                     source: .system, segmentID: "one", startMS: 0, endMS: 500,
+                                                     revision: 1, acousticRevision: 1))
+        guard let retiring = host.liveClassifyDrainTask else { throw DesktopError(message: "Missing drain") }
+        host.cancelSpeakerAttachment()
+        let replacement = Task { @MainActor in }
+        host.liveClassifyDrainTask = replacement
+        await retiring.value
+        precondition(host.liveClassifyDrainTask == replacement && host.pendingLiveClassifyQueue.isEmpty)
+        host.cancelSpeakerAttachment()
+        print("Cancelled live classification drain preserved its successor.")
     }
 
     @MainActor static func verifyTranscriptAudio() throws {

@@ -658,7 +658,7 @@ final class SpeakerVault {
                 values.isExcludedFromBackup = true
                 try mutableLocation.setResourceValues(values)
                 mutableLocation.removeAllCachedResourceValues()
-                try Self.assertExcludedFromBackup(mutableLocation)
+                try Self.assertExcludedFromBackup(fd)
                 if mode == .create {
                     let intent = CreationIntentReceipt(version: 1, scope: scope, inode: identity.inode, keychainPath: target?.path)
                     try Self.putReceipt(intent, ".creating", fd, encoder: receiptEncoder)
@@ -696,7 +696,7 @@ final class SpeakerVault {
                 let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd, decoder: receiptDecoder)
                 guard receipt.scope == scope, receipt.identity.inode == identity.inode else { throw SpeakerVaultError.unsafeDirectory }
                 if mode == .use {
-                    try Self.assertExcludedFromBackup(location)
+                    try Self.assertExcludedFromBackup(fd)
                     let keychainMatches: Bool
                     switch (receipt.keychain, target) {
                     case (nil, nil):
@@ -772,13 +772,16 @@ final class SpeakerVault {
 
     private static let backupExcludeXattr = "com.apple.metadata:com_apple_backup_excludeItem"
 
-    private static func assertExcludedFromBackup(_ url: URL) throws {
-        // Check the item's own APFS xattr directly so CFURL property-cache staleness
-        // and $TMPDIR ancestor Time Machine exclusion inheritance never cause flakes.
-        let size = url.path.withCString { pathPtr in
-            getxattr(pathPtr, Self.backupExcludeXattr, nil, 0, 0, XATTR_NOFOLLOW)
+    private static func assertExcludedFromBackup(_ directory: Int32) throws {
+        // Validate the Time Machine marker on the locked inode. A cached URL
+        // property, inherited exclusion or unrelated plist must not grant access.
+        var marker = Data(count: 4096)
+        let size = marker.withUnsafeMutableBytes { raw in
+            fgetxattr(directory, Self.backupExcludeXattr, raw.baseAddress, raw.count, 0, 0)
         }
-        guard size >= 0 else {
+        guard size > 0, size <= marker.count,
+              let value = try? PropertyListSerialization.propertyList(from: marker.prefix(size), format: nil),
+              (value as? String) == "com.apple.backupd" else {
             throw SpeakerVaultError.unsafeDirectory
         }
     }
@@ -1105,7 +1108,7 @@ final class SpeakerVault {
                 }
                 return .notNeeded
             }
-            try Self.assertExcludedFromBackup(location)
+            try Self.assertExcludedFromBackup(fd)
             guard legacyTarget.path == expectedLegacyKeychainPath else {
                 throw SpeakerVaultError.unsafeDirectory
             }

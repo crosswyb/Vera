@@ -147,6 +147,17 @@ private final class SyntheticTrack: CapturedAudioSource {
             "backup exclusion xattr must be cleared before negative reopen test"
         )
         try rejects("normal reopen rejects missing backup exclusion") { _ = try open() }
+        let readsBeforeInvalidBackup = keys.readCount
+        let invalidFlag = try PropertyListSerialization.data(fromPropertyList: "unrelated", format: .binary, options: 0)
+        let wroteInvalid = invalidFlag.withUnsafeBytes { raw in
+            setxattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem",
+                     raw.baseAddress, raw.count, 0, XATTR_NOFOLLOW)
+        }
+        try check(wroteInvalid == 0, "install invalid backup exclusion marker")
+        try rejects("normal reopen rejects wrong backup exclusion") { _ = try open() }
+        try check(keys.readCount == readsBeforeInvalidBackup, "backup exclusion checked before key access")
+        _ = removexattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem", XATTR_NOFOLLOW)
+        domainDir.removeAllCachedResourceValues()
         backup.isExcludedFromBackup = true
         try domainDir.setResourceValues(backup)
         domainDir.removeAllCachedResourceValues()
