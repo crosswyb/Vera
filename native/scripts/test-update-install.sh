@@ -1,6 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 task_native_dir="${0:A:h:h}"
+source "$task_native_dir/scripts/_smoke_cache.sh"
 task_fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/vera-update-install.XXXXXXXX")"
 task_server_pid=''
 task_stage='compiling the update smoke test'
@@ -16,19 +17,21 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-swiftc -parse-as-library -swift-version 5 \
+smoke_bin=""
+vera_smoke_compile "$task_native_dir" "UpdateInstallSmoke" \
+  "$task_fixture_dir/UpdateInstallSmoke" smoke_bin -- \
+  -parse-as-library -swift-version 5 -- \
   "$task_native_dir/Sources/DesktopHost/VeraRelease.swift" \
   "$task_native_dir/Sources/DesktopHost/VeraUpdatePackage.swift" \
   "$task_native_dir/Sources/DesktopHost/VeraUpdateInstaller.swift" \
-  "$task_native_dir/scripts/UpdateInstallSmoke.swift" \
-  -o "$task_fixture_dir/UpdateInstallSmoke"
+  "$task_native_dir/scripts/UpdateInstallSmoke.swift"
 task_stage='starting the loopback download fixture'
 "${ZSJH_PYTHON:-python3}" "$task_native_dir/scripts/update_download_fixture.py" "$task_fixture_dir" &
 task_server_pid=$!
-for task_attempt in {1..200}; do
+for task_attempt in {1..1000}; do
   [[ -s "$task_fixture_dir/download-server.json" ]] && break
   kill -0 "$task_server_pid"
-  sleep 0.1
+  sleep 0.02
 done
 if [[ ! -s "$task_fixture_dir/download-server.json" ]]; then
   print -u2 'Loopback download fixture did not become ready within 20 seconds.'
@@ -36,4 +39,4 @@ if [[ ! -s "$task_fixture_dir/download-server.json" ]]; then
 fi
 task_stage='running the update smoke test'
 # Match Finder launches that have no locale variables.
-/usr/bin/env -u LANG -u LC_ALL -u LC_CTYPE "$task_fixture_dir/UpdateInstallSmoke" "$task_fixture_dir"
+/usr/bin/env -u LANG -u LC_ALL -u LC_CTYPE "$smoke_bin" "$task_fixture_dir"
