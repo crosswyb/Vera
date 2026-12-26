@@ -7,12 +7,14 @@ import os
 import re
 import resource
 import secrets
+import select
 import shutil
 import signal
 import socketserver
 import sqlite3
 import stat
 import sys
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -353,9 +355,19 @@ def _minutes_authority_config(database):
     }
 
 
+_speaker_wake_lock = threading.Lock()
+
+
 def _wake_speaker_local():
-    # One atomic, content-free line on the private desktop protocol pipe.
-    os.write(sys.stdout.fileno(), b'{"type":"speaker_local_wake"}\n')
+    # After ready, only these atomic wake lines use the private desktop pipe.
+    # Serialize the writable check with the write. If the reader has fallen
+    # behind, its pending wakes already tell it to fetch the whole queue.
+    with _speaker_wake_lock:
+        fd = sys.stdout.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT)
+        if poller.poll(0):
+            os.write(fd, b'{"type":"speaker_local_wake"}\n')
 
 
 def _main():

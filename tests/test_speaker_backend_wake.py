@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from live import workbench_cli
@@ -121,6 +122,39 @@ class SpeakerBackendWakeTest(unittest.TestCase):
             self.assertIsNone(self.f.sl)
 
         self.assertFalse(b"speaker_local" in self._serve(False, serve))
+
+    def test_full_pipe_coalesces_wakes_and_recovers_after_drain(self):
+        f = self.f
+        second = f._create_meeting_with_segments(input_kind="audio_file")
+        wake = b'{"type":"speaker_local_wake"}\n'
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            # Fill an isolated fixture before making it the CLI's blocking stdout.
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            frames = 0
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    self.assertEqual(os.write(write_fd, wake), len(wake))
+                    frames += 1
+            os.set_blocking(write_fd, True)
+            with (
+                contextlib.redirect_stdout(writer),
+                patch.object(f.sl, "on_work_available", workbench_cli._wake_speaker_local),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                request = pool.submit(f._request_analysis, self.mid)
+                try:
+                    self.assertEqual(request.result(timeout=2).status_code, 200)
+                    self.assertEqual(len(self._pending()["analyses"]), 1)
+                    self.assertTrue(os.get_blocking(write_fd))
+                finally:
+                    # A regression must release the writer before joining its thread.
+                    queued = reader.read()
+                self.assertEqual(queued, wake * frames)
+                self.assertEqual(f._request_analysis(second).status_code, 200)
+                self.assertEqual(reader.read(), wake)
+                self.assertTrue(os.get_blocking(write_fd))
 
     def test_cleanup_only_handshake_has_no_speaker_processing_capability(self):
         def serve(reader):
