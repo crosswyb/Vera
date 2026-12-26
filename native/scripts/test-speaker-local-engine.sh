@@ -12,17 +12,20 @@ trap 'rm -rf -- "$tmp"' EXIT
 
 # 1. Swift manifest + matcher smoke via SwiftPM release/debug build artifacts
 swift build --package-path "$root" --product SpeakerWorker >/dev/null
+bin_dir="$(swift build --package-path "$root" --show-bin-path)"
+if [[ -f "$bin_dir/libAudioCore.a" || -f "$bin_dir/libAudioCore.dylib" ]]; then
+  audio_link_inputs=(-I "$bin_dir" -I "$bin_dir/Modules" -L "$bin_dir" -lAudioCore)
+else
+  audio_objs=("$bin_dir"/AudioCore.build/*.swift.o(N))
+  if (( ${#audio_objs} == 0 )); then
+    print -u2 "AudioCore build products are missing from $bin_dir"
+    exit 1
+  fi
+  audio_link_inputs=(-I "$bin_dir" -I "$bin_dir/Modules" "${audio_objs[@]}")
+fi
 
-# Compile AudioCore module + SpeakerMatcher + Smoke directly to verify clean linkage without lab flags
-audio_sources=("$root"/Sources/AudioCore/*.swift)
 swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -emit-module -emit-library -module-name AudioCore \
-  -o "$tmp/libAudioCore.dylib" \
-  -emit-module-path "$tmp/AudioCore.swiftmodule" \
-  "${audio_sources[@]}"
-
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "${audio_link_inputs[@]}" \
   "$root/Sources/DesktopHost/SpeakerVault.swift" \
   "$root/Sources/DesktopHost/SpeakerMatcher.swift" \
   "$root/scripts/SpeakerLocalEngineSmoke.swift" \
@@ -359,7 +362,7 @@ EOF
 mkdir -p "$tmp/rollback-probe"
 chmod 0700 "$tmp/rollback-probe"
 swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "${audio_link_inputs[@]}" \
   "$root/Sources/DesktopHost/SpeakerVault.swift" \
   "$root/Sources/DesktopHost/SpeakerMatcher.swift" \
   "$tmp/TemplateStoreProbe.swift" \
@@ -369,7 +372,7 @@ swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
 # 1d. Model-free online clusterer, single-cluster guard, 64-slot compaction, & seam-taper unit smoke
 cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmokeUnit.swift"
 swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "${audio_link_inputs[@]}" \
   "$tmp/WindowSmokeUnit.swift" -o "$tmp/window-smoke-unit"
 "$tmp/window-smoke-unit"
 
@@ -404,7 +407,7 @@ chmod -R go-w "$models_dir"
 # Use the production ring and deterministic masks so overlap cannot mask a gap.
 cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmoke.swift"
 swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "${audio_link_inputs[@]}" \
   "$tmp/WindowSmoke.swift" -o "$tmp/window-smoke"
 "$tmp/window-smoke" "$models_dir"
 
