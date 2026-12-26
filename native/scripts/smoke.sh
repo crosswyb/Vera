@@ -27,4 +27,4 @@ swiftc -parse-as-library -swift-version 5 "$task_native_dir/Sources/AudioCore/Va
 "$task_native_dir/build/VaultNavigationSmoke"
 
 # Offline synthetic smoke for speaker-memory vault, peer channel, and opt-in consent boundaries.
-/bin/zsh "$task_native_dir/scripts/test-speaker-native.sh"
+VERA_SKIP_SWIFTPM_BUILD=1 /bin/zsh "$task_native_dir/scripts/test-speaker-native.sh"

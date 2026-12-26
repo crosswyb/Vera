@@ -1,3 +1,4 @@
+@testable import AudioCore
 import AVFoundation
 import CryptoKit
 import Foundation
