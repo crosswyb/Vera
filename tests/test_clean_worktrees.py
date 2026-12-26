@@ -372,6 +372,110 @@ printf 'dirty inside tmp\\n' > "$tmp_dirty_wt/README.md"
                 sym.unlink()
                 self.assertEqual(status(), "tmp_removable")
 
+    def test_parallel_inspection_caches_speaker_worker_check_and_avoids_duplicate_apply_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main_dir, wt_root, tmp_root = self._init_workspace(root)
+
+            # Multiple CoreML scratch dirs -> _speaker_worker_running must only be probed once per pass.
+            for suffix in ("c3", "a1", "b2"):
+                scratch = tmp_root / f"vera-spk-coreml-{suffix}"
+                scratch.mkdir(mode=0o700)
+                bundle = scratch / "FBank.mlmodelc"
+                bundle.mkdir(mode=0o755)
+                (bundle / "metadata.json").write_text("{}", encoding="utf-8")
+
+            with patch.object(clean_worktrees, "_speaker_worker_running", return_value=False) as mock_running:
+                items = clean_worktrees.inspect_tmp_dirs(tmp_root, "vera-", [], cwd=root)
+                self.assertEqual(mock_running.call_count, 1)
+                self.assertEqual(
+                    [Path(item.path).name for item in items],
+                    ["vera-spk-coreml-a1", "vera-spk-coreml-b2", "vera-spk-coreml-c3"],
+                )
+                self.assertTrue(all(item.status == "tmp_removable" for item in items))
+
+            # Multiple worktrees & orphans -> deterministic sorted output and single inspect_worktrees on apply.
+            self._add_worktree(main_dir, wt_root / "z-branch", "fix/z-branch")
+            self._add_worktree(main_dir, wt_root / "a-branch", "fix/a-branch")
+            for name in ("orphan-z", "orphan-a"):
+                d = wt_root / name
+                d.mkdir()
+                (d / "note.txt").write_text("ok", encoding="utf-8")
+
+            with patch.object(
+                clean_worktrees,
+                "inspect_worktrees",
+                wraps=clean_worktrees.inspect_worktrees,
+            ) as spy_inspect:
+                report = clean_worktrees.run_cleanup(
+                    main_dir,
+                    "origin/main",
+                    wt_root,
+                    apply=True,
+                    include_orphans=True,
+                    include_tmp=True,
+                    tmp_root=tmp_root,
+                    cwd=root,
+                )
+                self.assertEqual(spy_inspect.call_count, 1)
+
+            self.assertEqual(report["actions"]["errors"], [])
+            non_main_names = [
+                Path(item["path"]).name
+                for item in report["worktrees"]
+                if item["status"] != "protected_main"
+            ]
+            self.assertEqual(non_main_names, ["a-branch", "z-branch"])
+            self.assertEqual(
+                [Path(item["path"]).name for item in report["orphans"]],
+                ["orphan-a", "orphan-z"],
+            )
+
+    def test_repository_guard_scandir_preserves_symlink_bare_and_permission_invariants(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+
+            # 1. Symlink loop inside clean directory must not hang or follow symlink.
+            clean_dir = root / "clean-with-loop"
+            sub = clean_dir / "nested"
+            sub.mkdir(parents=True)
+            (sub / "loop").symlink_to(clean_dir)
+            self.assertIsNone(clean_worktrees._repository_guard(clean_dir))
+
+            # 2. Replaced .git directory on a registered worktree fails closed.
+            fake_reg = root / "replaced-reg"
+            (fake_reg / ".git").mkdir(parents=True)
+            self.assertEqual(
+                clean_worktrees._repository_guard(fake_reg, registered=True),
+                ("keep_error", "registered worktree metadata replaced"),
+            )
+
+            # 3. Symlink to a git repo inside clean dir must NOT be followed into external dir,
+            #    while a direct `.git` symlink-to-dir at the directory itself is still detected.
+            ext_repo = root / "external-repo"
+            _git(root, "init", str(ext_repo))
+            (clean_dir / "ext-link").symlink_to(ext_repo)
+            self.assertIsNone(clean_worktrees._repository_guard(clean_dir))
+
+            git_sym_host = root / "git-sym-host"
+            git_sym_host.mkdir()
+            (git_sym_host / ".git").symlink_to(ext_repo / ".git")
+            guard = clean_worktrees._repository_guard(git_sym_host)
+            self.assertIsNotNone(guard)
+            self.assertEqual(guard[0], "protected_git")
+
+            # 4. Unreadable subdirectory fails closed with keep_error.
+            locked = root / "locked-parent"
+            secret_sub = locked / "no-access"
+            secret_sub.mkdir(parents=True)
+            secret_sub.chmod(0o000)
+            try:
+                guard = clean_worktrees._repository_guard(locked)
+                self.assertIsNotNone(guard)
+                self.assertEqual(guard[0], "keep_error")
+            finally:
+                secret_sub.chmod(0o700)
+
 
 if __name__ == "__main__":
     unittest.main()
