@@ -342,6 +342,19 @@ public final class FileTranscription {
         let usedTimeRange: Bool
     }
 
+    internal static func validatedResumeSeekFrame(
+        firstPTSSeconds: Double?,
+        prerollStartMS: Int,
+        requestedStartMS: Int
+    ) -> Int? {
+        guard let firstPTSSeconds, firstPTSSeconds.isFinite else { return nil }
+        let ptsMS = firstPTSSeconds * 1000.0
+        guard ptsMS >= Double(prerollStartMS) - 500.0, ptsMS <= Double(requestedStartMS) else {
+            return nil
+        }
+        return Int((firstPTSSeconds * Double(SpeechPCM.rate)).rounded())
+    }
+
     /// Opens a decoder for resuming at `requestedStartMS`. When `requestedStartMS >= 5_000`,
     /// seeks with a 1,000 ms preroll to warm AAC/MP3 MDCT overlap and the resampler; if opening
     /// or validating the first buffer fails, fall back before committing any audio.
@@ -361,12 +374,13 @@ public final class FileTranscription {
                     // range can otherwise publish several misaligned chunks before
                     // the total duration check at EOF detects the discrepancy.
                     guard let first = try ranged.nextBuffer(),
-                          let pts = ranged.firstPresentationTimeSeconds, pts.isFinite,
-                          pts * 1000 >= Double(prerollStartMS - 500),
-                          pts * 1000 <= Double(requestedStartMS) else {
+                          let seekFrame = Self.validatedResumeSeekFrame(
+                              firstPTSSeconds: ranged.firstPresentationTimeSeconds,
+                              prerollStartMS: prerollStartMS,
+                              requestedStartMS: requestedStartMS
+                          ) else {
                         throw CloudSpeechError.invalidAudio
                     }
-                    let seekFrame = Int((pts * Double(SpeechPCM.rate)).rounded())
                     lastResumeUsedTimeRange = true
                     return ResumeDecoderAttempt(
                         decoder: ranged,
