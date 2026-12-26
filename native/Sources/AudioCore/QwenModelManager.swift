@@ -771,13 +771,44 @@ public actor QwenModelManager {
                 }
             } catch let error as CocoaError {
                 currentPhase = "downloading"
-                lastError = QwenModelError.fileSystemFailure(detail: error.localizedDescription)
+                let fsError = QwenModelError.fileSystemFailure(detail: error.localizedDescription)
+                if Self.isOutOfSpaceError(error) {
+                    throw fsError
+                }
+                lastError = fsError
+            } catch let error as POSIXError where error.code == .ENOSPC {
+                currentPhase = "downloading"
+                throw QwenModelError.fileSystemFailure(detail: error.localizedDescription)
             } catch {
+                if Self.isOutOfSpaceError(error) {
+                    currentPhase = "downloading"
+                    throw QwenModelError.fileSystemFailure(detail: error.localizedDescription)
+                }
                 lastError = QwenModelError.networkFailure(detail: "\(source.label) 连接中断")
             }
         }
 
         throw (lastError as? QwenModelError) ?? .networkFailure(detail: lastError.localizedDescription)
+    }
+
+    internal static func isOutOfSpaceError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError, cocoa.code == .fileWriteOutOfSpace {
+            return true
+        }
+        if let posix = error as? POSIXError, posix.code == .ENOSPC {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileWriteOutOfSpace.rawValue {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isOutOfSpaceError(underlying)
+        }
+        return false
     }
 
     public static func parseExpectedTotalBytes(statusCode: Int, headers: [AnyHashable: Any]) -> Int64? {

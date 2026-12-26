@@ -303,28 +303,33 @@ function BusinessMemoryConfirmDialogInner({
                   <div
                     ref={virtual.scrollRef}
                     data-glass-skip=""
-                    className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5"
+                    className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5"
                   >
-                    {virtual.paddingTop > 0 && (
-                      <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />
-                    )}
-                    {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => (
-                      <label
-                        key={m.meeting_id}
-                        className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--nav-hover)] cursor-pointer text-[12.5px] select-none"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selectedSet.has(m.meeting_id)}
-                          onChange={() => toggleId(m.meeting_id)}
-                          className="mac-checkbox"
-                        />
-                        <span className="truncate flex-1 text-[var(--text)]">{m.title}</span>
-                      </label>
-                    ))}
-                    {virtual.paddingBottom > 0 && (
-                      <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
-                    )}
+                    <div className="flex flex-col">
+                      {virtual.paddingTop > 0 && (
+                        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+                      )}
+                      {filtered.slice(virtual.startIndex, virtual.endIndex).map((m, offset) => {
+                        const absIdx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+                        return (
+                          <label
+                            key={m.meeting_id}
+                            className={`${absIdx < filtered.length - 1 ? 'mb-0.5 ' : ''}flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--nav-hover)] cursor-pointer text-[12.5px] select-none`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedSet.has(m.meeting_id)}
+                              onChange={() => toggleId(m.meeting_id)}
+                              className="mac-checkbox"
+                            />
+                            <span className="truncate flex-1 text-[var(--text)]">{m.title}</span>
+                          </label>
+                        )
+                      })}
+                      {virtual.paddingBottom > 0 && (
+                        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+                      )}
+                    </div>
                   </div>
                   <p className="text-[12px] text-[var(--muted)] tabular">
                     已选 {selectedIds.length} 场{selectedWords > 0 ? ` · 约 ${selectedWords} 字` : ''}

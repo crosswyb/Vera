@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -5,28 +6,83 @@ struct SpeechPCM {
     static let rate = 16_000
     let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate), channels: 1, interleaved: false)!
     private let converter = PCMConverter()
+    private let scratch = ScratchMonoBuffer()
+
+    /// Single-consumer scratch mono Float32 format + buffer reused across `samples(_:)` calls.
+    /// Never escapes `samples(_:)` because `PCMConverter.convert` consumes input synchronously.
+    private final class ScratchMonoBuffer {
+        private var format: AVAudioFormat?
+        private var buffer: AVAudioPCMBuffer?
+
+        func acquire(sampleRate: Double, frameLength: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+            let monoFormat: AVAudioFormat
+            if let cached = format, cached.sampleRate == sampleRate {
+                monoFormat = cached
+            } else {
+                guard let created = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
+                    return nil
+                }
+                format = created
+                buffer = nil
+                monoFormat = created
+            }
+            if let existing = buffer, existing.frameCapacity >= frameLength {
+                existing.frameLength = frameLength
+                return existing
+            }
+            let capacity = max(frameLength, 4096)
+            guard let created = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: capacity) else {
+                return nil
+            }
+            created.frameLength = frameLength
+            buffer = created
+            return created
+        }
+    }
 
     func samples(_ input: AVAudioPCMBuffer) throws -> [Int16] {
         let mono: AVAudioPCMBuffer
-        if input.format.channelCount == 1 {
+        let channels = Int(input.format.channelCount)
+        if channels == 1 {
             mono = input
         } else {
             // Decode file input as Float32. Explicitly include all channels,
             // since some services only read the left side of stereo WAVs.
-            guard let floatSamples = input.floatChannelData,
-                  let format = AVAudioFormat(standardFormatWithSampleRate: input.format.sampleRate, channels: 1),
-                  let mixed = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: input.frameLength),
+            guard channels > 0,
+                  let floatSamples = input.floatChannelData,
+                  let mixed = scratch.acquire(sampleRate: input.format.sampleRate, frameLength: input.frameLength),
                   let output = mixed.floatChannelData?[0] else {
                 throw AudioCoreError.conversionFailed
             }
-            mixed.frameLength = input.frameLength
-            let channels = Int(input.format.channelCount)
-            for frame in 0..<Int(input.frameLength) {
-                var total: Float = 0
-                for channel in 0..<channels {
-                    total += input.format.isInterleaved ? floatSamples[0][frame * channels + channel] : floatSamples[channel][frame]
+            let frameCount = Int(input.frameLength)
+            if frameCount > 0 {
+                let n = vDSP_Length(frameCount)
+                let isInterleaved = input.format.isInterleaved
+                if channels == 2 {
+                    var half: Float = 0.5
+                    if isInterleaved {
+                        let base = floatSamples[0]
+                        vDSP_vasm(base, 2, base.advanced(by: 1), 2, &half, output, 1, n)
+                    } else {
+                        vDSP_vasm(floatSamples[0], 1, floatSamples[1], 1, &half, output, 1, n)
+                    }
+                } else {
+                    var denom = Float(channels)
+                    if isInterleaved {
+                        let base = floatSamples[0]
+                        let stride = vDSP_Stride(channels)
+                        vDSP_vadd(base, stride, base.advanced(by: 1), stride, output, 1, n)
+                        for channel in 2..<channels {
+                            vDSP_vadd(output, 1, base.advanced(by: channel), stride, output, 1, n)
+                        }
+                    } else {
+                        vDSP_vadd(floatSamples[0], 1, floatSamples[1], 1, output, 1, n)
+                        for channel in 2..<channels {
+                            vDSP_vadd(output, 1, floatSamples[channel], 1, output, 1, n)
+                        }
+                    }
+                    vDSP_vsdiv(output, 1, &denom, output, 1, n)
                 }
-                output[frame] = total / Float(channels)
             }
             mono = mixed
         }

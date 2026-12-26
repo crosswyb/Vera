@@ -9,6 +9,8 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 from typing import Literal
@@ -21,7 +23,7 @@ from live.speaker_attribution import LOCAL_CLIENTS, SPEAKER_GRANT, _delete_range
 from live.speaker_named_reading import NAMED_READING, NAMED_VERSION, SpeakerNamedReading
 from live.speaker_restore_fence import SpeakerRestoreFence, speaker_state_current
 from live.speaker_subject_binding import remove_meeting_bindings
-from live.store import LiveError, require
+from live.store import LiveError, WB_SPK_OWNER_LOOKUP, require
 
 SAMPLE = "wb_speaker_profile_sample"
 PROFILE = "wb_speaker_profile"
@@ -98,6 +100,9 @@ class SpeakerCleanup:
         self.token = token
         self.now = now
         self.reading_eraser = SpeakerNamedReading(SimpleNamespace(wb=wb), **roots)
+        self._owner_avail_lock = threading.Lock()
+        self._owner_avail_ver = -1
+        self._owner_avail_cache = {}
 
     def resume_ledger(self, roots):
         if getattr(self.wb.store, "_speaker_restore_fence", None) is not None:
@@ -117,11 +122,49 @@ class SpeakerCleanup:
 
     @staticmethod
     def _meeting_has_records(db, mid, project):
-        return bool(db.execute("""SELECT 1 FROM records WHERE kind GLOB 'wb_speaker_*'
-            AND json_extract(data,'$.project_id')=?
-            AND (id=? OR json_extract(data,'$.meeting_id')=? OR (id>=? AND id<?))
-            AND NOT (kind=? AND json_extract(data,'$.state')='removed')
-            LIMIT 1""", (project, mid, mid, mid + ":", mid + ";", SAMPLE)).fetchone())
+        # Loose index scan over PK/idx_records_meeting_id: kind >= 'wb_speaker_'
+        # AND kind < 'wb_speaker`' is strictly equivalent to BINARY GLOB 'wb_speaker_*'
+        # and automatically covers any future wb_speaker_* record kind.
+        return bool(db.execute("""WITH RECURSIVE spk_kinds(k) AS (
+                SELECT (
+                    SELECT kind FROM records
+                    WHERE kind >= 'wb_speaker_' AND kind < 'wb_speaker`'
+                    ORDER BY kind LIMIT 1
+                )
+                UNION ALL
+                SELECT (
+                    SELECT kind FROM records
+                    WHERE kind > spk_kinds.k AND kind < 'wb_speaker`'
+                    ORDER BY kind LIMIT 1
+                )
+                FROM spk_kinds
+                WHERE spk_kinds.k IS NOT NULL
+            )
+            SELECT 1 FROM spk_kinds
+            WHERE spk_kinds.k IS NOT NULL AND (
+                EXISTS (
+                    SELECT 1 FROM records r
+                    WHERE r.kind = spk_kinds.k AND r.id = ?
+                      AND json_extract(r.data,'$.project_id') = ?
+                      AND NOT (r.kind = 'wb_speaker_profile_sample'
+                               AND json_extract(r.data,'$.state') IS 'removed')
+                )
+                OR EXISTS (
+                    SELECT 1 FROM records r
+                    WHERE r.kind = spk_kinds.k AND r.id >= ? AND r.id < ?
+                      AND json_extract(r.data,'$.project_id') = ?
+                      AND NOT (r.kind = 'wb_speaker_profile_sample'
+                               AND json_extract(r.data,'$.state') IS 'removed')
+                )
+                OR EXISTS (
+                    SELECT 1 FROM records r
+                    WHERE r.kind = spk_kinds.k AND json_extract(r.data,'$.meeting_id') = ?
+                      AND json_extract(r.data,'$.project_id') = ?
+                      AND NOT (r.kind = 'wb_speaker_profile_sample'
+                               AND json_extract(r.data,'$.state') IS 'removed')
+                )
+            )
+            LIMIT 1""", (mid, project, mid + ":", mid + ";", project, mid, project)).fetchone())
 
     def _member(self, db, actor, role):
         found = _get(db, "member", actor["id"])
@@ -144,17 +187,48 @@ class SpeakerCleanup:
             return False
 
     def owner_available(self, actor):
-        with self.wb.store.read_transaction() as db:
+        store = self.wb.store
+        active = getattr(store._tx_local, "active", None)
+        key = (actor["id"], actor["project_id"])
+        if not active:
+            ver = store.sync_external_version()
+            with self._owner_avail_lock:
+                if self._owner_avail_ver == ver and key in self._owner_avail_cache:
+                    return self._owner_avail_cache[key]
+        else:
+            ver = None
+        with store.read_transaction() as db:
             row = _get(db, "member", actor["id"])
-            return bool(row and row.get("enabled") and row["role"] == "owner"
-                        and row["project_id"] == actor["project_id"]
-                        and self._owner_has_records(db, row))
+            result = bool(row and row.get("enabled") and row["role"] == "owner"
+                          and row["project_id"] == actor["project_id"]
+                          and self._owner_has_records(db, row))
+        if ver is not None and store.sync_external_version() == ver:
+            with self._owner_avail_lock:
+                if self._owner_avail_ver != ver:
+                    self._owner_avail_cache.clear()
+                    self._owner_avail_ver = ver
+                if len(self._owner_avail_cache) >= 64:
+                    self._owner_avail_cache.clear()
+                self._owner_avail_cache[key] = result
+        return result
 
     @staticmethod
     def _owner_has_records(db, actor):
-        return db.execute("""SELECT 1 FROM records WHERE kind IN (?,?,?,?)
-            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=? LIMIT 1""",
-            (PROFILE, SAMPLE, NAMED_READING, SPEAKER_GRANT, actor["project_id"], actor["id"])).fetchone()
+        params = (actor["project_id"], actor["id"])
+        try:
+            # A single owner in sqlite_stat1 can tempt older SQLite versions
+            # into a scan. Keep the bounded expression seek on the owner index.
+            return db.execute(
+                f"SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
+                params,
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            # Old stores may lack the index or have an incompatible partial predicate.
+            if str(exc).lower() not in ("no such index: idx_wb_spk_owner_rec", "no query solution"):
+                raise
+            return db.execute(
+                f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1", params,
+            ).fetchone()
 
     def recover(self):
         """Resume already retired outputs and freeze positively invalid records.

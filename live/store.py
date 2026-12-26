@@ -116,7 +116,105 @@ WB_MEETING_NESTED_PATH_WHERE = (
     " OR instr(coalesce(json_extract(data,'$.output_root'),''), '//') > 0"
     ")"
 )
+# Split turns into disjoint sets at index time. One cached meeting ID is
+# sufficient only if the other scope fields agree. Keep complex or legacy
+# records in the sparse fallback index for exact inspection during removal.
+_ASK_MID = "json_extract(data,'$.source_meeting_ids[0]')"
+_ASK_SIMPLE_SOURCE_TESTS = [
+    "json_type(data,'$.source_meeting_ids') IS 'array'",
+    "json_array_length(data,'$.source_meeting_ids')=1",
+    "json_type(data,'$.source_meeting_ids[0]') IS 'text'",
+    f"{_ASK_MID} != ''",
+    f"{_ASK_MID} NOT GLOB '*[^a-zA-Z0-9_-]*'",
+    f"coalesce(json_extract(data,'$.meeting_id'),'') IN ('',{_ASK_MID})",
+    f"coalesce(json_extract(data,'$.source'),'') IN ('',{_ASK_MID})",
+]
+for _field in ("provenance", "citations", "coverage"):
+    _ASK_SIMPLE_SOURCE_TESTS.extend((
+        f"coalesce(json_type(data,'$.{_field}'),'null') IN ('null','array')",
+        f"coalesce(json_array_length(data,'$.{_field}'),0)<=1",
+        f"coalesce(json_extract(data,'$.{_field}[0].meeting_id'),'') IN ('',{_ASK_MID})",
+    ))
+# CASE keeps dynamic JSON paths away from nonstandard identifiers, including
+# legacy keys with dots and quotes. A remaining key means another grant exists.
+_ASK_SIMPLE_SOURCE = (
+    "CASE WHEN " + " AND ".join(_ASK_SIMPLE_SOURCE_TESTS)
+    + " THEN CASE WHEN json_type(data,'$.authorized_sources') IS 'object'"
+    + f" THEN json_remove(json_extract(data,'$.authorized_sources'),'$.'||{_ASK_MID})='{{}}'"
+    + " ELSE 1 END ELSE 0 END"
+)
+WB_ASK_TURN_SINGLE_MID_WHERE = f"kind='wb_ask_turn' AND ({_ASK_SIMPLE_SOURCE})"
+WB_ASK_TURN_MULTI_OR_LEGACY_WHERE = f"kind='wb_ask_turn' AND NOT ({_ASK_SIMPLE_SOURCE})"
+WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE = (
+    "kind='wb_ask_turn'"
+    " AND json_extract(data,'$.status')!='forgotten'"
+    " AND json_extract(data,'$.artifact_receipt') IS NOT NULL"
+)
+WB_OBS_ART_MTOK_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.state')='written'"
+    " AND json_extract(data,'$.meeting_token') IS NOT NULL"
+)
+WB_OBS_ART_XMID_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.state')='written'"
+    " AND (json_extract(data,'$.meeting_token') IS NULL"
+    "      OR (json_extract(data,'$.kind')='knowledge'"
+    "          AND (json_type(data,'$.knowledge_sources') IS NOT 'array'"
+    "               OR json_array_length(data,'$.knowledge_sources')!=1"
+    "               OR json_extract(data,'$.knowledge_sources[0]')!=json_extract(data,'$.meeting_id'))))"
+)
+WB_OBS_ART_KNOW_SOURCES_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_type(data,'$.knowledge_sources')='array'"
+)
+WB_OBS_BIND_REUSABLE_WHERE = (
+    "kind='wb_obsidian_binding'"
+    " AND json_extract(data,'$.scope')='reusable'"
+)
+WB_SPK_OWNER_REC_WHERE = (
+    "kind IN ('wb_speaker_profile','wb_speaker_profile_sample',"
+    "'wb_speaker_named_reading','wb_speaker_local_grant')"
+)
+# With one owner in sqlite_stat1, SQLite can cost equality as a full scan.
+# A closed range on the same parameter keeps exact owner matching and a seek.
+WB_SPK_OWNER_LOOKUP = (
+    f"{WB_SPK_OWNER_REC_WHERE} AND json_extract(data,'$.project_id')=?1"
+    " AND json_extract(data,'$.owner_id') BETWEEN ?2 AND ?2"
+)
+WB_SPK_SAMPLE_ACTIVE_WHERE = (
+    "kind='wb_speaker_profile_sample'"
+    " AND json_extract(data,'$.state')!='removed'"
+)
+WB_SPK_EV_HIST_ACTIVE_WHERE = (
+    "kind='wb_speaker_evidence_history'"
+    " AND json_extract(data,'$.enabled')=1"
+)
+WB_SPK_EV_LINK_PERSON_WHERE = (
+    "kind IN ('wb_speaker_evidence_link','wb_speaker_evidence_history')"
+    " AND json_extract(data,'$.person_id') IS NOT NULL"
+)
 _ETAG_TOKEN_RE = re.compile(r'(?:W/)?"[^"]*"')
+
+
+# Raw text is only a prefilter. Older JSON writers may spell an ASCII
+# identifier with a Unicode escape or escape its slash. In those rows the
+# exact JSON comparison must decide membership.
+JSON_IDENTIFIER_CANDIDATE = r" AND (instr(data,?)>0 OR instr(data,'\u')>0 OR instr(data,'\/')>0)"
+
+
+def safe_json_instr_needle(value):
+    """Return an identifier eligible for the JSON_IDENTIFIER_CANDIDATE filter."""
+    if (
+        isinstance(value, str)
+        and value
+        and value.isascii()
+        and '"' not in value
+        and "\\" not in value
+        and all(ord(ch) >= 32 for ch in value)
+    ):
+        return value
+    return None
 
 
 def _etag_opaque(tag):
@@ -189,6 +287,57 @@ def require(condition, message="没有此操作的权限", status=403, **details
         raise LiveError(message, status, **details)
 
 
+class _PooledConnection(sqlite3.Connection):
+    """Only managed, current read snapshots may reuse a writer-local check."""
+
+    writable_blob_opened = False
+
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        self.handles.add(cursor)
+        return cursor
+
+    # sqlite3's convenience methods bypass an overridden cursor().
+    def execute(self, sql, parameters=(), /):
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, parameters, /):
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script, /):
+        return self.cursor().executescript(sql_script)
+
+    if hasattr(sqlite3.Connection, "blobopen"):
+        def blobopen(self, *args, **kwargs):
+            blob = super().blobopen(*args, **kwargs)
+            if not kwargs.get("readonly", False):
+                # Incremental writes bypass UPDATE triggers, even after closing the handle.
+                self.writable_blob_opened = True
+            self.handles.add(blob)
+            return blob
+
+    def idle_writer_confirms(self, check):
+        store = self.store_ref()
+        if store is None:
+            return False
+        tx = getattr(store._tx_local, "active", {}).get(self)
+        if not tx or not tx[0]:
+            return False
+        # Never wait for a busy writer or issue SQL while holding the pool lock.
+        with store._pool_lock:
+            writer = store._write_pool.pop() if store._write_pool else None
+        if writer is None:
+            return False
+        try:
+            current = os.stat(store._resolved_path)
+            return (writer.file_identity == self.file_identity == (current.st_dev, current.st_ino)
+                    and check(writer) and store.snapshot_external_version(self) is not None)
+        except (OSError, sqlite3.Error):
+            return False
+        finally:
+            store._release_conn(writer, write=True)
+
+
 class LiveStore:
     _instances = weakref.WeakSet()
     _instances_lock = threading.Lock()
@@ -223,6 +372,7 @@ class LiveStore:
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
+        self._held_connections = {}
         self._commit_notifications = {}
         self._read_conn_dv = {}
         self._auth_cache_version = -1
@@ -258,6 +408,10 @@ class LiveStore:
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                     "idx_obs_binding_source_binding",
+                    "idx_wb_ask_turn_single_mid", "idx_wb_ask_turn_multi_or_legacy", "idx_wb_ask_turn_active_artifact",
+                    "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
+                    "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
+                    "idx_wb_spk_ev_hist_active", "idx_wb_spk_ev_link_person",
                 }
                 for obsolete in (
                     "idx_events_non_interim",
@@ -336,6 +490,48 @@ class LiveStore:
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_obs_binding_source_binding
                     ON records(json_extract(data,'$.vault_id'), json_extract(data,'$.source_binding'))
                     WHERE kind='wb_obsidian_binding' AND json_extract(data,'$.source_binding') IS NOT NULL""")
+                # Pre-release databases can already have these two index names
+                # with the earlier length-only split. Replace only stale definitions.
+                for name, keys, predicate in (
+                    ("idx_wb_ask_turn_single_mid", "json_extract(data,'$.source_meeting_ids[0]'), id",
+                     WB_ASK_TURN_SINGLE_MID_WHERE),
+                    ("idx_wb_ask_turn_multi_or_legacy", "id", WB_ASK_TURN_MULTI_OR_LEGACY_WHERE),
+                ):
+                    sql = f"CREATE INDEX {name} ON records(json_extract(data,'$.project'), {keys}) WHERE {predicate}"
+                    if name in existing_indexes:
+                        stored = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+                        if stored[0] == sql:
+                            continue
+                        db.execute(f"DROP INDEX {name}")
+                        existing_indexes.remove(name)
+                    db.execute(sql)
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_active_artifact
+                    ON records(json_extract(data,'$.project'), id)
+                    WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_mtok
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.meeting_token'))
+                    WHERE {WB_OBS_ART_MTOK_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_xmid
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), id)
+                    WHERE {WB_OBS_ART_XMID_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
+                    ON records(json_extract(data,'$.project_id'), id)
+                    WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
+                    WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
+                    WHERE {WB_SPK_OWNER_REC_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_sample_proj_active
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.state'), id)
+                    WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_hist_active
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.purpose'), json_extract(data,'$.expires_at'), json_extract(data,'$.meeting_id'))
+                    WHERE {WB_SPK_EV_HIST_ACTIVE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_link_person
+                    ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
+                    WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
@@ -875,7 +1071,8 @@ class LiveStore:
             except sqlite3.Error:
                 pass
         with self._pool_lock:
-            conns = [*self._write_pool, *self._read_pool]
+            conns = [*self._write_pool, *self._read_pool, *self._held_connections]
+            self._held_connections.clear()
             self._write_pool.clear()
             self._read_pool.clear()
             self._read_conn_dv.clear()
@@ -891,7 +1088,25 @@ class LiveStore:
         except Exception:
             pass
 
+    def _reclaim_connections(self):
+        # A view can keep its cursor until its frame exits, just after END.
+        # Return those connections through the normal cleanup path once all
+        # handles are gone. Keep the others visible to explicit store.close().
+        with self._pool_lock:
+            ready = [(db, flags) for db, flags in self._held_connections.items() if not db.handles]
+            for db, _ in ready:
+                del self._held_connections[db]
+        for db, (write, reusable) in ready:
+            try:
+                active = db.in_transaction
+            except sqlite3.ProgrammingError:
+                # The holder closed its connection before releasing the cursor.
+                continue
+            self._release_conn(db, write, reusable and not active)
+
     def _acquire_conn(self, write):
+        if self._held_connections:
+            self._reclaim_connections()
         patched_connect = sqlite3.connect is not _ORIG_SQLITE_CONNECT
         if not patched_connect:
             with self._pool_lock:
@@ -907,8 +1122,14 @@ class LiveStore:
                 isolation_level=None,
                 check_same_thread=False,
                 cached_statements=SQLITE_CACHED_STATEMENTS,
+                factory=_PooledConnection,
             )
         try:
+            if isinstance(db, _PooledConnection):
+                identity = os.stat(self._resolved_path)
+                db.file_identity = (identity.st_dev, identity.st_ino)
+                db.store_ref = weakref.ref(self)
+                db.handles = weakref.WeakSet()
             db.row_factory = sqlite3.Row
             db.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
             db.execute(f"PRAGMA mmap_size={self._sqlite_mmap_bytes()}")
@@ -925,6 +1146,17 @@ class LiveStore:
 
     def _release_conn(self, db, write, reusable=True):
         limit = SQLITE_WRITE_POOL_LIMIT if write else SQLITE_READ_POOL_LIMIT
+        # An unfinished statement can pin a WAL snapshot past COMMIT or END,
+        # even though in_transaction is false. Leave that connection with its
+        # caller instead of pooling it or closing their still-readable cursor.
+        if isinstance(db, _PooledConnection) and db.handles:
+            with self._pool_lock:
+                self._held_connections[db] = (write, reusable)
+                if not write:
+                    self._read_conn_dv.pop(id(db), None)
+            return
+        if isinstance(db, _PooledConnection) and db.writable_blob_opened:
+            reusable = False
         if write and reusable:
             try:
                 if db.execute("PRAGMA secure_delete").fetchone()[0]:

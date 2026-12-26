@@ -45,6 +45,7 @@ export function useGlassCap({
   pressed,
   swell,
   color,
+  theme,
   drawMark,
 }: {
   box: number
@@ -53,6 +54,7 @@ export function useGlassCap({
   pressed: () => boolean
   swell: number
   color?: string
+  theme?: Theme
   drawMark: (ctx: CanvasRenderingContext2D, progress: number, cx: number, cy: number, box: number, tokens: GlassTokens) => void
 }) {
   const unit = box / BOX
@@ -99,7 +101,7 @@ export function useGlassCap({
       lens.radius = radius * (lens.hy / (BOX / 2))
       return { ...lens, x: MARGIN.x + BOX / 2, y: MARGIN.top + BOX / 2, stretchX: 1, stretchY: 1, shiftX: 0 }
     },
-  })
+  }, [on, radius, swell, color, theme])
 
   const canvas: ReactNode = (
     <canvas
@@ -136,6 +138,7 @@ export function Checkbox({
     pressed: () => pressedRef.current,
     swell,
     color,
+    theme,
     drawMark(ctx, progress, cx, cy, b) {
       if (progress <= 0.02) return
       // The check stroke draws itself in as the fill arrives.

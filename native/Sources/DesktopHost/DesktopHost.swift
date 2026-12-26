@@ -100,27 +100,18 @@ private final class LocalRequestDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 /// Pipes have a per-line cap. Private backend handshakes never become logs.
+/// Aggregates all complete lines parsed from each 4 KB `Darwin.read` into one batch
+/// so MainActor consumers pay a single `Task { @MainActor }` + semaphore round-trip per chunk.
 private final class LineReader: @unchecked Sendable {
-    let handle: FileHandle
-    let limit: Int
-    init(_ handle: FileHandle, limit: Int = 65_536) { self.handle = handle; self.limit = limit }
-    func start(line: @escaping (Data) -> Void, ended: @escaping () -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            var splitter = ByteLineSplitter(maxLineBytes: limit, initialCapacity: 8_192)
-            defer { ended() }
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            while true {
-                // POSIX read returns the available pipe bytes immediately;
-                // fixed-size Foundation reads can delay a short ready line.
-                let received = chunk.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress!, $0.count) }
-                if received < 0, errno == EINTR { continue }
-                guard received > 0 else { return }
-                let withinLimit = chunk.withUnsafeBufferPointer { buf in
-                    splitter.append(UnsafeBufferPointer(start: buf.baseAddress, count: received), onLine: line)
-                }
-                guard withinLimit else { return }
-            }
-        }
+    private let reader: PipeLineBatchReader
+    init(_ handle: FileHandle, limit: Int = 65_536) {
+        self.reader = PipeLineBatchReader(handle, limit: limit, chunkSize: 4_096)
+    }
+    func start(line: @escaping @Sendable (Data) -> Void, ended: @escaping @Sendable () -> Void) {
+        reader.start(line: line, ended: ended)
+    }
+    func startBatch(batch: @escaping @Sendable ([Data]) -> Void, ended: @escaping @Sendable () -> Void) {
+        reader.startBatch(batch: batch, ended: ended)
     }
 }
 
@@ -185,6 +176,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var agentToken = ""
     private var speechToken = ""
     private var speakerLocalToken = ""
+    private var supportsSpeakerLocalWake = false
     private var speakerModelSnapshot: SpeakerModelSnapshotStatus?
     private var speakerMutatingModel = false
     private var speakerLastProgressPublish: ContinuousClock.Instant = .now
@@ -889,6 +881,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func checkForUpdates(showResult: Bool) {
         guard speakerQA == nil, !updates.checking, !updates.preparing, !updates.installing, !closing else { return }
+        if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
         Task {
             guard !updates.checking else { return }
             await updates.retry()
@@ -916,13 +909,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func refreshUpdateReadiness() async {
+        var speakerBlocked = false
         do {
             let data = try await request("/live/v2/update-readiness")
             guard let readiness = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let allowed = readiness["can_install"] as? Bool, let reason = readiness["reason"] as? String,
                   allowed == reason.isEmpty else { throw DesktopError(message: "无法确认会议与任务状态。") }
             updateBackendBlockReason = reason
+            speakerBlocked = !allowed && (reason.contains("发言人") || reason.contains("声纹"))
         } catch { updateBackendBlockReason = "无法确认会议与任务状态，请稍后重试。" }
+        if speakerBlocked, let coord = speakerLocalCoordinator {
+            await coord.wake()
+        }
         publishNativeState()
     }
 
@@ -1147,6 +1145,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             VeraChildProcessRegistry.cleanupStaleLiveSocketDirectories()
         }
         speakerLocalToken = ""
+        supportsSpeakerLocalWake = false
     }
 
     private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?, unexpected: Bool = false) {
@@ -1354,19 +1353,27 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     }
                 }
                 #endif
-                LineReader(diagnostic.fileHandleForReading).start(line: { [weak self, weak process] data in
-                    let line = String(data: data, encoding: .utf8) ?? ""
-                    if let kind = Self.parseDiagnosticFailureKind(line) {
+                LineReader(diagnostic.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
+                    var lastKind: String? = nil
+                    for data in lines {
+                        let line = String(data: data, encoding: .utf8) ?? ""
+                        if let kind = Self.parseDiagnosticFailureKind(line) {
+                            lastKind = kind
+                        }
+                    }
+                    if let kind = lastKind {
                         deliverToMain {
                             guard let self, let process, self.backend === process else { return }
                             self.backendFailureKind = kind
                         }
                     }
                 }, ended: {})
-                LineReader(output.fileHandleForReading).start(line: { [weak self, weak process] data in
+                LineReader(output.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
                     deliverToMain {
                         guard let self, let process, self.backend === process else { return }
-                        self.backendLine(data)
+                        for data in lines {
+                            self.backendLine(data)
+                        }
                     }
                 // EOF can precede process exit. Only the exit handler interprets
                 // the startup error; the timer still bounds a stuck process.
@@ -1484,7 +1491,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func backendLine(_ data: Data) {
-        guard readyWaiter != nil, let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard readyWaiter != nil else {
+            // The first serve() tick reads work queued before coordinator startup.
+            guard supportsSpeakerLocalWake, !closing, let coord = speakerLocalCoordinator,
+                  data == Data(#"{"type":"speaker_local_wake"}"#.utf8) else { return }
+            Task { await coord.wake() }
+            return
+        }
+        guard let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               value["type"] as? String == "ready", let candidate = value["port"] as? Int, (1...65_535).contains(candidate),
               let owner = value["owner_token"] as? String, !owner.isEmpty,
               let agent = value["agent_token"] as? String, !agent.isEmpty else { return }
@@ -1503,6 +1517,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         port = candidate; ownerToken = owner; agentToken = agent
         speechToken = value["speech_token"] as? String ?? ""
         speakerLocalToken = value["speaker_local_token"] as? String ?? ""
+        supportsSpeakerLocalWake = !speakerLocalToken.isEmpty && value["speaker_local_wake"] as? Bool == true
         completeReady(nil)
     }
 
@@ -1842,6 +1857,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 agentToken: agentToken,
                 localSpeakerToken: speakerLocalToken,
                 useLoginKeychainUnlock: !stateDirectoryIsCustom && hasTeamID,
+                supportsBackendWake: supportsSpeakerLocalWake,
                 isUnsignedStandardWorkspace: !stateDirectoryIsCustom && !hasTeamID,
                 onMeetingUpdated: { [weak self] mid in
                     Task { @MainActor [weak self] in
@@ -2787,10 +2803,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         } }
         try process.run()
         helper = process; helperInput = input.fileHandleForWriting
-        LineReader(output.fileHandleForReading).start(line: { [weak self, weak process] value in
+        LineReader(output.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
             deliverToMain {
                 guard let self, let process, self.helper === process else { return }
-                self.audioLine(value)
+                for value in lines {
+                    self.audioLine(value)
+                }
             }
         }, ended: { [weak self, weak process] in Task { @MainActor in
                 guard let self, let process, !self.closing, self.helper === process, process.isRunning else { return }
@@ -3620,6 +3638,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             revokeSpeech(); fileLease = nil; fileTranscriber = nil; fileTask = nil; beginningCapture = false
             activeEpoch = nil; activeMeeting = nil
             if !preserveSelectedAudio { selectedAudio = nil }
+            if registered, let coord = speakerLocalCoordinator {
+                Task { await coord.wake() }
+            }
             publishNativeState()
         }
     }

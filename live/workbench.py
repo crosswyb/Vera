@@ -1918,8 +1918,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         meeting["transcript_revision_changes"] = (meeting.get("transcript_revision_changes", []) + changes)[-64:]
         self.invalidate_detection_tasks_batch(db, meeting, target_revisions)
         if ask := getattr(self, "meeting_ask", None):
-            for sid, revision in revisions.items():
-                ask.purge_segment(db, mid, meeting["project_id"], sid, revision)
+            ask.purge_segments(db, mid, meeting["project_id"], revisions)
         self.business_memory.invalidate_segments(db, meeting, revisions)
         affected_questions = []
         for question in self._items(db, "wb_question", mid):
@@ -5587,13 +5586,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 409,
                 code="claim_audit_permission_revoked",
             )
-            segments = final_segments(self, db, m, include_disputed=False)
             require(
                 m["state"] == "ended"
                 and audit.get("state") == "running"
                 and audit.get("lease_id") == work["lease_id"]
-                and audit.get("target") == work["fingerprint"]
-                and transcript_fingerprint(segments) == work["fingerprint"],
+                and audit.get("target") == work["fingerprint"],
+                "风险审校上下文已变化，已停止后续请求",
+                409,
+            )
+            fp, _ = self._cached_transcript_basis(db, m, include_v2_digest=False)
+            require(
+                fp == work["fingerprint"],
                 "风险审校上下文已变化，已停止后续请求",
                 409,
             )

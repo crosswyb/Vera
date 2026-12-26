@@ -51,7 +51,7 @@ class MeetingStorage:
             return self._writers[root]
 
     def storage(self, principal):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.store._acl(db, principal, principal["project_id"], {"owner"})
             return {**self.store._get(db, "wb_storage", "default"),
                     "attachment_index_maintenance_pending": self.store.local_material_maintenance_pending(db)}

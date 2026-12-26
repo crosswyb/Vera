@@ -20,7 +20,12 @@ from pydantic import Field, model_validator
 from live.contracts import Contract
 from live.recording_archive import VERIFIED_TRACK_AAC
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_SPK_OWNER_LOOKUP,
+    WB_SPK_SAMPLE_ACTIVE_WHERE,
+    require,
+)
 from live.speaker_restore_fence import require_current_speaker_state, speaker_state_current
 from live.speaker_profile_details import SpeakerProfileIdentity, project_profile_details, update_profile_identity
 from live.speaker_subject_binding import bind_enrollment, current_voice_binding
@@ -99,12 +104,54 @@ class VaultReceipt(Contract):
     )
 
 
+_ALL_QUERIES = {
+    "project_id": "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?",
+    "profile_id": "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.profile_id')=?",
+    "meeting_id": "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?",
+}
+
+
 def _all(db, kind, field, value):
-    # field names are fixed at source; only values originate in a request.
-    columns = {"project_id": "$.project_id", "profile_id": "$.profile_id", "meeting_id": "$.meeting_id"}
-    rows = db.execute("SELECT id,data FROM records WHERE kind=? AND json_extract(data,?)=?",
-                      (kind, columns[field], value))
-    return [(key,json.loads(raw)) for key,raw in rows]
+    # field names are fixed at source; literal JSON paths enable expression index use.
+    if field == "project_id" and kind == "member":
+        rows = db.execute(
+            "SELECT id,data FROM records WHERE kind='member' AND json_extract(data,'$.project_id')=?",
+            (value,),
+        )
+    else:
+        rows = db.execute(_ALL_QUERIES[field], (kind, value))
+    return [(key, json.loads(raw)) for key, raw in rows]
+
+
+def _active_samples(db, project_id, *, state=None, states=None, profile_id=None):
+    sql = f"SELECT id,data FROM records WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE} AND json_extract(data,'$.project_id')=?"
+    params = [project_id]
+    if state is not None:
+        sql += " AND json_extract(data,'$.state')=?"
+        params.append(state)
+    elif states is not None:
+        placeholders = ",".join("?" for _ in states)
+        sql += f" AND json_extract(data,'$.state') IN ({placeholders})"
+        params.extend(states)
+    if profile_id is not None:
+        sql += " AND json_extract(data,'$.profile_id')=?"
+        params.append(profile_id)
+    rows = [(key, json.loads(raw)) for key, raw in db.execute(sql, params)]
+    rows.sort(key=lambda item: item[0])
+    return rows
+
+
+def _owner_samples(db, project_id, owner_id):
+    rows = [
+        (key, json.loads(raw))
+        for key, raw in db.execute(
+            f"SELECT id,data FROM records WHERE {WB_SPK_OWNER_LOOKUP}"
+            " AND kind='wb_speaker_profile_sample'",
+            (project_id, owner_id),
+        )
+    ]
+    rows.sort(key=lambda item: item[0])
+    return rows
 
 
 def _hash(token):
@@ -239,8 +286,8 @@ class SpeakerProfiles:
                         "新档案已超上限",409)
                 pid = secrets.token_hex(16)
                 profile = {"project_id":project,"owner_id":owner["id"],"version":0,"state":"available"}
-            existing = _all(db,SAMPLE,"profile_id",pid)
-            live = [p for _,p in existing if p["state"] not in {"cleanup_pending","removed"}]
+            existing = _active_samples(db, project, profile_id=pid)
+            live = [p for _, p in existing if p["state"] not in {"cleanup_pending", "removed"}]
             require(len(live)<MAX_SAMPLES and sum(p["environment"] == item.environment for p in live)<5,
                     "样本已达上限，请预览后另选",409)
             duplicates = _all(db,SAMPLE,"meeting_id",mid)
@@ -298,11 +345,17 @@ class SpeakerProfiles:
             if not speaker_state_current(self.wb.store, db):
                 return
             if mid is not None:
-                samples = _all(db,SAMPLE,"meeting_id",mid)
+                samples = _all(db, SAMPLE, "meeting_id", mid)
             elif project is not None:
-                samples = _all(db,SAMPLE,"project_id",project)
+                samples = _active_samples(db, project, states=("waiting_vault", "prepared", "active"))
             else:
-                samples = [(key,json.loads(raw)) for key,raw in db.execute("SELECT id,data FROM records WHERE kind=?",(SAMPLE,))]
+                samples = [
+                    (key, json.loads(raw))
+                    for key, raw in db.execute(
+                        f"SELECT id,data FROM records WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}"
+                        " AND json_extract(data,'$.state') IN ('waiting_vault','prepared','active')"
+                    )
+                ]
             for sid,sample in samples:
                 if ((project is None or sample["project_id"] == project) and
                         (owner_id is None or sample["owner_id"] == owner_id) and
@@ -334,7 +387,7 @@ class SpeakerProfiles:
             require(profile["version"]==change.expected_profile_version and profile["state"]!="forgotten",
                     "人物档案版本已变化",409)
             intended = {"pause":"paused","resume":"available","forget_voice":"forgotten"}[change.action]
-            samples = _all(db,SAMPLE,"profile_id",pid)
+            samples = _active_samples(db, owner["project_id"], profile_id=pid)
             for sid,sample in samples:
                 if change.action=="forget_voice" or not self._source_current(db,sample):
                     self._freeze(db,sid,sample)
@@ -347,28 +400,49 @@ class SpeakerProfiles:
             self.wb.store._put(db,PROFILE,pid,profile)
             return self._summary(db,pid,profile)
 
-    def _summary(self,db,pid,profile, *, owner=None, details=False):
-        counts = {name:0 for name in ("waiting_vault","prepared","active","cleanup_pending","removed")}
-        samples = [(sid, sample) for sid, sample in _all(db, SAMPLE, "profile_id", pid)
-                   if sample["project_id"] == profile["project_id"] and sample["owner_id"] == profile["owner_id"]]
-        for _,sample in samples:
-            counts[sample["state"]]+=1
-        owner = owner or _get(db,"member",profile["owner_id"])
+    def _summary(self, db, pid, profile, *, owner=None, details=False, samples=None):
+        counts = {name: 0 for name in ("waiting_vault", "prepared", "active", "cleanup_pending", "removed")}
+        if samples is None:
+            samples = [
+                (sid, sample)
+                for sid, sample in _owner_samples(db, profile["project_id"], profile["owner_id"])
+                if sample.get("profile_id") == pid
+            ]
+        else:
+            samples = [
+                (sid, sample)
+                for sid, sample in samples
+                if sample["project_id"] == profile["project_id"] and sample["owner_id"] == profile["owner_id"]
+            ]
+        for _, sample in samples:
+            counts[sample["state"]] += 1
+        owner = owner or _get(db, "member", profile["owner_id"])
         projection = project_profile_details(self, db, owner, profile, samples)
         if not details:
             projection = {k: v for k, v in projection.items() if k not in ("identity", "sources", "sources_partial")}
-        return {"profile_id":pid,"version":profile["version"],"state":profile["state"],"samples":counts,
-                "matching_available":False, **projection}
+        return {"profile_id": pid, "version": profile["version"], "state": profile["state"], "samples": counts,
+                "matching_available": False, **projection}
 
-    def list_profiles(self,actor):
+    def list_profiles(self, actor):
         with self.wb.store.read_transaction() as db:
-            owner = self.member(db,actor,"owner")
-        self.sweep(project=owner["project_id"],owner_id=owner["id"])
+            owner = self.member(db, actor, "owner")
+        self.sweep(project=owner["project_id"], owner_id=owner["id"])
         with self.wb.store.read_transaction() as db:
-            owner = self.member(db,actor,"owner")
-            rows = _all(db,PROFILE,"project_id",owner["project_id"])
-            return {"profiles":[self._summary(db,key,profile,owner=owner) for key,profile in rows if profile["owner_id"]==owner["id"]],
-                    "voice_matching":"not_validated"}
+            owner = self.member(db, actor, "owner")
+            rows = _all(db, PROFILE, "project_id", owner["project_id"])
+            by_profile = {}
+            for sid, sample in _owner_samples(db, owner["project_id"], owner["id"]):
+                # Unbound tombstones did not match the former per-profile lookup.
+                if isinstance(profile_id := sample.get("profile_id"), str):
+                    by_profile.setdefault(profile_id, []).append((sid, sample))
+            return {
+                "profiles": [
+                    self._summary(db, key, profile, owner=owner, samples=by_profile.get(key, ()))
+                    for key, profile in rows
+                    if profile["owner_id"] == owner["id"]
+                ],
+                "voice_matching": "not_validated",
+            }
 
     def details(self, actor, pid):
         with self.wb.store.read_transaction() as db:
@@ -451,10 +525,14 @@ class SpeakerProfiles:
             candidates = []
             cursor = ""
             while len(candidates) < 20:
-                rows = db.execute("""SELECT id,data FROM records WHERE kind=? AND id>?
-                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                rows = db.execute(
+                    f"""SELECT id,data FROM records WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}
+                    AND json_extract(data,'$.project_id')=?
                     AND json_extract(data,'$.state') IN ('cleanup_pending','waiting_vault','prepared')
-                    ORDER BY id LIMIT 48""", (SAMPLE, cursor, agent["project_id"], owner["id"])).fetchall()
+                    AND json_extract(data,'$.owner_id')=? AND +id>?
+                    ORDER BY +id LIMIT 48""",
+                    (agent["project_id"], owner["id"], cursor),
+                ).fetchall()
                 if not rows:
                     break
                 cursor = rows[-1][0]
@@ -589,14 +667,17 @@ class SpeakerProfiles:
         if grant["version"]!=match["speaker_grant"]:
             return []
         result = []
-        for pid,profile in _all(db,PROFILE,"project_id",agent["project_id"]):
-            if profile["state"]!="available" or profile["owner_id"]!=owner["id"]:
+        samples_by_profile = {}
+        for sid, sample in _active_samples(db, agent["project_id"], state="active"):
+            samples_by_profile.setdefault(sample["profile_id"], []).append((sid, sample))
+        for pid, profile in _all(db, PROFILE, "project_id", agent["project_id"]):
+            if profile["state"] != "available" or profile["owner_id"] != owner["id"]:
                 continue
-            for sid,sample in _all(db,SAMPLE,"profile_id",pid):
-                if (sample["state"]=="active" and "match" in sample["consent"]["purposes"]
-                        and mid in sample["consent"]["match_meetings"] and self._source_current(db,sample)):
-                    result.append({"profile_id":pid,"inventory_version":profile["inventory_version"],
-                                   "sample_id":sid,"sample_version":sample["version"]})
+            for sid, sample in samples_by_profile.get(pid, ()):
+                if ("match" in sample["consent"]["purposes"]
+                        and mid in sample["consent"]["match_meetings"] and self._source_current(db, sample)):
+                    result.append({"profile_id": pid, "inventory_version": profile["inventory_version"],
+                                   "sample_id": sid, "sample_version": sample["version"]})
         return result
 
 

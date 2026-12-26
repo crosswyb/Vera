@@ -233,6 +233,33 @@ class MinutesIntegrity(TestCase):
                 self.assertEqual("disputed", fs[-1]["status"])
                 self.assertEqual({"f1", "f22"}, set(fs[-1]["possible_predecessors"]))
 
+    def test_later_conflicting_dates_keep_their_order_and_then_earlier_support(self):
+        from live.minutes_pipeline import catalog, Claim, Verdict, make_facts
+
+        ss = segments(3)
+        dates = ["本周五", "周一", "本周五"]
+        for seg, date in zip(ss, dates, strict=True):
+            seg["text"] = f"交付日期是{date}。"
+        cs = catalog(ss)
+        claims, verdicts = [], []
+        for spans in ([1], [2, 3]):
+            refs = [{"span": i, "quote": dates[i - 1]} for i in spans]
+            claims.append(Claim(
+                kind="decision", text="交付", topic="交付", refs=refs,
+                fields=[{"field": "due", "value": ref["quote"], "refs": [ref]} for ref in refs],
+            ))
+            verdicts.append((Verdict(
+                candidate=len(claims), disposition="retain", supported_fields=["due"],
+                supported_text="交付", verified_state="stated", evidence=refs,
+            ), set(spans)))
+
+        row, = make_facts(claims, verdicts, cs, "m")
+        self.assertNotIn("due", row["fields"])
+        self.assertEqual(
+            [("周一", [ss[1]["id"]]), ("本周五", [ss[2]["id"], ss[0]["id"]])],
+            [(v["value"], [r["segment_id"] for r in v["source_refs"]]) for v in row["variants"]["due"]],
+        )
+
     def test_multiple_numeric_offers_remain_separate_until_human_choice(self):
         from live.minutes_pipeline import catalog, Claim, Verdict, make_facts
 
