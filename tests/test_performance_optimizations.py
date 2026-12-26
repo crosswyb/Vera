@@ -116,6 +116,36 @@ class PerformanceOptimizationTest(unittest.TestCase):
         )
         self.assertIn("idx_events_non_interim", diag_plan)
 
+        project_plan = self._explain(
+            """SELECT id, data FROM records
+               WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')
+                 AND kind=? AND json_extract(data,'$.project_id')=?""",
+            ("wb_voice_local_sample", self.owner["project_id"]),
+        )
+        self.assertIn("idx_records_project_id", project_plan)
+
+        # The native speaker integration installs an index scoped to active
+        # meetings. A generic project scan would still visit the entire history.
+        from live.speaker_local import SpeakerLocalService
+        SpeakerLocalService(self.wb)
+        active_meeting_plan = self._explain(
+            """SELECT id, data FROM records
+               WHERE kind='wb_voice_local_meeting'
+                 AND json_extract(data, '$.project_id')=?
+                 AND (
+                     json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
+                     OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
+                 )""",
+            (self.owner["project_id"],),
+        )
+        self.assertIn("idx_spk_active_mtgs", active_meeting_plan)
+
+        orig_win_plan = self._explain(
+            "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('transcript.final','transcript.retracted') ORDER BY seq",
+            (mid,),
+        )
+        self.assertIn("idx_events_non_interim_seq", orig_win_plan)
+
     def test_wal_durability_permissions_and_readonly_transactions(self):
         with self.store.read_transaction() as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
@@ -425,3 +455,47 @@ class PerformanceOptimizationTest(unittest.TestCase):
             with patch.object(ev, "_prefilter_fts_hits", return_value=None):
                 linear_res = ev.global_candidates(self.owner, query)
             self.assertEqual(fts_res, linear_res)
+
+    def test_idle_recipient_lookup_and_obsidian_retry_skip_write_transactions(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from live import obsidian_retry
+
+        # Ensure active_recipient is already initialized once.
+        expected_rid = self.wb.meeting_ask.current_recipient()["recipient_id"]
+        runtime = WorkbenchRuntime(self.wb)
+        self.addCleanup(runtime.close)
+        model_cfg = self.wb.provider_settings.current.model
+
+        class _StubModel:
+            config = model_cfg
+
+        # Calling _recipient_for on steady-state config and obsidian_retry.step when idle
+        # must NEVER escalate to a BEGIN IMMEDIATE write transaction.
+        with patch.object(self.store, "transaction", side_effect=AssertionError("unexpected write lock")):
+            got_rid = runtime._recipient_for(_StubModel())
+            self.assertEqual(got_rid, expected_rid)
+            self.assertFalse(obsidian_retry.step(SimpleNamespace(store=self.store)))
+
+    def test_partial_project_index_upgrades_cleanly_with_unrelated_malformed_json(self):
+        from live.store import LiveStore
+
+        # Simulate upgrading an existing database that does not yet have idx_records_project_id.
+        with self.store.transaction() as db:
+            db.execute("DROP INDEX IF EXISTS idx_records_project_id")
+        self.store.close()
+        reopened = LiveStore(self.db_path)
+        self.addCleanup(reopened.close)
+        with reopened.read_transaction() as db:
+            idx_row = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_records_project_id'"
+            ).fetchone()
+            self.assertIsNotNone(idx_row)
+            self.assertIn("wb_voice_local_meeting", idx_row[0])
+
+        # With idx_records_project_id active (and non-partial indexes absent as in corruption-recovery tests),
+        # writing malformed JSON to an unrelated kind (wb_feishu_settings) must not trigger OperationalError.
+        with reopened.transaction() as db:
+            db.execute("DROP INDEX IF EXISTS idx_records_meeting_id")
+            db.execute("DROP INDEX IF EXISTS idx_records_state")
+            db.execute("INSERT OR REPLACE INTO records VALUES ('wb_feishu_settings', 'broken', '{malformed-json')")

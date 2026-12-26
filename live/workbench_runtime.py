@@ -1706,9 +1706,9 @@ class WorkbenchRuntime:
             return ""
         if readonly:
             with closing(sqlite3.connect(self.wb.store.path.as_uri() + "?mode=ro", uri=True, timeout=.008)) as db:
-                return self.wb.meeting_ask._recipient(db)["recipient_id"]
-        with self.wb.store.transaction() as db:
-            return self.wb.meeting_ask._recipient(db)["recipient_id"]
+                recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
+                return recipient["recipient_id"] if recipient is not None else ""
+        return self.wb.meeting_ask.current_recipient()["recipient_id"]
 
     def _tick_learning(self):
         if (self.stop_event.is_set() or not isinstance(self.model, TextModel)

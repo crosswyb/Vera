@@ -150,7 +150,7 @@ class LiveStore:
                 db.execute("CREATE TABLE IF NOT EXISTS ops(artifact TEXT,seq INTEGER,op_id TEXT,digest TEXT,data TEXT NOT NULL,PRIMARY KEY(artifact,seq),UNIQUE(artifact,op_id))")
                 existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 expected_indexes = {
-                    "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
+                    "idx_records_meeting_id", "idx_records_project_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_records_seg_disputed",
                     "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
@@ -163,6 +163,9 @@ class LiveStore:
                 if "idx_events_non_interim" in existing_indexes:
                     db.execute("DROP INDEX IF EXISTS idx_events_non_interim")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_records_project_id
+                    ON records(kind, json_extract(data, '$.project_id'))
+                    WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_records_reading_due

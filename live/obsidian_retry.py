@@ -81,6 +81,15 @@ def clear(svc, p, mid, vid, kind, item, epoch):
 
 def step(svc, *, now=None):
     when = time.time() if now is None else now
+    # Fast read-only check avoids acquiring a BEGIN IMMEDIATE write lock every 2s while idle.
+    with svc.store.read_transaction() as db:
+        has_due = db.execute(
+            """SELECT 1 FROM records WHERE kind=? AND json_extract(data,'$.state')='waiting'
+                AND json_extract(data,'$.due')<=? LIMIT 1""",
+            (KIND, when),
+        ).fetchone()
+    if not has_due:
+        return False
     with svc.store.transaction() as db:
         row = db.execute(
             """SELECT data FROM records WHERE kind=? AND json_extract(data,'$.state')='waiting'
