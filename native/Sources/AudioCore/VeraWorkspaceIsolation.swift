@@ -24,9 +24,21 @@ public struct VeraResolvedWorkspace: Sendable, Equatable {
     }
 }
 
-public enum VeraWorkspaceIsolation {
-    public static let allowUnsignedDefaultWorkspaceKey = "VERA_ALLOW_UNSIGNED_DEFAULT_WORKSPACE"
+public enum VeraManagedModelCleanupError: LocalizedError, Equatable, Sendable {
+    case invalidRootDirectory(detail: String)
+    case removeFailed(detail: String)
 
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidRootDirectory(detail):
+            return detail
+        case let .removeFailed(detail):
+            return detail
+        }
+    }
+}
+
+public enum VeraWorkspaceIsolation {
     /// Returns true iff the running binary carries a non-empty Apple Developer TeamIdentifier.
     /// Ad-hoc (`codesign -s -`) and bare SwiftPM builds have no TeamIdentifier.
     public static func currentProcessHasTeamIdentifier() -> Bool {
@@ -141,10 +153,8 @@ public enum VeraWorkspaceIsolation {
             environment: environment,
             keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"]
         )
-        let allowUnsignedDefault = environment[allowUnsignedDefaultWorkspaceKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
 
-        if hasTeamID || allowUnsignedDefault {
+        if hasTeamID {
             let stateDir = explicitState
                 ?? homeDirectory.appendingPathComponent("Library/Application Support/ZSJH/Workbench", isDirectory: true)
             let outputDir = explicitOutput
@@ -185,10 +195,11 @@ public enum VeraWorkspaceIsolation {
         appSupportDirectory: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> (url: URL, isIsolated: Bool) {
-        if let raw = environment["VERA_SPEAKER_MODELS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            let expanded = (raw as NSString).expandingTildeInPath
-            return (URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL, true)
+        if let explicit = resolveExplicitDirectory(
+            environment: environment,
+            keys: ["VERA_SPEAKER_MODELS_DIR"]
+        ) {
+            return (explicit, true)
         }
         let workspace = resolveWorkspaceDirectories(
             environment: environment,
@@ -219,10 +230,11 @@ public enum VeraWorkspaceIsolation {
         appSupportDirectory: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> (url: URL, isIsolated: Bool) {
-        if let raw = environment["VERA_QWEN_MODEL_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            let expanded = (raw as NSString).expandingTildeInPath
-            return (URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL, true)
+        if let explicit = resolveExplicitDirectory(
+            environment: environment,
+            keys: ["VERA_QWEN_MODEL_DIR"]
+        ) {
+            return (explicit, true)
         }
         let workspace = resolveWorkspaceDirectories(
             environment: environment,
@@ -244,6 +256,80 @@ public enum VeraWorkspaceIsolation {
             .appendingPathComponent("ZSJH/Models", isDirectory: true)
             .appendingPathComponent(QwenModelManifest.modelID, isDirectory: true)
         return (url, false)
+    }
+
+    public static func removeManagedModelArtifacts(
+        in storageDirectory: URL,
+        managedRelativePaths: Set<String>,
+        removableSubdirectoriesDesc: [String] = []
+    ) throws {
+        let rootPath = storageDirectory.path
+        var dirStat = stat()
+        if Darwin.lstat(rootPath, &dirStat) != 0 {
+            if errno == ENOENT { return }
+            throw VeraManagedModelCleanupError.removeFailed(detail: String(cString: strerror(errno)))
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw VeraManagedModelCleanupError.invalidRootDirectory(
+                detail: "模型目录不能为符号链接或非目录路径。"
+            )
+        }
+
+        for relPath in managedRelativePaths.sorted() {
+            guard !relPath.isEmpty,
+                  !relPath.hasPrefix("/"),
+                  !relPath.split(separator: "/").contains("..") else {
+                continue
+            }
+            let parts = relPath.split(separator: "/").map(String.init)
+            var ancestorPath = rootPath
+            var ancestorMissing = false
+            for idx in 0..<(max(0, parts.count - 1)) {
+                ancestorPath = (ancestorPath as NSString).appendingPathComponent(parts[idx])
+                var ancStat = stat()
+                if Darwin.lstat(ancestorPath, &ancStat) != 0 {
+                    if errno == ENOENT {
+                        ancestorMissing = true
+                        break
+                    }
+                    throw VeraManagedModelCleanupError.removeFailed(detail: String(cString: strerror(errno)))
+                }
+                guard (ancStat.st_mode & S_IFMT) == S_IFDIR else {
+                    throw VeraManagedModelCleanupError.invalidRootDirectory(
+                        detail: "受管模型子目录包含非目录或符号链接节点，已中止清理。"
+                    )
+                }
+            }
+            if ancestorMissing { continue }
+
+            let targetPath = (rootPath as NSString).appendingPathComponent(relPath)
+            var itemStat = stat()
+            if Darwin.lstat(targetPath, &itemStat) != 0 {
+                if errno == ENOENT { continue }
+                throw VeraManagedModelCleanupError.removeFailed(detail: String(cString: strerror(errno)))
+            }
+            let kind = itemStat.st_mode & S_IFMT
+            if kind == S_IFREG || kind == S_IFLNK {
+                if Darwin.unlink(targetPath) != 0 && errno != ENOENT {
+                    throw VeraManagedModelCleanupError.removeFailed(detail: String(cString: strerror(errno)))
+                }
+            }
+        }
+
+        for subRel in removableSubdirectoriesDesc {
+            guard !subRel.isEmpty,
+                  !subRel.hasPrefix("/"),
+                  !subRel.split(separator: "/").contains("..") else {
+                continue
+            }
+            let subPath = (rootPath as NSString).appendingPathComponent(subRel)
+            var subStat = stat()
+            if Darwin.lstat(subPath, &subStat) == 0 && (subStat.st_mode & S_IFMT) == S_IFDIR {
+                _ = Darwin.rmdir(subPath)
+            }
+        }
+
+        _ = Darwin.rmdir(rootPath)
     }
 }
 

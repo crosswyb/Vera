@@ -431,13 +431,40 @@ public actor SpeakerModelManager {
     }
 
     public func removeModels() throws -> SpeakerModelSnapshotStatus {
-        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: storageDirectory.path) {
-            try fm.removeItem(at: storageDirectory)
+        guard activeTask == nil && currentPhase == nil else {
+            throw SpeakerModelError.downloadInProgress
+        }
+        var managed: Set<String> = [SpeakerModelManifest.receiptFileName]
+        var subdirs = Set<String>()
+        for spec in files {
+            managed.insert(spec.localPath)
+            managed.insert("\(spec.localPath).part")
+            managed.insert("\(spec.localPath).importing")
+            let parts = spec.localPath.split(separator: "/").map(String.init)
+            if parts.count > 1 {
+                for depth in 1..<parts.count {
+                    subdirs.insert(parts.prefix(depth).joined(separator: "/"))
+                }
+            }
+        }
+        let removableSubdirsDesc = subdirs.sorted { a, b in
+            let da = a.split(separator: "/").count
+            let db = b.split(separator: "/").count
+            return da != db ? da > db : a < b
+        }
+        do {
+            try VeraWorkspaceIsolation.removeManagedModelArtifacts(
+                in: storageDirectory,
+                managedRelativePaths: managed,
+                removableSubdirectoriesDesc: removableSubdirsDesc
+            )
+        } catch {
+            throw SpeakerModelError.fileSystemFailure(detail: error.localizedDescription)
         }
         lastErrorMessage = nil
         currentDownloadedBytes = 0
+        currentSpeedBytesPerSec = 0
+        currentSourceLabel = nil
         return statusSnapshot()
     }
 

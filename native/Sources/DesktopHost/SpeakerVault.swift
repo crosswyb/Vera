@@ -11,7 +11,14 @@ enum SpeakerVaultError: Error {
 protocol SpeakerMasterKeyProvider {
     func create(domain: UUID) throws -> SymmetricKey
     func read(domain: UUID) throws -> SymmetricKey
+    func readIfPresent(domain: UUID) throws -> SymmetricKey?
     func delete(domain: UUID) throws
+}
+
+extension SpeakerMasterKeyProvider {
+    func readIfPresent(domain: UUID) throws -> SymmetricKey? {
+        try? read(domain: domain)
+    }
 }
 
 struct SpeakerFileIdentity: Codable, Equatable {
@@ -149,6 +156,37 @@ struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
             return SymmetricKey(data: data)
         }
     }
+    func readIfPresent(domain: UUID) throws -> SymmetricKey? {
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let kc = try keychain()
+            var kcStatus: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(kc, &kcStatus) == errSecSuccess,
+                  (kcStatus & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                throw SpeakerVaultError.unavailable
+            }
+            var q = query(domain)
+            q[kSecMatchSearchList] = [kc]
+            q[kSecReturnData] = true
+            q[kSecMatchLimit] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(q as CFDictionary, &result)
+            if status == errSecItemNotFound {
+                try target.verify()
+                return nil
+            }
+            if status == errSecInteractionNotAllowed || status == errSecAuthFailed {
+                throw SpeakerVaultError.conflict
+            }
+            guard status == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+            guard let data = result as? Data, data.count == 32 else {
+                throw SpeakerVaultError.conflict
+            }
+            try target.verify()
+            return SymmetricKey(data: data)
+        }
+    }
     func delete(domain: UUID) throws {
         try SpeakerKeychainInteractionGuard.withoutUI {
             let status = SecItemDelete(try lookup(domain) as CFDictionary)
@@ -261,6 +299,31 @@ struct LoginKeychainSpeakerKeys: SpeakerMasterKeyProvider {
             guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
                   let data = result as? Data, data.count == 32 else {
                 throw SpeakerVaultError.unavailable
+            }
+            return SymmetricKey(data: data)
+        }
+    }
+
+    func readIfPresent(domain: UUID) throws -> SymmetricKey? {
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let kc = try resolveKeychain()
+            var query = baseQuery(domain)
+            query[kSecMatchSearchList] = [kc]
+            query[kSecReturnData] = true
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound {
+                return nil
+            }
+            if status == errSecInteractionNotAllowed || status == errSecAuthFailed {
+                throw SpeakerVaultError.conflict
+            }
+            guard status == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+            guard let data = result as? Data, data.count == 32 else {
+                throw SpeakerVaultError.conflict
             }
             return SymmetricKey(data: data)
         }
@@ -418,6 +481,59 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
               let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 33),
               data.count == 32 else {
             throw SpeakerVaultError.unavailable
+        }
+        return SymmetricKey(data: data)
+    }
+
+    func readIfPresent(domain: UUID) throws -> SymmetricKey? {
+        let dirFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 {
+            if errno == ENOENT { return nil }
+            throw SpeakerVaultError.unavailable
+        }
+        defer { close(dirFD) }
+        var dirStat = stat()
+        guard fstat(dirFD, &dirStat) == 0, dirStat.st_uid == geteuid(),
+              (dirStat.st_mode & S_IFMT) == S_IFDIR, (dirStat.st_mode & 0o077) == 0 else {
+            throw SpeakerVaultError.unsafeDirectory
+        }
+        let name = keyFileName(domain: domain)
+        var entryStat = stat()
+        if fstatat(dirFD, name, &entryStat, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw SpeakerVaultError.unavailable
+        }
+        guard (entryStat.st_mode & S_IFMT) == S_IFREG,
+              entryStat.st_uid == geteuid(),
+              entryStat.st_nlink == 1,
+              (entryStat.st_mode & 0o777) == 0o600,
+              entryStat.st_size == 32 else {
+            throw SpeakerVaultError.conflict
+        }
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            if errno == ELOOP { throw SpeakerVaultError.conflict }
+            throw SpeakerVaultError.unavailable
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_nlink == 1,
+              (st.st_mode & 0o777) == 0o600,
+              st.st_size == 32 else {
+            throw SpeakerVaultError.conflict
+        }
+        let data: Data?
+        do {
+            data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 33)
+        } catch {
+            throw SpeakerVaultError.unavailable
+        }
+        guard let data, data.count == 32 else {
+            throw SpeakerVaultError.conflict
         }
         return SymmetricKey(data: data)
     }
@@ -840,6 +956,20 @@ final class SpeakerVault {
         return .removed
     }
 
+    private struct EmptyRekeyIntentReceipt: Codable, Equatable {
+        let version: Int
+        let scope: SpeakerVaultScope
+        let inode: UInt64
+        let legacyKeychainPath: String
+        let keyDigestSHA256: String
+    }
+
+    private static func keySHA256Hex(_ key: SymmetricKey) -> String {
+        key.withUnsafeBytes { raw in
+            SHA256.hash(data: Data(raw)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
     private static func domainHasNoCiphertextBlobs(dirPath: String) -> Bool {
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else {
             return false
@@ -896,6 +1026,12 @@ final class SpeakerVault {
                 throw SpeakerVaultError.unsafeDirectory
             }
             guard let legacyTarget = receipt.keychain else {
+                var staleRekey = stat()
+                if fstatat(fd, ".rekeying", &staleRekey, AT_SYMLINK_NOFOLLOW) == 0,
+                   Self.regularInfo(staleRekey) {
+                    _ = unlinkat(fd, ".rekeying", 0)
+                    _ = fsync(fd)
+                }
                 return .notNeeded
             }
             try Self.assertExcludedFromBackup(location)
@@ -925,9 +1061,73 @@ final class SpeakerVault {
                 guard allowEmptyDomainRekey, Self.domainHasNoCiphertextBlobs(dirPath: location.path) else {
                     throw error
                 }
-                let freshKey = SymmetricKey(size: .bits256)
-                try importKey(freshKey)
-                migratedMasterKey = freshKey
+                // Check destination key store first: if login keychain is locked, readIfPresent
+                // throws .unavailable immediately without touching any on-disk .rekeying receipt.
+                let existingDest = try destinationKeys.readIfPresent(domain: scope.domain)
+                var rekeyStat = stat()
+                let hasRekeyReceipt: Bool
+                if fstatat(fd, ".rekeying", &rekeyStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                    guard Self.regularInfo(rekeyStat) else {
+                        throw SpeakerVaultError.conflict
+                    }
+                    hasRekeyReceipt = true
+                } else if errno == ENOENT {
+                    hasRekeyReceipt = false
+                } else {
+                    throw SpeakerVaultError.unavailable
+                }
+
+                if hasRekeyReceipt {
+                    let intent: EmptyRekeyIntentReceipt
+                    do {
+                        intent = try Self.getReceipt(".rekeying", fd)
+                    } catch {
+                        throw SpeakerVaultError.conflict
+                    }
+                    guard intent.version == 1,
+                          intent.scope == scope,
+                          intent.inode == identity.inode,
+                          intent.legacyKeychainPath == expectedLegacyKeychainPath,
+                          intent.keyDigestSHA256.count == 64 else {
+                        throw SpeakerVaultError.conflict
+                    }
+                    if let existingDest {
+                        guard Self.keySHA256Hex(existingDest) == intent.keyDigestSHA256 else {
+                            throw SpeakerVaultError.conflict
+                        }
+                        migratedMasterKey = existingDest
+                    } else {
+                        guard unlinkat(fd, ".rekeying", 0) == 0 else {
+                            throw SpeakerVaultError.unavailable
+                        }
+                        let freshKey = SymmetricKey(size: .bits256)
+                        let freshIntent = EmptyRekeyIntentReceipt(
+                            version: 1,
+                            scope: scope,
+                            inode: identity.inode,
+                            legacyKeychainPath: expectedLegacyKeychainPath,
+                            keyDigestSHA256: Self.keySHA256Hex(freshKey)
+                        )
+                        try Self.putReceipt(freshIntent, ".rekeying", fd)
+                        try importKey(freshKey)
+                        migratedMasterKey = freshKey
+                    }
+                } else {
+                    if existingDest != nil {
+                        throw SpeakerVaultError.conflict
+                    }
+                    let freshKey = SymmetricKey(size: .bits256)
+                    let freshIntent = EmptyRekeyIntentReceipt(
+                        version: 1,
+                        scope: scope,
+                        inode: identity.inode,
+                        legacyKeychainPath: expectedLegacyKeychainPath,
+                        keyDigestSHA256: Self.keySHA256Hex(freshKey)
+                    )
+                    try Self.putReceipt(freshIntent, ".rekeying", fd)
+                    try importKey(freshKey)
+                    migratedMasterKey = freshKey
+                }
             }
             let verifiedKey = try destinationKeys.read(domain: scope.domain)
             guard verifiedKey.withUnsafeBytes({ Data($0) }) == migratedMasterKey.withUnsafeBytes({ Data($0) }) else {
@@ -953,9 +1153,15 @@ final class SpeakerVault {
             }
             close(tmpFD)
             guard try Self.directoryIdentity(fd) == identity,
-                  renameat(fd, tmpName, fd, ".domain") == 0,
-                  fsync(fd) == 0, fsync(parentFD) == 0 else {
+                  renameat(fd, tmpName, fd, ".domain") == 0 else {
                 _ = unlinkat(fd, tmpName, 0)
+                throw SpeakerVaultError.unavailable
+            }
+            var completedRekey = stat()
+            if fstatat(fd, ".rekeying", &completedRekey, AT_SYMLINK_NOFOLLOW) == 0 {
+                _ = unlinkat(fd, ".rekeying", 0)
+            }
+            guard fsync(fd) == 0, fsync(parentFD) == 0 else {
                 throw SpeakerVaultError.unavailable
             }
         }

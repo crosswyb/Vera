@@ -462,6 +462,168 @@ struct SpeakerLocalEngineSmoke {
             "existing isolated key bytes must remain unchanged after duplicate create"
         )
 
+        // 6b. Verify V1 empty-domain .rekeying crash-recovery, locked destination keychain preservation,
+        // and pre-existing unknown foreign key .conflict rejection (CB-3).
+        let rekeyVaultDir = realParent.appendingPathComponent("SpeakerVaultEmptyRekey", isDirectory: true)
+        try FileManager.default.createDirectory(at: rekeyVaultDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let rekeyLegacyKCPath = rekeyVaultDir.appendingPathComponent("legacy-empty.keychain-db").path
+        var rekeyLegacyKC: SecKeychain?
+        precondition(SecKeychainCreate(rekeyLegacyKCPath, UInt32(pass.count), pass, false, nil, &rekeyLegacyKC) == errSecSuccess,
+                     "rekeyLegacyKC create failed")
+        precondition(chmod(rekeyLegacyKCPath, 0o600) == 0, "rekeyLegacyKC chmod failed")
+        let rekeyLegacyTarget = try SpeakerKeychainTarget(path: rekeyLegacyKCPath)
+        let rekeyLegacyKeys = FileKeychainSpeakerKeys(target: rekeyLegacyTarget, service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let rekeyScope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        let foreignScope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        do {
+            _ = try SpeakerVault(parent: rekeyVaultDir, scope: rekeyScope, mode: .create, keys: rekeyLegacyKeys, ownerSessionActive: { true }) { _, _ in false }
+        }
+        precondition(chmod(rekeyLegacyKCPath, 0o600) == 0, "rekeyLegacyKC post-first-create chmod failed")
+        let rekeyLegacyTarget2 = try SpeakerKeychainTarget(path: rekeyLegacyKCPath)
+        let rekeyLegacyKeys2 = FileKeychainSpeakerKeys(target: rekeyLegacyTarget2, service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        do {
+            _ = try SpeakerVault(parent: rekeyVaultDir, scope: foreignScope, mode: .create, keys: rekeyLegacyKeys2, ownerSessionActive: { true }) { _, _ in false }
+        }
+        // Remove orphaned legacy file keychain so empty-domain rekey path triggers (0 .vsc / .pending blobs).
+        try FileManager.default.removeItem(atPath: rekeyLegacyKCPath)
+
+        let simRekeyDestPath = realParent.appendingPathComponent("sim-rekey-dest.keychain-db").path
+        var simRekeyDestKC: SecKeychain?
+        precondition(SecKeychainCreate(simRekeyDestPath, UInt32(pass.count), pass, false, nil, &simRekeyDestKC) == errSecSuccess
+                     && simRekeyDestKC != nil,
+                     "simRekeyDestKC create failed")
+        precondition(chmod(simRekeyDestPath, 0o600) == 0, "simRekeyDestKC chmod failed")
+        let rekeyDestKeys = LoginKeychainSpeakerKeys(service: "com.zsjh.workbench.smoke.rekey.v2") {
+            var kc: SecKeychain?
+            guard SecKeychainOpen(simRekeyDestPath, &kc) == errSecSuccess, let kc else {
+                throw SpeakerVaultError.unavailable
+            }
+            var status: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(kc, &status) == errSecSuccess,
+                  (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                throw SpeakerVaultError.unavailable
+            }
+            return kc
+        }
+
+        struct SimulatedPostImportCrash: Error {}
+        let rekeyDomainDir = rekeyVaultDir.appendingPathComponent(
+            [rekeyScope.owner, rekeyScope.project, rekeyScope.domain].map(\.uuidString).joined(separator: "."),
+            isDirectory: true
+        )
+        let dotRekeyingURL = rekeyDomainDir.appendingPathComponent(".rekeying")
+
+        // Step 1: Crash immediately after .rekeying write + importKey (before .domain upgrades to V2).
+        var crashedAfterImport = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: rekeyVaultDir,
+                scope: rekeyScope,
+                expectedLegacyKeychainPath: rekeyLegacyKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { key in
+                    try rekeyDestKeys.importKey(key, domain: rekeyScope.domain)
+                    throw SimulatedPostImportCrash()
+                },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch is SimulatedPostImportCrash {
+            crashedAfterImport = true
+        }
+        precondition(crashedAfterImport && FileManager.default.fileExists(atPath: dotRekeyingURL.path),
+                     "Expected .rekeying receipt on disk after interrupted post-import rekey")
+        let importedKeySnapshot = try rekeyDestKeys.read(domain: rekeyScope.domain).withUnsafeBytes { Data($0) }
+
+        // Step 2: Lock destination keychain during retry -> must fail closed with .unavailable and preserve .rekeying!
+        var curRekeyKC: SecKeychain?
+        precondition(SecKeychainOpen(simRekeyDestPath, &curRekeyKC) == errSecSuccess && curRekeyKC != nil,
+                     "SecKeychainOpen simRekeyDestPath for lock failed")
+        precondition(SecKeychainLock(curRekeyKC!) == errSecSuccess, "SecKeychainLock curRekeyKC failed")
+        var lockedRekeyUnavailable = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: rekeyVaultDir,
+                scope: rekeyScope,
+                expectedLegacyKeychainPath: rekeyLegacyKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { key in try rekeyDestKeys.importKey(key, domain: rekeyScope.domain) },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch SpeakerVaultError.unavailable {
+            lockedRekeyUnavailable = true
+        }
+        precondition(lockedRekeyUnavailable && FileManager.default.fileExists(atPath: dotRekeyingURL.path),
+                     "Locked destination keychain during empty-domain rekey must throw .unavailable and preserve .rekeying")
+
+        // Step 3: Unlock destination keychain and retry -> must match .rekeying SHA-256, finish V2 upgrade, and remove .rekeying!
+        var unlockRekeyKC: SecKeychain?
+        precondition(SecKeychainOpen(simRekeyDestPath, &unlockRekeyKC) == errSecSuccess && unlockRekeyKC != nil,
+                     "SecKeychainOpen simRekeyDestPath for unlock failed")
+        precondition(SecKeychainUnlock(unlockRekeyKC!, UInt32(pass.count), pass, true) == errSecSuccess,
+                     "SecKeychainUnlock unlockRekeyKC failed")
+        let recoveredOutcome = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: rekeyVaultDir,
+            scope: rekeyScope,
+            expectedLegacyKeychainPath: rekeyLegacyKCPath,
+            allowEmptyDomainRekey: true,
+            unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+            importKey: { key in try rekeyDestKeys.importKey(key, domain: rekeyScope.domain) },
+            destinationKeys: rekeyDestKeys,
+            ownerSessionActive: { true }
+        )
+        precondition(recoveredOutcome == .migrated && !FileManager.default.fileExists(atPath: dotRekeyingURL.path),
+                     "Unlocked retry must recover via .rekeying digest, upgrade to V2, and clean up .rekeying")
+        let recoveredKeyBytes = try rekeyDestKeys.read(domain: rekeyScope.domain).withUnsafeBytes { Data($0) }
+        precondition(recoveredKeyBytes == importedKeySnapshot, "Recovered V2 key must match original imported key")
+        let rekeyRef = SpeakerSampleVersion(scope: rekeyScope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        do {
+            let writer = try SpeakerVault(parent: rekeyVaultDir, scope: rekeyScope, mode: .use, keys: rekeyDestKeys, ownerSessionActive: { true }) { r, op in r == rekeyRef && op == .stage }
+            try writer.recordClaimIntent(rekeyRef)
+            try writer.stage(payload, as: rekeyRef)
+            try writer.verifyPublishedStage(rekeyRef)
+        }
+        do {
+            let reader = try SpeakerVault(parent: rekeyVaultDir, scope: rekeyScope, mode: .use, keys: rekeyDestKeys, ownerSessionActive: { true }) { r, op in r == rekeyRef && op == .read }
+            let rekeyDecrypted = try reader.read(rekeyRef)
+            precondition(rekeyDecrypted == payload, "Post-rekey sample roundtrip mismatch")
+        }
+
+        // Step 4: Pre-existing unknown foreign key in destination keystore WITHOUT .rekeying must fail closed with .conflict!
+        let foreignKey = SymmetricKey(size: .bits256)
+        try rekeyDestKeys.importKey(foreignKey, domain: foreignScope.domain)
+        var foreignKeyRejected = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: rekeyVaultDir,
+                scope: foreignScope,
+                expectedLegacyKeychainPath: rekeyLegacyKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { key in try rekeyDestKeys.importKey(key, domain: foreignScope.domain) },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch SpeakerVaultError.conflict {
+            foreignKeyRejected = true
+        }
+        precondition(foreignKeyRejected && SpeakerVault.hasAnyLegacyKeychainReference(parent: rekeyVaultDir),
+                     "Unknown pre-existing destination key without .rekeying must fail closed with .conflict")
+        let preservedForeign = try rekeyDestKeys.read(domain: foreignScope.domain).withUnsafeBytes { Data($0) }
+        precondition(preservedForeign == foreignKey.withUnsafeBytes { Data($0) },
+                     "Foreign destination key bytes must remain untouched on .conflict")
+
         // Lock simulated login keychain and confirm fail-closed without prompting UI.
         precondition(SecKeychainLock(simLoginKC!) == errSecSuccess, "SecKeychainLock failed")
         var lockedFailed = false

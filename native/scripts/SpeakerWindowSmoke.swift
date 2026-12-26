@@ -49,6 +49,57 @@ private extension LiveAudioState {
         print("live window: 70%/80% coverage, 100% overlap, partial-mask gate, maskEpoch reset, 1:1 clipped alignment PASS")
     }
 
+    static func verifyLockDecoupledPeekAndFlush() {
+        let state = LiveAudioState(
+            lseend: nil,
+            authorizedStartFrame: 0,
+            testPeekMasks: { maxSteps in Array(repeating: UInt16(1), count: min(maxSteps, 12)) },
+            testFlushMasks: { Array(repeating: UInt16(1), count: 25) }
+        )
+        let lockHeld = DispatchSemaphore(value: 0)
+        let releaseLock = DispatchSemaphore(value: 0)
+        let lockReleased = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            state.lseendLock.lock()
+            lockHeld.signal()
+            releaseLock.wait()
+            state.lseendLock.unlock()
+            lockReleased.signal()
+        }
+        precondition(lockHeld.wait(timeout: .now() + .seconds(2)) == .success, "Failed to acquire lseendLock on background thread")
+
+        // 1. While lseendLock is contended, ingest() must not block on lseendLock and extractWindowWithStatus
+        // must report masksIncomplete == true && audioIncomplete == false.
+        let t0 = ContinuousClock.now
+        state.ingest(startFrame: 0, samples: [Float](repeating: 0.05, count: 40_000))
+        let ingestElapsed = t0.duration(to: .now)
+        precondition(ingestElapsed < .milliseconds(250), "ingest() blocked on contended lseendLock: \(ingestElapsed)")
+
+        let contended = state.extractWindowWithStatus(startMS: 0, endMS: 2_500)
+        precondition(contended.samples == nil && contended.masksIncomplete && !contended.audioIncomplete,
+                     "Expected masksIncomplete=true && audioIncomplete=false under lseendLock contention, got \(contended)")
+
+        // 2. Release lseendLock: 1.5s window (15 steps, 12 peeked = 80%) succeeds via lock-outside peek,
+        // while 2.5s window (25 steps, 12 peeked = 48% < 80%) stays masksIncomplete until flushTail() runs.
+        releaseLock.signal()
+        precondition(lockReleased.wait(timeout: .now() + .seconds(2)) == .success, "Failed to release lseendLock")
+
+        let peekShort = state.extractWindowWithStatus(startMS: 0, endMS: 1_500)
+        precondition(peekShort.samples?.count == 24_000 && !peekShort.masksIncomplete && !peekShort.audioIncomplete,
+                     "1.5s window must succeed via lock-decoupled 12-step peek, got count=\(peekShort.samples?.count ?? -1)")
+        let preFlushLong = state.extractWindowWithStatus(startMS: 0, endMS: 2_500)
+        precondition(preFlushLong.samples == nil && preFlushLong.masksIncomplete && !preFlushLong.audioIncomplete,
+                     "2.5s window before flushTail() must remain masksIncomplete=true, got \(preFlushLong)")
+
+        // 3. flushTail() advances tail masks to 25 steps and sets inputFlushed=true -> full 40,000 samples extracted!
+        state.flushTail()
+        let postFlush = state.extractWindowWithStatus(startMS: 0, endMS: 2_500)
+        precondition(postFlush.samples?.count == 40_000 && !postFlush.masksIncomplete && !postFlush.audioIncomplete,
+                     "Expected 40,000 samples after flushTail(), got count=\(postFlush.samples?.count ?? -1) masksInc=\(postFlush.masksIncomplete)")
+        state.signalStop()
+        print("live window lock-decoupled peek, masksIncomplete contention status & flushTail 40,000-sample recovery PASS")
+    }
+
     func verifyRealModelShortWindowsAndResidualCap() {
         for seconds in [2.0, 2.5, 3.0, 6.0] {
             let n = Int(seconds * 16_000)
@@ -179,6 +230,7 @@ private struct SpeakerWindowSmoke {
 
     static func main() throws {
         verifyOnlineClustererAndCompaction()
+        LiveAudioState.verifyLockDecoupledPeekAndFlush()
         guard CommandLine.arguments.count > 1 else { return }
         let models = URL(fileURLWithPath: CommandLine.arguments[1])
         let state = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))

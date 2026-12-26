@@ -26,6 +26,8 @@ if "--live-session" in sys.argv:
     assert first["mode"] == "live_session"
     print('{"type":"ready"}', flush=True)
     buffered = []
+    flushed = False
+    counts = {}
 
     def reply(cmd, **extra):
         result = dict(request_id=cmd["request_id"], segment_id=cmd["segment_id"],
@@ -39,12 +41,32 @@ if "--live-session" in sys.argv:
         if cmd["cmd"] == "stop":
             break
         if cmd["cmd"] in ("flush", "update_anchored_groups"):
+            if cmd["cmd"] == "flush":
+                flushed = True
             with (root / "control_commands").open("a") as f:
                 f.write(json.dumps(cmd) + "\n")
             continue
         with (root / "commands").open("a") as f:
-            f.write(json.dumps(cmd) + "\n")
-        if cmd.get("segment_id") == "aba":
+            f.write(json.dumps({**cmd, "ts": time.monotonic()}) + "\n")
+        seg_id = cmd.get("segment_id")
+        if seg_id in ("seg_deferred", "seg_sleeping", "seg_inflight", "seg_revoked"):
+            counts[seg_id] = counts.get(seg_id, 0) + 1
+            if flushed:
+                reply(cmd)
+            else:
+                if seg_id == "seg_inflight":
+                    (root / "inflight_started").touch()
+                    time.sleep(0.16)
+                reply(cmd, quality="unresolved", group=None, embedding=None, voiced_ms=0,
+                      retryable=True, retry_reason="masks_incomplete")
+                if seg_id == "seg_deferred" and counts[seg_id] >= 4:
+                    (root / "deferred_exhausted").touch()
+                elif seg_id == "seg_sleeping" and counts[seg_id] == 1:
+                    (root / "sleeping_first_replied").touch()
+                elif seg_id == "seg_revoked" and counts[seg_id] == 1:
+                    (root / "revoked_first_replied").touch()
+            continue
+        if seg_id == "aba":
             buffered.append(cmd)
             if len(buffered) == 3:
                 reply(cmd, request_id=None)
@@ -462,6 +484,50 @@ def check_poll_resilience(folder):
                     pass
 
 
+def check_mask_retry_and_flush(folder):
+    root = folder / "mask_flush"
+    root.mkdir()
+    seed_isolated_speaker_models(root)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
+                   SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--mask-flush"],
+                                   env=env, start_new_session=True)
+        try:
+            assert process.wait(timeout=20) == 0
+            commands = [json.loads(line) for line in (root / "commands").read_text().splitlines()]
+            control = [json.loads(line) for line in (root / "control_commands").read_text().splitlines()] if (root / "control_commands").exists() else []
+            flushes = [c for c in control if c.get("cmd") == "flush"]
+            assert len(flushes) == 1, f"Expected exactly 1 flush (normal stop only, 0 on revoke), got {control}"
+
+            deferred_cmds = [c for c in commands if c["segment_id"] == "seg_deferred"]
+            assert len(deferred_cmds) == 5, f"Expected 4 pre-flush + 1 post-flush attempts for seg_deferred, got {len(deferred_cmds)}"
+            gaps = [b["ts"] - a["ts"] for a, b in zip(deferred_cmds[:4], deferred_cmds[1:4])]
+            assert gaps[0] >= 0.45 and gaps[1] >= 0.95 and gaps[2] >= 1.95, f"Expected [600, 1200, 2400]ms backoff gaps, got {gaps}"
+
+            sleeping_cmds = [c for c in commands if c["segment_id"] == "seg_sleeping"]
+            inflight_cmds = [c for c in commands if c["segment_id"] == "seg_inflight"]
+            revoked_cmds = [c for c in commands if c["segment_id"] == "seg_revoked"]
+            assert len(sleeping_cmds) == 2, f"Expected 1 pre-flush + 1 post-flush for seg_sleeping, got {len(sleeping_cmds)}"
+            assert len(inflight_cmds) == 2, f"Expected 1 pre-flush + 1 post-flush for seg_inflight, got {len(inflight_cmds)}"
+            assert len(revoked_cmds) == 1, f"Expected 0 post-revoke retries for seg_revoked, got {len(revoked_cmds)}"
+
+            speech_delivered = {d["segment_id"] for d in state["calls"] if d.get("quality") == "speech"}
+            assert speech_delivered == {"seg_deferred", "seg_sleeping", "seg_inflight"}, state["calls"]
+            assert not any(d["segment_id"] == "seg_revoked" for d in state["calls"]), state["calls"]
+            print("Mask-incomplete [600,1200,2400]ms retry, post-flush latestRequests hit & revoke zero-flush PASS", flush=True)
+        finally:
+            service.shutdown()
+            try:
+                os.killpg(process.pid, 15)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=4)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vera-coordinator-") as tmp:
         folder = Path(tmp)
@@ -469,4 +535,5 @@ if __name__ == "__main__":
         if "--live-only" not in sys.argv:
             check_control(folder, "--long" in sys.argv)
         check_live(folder)
+        check_mask_retry_and_flush(folder)
         check_poll_resilience(folder)

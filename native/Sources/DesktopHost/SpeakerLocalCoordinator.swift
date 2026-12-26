@@ -238,6 +238,10 @@ private actor SpeakerTemplateStore {
             try base.read(domain: domain)
         }
 
+        func readIfPresent(domain: UUID) throws -> SymmetricKey? {
+            try base.readIfPresent(domain: domain)
+        }
+
         func delete(domain: UUID) throws {
             try base.delete(domain: domain)
         }
@@ -646,6 +650,9 @@ actor SpeakerLocalCoordinator {
         case degraded
     }
 
+    private static let maxLiveRetries = 3
+    private static let liveRetryDelaysMS = [600, 1200, 2400]
+
     private struct PendingLiveSegment {
         let meetingID: String
         let epoch: String
@@ -657,10 +664,12 @@ actor SpeakerLocalCoordinator {
         let revision: Int
         let acousticRevision: Int
         let retryCount: Int
+        var postFlushAttempt: Bool
         let requestID = UUID().uuidString
 
         init(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind,
-             segmentID: String, startMS: Int, endMS: Int, revision: Int, acousticRevision: Int, retryCount: Int = 0) {
+             segmentID: String, startMS: Int, endMS: Int, revision: Int, acousticRevision: Int,
+             retryCount: Int = 0, postFlushAttempt: Bool = false) {
             self.meetingID = meetingID
             self.epoch = epoch
             self.sessionID = sessionID
@@ -671,6 +680,7 @@ actor SpeakerLocalCoordinator {
             self.revision = revision
             self.acousticRevision = acousticRevision
             self.retryCount = retryCount
+            self.postFlushAttempt = postFlushAttempt
         }
     }
 
@@ -729,6 +739,9 @@ actor SpeakerLocalCoordinator {
     private var inFlightLiveMeta: [String: PendingLiveSegment] = [:]
     private var liveDeliveries: [String: Task<Void, Never>] = [:]
     private var liveRetryTasks: [String: Task<Void, Never>] = [:]
+    private var liveSessionFlushed: Bool = false
+    private var maskDeferredSegments: [PendingLiveSegment] = []
+    private var maxObservedLiveEndMSBySource: [AudioSourceKind: Int] = [:]
 
     nonisolated static func currentProcessHasTeamIdentifier() -> Bool {
         var code: SecCode?
@@ -2000,6 +2013,7 @@ actor SpeakerLocalCoordinator {
         guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
               liveSessionState == .running || liveSessionState == .starting,
               revision > 0, acousticRevision >= 0, acousticRevision <= revision, startMS >= 0, endMS > startMS else { return }
+        maxObservedLiveEndMSBySource[source] = max(maxObservedLiveEndMSBySource[source] ?? 0, endMS)
         if let last = latestRequests[segmentID] {
             guard revision >= last.revision else { return }
             if last.source == source, last.startMS == startMS, last.endMS == endMS,
@@ -2007,6 +2021,7 @@ actor SpeakerLocalCoordinator {
             inFlightLiveMeta[last.requestID] = nil
             liveRetryTasks.removeValue(forKey: last.requestID)?.cancel()
             pendingLiveSegments.removeAll { $0.requestID == last.requestID }
+            maskDeferredSegments.removeAll { $0.segmentID == segmentID }
             if let worker = liveWorkers[last.source] {
                 for group in worker.embeddingsByGroup.keys {
                     worker.embeddingsByGroup[group]?.removeAll { $0.segmentID == segmentID }
@@ -2116,24 +2131,54 @@ actor SpeakerLocalCoordinator {
               latestRequests[item.segmentID]?.requestID == id,
               let quality = result["quality"] as? String, ["speech", "overlap", "unresolved"].contains(quality) else { return }
         inFlightLiveMeta[id] = nil
-        if quality == "unresolved", result["retryable"] as? Bool == true,
-           item.retryCount < 2, liveSessionState == .running {
-            let nextItem = PendingLiveSegment(
-                meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
-                source: item.source, segmentID: item.segmentID, startMS: item.startMS,
-                endMS: item.endMS, revision: item.revision, acousticRevision: item.acousticRevision,
-                retryCount: item.retryCount + 1
-            )
-            latestRequests[item.segmentID] = nextItem
-            liveRetryTasks[nextItem.requestID] = Task {
-                defer { liveRetryTasks[nextItem.requestID] = nil }
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled, liveSessionID == nextItem.sessionID,
-                      liveSessionState == .running,
-                      latestRequests[nextItem.segmentID]?.requestID == nextItem.requestID else { return }
-                dispatchClassifyToWorker(nextItem)
+        maxObservedLiveEndMSBySource[source] = max(maxObservedLiveEndMSBySource[source] ?? 0, item.endMS)
+        if quality != "unresolved" {
+            maskDeferredSegments.removeAll { $0.segmentID == item.segmentID }
+        } else if result["retryable"] as? Bool == true, !item.postFlushAttempt {
+            if liveSessionFlushed {
+                maskDeferredSegments.removeAll { $0.segmentID == item.segmentID }
+                let postFlushItem = PendingLiveSegment(
+                    meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
+                    source: item.source, segmentID: item.segmentID, startMS: item.startMS,
+                    endMS: item.endMS, revision: item.revision, acousticRevision: item.acousticRevision,
+                    retryCount: Self.maxLiveRetries, postFlushAttempt: true
+                )
+                latestRequests[postFlushItem.segmentID] = postFlushItem
+                dispatchClassifyToWorker(postFlushItem)
+                return
             }
-            return
+            if item.retryCount < Self.maxLiveRetries, liveSessionState == .running {
+                let delayIdx = min(max(0, item.retryCount), Self.liveRetryDelaysMS.count - 1)
+                let delayMS = Self.liveRetryDelaysMS[delayIdx]
+                let nextItem = PendingLiveSegment(
+                    meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
+                    source: item.source, segmentID: item.segmentID, startMS: item.startMS,
+                    endMS: item.endMS, revision: item.revision, acousticRevision: item.acousticRevision,
+                    retryCount: item.retryCount + 1, postFlushAttempt: false
+                )
+                latestRequests[item.segmentID] = nextItem
+                liveRetryTasks[nextItem.requestID] = Task {
+                    defer { liveRetryTasks[nextItem.requestID] = nil }
+                    try? await Task.sleep(for: .milliseconds(delayMS))
+                    guard !Task.isCancelled, liveSessionID == nextItem.sessionID,
+                          !liveSessionFlushed, liveSessionState == .running,
+                          latestRequests[nextItem.segmentID]?.requestID == nextItem.requestID else { return }
+                    dispatchClassifyToWorker(nextItem)
+                }
+                return
+            }
+            if result["retry_reason"] as? String == "masks_incomplete" {
+                let watermarkMS = maxObservedLiveEndMSBySource[source] ?? item.endMS
+                maskDeferredSegments.removeAll { existing in
+                    existing.segmentID == item.segmentID || (watermarkMS - existing.endMS) > 40_000
+                }
+                if (watermarkMS - item.endMS) <= 40_000 {
+                    maskDeferredSegments.append(item)
+                    if maskDeferredSegments.count > 16 {
+                        maskDeferredSegments.removeFirst(maskDeferredSegments.count - 16)
+                    }
+                }
+            }
         }
         let priorTail = worker.deliveryTail
         let task = Task {
@@ -2266,6 +2311,47 @@ actor SpeakerLocalCoordinator {
                 try? handle.write(contentsOf: Data("{\"cmd\":\"flush\"}\n".utf8))
             }
         }
+        liveSessionFlushed = true
+
+        let sleepingItems = latestRequests.values.filter { liveRetryTasks[$0.requestID] != nil }
+        var bySegment: [String: PendingLiveSegment] = [:]
+        for candidate in maskDeferredSegments + sleepingItems {
+            guard let current = latestRequests[candidate.segmentID],
+                  current.sessionID == sessionID,
+                  current.acousticRevision == candidate.acousticRevision,
+                  current.revision == candidate.revision else {
+                continue
+            }
+            let watermarkMS = maxObservedLiveEndMSBySource[current.source] ?? current.endMS
+            guard (watermarkMS - current.endMS) <= 42_000 else { continue }
+            bySegment[current.segmentID] = current
+        }
+        for task in liveRetryTasks.values { task.cancel() }
+        liveRetryTasks.removeAll()
+        maskDeferredSegments.removeAll()
+
+        let orderedPostFlush = bySegment.values.sorted { a, b in
+            if a.startMS != b.startMS { return a.startMS < b.startMS }
+            return a.segmentID < b.segmentID
+        }
+        for candidate in orderedPostFlush {
+            let postFlushItem = PendingLiveSegment(
+                meetingID: candidate.meetingID,
+                epoch: candidate.epoch,
+                sessionID: candidate.sessionID,
+                source: candidate.source,
+                segmentID: candidate.segmentID,
+                startMS: candidate.startMS,
+                endMS: candidate.endMS,
+                revision: candidate.revision,
+                acousticRevision: candidate.acousticRevision,
+                retryCount: Self.maxLiveRetries,
+                postFlushAttempt: true
+            )
+            latestRequests[postFlushItem.segmentID] = postFlushItem
+            dispatchClassifyToWorker(postFlushItem)
+        }
+
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2450))
         while liveSessionID == sessionID, !Task.isCancelled, ContinuousClock.now < deadline,
               !pendingLiveSegments.isEmpty || !inFlightLiveMeta.isEmpty || !liveDeliveries.isEmpty || !liveRetryTasks.isEmpty {
@@ -2309,6 +2395,9 @@ actor SpeakerLocalCoordinator {
         latestRequests = [:]
         inFlightLiveMeta = [:]
         expectedSources = []
+        liveSessionFlushed = false
+        maskDeferredSegments = []
+        maxObservedLiveEndMSBySource = [:]
         for task in liveDeliveries.values { task.cancel() }
         liveDeliveries.removeAll()
         for task in liveRetryTasks.values { task.cancel() }

@@ -39,6 +39,10 @@ private struct SpeakerCoordinatorSmoke {
             try await coordinator.exerciseLive()
             return
         }
+        if CommandLine.arguments.contains("--mask-flush") {
+            try await coordinator.exerciseMaskRetryAndFlush(root: root)
+            return
+        }
         if CommandLine.arguments.contains("--poll-resilience") {
             try await coordinator.exercisePollResilience(root: root)
             return
@@ -134,6 +138,79 @@ private extension SpeakerLocalCoordinator {
         stopLiveSession(sessionID: newer)
         stopLiveSession(sessionID: next)
         print("New-session preemption, partial tracks and stale-stop rejection PASS")
+    }
+
+    func exerciseMaskRetryAndFlush(root: URL) async throws {
+        // Session A: 3 progressive retries [600, 1200, 2400]ms -> maskDeferredSegments,
+        // plus sleeping retry item + in-flight pre-flush race -> finishLiveSession flush & single post-flush retry.
+        let sessionA = "ls_21_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_mask", sessionID: sessionA)
+        let targetsA = await attachLiveSession(meetingID: "m", epoch: "e_mask", sessionID: sessionA,
+                                               sources: [.microphone], helperPID: getpid())
+        precondition(targetsA.count == 1)
+        acknowledgeLiveTracks(sessionID: sessionA, sources: [.microphone])
+        precondition(liveSessionState == .running)
+
+        classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .microphone,
+                            segmentID: "seg_deferred", startMS: 0, endMS: 3200, revision: 1, acousticRevision: 1)
+        let deferredMarker = root.appendingPathComponent("deferred_exhausted")
+        for _ in 0..<350 where !FileManager.default.fileExists(atPath: deferredMarker.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(FileManager.default.fileExists(atPath: deferredMarker.path),
+                     "seg_deferred did not complete 4 pre-flush attempts ([600, 1200, 2400]ms)")
+        // Allow 4th pre-flush response to enter maskDeferredSegments.
+        for _ in 0..<50 where maskDeferredSegments.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(maskDeferredSegments.map(\.segmentID) == ["seg_deferred"],
+                     "Expected seg_deferred in maskDeferredSegments, got \(maskDeferredSegments)")
+
+        // Queue a sleeping retry segment (in its 600ms backoff window) and an in-flight pre-flush segment.
+        classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .microphone,
+                            segmentID: "seg_sleeping", startMS: 3200, endMS: 6400, revision: 1, acousticRevision: 1)
+        let sleepingMarker = root.appendingPathComponent("sleeping_first_replied")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: sleepingMarker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: sleepingMarker.path), "seg_sleeping first reply missing")
+        for _ in 0..<50 where liveRetryTasks.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(!liveRetryTasks.isEmpty, "Expected seg_sleeping scheduled in liveRetryTasks")
+
+        classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .microphone,
+                            segmentID: "seg_inflight", startMS: 6400, endMS: 9600, revision: 1, acousticRevision: 1)
+        let inflightMarker = root.appendingPathComponent("inflight_started")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: inflightMarker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: inflightMarker.path), "seg_inflight did not start")
+
+        await finishLiveSession(sessionID: sessionA)
+        precondition(liveSessionID == nil && maskDeferredSegments.isEmpty && liveRetryTasks.isEmpty)
+
+        // Session B: stopLiveSession() (consent revocation) must NOT send flush and must NOT trigger post-revoke retries.
+        let sessionB = "ls_22_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_revoke", sessionID: sessionB)
+        let targetsB = await attachLiveSession(meetingID: "m", epoch: "e_revoke", sessionID: sessionB,
+                                               sources: [.microphone], helperPID: getpid())
+        precondition(targetsB.count == 1)
+        acknowledgeLiveTracks(sessionID: sessionB, sources: [.microphone])
+        classifyLiveSegment(meetingID: "m", epoch: "e_revoke", sessionID: sessionB, source: .microphone,
+                            segmentID: "seg_revoked", startMS: 0, endMS: 3200, revision: 1, acousticRevision: 1)
+        let revokedFirstMarker = root.appendingPathComponent("revoked_first_replied")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: revokedFirstMarker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: revokedFirstMarker.path), "seg_revoked first reply missing")
+        for _ in 0..<50 where liveRetryTasks.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        stopLiveSession(sessionID: sessionB)
+        precondition(liveSessionID == nil && maskDeferredSegments.isEmpty && liveRetryTasks.isEmpty)
+        try await Task.sleep(for: .milliseconds(750))
+        print("Mask-incomplete progressive retry, post-flush latestRequests recovery & revoke zero-flush PASS")
     }
 
     func exercisePollResilience(root: URL) async throws {

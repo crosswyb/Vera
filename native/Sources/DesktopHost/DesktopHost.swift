@@ -355,6 +355,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let outputRoot: URL
     private let outputRootIsCustom: Bool
     private let speakerQA: SpeakerQAWorkspace?
+    private var latchedMinutesV2Enabled: Bool
     #if VERA_SPEAKER_QA
     private var speakerCleanupToken: String?
     private var speakerCleanupTask: Task<Void,Never>?
@@ -385,12 +386,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             self.stateDirectoryIsCustom = true
             self.outputRoot = qa.output
             self.outputRootIsCustom = true
+            self.latchedMinutesV2Enabled = false
         } else {
             let resolved = VeraWorkspaceIsolation.resolveWorkspaceDirectories(createUnsignedDirectories: true)
             self.stateDirectory = resolved.stateDirectory
             self.stateDirectoryIsCustom = resolved.stateDirectoryIsCustom
             self.outputRoot = resolved.outputRoot
             self.outputRootIsCustom = resolved.outputRootIsCustom
+            self.latchedMinutesV2Enabled = Self.resolveMinutesV2Enabled(
+                envFileURL: resolved.stateDirectory.appendingPathComponent("workbench.env")
+            )
         }
         super.init()
     }
@@ -411,6 +416,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if let outputRootOverride {
             values["VERA_WORKBENCH_OUTPUT_ROOT"] = outputRootOverride.path
+        }
+        if let qwenDir = VeraWorkspaceIsolation.resolveExplicitDirectory(
+            environment: hostEnvironment,
+            keys: ["VERA_QWEN_MODEL_DIR"]
+        ) {
+            values["VERA_QWEN_MODEL_DIR"] = qwenDir.path
+        }
+        if let speakerDir = VeraWorkspaceIsolation.resolveExplicitDirectory(
+            environment: hostEnvironment,
+            keys: ["VERA_SPEAKER_MODELS_DIR"]
+        ) {
+            values["VERA_SPEAKER_MODELS_DIR"] = speakerDir.path
         }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         return values
@@ -434,11 +451,29 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             ?? (line.contains("Failed to load Python shared library") ? "Python runtime load failed" : nil)
     }
 
-    nonisolated static func isMinutesV2Truthy(_ raw: String?) -> Bool {
-        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+    nonisolated static func isMinutesV2Disabled(_ raw: String?) -> Bool {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
             return false
         }
-        return normalized == "1" || normalized == "true" || normalized == "yes"
+        return normalized == "0" || normalized == "false" || normalized == "no"
+    }
+
+    nonisolated static func resolveMinutesV2Enabled(
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        envFileURL: URL? = nil
+    ) -> Bool {
+        if let rawHost = hostEnvironment["VERA_MINUTES_V2"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty {
+            return !isMinutesV2Disabled(rawHost)
+        }
+        if let envFileURL,
+           let rawFile = readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFileURL)?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawFile.isEmpty {
+            return !isMinutesV2Disabled(rawFile)
+        }
+        return true
     }
 
     nonisolated static func readEnvFileValue(key: String, envFileURL: URL) -> String? {
@@ -482,12 +517,23 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return found
     }
 
-    private var isMinutesV2Enabled: Bool {
-        if let raw = ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] {
-            return Self.isMinutesV2Truthy(raw)
+    func refreshLatchedMinutesV2(
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        envFileURL: URL? = nil
+    ) {
+        if speakerQA != nil {
+            latchedMinutesV2Enabled = false
+        } else {
+            let targetEnvURL = envFileURL ?? stateDirectory.appendingPathComponent("workbench.env")
+            latchedMinutesV2Enabled = Self.resolveMinutesV2Enabled(
+                hostEnvironment: hostEnvironment,
+                envFileURL: targetEnvURL
+            )
         }
-        let envFile = stateDirectory.appendingPathComponent("workbench.env")
-        return Self.isMinutesV2Truthy(Self.readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFile))
+    }
+
+    var isMinutesV2Enabled: Bool {
+        latchedMinutesV2Enabled
     }
 
     private static func makeBackendEnvironment(
@@ -501,8 +547,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             where hostEnvironment[key] == "1" {
             backendEnvironment[key] = "1"
         }
-        if let rawMinutesV2 = hostEnvironment["VERA_MINUTES_V2"] {
-            backendEnvironment["VERA_MINUTES_V2"] = isMinutesV2Truthy(rawMinutesV2) ? "1" : "0"
+        if let rawMinutesV2 = hostEnvironment["VERA_MINUTES_V2"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawMinutesV2.isEmpty {
+            backendEnvironment["VERA_MINUTES_V2"] = isMinutesV2Disabled(rawMinutesV2) ? "0" : "1"
         }
         if let rawAuthority = hostEnvironment["VERA_MINUTES_AUTHORITY_ROOT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1161,6 +1209,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func bootBackend() async throws {
+        refreshLatchedMinutesV2()
         let backendEnvironment: [String: String]
         do {
             if let speakerQA {
@@ -3836,16 +3885,28 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func removeSpeakerModels() {
-        guard hostReady, activeMeeting == nil, !beginningCapture, !speakerMutatingModel else {
+        guard hostReady else { return }
+        let current = speakerModelSnapshot?.status
+        guard activeMeeting == nil, !beginningCapture, !speakerMutatingModel,
+              current != "downloading", current != "verifying" else {
             showNativeError("请先停止当前会议收听或下载任务，再移除发言人模型。")
             return
         }
+        let installed = isSpeakerModelsInstalled
         let alert = NSAlert()
-        alert.messageText = "移除本机发言人分人与声纹模型？"
-        alert.informativeText = "将释放约 60 MB 磁盘空间。已保存的本机声纹档案不受影响，后续可随时重新下载。"
-        alert.addButton(withTitle: "移除模型")
+        alert.messageText = installed ? "移除本机发言人分人与声纹模型？" : "清理未完成的发言人模型下载缓存？"
+        alert.informativeText = installed
+            ? "将释放约 60 MB 磁盘空间；仅移除受管模型与临时分片文件，保留目录内其他无关文件。已保存的本机声纹档案不受影响，后续可随时重新下载。"
+            : "仅移除受管模型与临时分片文件，保留目录内其他无关文件。"
+        alert.addButton(withTitle: installed ? "移除模型" : "清理缓存")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let postModal = speakerModelSnapshot?.status
+        guard hostReady, !closing, !quitting, activeMeeting == nil, !beginningCapture, !speakerMutatingModel,
+              postModal != "downloading", postModal != "verifying" else {
+            showNativeError("任务状态已变化，请确认没有正在进行的收听或下载后再试。")
+            return
+        }
         speakerMutatingModel = true
         publishNativeState()
         Task { @MainActor [weak self] in
@@ -4022,8 +4083,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let alert = NSAlert()
         alert.messageText = installed ? "移除 Qwen3-ASR 模型？" : "清理未完成的模型下载缓存？"
         alert.informativeText = installed
-            ? "将释放约 2.47 GB 磁盘空间。若默认转写方式正在使用该模型，将自动切回 Apple 中文识别；后续可随时重新下载或导入。"
-            : "将删除已下载的临时分片文件。"
+            ? "将释放约 2.47 GB 磁盘空间；仅移除受管模型与临时分片文件，保留目录内其他无关文件。若默认转写方式正在使用该模型，将自动切回 Apple 中文识别；后续可随时重新下载或导入。"
+            : "仅移除受管模型与临时分片文件，保留目录内其他无关文件。"
         alert.addButton(withTitle: installed ? "移除模型" : "清理缓存")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }

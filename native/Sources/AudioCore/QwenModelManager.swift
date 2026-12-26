@@ -562,13 +562,18 @@ public actor QwenModelManager {
         guard activeTask == nil && currentPhase == nil else {
             throw QwenModelError.downloadInProgress
         }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: storageDirectory.path) {
-            do {
-                try fm.removeItem(at: storageDirectory)
-            } catch {
-                throw QwenModelError.fileSystemFailure(detail: error.localizedDescription)
-            }
+        var managed: Set<String> = [QwenModelManifest.receiptFileName]
+        for spec in files {
+            managed.insert(spec.name)
+            managed.insert("\(spec.name).part")
+        }
+        do {
+            try VeraWorkspaceIsolation.removeManagedModelArtifacts(
+                in: storageDirectory,
+                managedRelativePaths: managed
+            )
+        } catch {
+            throw QwenModelError.fileSystemFailure(detail: error.localizedDescription)
         }
         lastErrorMessage = nil
         currentDownloadedBytes = 0

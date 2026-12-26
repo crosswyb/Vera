@@ -1287,11 +1287,11 @@ private func verifySpeakerBackpressure() async throws {
 }
 
 extension DesktopController {
-    @MainActor static func verifyHostAuditContracts() throws {
+    @MainActor static func verifyHostAuditContracts() async throws {
         let fakeHome = URL(fileURLWithPath: "/tmp/synthetic-home", isDirectory: true)
         let fakeAppSupport = fakeHome.appendingPathComponent("Library/Application Support", isDirectory: true)
 
-        // 1. Workspace & model isolation matrix: (hasTeamID x envOverride x allowUnsignedDefault)
+        // 1. Workspace & model isolation matrix: unsigned builds always isolate (bypass env removed; half-config isolated)
         let unsignedDefault = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
             environment: [:], hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
         )
@@ -1301,6 +1301,39 @@ extension DesktopController {
                      && unsignedDefault.stateDirectory.path.hasPrefix("/private/tmp/vera-unsigned-501")
                      && unsignedDefault.outputRoot.path.hasPrefix("/private/tmp/vera-unsigned-501"),
                      "Unsigned ad-hoc build without overrides must isolate away from ~/Library/Application Support/ZSJH: \(unsignedDefault)")
+
+        let legacyBypassAttempt = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: ["VERA_ALLOW_UNSIGNED_DEFAULT_WORKSPACE": "1"],
+            hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(legacyBypassAttempt.stateDirectoryIsCustom
+                     && legacyBypassAttempt.outputRootIsCustom
+                     && legacyBypassAttempt.isUnsignedFallback
+                     && legacyBypassAttempt.stateDirectory.path.hasPrefix("/private/tmp/vera-unsigned-501")
+                     && legacyBypassAttempt.outputRoot.path.hasPrefix("/private/tmp/vera-unsigned-501"),
+                     "Removed VERA_ALLOW_UNSIGNED_DEFAULT_WORKSPACE=1 must never unlock production paths for unsigned builds: \(legacyBypassAttempt)")
+
+        let halfStateOnly = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: ["VERA_WORKBENCH_STATE_DIR": "/tmp/custom-only-state"],
+            hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(halfStateOnly.stateDirectoryIsCustom
+                     && halfStateOnly.outputRootIsCustom
+                     && halfStateOnly.isUnsignedFallback
+                     && halfStateOnly.stateDirectory.path == "/tmp/custom-only-state"
+                     && halfStateOnly.outputRoot.path == "/private/tmp/vera-unsigned-501/Meetings",
+                     "Unsigned build with only VERA_WORKBENCH_STATE_DIR must still isolate outputRoot: \(halfStateOnly)")
+
+        let halfOutputOnly = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: ["VERA_WORKBENCH_OUTPUT_ROOT": "/tmp/custom-only-output"],
+            hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(halfOutputOnly.stateDirectoryIsCustom
+                     && halfOutputOnly.outputRootIsCustom
+                     && halfOutputOnly.isUnsignedFallback
+                     && halfOutputOnly.outputRoot.path == "/tmp/custom-only-output"
+                     && halfOutputOnly.stateDirectory.path == "/private/tmp/vera-unsigned-501/Workbench",
+                     "Unsigned build with only VERA_WORKBENCH_OUTPUT_ROOT must still isolate stateDirectory: \(halfOutputOnly)")
 
         let unsignedModels = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
             environment: [:], hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
@@ -1312,6 +1345,19 @@ extension DesktopController {
                      "Unsigned speaker models must isolate under unsigned state dir")
         precondition(unsignedQwen.isIsolated && unsignedQwen.url.path.hasPrefix("/private/tmp/vera-unsigned-501"),
                      "Unsigned Qwen models must isolate under unsigned state dir")
+
+        let relativeModelEnv = [
+            "VERA_SPEAKER_MODELS_DIR": "relative/speaker-models",
+            "VERA_QWEN_MODEL_DIR": "relative/qwen-models",
+        ]
+        let relSpeaker = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
+            environment: relativeModelEnv, hasTeamID: true, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let relQwen = VeraWorkspaceIsolation.resolveQwenModelDirectory(
+            environment: relativeModelEnv, hasTeamID: true, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        precondition(!relSpeaker.isIsolated && !relQwen.isIsolated,
+                     "Relative VERA_*_MODEL_DIR values must be rejected by resolveExplicitDirectory")
 
         let signedDefault = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
             environment: [:], hasTeamID: true, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
@@ -1335,12 +1381,112 @@ extension DesktopController {
         precondition(signedCustomQwen.isIsolated && signedCustomQwen.url.path.hasPrefix("/tmp/custom-vera-state/Models/"),
                      "Custom VERA_WORKBENCH_STATE_DIR must isolate Qwen model dir")
 
-        let devOptIn = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
-            environment: [VeraWorkspaceIsolation.allowUnsignedDefaultWorkspaceKey: "1"],
-            hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        // 1b. Dual-process makeChildEnvironment model directory forwarding & isInstalled() parity
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/vera-hc-" + UUID().uuidString.prefix(8), isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let explicitQwenDir = tmpRoot.appendingPathComponent("explicit-qwen", isDirectory: true)
+        let explicitSpeakerDir = tmpRoot.appendingPathComponent("explicit-speaker", isDirectory: true)
+        let explicitStateDir = tmpRoot.appendingPathComponent("explicit-state", isDirectory: true)
+        let explicitOutDir = tmpRoot.appendingPathComponent("explicit-out", isDirectory: true)
+        for d in [explicitQwenDir, explicitSpeakerDir, explicitStateDir, explicitOutDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            _ = Darwin.chmod(d.path, 0o700)
+        }
+        // Seed synthetic 1-file Qwen & Speaker models with 0600 receipts
+        let qwenPayload = Data("synthetic-qwen-cfg".utf8)
+        let qwenHash = SHA256.hash(data: qwenPayload).map { String(format: "%02x", $0) }.joined()
+        let qwenFileURL = explicitQwenDir.appendingPathComponent("config.json")
+        try qwenPayload.write(to: qwenFileURL)
+        _ = Darwin.chmod(qwenFileURL.path, 0o600)
+        let qwenReceiptObj: [String: Any] = [
+            "repoID": QwenModelManifest.repoID,
+            "revision": QwenModelManifest.revision,
+            "totalBytes": qwenPayload.count,
+            "verifiedAt": 1_700_000_000.0,
+            "files": ["config.json": qwenPayload.count],
+        ]
+        let qwenReceiptURL = explicitQwenDir.appendingPathComponent(QwenModelManifest.receiptFileName)
+        try JSONSerialization.data(withJSONObject: qwenReceiptObj).write(to: qwenReceiptURL)
+        _ = Darwin.chmod(qwenReceiptURL.path, 0o600)
+
+        let spkPayload = Data("synthetic-spk-meta".utf8)
+        let spkHash = SHA256.hash(data: spkPayload).map { String(format: "%02x", $0) }.joined()
+        let spkBundleDir = explicitSpeakerDir.appendingPathComponent("FBank.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: spkBundleDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(spkBundleDir.path, 0o700)
+        let spkFileURL = spkBundleDir.appendingPathComponent("metadata.json")
+        try spkPayload.write(to: spkFileURL)
+        _ = Darwin.chmod(spkFileURL.path, 0o600)
+        let spkReceiptObj: [String: Any] = [
+            "modelID": SpeakerModelManifest.modelID,
+            "lseendRevision": SpeakerModelManifest.lseendRevision,
+            "community1Revision": SpeakerModelManifest.community1Revision,
+            "totalBytes": spkPayload.count,
+            "verifiedAt": 1_700_000_000.0,
+            "files": ["FBank.mlmodelc/metadata.json": spkPayload.count],
+        ]
+        let spkReceiptURL = explicitSpeakerDir.appendingPathComponent(SpeakerModelManifest.receiptFileName)
+        try JSONSerialization.data(withJSONObject: spkReceiptObj).write(to: spkReceiptURL)
+        _ = Darwin.chmod(spkReceiptURL.path, 0o600)
+
+        // Pass /tmp symlink variant in hostEnv to verify resolvingSymlinksInPath() parity across parent & child
+        let symlinkQwenPath = explicitQwenDir.path.replacingOccurrences(of: "/private/tmp/", with: "/tmp/")
+        let symlinkSpeakerPath = explicitSpeakerDir.path.replacingOccurrences(of: "/private/tmp/", with: "/tmp/")
+        let modelHostEnv: [String: String] = [
+            "HOME": fakeHome.path,
+            "VERA_QWEN_MODEL_DIR": symlinkQwenPath,
+            "VERA_SPEAKER_MODELS_DIR": symlinkSpeakerPath,
+            "UNAPPROVED_HOST_MARKER": "dropped",
+        ]
+        let forwardedChildEnv = Self.makeChildEnvironment(
+            hostEnvironment: modelHostEnv,
+            stateDirectoryOverride: explicitStateDir,
+            outputRootOverride: explicitOutDir
         )
-        precondition(!devOptIn.stateDirectoryIsCustom && !devOptIn.isUnsignedFallback,
-                     "Explicit VERA_ALLOW_UNSIGNED_DEFAULT_WORKSPACE=1 opt-in must permit default path")
+        precondition(forwardedChildEnv["UNAPPROVED_HOST_MARKER"] == nil,
+                     "makeChildEnvironment leaked unapproved host variable")
+        let parentQwenResolved = VeraWorkspaceIsolation.resolveQwenModelDirectory(
+            environment: modelHostEnv, hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let childQwenResolved = VeraWorkspaceIsolation.resolveQwenModelDirectory(
+            environment: forwardedChildEnv, hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let parentSpkResolved = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
+            environment: modelHostEnv, hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let childSpkResolved = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
+            environment: forwardedChildEnv, hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        precondition(parentQwenResolved.url.resolvingSymlinksInPath() == childQwenResolved.url.resolvingSymlinksInPath(),
+                     "Parent vs AudioHelper Qwen model path mismatch: \(parentQwenResolved.url) vs \(childQwenResolved.url)")
+        precondition(parentSpkResolved.url.resolvingSymlinksInPath() == childSpkResolved.url.resolvingSymlinksInPath(),
+                     "Parent vs AudioHelper Speaker model path mismatch: \(parentSpkResolved.url) vs \(childSpkResolved.url)")
+
+        let qwenSpec = [QwenModelFileSpec(name: "config.json", bytes: Int64(qwenPayload.count), sha256: qwenHash)]
+        let spkSpec = [SpeakerModelFileSpec(
+            localPath: "FBank.mlmodelc/metadata.json",
+            repoID: SpeakerModelManifest.community1RepoID,
+            revision: SpeakerModelManifest.community1Revision,
+            remotePath: "FBank.mlmodelc/metadata.json",
+            bytes: Int64(spkPayload.count),
+            sha256: spkHash
+        )]
+        let parentQwenInstalled = await QwenModelManager(storageDirectory: parentQwenResolved.url, files: qwenSpec, sources: []).isInstalled()
+        let childQwenInstalled = await QwenModelManager(storageDirectory: childQwenResolved.url, files: qwenSpec, sources: []).isInstalled()
+        let parentSpkInstalled = await SpeakerModelManager(storageDirectory: parentSpkResolved.url, files: spkSpec, mirrors: []).isInstalled()
+        let childSpkInstalled = await SpeakerModelManager(storageDirectory: childSpkResolved.url, files: spkSpec, mirrors: []).isInstalled()
+        precondition(parentQwenInstalled && childQwenInstalled && parentSpkInstalled && childSpkInstalled,
+                     "Parent and AudioHelper child must observe identical isInstalled() == true state")
+
+        let relChildEnv = Self.makeChildEnvironment(
+            hostEnvironment: relativeModelEnv,
+            stateDirectoryOverride: explicitStateDir,
+            outputRootOverride: explicitOutDir
+        )
+        precondition(relChildEnv["VERA_QWEN_MODEL_DIR"] == nil && relChildEnv["VERA_SPEAKER_MODELS_DIR"] == nil,
+                     "makeChildEnvironment must not forward relative model directories")
 
         // 2. Long-timeout transport routing (120s resumeSession vs 3s session)
         precondition(Self.usesLongTimeoutTransport(path: "/internal/live/v2/meetings/m1/audio-import/finish", owner: false, hasBody: true))
@@ -1351,25 +1497,75 @@ extension DesktopController {
         precondition(!Self.usesLongTimeoutTransport(path: "/internal/live/v2/meetings/m1/audio-events", owner: false, hasBody: true))
         precondition(!Self.usesLongTimeoutTransport(path: "/live/v2/settings", owner: true, hasBody: false))
 
-        // 3. VERA_MINUTES_V2 truthiness, workbench.env parsing, and VERA_MINUTES_AUTHORITY_ROOT forwarding
-        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
-            precondition(Self.isMinutesV2Truthy(truthy), "Expected truthy VERA_MINUTES_V2 for \(truthy)")
+        // 3. VERA_MINUTES_V2 candidate-default ON, 4-state precedence, process-level latching & makeBackendEnvironment
+        for disabledRaw in ["0", "false", "FALSE", "no", " No "] {
+            precondition(Self.isMinutesV2Disabled(disabledRaw), "Expected disabled VERA_MINUTES_V2 for \(disabledRaw)")
         }
-        for falsy in ["0", "false", "no", "", "2"] {
-            precondition(!Self.isMinutesV2Truthy(falsy), "Expected falsy VERA_MINUTES_V2 for \(falsy)")
+        for enabledRaw: String? in [nil, "", "   ", "1", "true", "TRUE", "yes", "2"] {
+            precondition(!Self.isMinutesV2Disabled(enabledRaw), "Expected enabled VERA_MINUTES_V2 for \(String(describing: enabledRaw))")
         }
-        let tmpRoot = URL(fileURLWithPath: "/private/tmp/vera-hc-" + UUID().uuidString.prefix(8), isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let envFile = tmpRoot.appendingPathComponent("workbench.env")
+        precondition(Self.resolveMinutesV2Enabled(hostEnvironment: [:], envFileURL: envFile) == true,
+                     "Missing workbench.env + unset host env must default VERA_MINUTES_V2 to enabled")
+
         try Data("""
         # Synthetic config comment
-        export VERA_MINUTES_V2 = "true"
+        export VERA_MINUTES_V2 = "0"
         SYNTHETIC_HOST_OPTION=plain_value # trailing comment
         """.utf8).write(to: envFile)
         _ = Darwin.chmod(envFile.path, 0o600)
-        precondition(Self.readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFile) == "true")
+        precondition(Self.readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFile) == "0")
         precondition(Self.readEnvFileValue(key: "SYNTHETIC_HOST_OPTION", envFileURL: envFile) == "plain_value")
+        precondition(Self.resolveMinutesV2Enabled(hostEnvironment: [:], envFileURL: envFile) == false,
+                     "workbench.env VERA_MINUTES_V2=0 must disable Minutes v2 when host env is unset")
+        precondition(Self.resolveMinutesV2Enabled(hostEnvironment: ["VERA_MINUTES_V2": "   "], envFileURL: envFile) == false,
+                     "Blank host VERA_MINUTES_V2 must fall through to workbench.env VERA_MINUTES_V2=0")
+        precondition(Self.resolveMinutesV2Enabled(hostEnvironment: ["VERA_MINUTES_V2": "1"], envFileURL: envFile) == true,
+                     "Host VERA_MINUTES_V2=1 must override workbench.env VERA_MINUTES_V2=0")
+
+        try Data("VERA_MINUTES_V2=1\n".utf8).write(to: envFile)
+        _ = Darwin.chmod(envFile.path, 0o600)
+        precondition(Self.resolveMinutesV2Enabled(hostEnvironment: ["VERA_MINUTES_V2": "false"], envFileURL: envFile) == false,
+                     "Host VERA_MINUTES_V2=false must override workbench.env VERA_MINUTES_V2=1")
+
+        // Process-level latching: editing workbench.env mid-run must not mutate isMinutesV2Enabled until refreshLatchedMinutesV2 runs
+        let latchHost = DesktopController()
+        latchHost.refreshLatchedMinutesV2(hostEnvironment: [:], envFileURL: envFile)
+        precondition(latchHost.isMinutesV2Enabled == true, "Expected latched Minutes v2 == true")
+        try Data("VERA_MINUTES_V2=0\n".utf8).write(to: envFile)
+        _ = Darwin.chmod(envFile.path, 0o600)
+        precondition(latchHost.isMinutesV2Enabled == true,
+                     "isMinutesV2Enabled must remain latched across on-disk workbench.env edits prior to backend restart")
+        latchHost.refreshLatchedMinutesV2(hostEnvironment: [:], envFileURL: envFile)
+        precondition(latchHost.isMinutesV2Enabled == false,
+                     "refreshLatchedMinutesV2 on backend restart must pick up workbench.env VERA_MINUTES_V2=0")
+
+        // 4-state makeBackendEnvironment check: unset / blank / disabled / enabled
+        let backendUnset = try Self.makeBackendEnvironment(
+            hostEnvironment: ["UNAPPROVED_HOST_MARKER": "dropped"],
+            baseEnvironment: ["PATH": "/usr/bin:/bin"],
+            bundleValue: { _ in "synthetic" }
+        )
+        precondition(backendUnset["VERA_MINUTES_V2"] == nil && backendUnset["UNAPPROVED_HOST_MARKER"] == nil,
+                     "Unset host VERA_MINUTES_V2 must not inject VERA_MINUTES_V2 into backendEnvironment")
+
+        let backendBlank = try Self.makeBackendEnvironment(
+            hostEnvironment: ["VERA_MINUTES_V2": "   "],
+            baseEnvironment: ["PATH": "/usr/bin:/bin"],
+            bundleValue: { _ in "synthetic" }
+        )
+        precondition(backendBlank["VERA_MINUTES_V2"] == nil,
+                     "Blank host VERA_MINUTES_V2 must not inject VERA_MINUTES_V2 into backendEnvironment")
+
+        for rawOff in ["0", "false", "no"] {
+            let backendOff = try Self.makeBackendEnvironment(
+                hostEnvironment: ["VERA_MINUTES_V2": rawOff],
+                baseEnvironment: ["PATH": "/usr/bin:/bin"],
+                bundleValue: { _ in "synthetic" }
+            )
+            precondition(backendOff["VERA_MINUTES_V2"] == "0",
+                         "Disabled host VERA_MINUTES_V2=\(rawOff) must inject 0")
+        }
 
         let backendEnv = try Self.makeBackendEnvironment(
             hostEnvironment: [
@@ -1589,7 +1785,7 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
-        try DesktopController.verifyHostAuditContracts()
+        try await DesktopController.verifyHostAuditContracts()
         try DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()
         try await verifyCaptureBoundaries()

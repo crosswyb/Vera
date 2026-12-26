@@ -145,7 +145,109 @@ struct CoreSmoke {
         catch QwenModelError.checksumMismatch { caughtTamper = true }
         try require(caughtTamper, "tampered weight file must be rejected by SHA-256 verification")
         let removedSnap = try await manager.removeModel()
-        try require(removedSnap.status == "not_installed", "removeModel cleans directory")
+        try require(removedSnap.status == "not_installed"
+                    && !FileManager.default.fileExists(atPath: modelStoreDir.path),
+                    "removeModel removes dedicated managed-only storageDirectory via rmdir")
+
+        // Verify allowlist-only model removal preserves unmanaged files/subdirs and rejects symlink/dangling-symlink roots.
+        let fm = FileManager.default
+        let sharedQwenDir = temporary.appendingPathComponent("qwen-shared-dir", isDirectory: true)
+        try fm.createDirectory(at: sharedQwenDir.appendingPathComponent("user-subdir"), withIntermediateDirectories: true)
+        try Data("managed-cfg".utf8).write(to: sharedQwenDir.appendingPathComponent("config.json"))
+        try Data("partial-cfg".utf8).write(to: sharedQwenDir.appendingPathComponent("config.json.part"))
+        try Data("{}".utf8).write(to: sharedQwenDir.appendingPathComponent(QwenModelManifest.receiptFileName))
+        try Data("keep-root-note".utf8).write(to: sharedQwenDir.appendingPathComponent("notes.txt"))
+        try Data("keep-nested-note".utf8).write(to: sharedQwenDir.appendingPathComponent("user-subdir/keep.txt"))
+        let sharedQwenMgr = QwenModelManager(storageDirectory: sharedQwenDir, files: testSpec, sources: [])
+        _ = try await sharedQwenMgr.removeModel()
+        try require(
+            !fm.fileExists(atPath: sharedQwenDir.appendingPathComponent("config.json").path)
+                && !fm.fileExists(atPath: sharedQwenDir.appendingPathComponent("config.json.part").path)
+                && !fm.fileExists(atPath: sharedQwenDir.appendingPathComponent(QwenModelManifest.receiptFileName).path)
+                && fm.fileExists(atPath: sharedQwenDir.appendingPathComponent("notes.txt").path)
+                && fm.fileExists(atPath: sharedQwenDir.appendingPathComponent("user-subdir/keep.txt").path),
+            "QwenModelManager.removeModel must delete only managed files while preserving unmanaged user files"
+        )
+
+        let spkTestSpecs = [
+            SpeakerModelFileSpec(
+                localPath: "FBank.mlmodelc/metadata.json",
+                repoID: SpeakerModelManifest.community1RepoID,
+                revision: SpeakerModelManifest.community1Revision,
+                remotePath: "FBank.mlmodelc/metadata.json",
+                bytes: 4,
+                sha256: String(repeating: "a", count: 64)
+            ),
+            SpeakerModelFileSpec(
+                localPath: "FBank.mlmodelc/weights/weight.bin",
+                repoID: SpeakerModelManifest.community1RepoID,
+                revision: SpeakerModelManifest.community1Revision,
+                remotePath: "FBank.mlmodelc/weights/weight.bin",
+                bytes: 4,
+                sha256: String(repeating: "b", count: 64)
+            ),
+        ]
+        let sharedSpkDir = temporary.appendingPathComponent("spk-shared-dir", isDirectory: true)
+        try fm.createDirectory(at: sharedSpkDir.appendingPathComponent("FBank.mlmodelc/weights"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sharedSpkDir.appendingPathComponent("user-subdir"), withIntermediateDirectories: true)
+        try Data("meta".utf8).write(to: sharedSpkDir.appendingPathComponent("FBank.mlmodelc/metadata.json"))
+        try Data("part".utf8).write(to: sharedSpkDir.appendingPathComponent("FBank.mlmodelc/weights/weight.bin.part"))
+        try Data("impt".utf8).write(to: sharedSpkDir.appendingPathComponent("FBank.mlmodelc/weights/weight.bin.importing"))
+        try Data("{}".utf8).write(to: sharedSpkDir.appendingPathComponent(SpeakerModelManifest.receiptFileName))
+        try Data("keep-spk-note".utf8).write(to: sharedSpkDir.appendingPathComponent("notes.txt"))
+        try Data("keep-spk-sub".utf8).write(to: sharedSpkDir.appendingPathComponent("user-subdir/keep.txt"))
+        let sharedSpkMgr = SpeakerModelManager(storageDirectory: sharedSpkDir, files: spkTestSpecs, mirrors: [])
+        _ = try await sharedSpkMgr.removeModels()
+        try require(
+            !fm.fileExists(atPath: sharedSpkDir.appendingPathComponent("FBank.mlmodelc").path)
+                && !fm.fileExists(atPath: sharedSpkDir.appendingPathComponent(SpeakerModelManifest.receiptFileName).path)
+                && fm.fileExists(atPath: sharedSpkDir.appendingPathComponent("notes.txt").path)
+                && fm.fileExists(atPath: sharedSpkDir.appendingPathComponent("user-subdir/keep.txt").path),
+            "SpeakerModelManager.removeModels must delete managed bundles/.part/.importing and preserve unmanaged files"
+        )
+
+        let dedicatedSpkDir = temporary.appendingPathComponent("spk-dedicated-dir", isDirectory: true)
+        try fm.createDirectory(at: dedicatedSpkDir.appendingPathComponent("FBank.mlmodelc/weights"), withIntermediateDirectories: true)
+        try Data("meta".utf8).write(to: dedicatedSpkDir.appendingPathComponent("FBank.mlmodelc/metadata.json"))
+        try Data("wght".utf8).write(to: dedicatedSpkDir.appendingPathComponent("FBank.mlmodelc/weights/weight.bin"))
+        try Data("{}".utf8).write(to: dedicatedSpkDir.appendingPathComponent(SpeakerModelManifest.receiptFileName))
+        let dedicatedSpkMgr = SpeakerModelManager(storageDirectory: dedicatedSpkDir, files: spkTestSpecs, mirrors: [])
+        _ = try await dedicatedSpkMgr.removeModels()
+        try require(!fm.fileExists(atPath: dedicatedSpkDir.path),
+                    "SpeakerModelManager.removeModels must remove empty dedicated storageDirectory")
+
+        // Symlink root (live target + dangling target) must fail closed without touching target or unlinking symlink.
+        let realTargetDir = temporary.appendingPathComponent("symlink-real-target", isDirectory: true)
+        try fm.createDirectory(at: realTargetDir, withIntermediateDirectories: true)
+        try Data("precious".utf8).write(to: realTargetDir.appendingPathComponent("config.json"))
+        let liveSymlinkRoot = temporary.appendingPathComponent("qwen-live-symlink")
+        try fm.createSymbolicLink(at: liveSymlinkRoot, withDestinationURL: realTargetDir)
+        let danglingSymlinkRoot = temporary.appendingPathComponent("spk-dangling-symlink")
+        try fm.createSymbolicLink(
+            atPath: danglingSymlinkRoot.path,
+            withDestinationPath: temporary.appendingPathComponent("nonexistent-dangling-target").path
+        )
+        var liveSymlinkRejected = false
+        do { _ = try await QwenModelManager(storageDirectory: liveSymlinkRoot, files: testSpec, sources: []).removeModel() }
+        catch QwenModelError.fileSystemFailure { liveSymlinkRejected = true }
+        var linkStat = stat()
+        try require(
+            liveSymlinkRejected
+                && Darwin.lstat(liveSymlinkRoot.path, &linkStat) == 0
+                && (linkStat.st_mode & S_IFMT) == S_IFLNK
+                && fm.fileExists(atPath: realTargetDir.appendingPathComponent("config.json").path),
+            "QwenModelManager.removeModel must reject symlink root and leave target untouched"
+        )
+        var danglingSymlinkRejected = false
+        do { _ = try await SpeakerModelManager(storageDirectory: danglingSymlinkRoot, files: spkTestSpecs, mirrors: []).removeModels() }
+        catch SpeakerModelError.fileSystemFailure { danglingSymlinkRejected = true }
+        var danglingStat = stat()
+        try require(
+            danglingSymlinkRejected
+                && Darwin.lstat(danglingSymlinkRoot.path, &danglingStat) == 0
+                && (danglingStat.st_mode & S_IFMT) == S_IFLNK,
+            "SpeakerModelManager.removeModels must reject dangling symlink root via lstat"
+        )
 
         // Mock NDJSON worker testing priority scheduling (liveRefinement > relisten > fileChunk), backpressure, and shutdown.
         let mockWorker = temporary.appendingPathComponent("mock-qwen-worker.py")
