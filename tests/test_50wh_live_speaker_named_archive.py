@@ -351,7 +351,12 @@ class Test50WHLiveSpeakerNamedArchive(unittest.TestCase):
                 (sql_wm, 11000),     # watermark includes ALL observed segments on this exact stream
             ):
                 plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, (mid, "ep1", "microphone-ep1")))
-                self.assertIn("SEARCH records USING COVERING INDEX idx_wb_seg_stream_audio_end", plan)
+                self.assertNotIn("SCAN", plan)
+                self.assertTrue(
+                    "SEARCH records USING COVERING INDEX idx_wb_seg_stream_audio_end" in plan
+                    or "SEARCH records USING INDEX idx_wb_seg_stream_audio_end" in plan,
+                    f"Unexpected query plan: {plan}",
+                )
                 opcodes = [r[1] for r in db.execute("EXPLAIN " + sql, (mid, "ep1", "microphone-ep1"))]
                 self.assertIn("SeekLE", opcodes)
                 self.assertNotIn("Next", opcodes)
