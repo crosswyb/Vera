@@ -101,8 +101,19 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     expect(api.mock.calls.at(-1)?.[0]).toContain('cursor=e%3A3')
 
     flipDigest = true
+    const callsBeforeFlip = api.mock.calls.length
     fireEvent.click(button('加载更多全场重点'))
     expect(await screen.findByText(/未拼接不同版本/)).toBeVisible()
+    // Must have triggered a full-page reload (non-cursor) while keeping the mismatch notice stably visible
+    await waitFor(() =>
+      expect(
+        api.mock.calls.slice(callsBeforeFlip).some(([p]) => typeof p === 'string' && !p.includes('cursor=')),
+      ).toBe(true),
+    )
+    expect(screen.getByText(/未拼接不同版本/)).toBeVisible()
+    // Switching section clears the preserved notice
+    fireEvent.click(button('全部工作'))
+    await waitFor(() => expect(screen.queryByText(/未拼接不同版本/)).toBeNull())
   })
 
   it('outcome unknown never resends on render; explicit cost acknowledgement sends once', async () => {

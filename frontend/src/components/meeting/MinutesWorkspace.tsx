@@ -382,6 +382,7 @@ export function MinutesWorkspace({
     complete: page?.complete,
   }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const preserveErrorNextReloadRef = useRef(false)
   const active = useRef(false)
   const lastPath = useRef('')
   const dispatch = useRef(false)
@@ -414,6 +415,7 @@ export function MinutesWorkspace({
   useEffect(() => {
     ++hydrateSeqRef.current
     ++syncActionSeqRef.current
+    preserveErrorNextReloadRef.current = false
     setSyncBusy(false)
     setSyncedArtifact(null)
     setPendingConflict(null)
@@ -433,8 +435,11 @@ export function MinutesWorkspace({
     clearPollTimer()
     const id = ++seq.current
     const ctrl = new AbortController()
-    setError('')
-    if (lastPath.current !== path) {
+    const pathChanged = lastPath.current !== path
+    const keepError = !pathChanged && preserveErrorNextReloadRef.current
+    preserveErrorNextReloadRef.current = false
+    if (!keepError) setError('')
+    if (pathChanged) {
       setPage(null)
       setExpanded(false)
     }
@@ -602,8 +607,9 @@ export function MinutesWorkspace({
       const digestChanged =
         digest !== undefined && next.basis_digest !== undefined && next.basis_digest !== digest
       if (next.revision !== revision || digestChanged) {
+        preserveErrorNextReloadRef.current = true
         setReload((x) => x + 1)
-        throw new Error('纪要已变化，请刷新后查看，未拼接不同版本。')
+        throw new Error('纪要已变化，已重新加载最新内容，未拼接不同版本。')
       }
       if (next.next_cursor === cursor) {
         throw new Error('纪要已变化，请刷新后查看，未拼接不同版本。')
