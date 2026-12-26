@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from live.business_memory import extract_percentage_tokens, extract_percentages
+from live.failure_diagnostics import RequestOutcomeUnknown
 from live.meeting_archive import distinct_utterances
 from live.output_validation import OutputValidationError, issues_for
 from live.source_reader import relevance_terms
@@ -855,12 +856,6 @@ def run_claim_audit_pipeline(
                 if before_dispatch is not None:
                     before_dispatch()
 
-            def guarded_on_response() -> None:
-                if cancel_event.is_set():
-                    return
-                if on_response is not None:
-                    on_response()
-
             try:
                 parsed: AuditDiscoveryOutput = model_service._structured(
                     system_prompt,
@@ -872,7 +867,7 @@ def run_claim_audit_pipeline(
                     correction_instruction=discovery_correction,
                     before_request=guarded_before_request,
                     before_dispatch=(guarded_before_dispatch if before_dispatch is not None else None),
-                    on_response=(guarded_on_response if on_response is not None else None),
+                    on_response=on_response,
                     usage_stage=stage_name,
                 )
             except _DiscoveryCancelled:
@@ -885,8 +880,9 @@ def run_claim_audit_pipeline(
         max_workers = min(discovery_max_workers, len(tasks))
         task_results: dict[int, list[dict[str, Any]]] = {}
         task_errors: dict[int, BaseException] = {}
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="claim-audit") as executor:
-            future_to_idx = {}
+        executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="claim-audit")
+        future_to_idx: dict[Any, int] = {}
+        try:
             for idx, task in enumerate(tasks):
                 ctx = contextvars.copy_context()
                 fut = executor.submit(ctx.run, _run_discovery_task, task)
@@ -905,7 +901,16 @@ def run_claim_audit_pipeline(
                     for pending_fut in future_to_idx:
                         if not pending_fut.done():
                             pending_fut.cancel()
+        finally:
+            cancel_event.set()
+            executor.shutdown(wait=True, cancel_futures=True)
         if task_errors:
+            unknown_indices = [
+                idx for idx, err in task_errors.items()
+                if isinstance(err, RequestOutcomeUnknown)
+            ]
+            if unknown_indices:
+                raise task_errors[min(unknown_indices)]
             raise task_errors[min(task_errors)]
         for idx in range(len(tasks)):
             raw_candidates.extend(task_results[idx])

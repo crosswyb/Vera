@@ -525,7 +525,6 @@ class MeetingAsk:
             saved = self._saved_session(db, principal, sid)
             records = list(reversed(self._saved_turns(db, sid)))
             checked = {}
-            meetings = {}
             segments = {}
             owned_meetings = {}
             history_policies = {}
@@ -545,7 +544,7 @@ class MeetingAsk:
             if preload_refs:
                 self.evidence.preload_check_context(
                     db, principal, preload_refs,
-                    checked=checked, segments=segments, meetings=meetings,
+                    checked=checked, segments=segments,
                 )
             turns = []
             for record in records:

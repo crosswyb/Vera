@@ -22,6 +22,7 @@ import gzip
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -41,11 +42,15 @@ from live.claim_audit import (
     hydrate_claim_audit_document,
     run_claim_audit_pipeline,
 )
+from live.failure_diagnostics import RequestOutcomeUnknown
 from live.meeting_ask import SESSION_KIND, TURN_KIND
-from live.minutes_service import init as minutes_init, make_projection, snapshot
+from live.minutes_service import _MinutesQueryCache, init as minutes_init, make_projection, snapshot
 from live.model_budget import ModelBudgetExhausted
+from live.model_transport import ModelHTTPError
 from live.speaker_audit_binding import AuditBindingRequest, SpeakerAuditBinding, neutral_audit_projection
+from live.artifact_writer import digest
 from live.store import LiveError, encode
+from live import summary_revision_export as rev_export
 from live.workbench_contracts import NewMeeting, TranscriptCorrection, Utterance
 from live_api import _GzipResponseCache, _StaticGzipCache, create_app
 from tests import test_speaker_confirmed_evidence as spk_harness
@@ -149,6 +154,7 @@ class Opt1StaticCacheAndPreGzipTests(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.static_dir = self.root / "static"
         (self.static_dir / "app" / "chunks").mkdir(parents=True)
+        (self.static_dir / "app" / "assets").mkdir(parents=True)
         (self.static_dir / "assets").mkdir(parents=True)
         self.js_text = ("export const synth = '星桥网关前端合成测试包';\n" * 400).encode("utf-8")
         self.css_text = (".panel { color: #0d48ce; padding: 12px; }\n" * 300).encode("utf-8")
@@ -160,8 +166,9 @@ class Opt1StaticCacheAndPreGzipTests(unittest.TestCase):
         (self.static_dir / "app" / "workbench.js").write_bytes(self.js_text)
         (self.static_dir / "app" / "workbench.css").write_bytes(self.css_text)
         (self.static_dir / "app" / "chunks" / "runtime-B2njjvUO.js").write_bytes(self.chunk_text)
-        (self.static_dir / "assets" / "logo-deadbeef.svg").write_bytes(self.svg_text)
-        (self.static_dir / "assets" / "font-a1b2c3d4.woff2").write_bytes(self.woff2_bytes)
+        (self.static_dir / "app" / "assets" / "logo-deadbeef.svg").write_bytes(self.svg_text)
+        (self.static_dir / "app" / "assets" / "font-a1b2c3d4.woff2").write_bytes(self.woff2_bytes)
+        (self.static_dir / "assets" / "banner-20261226.svg").write_bytes(self.svg_text)
         (self.static_dir / "vera-icon.png").write_bytes(self.png_bytes)
 
         # Outside file + symlink escape attempt
@@ -189,15 +196,21 @@ class Opt1StaticCacheAndPreGzipTests(unittest.TestCase):
         self.assertTrue(r_chunk.headers.get("ETag", "").startswith('W/"st:'))
         self.assertEqual(gzip.decompress(r_chunk.data), self.chunk_text)
 
-        # Hashed SVG in /static/assets/ gets immutable + gzip
-        r_svg = self.client.get("/static/assets/logo-deadbeef.svg", headers={"Accept-Encoding": "gzip"})
+        # Hashed SVG in /static/app/assets/ gets immutable + gzip
+        r_svg = self.client.get("/static/app/assets/logo-deadbeef.svg", headers={"Accept-Encoding": "gzip"})
         self.assertEqual(r_svg.status_code, 200)
         self.assertEqual(r_svg.headers.get("Cache-Control"), "public, max-age=31536000, immutable")
         self.assertEqual(r_svg.headers.get("Content-Encoding"), "gzip")
         self.assertEqual(gzip.decompress(r_svg.data), self.svg_text)
 
+        # Unhashed top-level /static/assets/ file MUST NOT falsely get immutable!
+        r_top_asset = self.client.get("/static/assets/banner-20261226.svg", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(r_top_asset.status_code, 200)
+        self.assertEqual(r_top_asset.headers.get("Cache-Control"), "public, max-age=0, must-revalidate")
+        self.assertEqual(gzip.decompress(r_top_asset.data), self.svg_text)
+
         # Already-compressed .woff2 and .png MUST NOT be gzipped
-        with self.client.get("/static/assets/font-a1b2c3d4.woff2", headers={"Accept-Encoding": "gzip"}) as r_woff2:
+        with self.client.get("/static/app/assets/font-a1b2c3d4.woff2", headers={"Accept-Encoding": "gzip"}) as r_woff2:
             self.assertEqual(r_woff2.status_code, 200)
             self.assertEqual(r_woff2.headers.get("Cache-Control"), "public, max-age=31536000, immutable")
             self.assertNotIn("Content-Encoding", r_woff2.headers)
@@ -294,6 +307,40 @@ class Opt1StaticCacheAndPreGzipTests(unittest.TestCase):
             self.assertEqual(r.status_code, 404, bad_path)
             self.assertEqual(r.headers.get("Cache-Control"), "no-store", bad_path)
             self.assertNotIn(b"TOP_SECRET_SYNTH_DATA", r.data)
+
+    def test_static_range_with_if_range_etag_match_and_mismatch(self):
+        # P1 regression: HEAD ETag must match If-Range in Werkzeug make_conditional -> 206 Partial Content
+        with self.client.head("/static/app/workbench.js") as r_head:
+            self.assertEqual(r_head.status_code, 200)
+            strong_etag = r_head.headers.get("ETag", "")
+            self.assertTrue(strong_etag.startswith('"st:'), strong_etag)
+
+        with self.client.get(
+            "/static/app/workbench.js",
+            headers={"Range": "bytes=0-15", "If-Range": strong_etag},
+        ) as r_match:
+            self.assertEqual(r_match.status_code, 206)
+            self.assertEqual(r_match.data, self.js_text[:16])
+            self.assertEqual(r_match.headers.get("ETag"), strong_etag)
+            self.assertEqual(r_match.headers.get("Content-Range"), f"bytes 0-15/{len(self.js_text)}")
+            self.assertNotIn("Content-Encoding", r_match.headers)
+
+        # Mismatched If-Range MUST return full 200 OK with the strong ETag
+        with self.client.get(
+            "/static/app/workbench.js",
+            headers={"Range": "bytes=0-15", "If-Range": '"st:deadbeef:0:0"'},
+        ) as r_miss:
+            self.assertEqual(r_miss.status_code, 200)
+            self.assertEqual(r_miss.data, self.js_text)
+            self.assertEqual(r_miss.headers.get("ETag"), strong_etag)
+
+        # Out-of-bounds Range returns 416 without leaking open file handle
+        with self.client.get(
+            "/static/app/workbench.js",
+            headers={"Range": "bytes=99999999-"},
+        ) as r_416:
+            self.assertEqual(r_416.status_code, 416)
+            self.assertEqual(r_416.headers.get("Cache-Control"), "no-store")
 
     def test_static_gzip_cache_bounded_memory_under_thrash(self):
         # Harsh condition: constrained device memory ceiling under cache thrash
@@ -621,6 +668,142 @@ class Opt3SingleflightMinutesAndSummaryEtagTests(unittest.TestCase):
         )
         self.assertEqual(r_l_ext.status_code, 200)
         self.assertIn("外部手动补充说明", r_l_ext.get_json()["content"])
+
+    def test_minutes_query_cache_observe_versions_no_wv_regression_and_probe_reconnect(self):
+        # P1 regression: stale entry_wv < _last_wv must not regress _last_wv,
+        # and probe_dv=None -> reconnect dv=1 must invalidate cached buckets.
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        probe_state = {"dv": 5}
+
+        class _FakeStore:
+            _version_probe_lock = threading.Lock()
+
+            def _read_probe_data_version(self):
+                return probe_state["dv"]
+
+        store = _FakeStore()
+        cache = _MinutesQueryCache()
+
+        # 1. Establish baseline at entry_wv=10, probe_dv=5
+        ep0 = cache.observe_versions(store, conn, entry_wv=10)
+        cache.put("projection", ("k", 10, ep0), {"v": "fresh-10"})
+
+        # Stale concurrent reader arrives with entry_wv=9 (even with differing probe_dv!)
+        probe_state["dv"] = 99
+        ep_stale = cache.observe_versions(store, conn, entry_wv=9)
+        self.assertEqual(ep_stale, ep0)
+        self.assertEqual(cache._last_wv, 10)
+        self.assertEqual(cache._last_probe_dv, 5)
+        self.assertIsNotNone(cache.get("projection", ("k", 10, ep0)))
+
+        # Subsequent external commit at entry_wv=10 (probe_dv=6 != 5) MUST bump epoch and clear cache!
+        probe_state["dv"] = 6
+        ep1 = cache.observe_versions(store, conn, entry_wv=10)
+        self.assertEqual(ep1, ep0 + 1)
+        self.assertIsNone(cache.get("projection", ("k", 10, ep0)))
+
+        # 2. probe_dv=None failure -> reconnect returning dv=1 (same as pre-failure dv=1) MUST invalidate!
+        probe_state["dv"] = 1
+        ep_init = cache.observe_versions(store, conn, entry_wv=11)
+        cache.put("projection", ("k", 11, ep_init), {"v": "before-disconnect"})
+
+        probe_state["dv"] = None
+        ep_fail = cache.observe_versions(store, conn, entry_wv=11)
+        self.assertEqual(ep_fail, ep_init + 1)
+        self.assertIsNone(cache._last_probe_dv)
+        self.assertIsNone(cache.get("projection", ("k", 11, ep_init)))
+        cache.put("projection", ("k", 11, ep_fail), {"v": "during-disconnect"})
+
+        # Fresh probe connection starts at PRAGMA data_version == 1 after an external commit!
+        probe_state["dv"] = 1
+        ep_reconn = cache.observe_versions(store, conn, entry_wv=11)
+        self.assertEqual(ep_reconn, ep_fail + 1)
+        self.assertEqual(cache._last_probe_dv, 1)
+        self.assertIsNone(cache.get("projection", ("k", 11, ep_fail)))
+
+        # Steady-state follow-up at dv=1 hits cache without bumping epoch again
+        cache.put("projection", ("k", 11, ep_reconn), {"v": "after-reconnect"})
+        self.assertEqual(cache.observe_versions(store, conn, entry_wv=11), ep_reconn)
+        self.assertEqual(cache.get("projection", ("k", 11, ep_reconn)), {"v": "after-reconnect"})
+
+    def test_files_summary_pending_revision_fallback_survives_symlinked_output_root(self):
+        # P1 regression: pending revision receipt must fall back to 200 DB content (and 304 on ETag)
+        # even when output_root was moved/replaced by a symlink (where writer_for would raise 409).
+        m = self.wb.create(self.owner, NewMeeting(title="待导出修订目录迁移兜底会议", data_scope="synthetic"))
+        mid = m["id"]
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="pr-1", text="合成待导出纪要发言：星桥版本按计划推进。"))
+        self.wb.control(self.owner, mid, "end")
+        self.wb.archive_meeting(mid)
+
+        with self.wb.store.transaction() as db:
+            mr = self.wb.store._get(db, "wb_meeting", mid)
+            mr["summary"] = {
+                "state": "completed",
+                "has_result": True,
+                "result": {
+                    "overview": "星桥网关压测方案已确认（合成测试）。",
+                    "decisions": [{"text": "采用星桥网关二期配置", "source_refs": []}],
+                    "actions": [],
+                    "open_questions": [],
+                    "risks": [],
+                },
+            }
+            visible = self.wb._visible_summary(db, mr)
+            mr["summary"]["visible_hash"] = digest(visible)
+            self.wb.store._put(db, "wb_meeting", mid, mr)
+            self.wb.store._put(db, rev_export.RECORD, mid, {
+                "stage": mr["directory"] + "/.03-会议纪要.tmp",
+                "hash": digest(visible),
+                "created_at": time.time(),
+            })
+
+        # Replace meetings output_root with a symlink to a moved location -> writer_for(m) raises 409!
+        orig_root = self.root / "meetings"
+        moved_root = self.root / "meetings_moved"
+        shutil.move(str(orig_root), str(moved_root))
+        orig_root.symlink_to(moved_root)
+
+        with self.wb.store.read_transaction() as db:
+            mr_chk = self.wb.store._get(db, "wb_meeting", mid)
+            with self.assertRaises(LiveError) as ctx:
+                self.wb.writer_for(mr_chk)
+            self.assertEqual(ctx.exception.status, 409)
+
+        # Owner gets 200 DB fallback + ETag, and 304 on repeat ETag (NOT 409!)
+        r_own = self.client.get(f"/live/v2/meetings/{mid}/files/summary", headers=self.owner_h)
+        self.assertEqual(r_own.status_code, 200, r_own.get_data(as_text=True))
+        body = r_own.get_json()
+        self.assertEqual(body["state"], "unavailable")
+        self.assertIn("星桥网关压测方案已确认", body["content"])
+        self.assertEqual(body["saved_content"], body["content"])
+        etag_own = r_own.headers.get("ETag")
+        self.assertTrue(etag_own)
+
+        r_own_304 = self.client.get(
+            f"/live/v2/meetings/{mid}/files/summary",
+            headers={**self.owner_h, "If-None-Match": etag_own},
+        )
+        self.assertEqual(r_own_304.status_code, 304)
+
+        # Non-owner gets 200 model_only (NOT 409 and NOT owner's 304!)
+        r_mem = self.client.get(
+            f"/live/v2/meetings/{mid}/files/summary",
+            headers={**self.member_h, "If-None-Match": etag_own},
+        )
+        self.assertEqual(r_mem.status_code, 200)
+        self.assertEqual(r_mem.get_json()["state"], "model_only")
+
+        # Non-ended meeting state with pending receipt must still enforce 409
+        with self.wb.store.transaction() as db:
+            mr2 = self.wb.store._get(db, "wb_meeting", mid)
+            mr2["state"] = "cleaning"
+            self.wb.store._put(db, "wb_meeting", mid, mr2)
+        r_cleaning = self.client.get(
+            f"/live/v2/meetings/{mid}/files/summary",
+            headers={**self.owner_h, "If-None-Match": etag_own},
+        )
+        self.assertEqual(r_cleaning.status_code, 409)
 
 
 class Opt4AskGetSessionBatchTests(unittest.TestCase):
@@ -1168,6 +1351,135 @@ class Opt6ConcurrentDiscoveryTests(unittest.TestCase):
         self.assertLess(model.dispatched, 8, f"expected queued tasks cancelled, got dispatched={model.dispatched}")
         # All worker threads cleanly drained before returning!
         self.assertEqual(model.in_flight, 0)
+
+    def test_outcome_unknown_prioritized_over_lower_index_errors_and_preserves_in_flight_on_response(self):
+        # P1 regression: Task 0 fails with ValueError/ModelHTTPError(500), Task 1 (higher idx) raises
+        # RequestOutcomeUnknown -> RequestOutcomeUnknown MUST win (never masked by lower index!).
+        # P2 regression: already-dispatched in-flight sibling receiving HTTP response after cancel_event
+        # MUST still call on_response() so dispatch audit trail has no false unpaired "unknown".
+        segs = self._make_four_window_segments()
+
+        for lower_exc in (ValueError("synthetic contract error"), ModelHTTPError(500)):
+            with self.subTest(lower_exc=type(lower_exc).__name__):
+                wave1_started = threading.Barrier(4, timeout=3.0)
+                before_dispatch_calls = 0
+                on_response_calls = 0
+                cb_lock = threading.Lock()
+
+                def on_before_dispatch():
+                    nonlocal before_dispatch_calls
+                    with cb_lock:
+                        before_dispatch_calls += 1
+
+                def on_resp():
+                    nonlocal on_response_calls
+                    with cb_lock:
+                        on_response_calls += 1
+
+                class _PriorityModel:
+                    def __init__(self):
+                        self.lock = threading.Lock()
+                        self.in_flight = 0
+
+                    def _usage_scope(self, stage, *, correction=False):
+                        return nullcontext()
+
+                    def _structured(self, system, content, contract, *, validate=None, usage_stage=None,
+                                    before_request=None, before_dispatch=None, on_response=None, **kw):
+                        if before_request:
+                            before_request()
+                        if before_dispatch:
+                            before_dispatch()
+                        with self.lock:
+                            self.in_flight += 1
+                        try:
+                            wave1_started.wait()
+                            win = content["window"]
+                            if win == "1/4" and usage_stage == "audit_open":
+                                # Task 0 fails fastest with lower-priority non-unknown error
+                                raise lower_exc
+                            if win == "1/4" and usage_stage == "audit_gap":
+                                # Task 1 (higher index) fails later with RequestOutcomeUnknown
+                                time.sleep(0.03)
+                                raise RequestOutcomeUnknown("synthetic timeout after send")
+                            # Tasks 2 & 3 are already in-flight and receive HTTP response after cancel_event
+                            time.sleep(0.04)
+                            if on_response:
+                                on_response()
+                            return contract.model_validate({"items": []})
+                        finally:
+                            with self.lock:
+                                self.in_flight -= 1
+
+                    def call(self, *a, **kw):
+                        raise AssertionError("stage 3 must not run")
+
+                model = _PriorityModel()
+                with self.assertRaises(RequestOutcomeUnknown):
+                    run_claim_audit_pipeline(
+                        model,
+                        segs,
+                        meeting_id="m-unknown-prio",
+                        before_dispatch=on_before_dispatch,
+                        on_response=on_resp,
+                    )
+                self.assertEqual(model.in_flight, 0)
+                # Wave-2 tasks (4 of 8) were never dispatched
+                self.assertEqual(before_dispatch_calls, 4)
+                # Both succeeding in-flight wave-1 siblings recorded on_response despite cancel_event!
+                self.assertEqual(on_response_calls, 2)
+
+    def test_base_exception_cancels_queued_tasks_in_finally(self):
+        # P1 regression: BaseException interrupting wait MUST set cancel_event & cancel queued futures.
+        import live.claim_audit as ca
+
+        segs = self._make_four_window_segments()
+
+        class _SynthBaseInterrupt(BaseException):
+            pass
+
+        wave1_entered = threading.Barrier(4, timeout=3.0)
+
+        class _SlowModel:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.dispatched = 0
+                self.in_flight = 0
+
+            def _usage_scope(self, stage, *, correction=False):
+                return nullcontext()
+
+            def _structured(self, system, content, contract, *, validate=None, usage_stage=None,
+                            before_request=None, before_dispatch=None, on_response=None, **kw):
+                if before_request:
+                    before_request()
+                if before_dispatch:
+                    before_dispatch()
+                with self.lock:
+                    self.dispatched += 1
+                    self.in_flight += 1
+                try:
+                    if self.dispatched <= 4:
+                        wave1_entered.wait()
+                    time.sleep(0.05)
+                    return contract.model_validate({"items": []})
+                finally:
+                    with self.lock:
+                        self.in_flight -= 1
+
+            def call(self, *a, **kw):
+                raise AssertionError("stage 3 must not run")
+
+        def interrupting_as_completed(_futs):
+            time.sleep(0.01)
+            raise _SynthBaseInterrupt("synthetic interrupt")
+
+        model = _SlowModel()
+        with patch.object(ca, "as_completed", side_effect=interrupting_as_completed):
+            with self.assertRaises(_SynthBaseInterrupt):
+                run_claim_audit_pipeline(model, segs, meeting_id="m-base-exc")
+        self.assertEqual(model.in_flight, 0)
+        self.assertLess(model.dispatched, 8, f"queued tasks must be cancelled on BaseException, got {model.dispatched}")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from collections import OrderedDict
 from pathlib import Path
 import threading
 
-from flask import Flask, Response, abort, g, jsonify, render_template, request
+from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import http_date, parse_date
@@ -67,7 +67,7 @@ _STATIC_SKIP_COMPRESS_EXTS = frozenset({
     ".ogg", ".pdf",
 })
 _HASHED_STATIC_ASSET_RE = re.compile(
-    r"^(?:app/)?(?:chunks|assets)/(?:.+/)?[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$"
+    r"^app/(?:chunks|assets)/(?:.+/)?[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$"
 )
 _STATIC_IMMUTABLE_CC = "public, max-age=31536000, immutable"
 _STATIC_REVALIDATE_CC = "public, max-age=0, must-revalidate"
@@ -403,12 +403,27 @@ class _CachingFlask(Flask):
                 resp.vary.add("Accept-Encoding")
                 return resp
 
-        resp = super().send_static_file(filename)
+        resp = send_file(
+            resolved,
+            mimetype=mimetype,
+            conditional=False,
+            etag=False,
+            last_modified=st.st_mtime,
+        )
+        resp.set_etag(strong_etag.strip('"'))
         resp.headers["Cache-Control"] = cache_control
-        resp.headers["ETag"] = strong_etag
         resp.headers["Last-Modified"] = last_modified
         if compressible:
             resp.vary.add("Accept-Encoding")
+        try:
+            resp.make_conditional(
+                request,
+                accept_ranges=True,
+                complete_length=st.st_size,
+            )
+        except Exception:
+            resp.close()
+            raise
         return resp
 
 

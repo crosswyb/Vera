@@ -2037,6 +2037,33 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             record = m.get("base_files", {}).get("summary")
             require(record is not None, "结束会议后自动生成会议文件", 404)
             require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
+            pending = rev_export.read_receipt(db, mid)
+            if pending:
+                require(m["state"] == "ended", "会议正在清理，暂不可读取待导出修订", 409)
+                etag_before = (
+                    '"fsum:'
+                    + digest(
+                        encode([
+                            self.boot_id,
+                            ver_before,
+                            disk_sig,
+                            m["project_id"],
+                            mid,
+                            principal["id"],
+                            member["role"],
+                            "pending",
+                            record.get("path"),
+                            pending.get("hash"),
+                        ])
+                    )[:32]
+                    + '"'
+                )
+                if if_none_match:
+                    matched = match_if_none_match(if_none_match, etag_before)
+                    if matched and db_still_current():
+                        return None, matched, True
+                payload = self._read_meeting_file_body_in(db, m, member, "summary", record)
+                return payload, (etag_before if db_still_current() else None), False
             file_path = self.writer_for(m).path(record["path"])
             file_sig = self._file_stat_sig(file_path)
             etag_before = (

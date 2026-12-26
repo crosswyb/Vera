@@ -124,8 +124,9 @@ class _MinutesQueryCache:
         """Return a connection-independent external-change epoch without mutating store.write_version."""
         conn_dv = db.execute("PRAGMA data_version").fetchone()[0]
         probe_fn = getattr(store, "_read_probe_data_version", None)
+        has_probe = probe_fn is not None
         probe_dv = None
-        if probe_fn is not None:
+        if has_probe:
             probe_lock = getattr(store, "_version_probe_lock", None)
             if probe_lock is not None:
                 with probe_lock:
@@ -133,14 +134,18 @@ class _MinutesQueryCache:
             else:
                 probe_dv = probe_fn()
         with self._lock:
+            if self._last_wv is not None and entry_wv < self._last_wv:
+                return self._ext_epoch
             changed = False
             if self._last_wv is not None and entry_wv == self._last_wv:
                 prev_conn_dv = self._conn_dv.get(id(db))
                 if prev_conn_dv is not None and conn_dv != prev_conn_dv:
                     changed = True
-                if probe_dv is not None and self._last_probe_dv is not None and probe_dv != self._last_probe_dv:
-                    changed = True
-                elif probe_dv is None and self._last_probe_dv is not None:
+                if has_probe and (
+                    probe_dv is None
+                    or self._last_probe_dv is None
+                    or probe_dv != self._last_probe_dv
+                ):
                     changed = True
             if self._last_wv != entry_wv:
                 self._conn_dv.clear()
@@ -149,7 +154,7 @@ class _MinutesQueryCache:
             if len(self._conn_dv) > 64:
                 self._conn_dv.clear()
                 self._conn_dv[id(db)] = conn_dv
-            if probe_dv is not None:
+            if has_probe:
                 self._last_probe_dv = probe_dv
             if changed:
                 self._ext_epoch += 1
