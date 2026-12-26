@@ -463,6 +463,12 @@ function paintBackgrounds(ctx: CanvasRenderingContext2D, style: CSSStyleDeclarat
 
 // ── Text and backdrop blur ───────────────────────────────────────────────────
 
+const FONT_METRICS_CACHE_MAX = 128
+const fontMetricsCache = new Map<string, { ascent: number; descent: number; space: number }>()
+if (typeof document !== 'undefined' && document.fonts?.addEventListener) {
+  document.fonts.addEventListener('loadingdone', () => fontMetricsCache.clear())
+}
+
 /** Draws one text node line by line, where the page laid it out and in its own font. */
 function drawText(
   ctx: CanvasRenderingContext2D,
@@ -488,16 +494,27 @@ function drawText(
   else if (transform === 'lowercase') text = text.toLocaleLowerCase(lang)
   else if (transform === 'capitalize') text = text.replace(/(^|\s)(\S)/g, (_, gap: string, letter: string) => gap + letter.toUpperCase())
   const rtl = style.direction === 'rtl'
-  ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-  if ('letterSpacing' in ctx) ctx.letterSpacing = style.letterSpacing === 'normal' ? '0px' : style.letterSpacing
+  const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+  const letterSpacing = style.letterSpacing === 'normal' ? '0px' : style.letterSpacing
+  ctx.font = font
+  if ('letterSpacing' in ctx) ctx.letterSpacing = letterSpacing
   ctx.direction = rtl ? 'rtl' : 'ltr'
   ctx.textAlign = 'left'
   ctx.fillStyle = style.color
   ctx.textBaseline = 'alphabetic'
-  const metrics = ctx.measureText('Hgİş')
-  const ascent = metrics.fontBoundingBoxAscent
-  const descent = metrics.fontBoundingBoxDescent
-  const space = ctx.measureText(' ').width
+  const metricsKey = `${font}|${letterSpacing}`
+  let fm = fontMetricsCache.get(metricsKey)
+  if (!fm) {
+    if (fontMetricsCache.size >= FONT_METRICS_CACHE_MAX) fontMetricsCache.clear()
+    const metrics = ctx.measureText('Hgİş')
+    fm = {
+      ascent: metrics.fontBoundingBoxAscent,
+      descent: metrics.fontBoundingBoxDescent,
+      space: ctx.measureText(' ').width,
+    }
+    fontMetricsCache.set(metricsKey, fm)
+  }
+  const { ascent, descent, space } = fm
   // Fill each line with as many words as fit (a single line takes them all).
   const words = text.split(' ')
   let next = 0
@@ -662,22 +679,32 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
   const originX = origin.left
   const originY = origin.top
   const deferred: { element: Element; opacity: number }[] = []
-  const intersects = (rect: DOMRect) =>
-    !region || (rect.right > region.left && rect.left < region.right && rect.bottom > region.top && rect.top < region.bottom)
+  type RectLike = { left: number; top: number; right: number; bottom: number }
+  const hits = (rect: DOMRect, clip: RectLike | undefined) =>
+    !clip || (rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
+  const isClippingOverflow = (value: string) =>
+    value === 'hidden' || value === 'auto' || value === 'scroll' || value === 'clip' || value === 'overlay'
   const lang = localeOf(document.documentElement.lang)
   const range = document.createRange()
 
-  const walk = (element: Element, parentOpacity: number, isDeferred = false, style = getComputedStyle(element), measured?: DOMRect) => {
+  const walk = (
+    element: Element,
+    parentOpacity: number,
+    isDeferred = false,
+    style = getComputedStyle(element),
+    measured?: DOMRect,
+    clip: RectLike | undefined = region,
+  ) => {
     if (skip?.(element)) return
     if (style.display === 'none' || style.visibility === 'hidden') return
-    const opacity = parentOpacity * Number(style.opacity)
+    const opacity = parentOpacity * (style.opacity === '' ? 1 : Number(style.opacity))
     if (opacity < 0.01) return
     if (!isDeferred && element !== root && (style.position === 'fixed' || style.position === 'sticky')) {
       deferred.push({ element, opacity: parentOpacity })
       found?.pinned.push(element)
       return
     }
-    const drawChildren = () => {
+    const drawChildren = (childClip: RectLike | undefined) => {
       const inFlexOrGrid = /flex|grid/.test(style.display)
       const children: { node: ChildNode; childStyle: CSSStyleDeclaration | null; layer: number; z: number; rect?: DOMRect }[] = []
       for (const node of element.childNodes) {
@@ -685,39 +712,41 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
           children.push({ node, childStyle: null, layer: 1, z: 0 })
           continue
         }
+        if (skip?.(node)) continue
+        // Cull siblings outside the clip before calling getComputedStyle (the main traversal cost).
+        // Empty rects (including `display: contents`) and boxes still intersecting the outer
+        // `region` (so `position: fixed` / `sticky` descendants inside an overflow container stay
+        // deferred and unclipped) still proceed to style inspection.
+        const rect = node.getBoundingClientRect()
+        if (!isEmpty(rect) && !hits(rect, childClip) && (!region || !hits(rect, region))) continue
         const childStyle = getComputedStyle(node)
-        // Most siblings on the way down to the region lie outside it, and nothing of such a box is
-        // painted (see `walk`): it is left out here, before its place among its siblings is worked
-        // out, which takes most of what is read of an element. Kept whatever its box: an element
-        // pinned to the viewport (it is met again at the end, and reported in `found`) and one
-        // without a box of its own (`display: contents`).
-        let rect: DOMRect | undefined
+        if (childStyle.display === 'none' || childStyle.visibility === 'hidden') continue
         if (childStyle.position !== 'fixed' && childStyle.position !== 'sticky' && childStyle.display !== 'contents') {
-          rect = node.getBoundingClientRect()
-          if (isEmpty(rect) || !intersects(rect)) continue
+          if (isEmpty(rect) || !hits(rect, childClip)) continue
         }
         const [layer, z] = layerOf(childStyle, inFlexOrGrid)
-        children.push({ node, childStyle, layer, z, rect })
+        children.push({ node, childStyle, layer, z, rect: childStyle.display === 'contents' ? undefined : rect })
       }
       // The sort is stable: within a layer, document order.
-      children.sort((a, b) => a.layer - b.layer || a.z - b.z)
+      if (children.length > 1) children.sort((a, b) => a.layer - b.layer || a.z - b.z)
+      const isVisible = (r: DOMRect) => hits(r, childClip)
       for (const { node, childStyle, rect } of children) {
-        if (childStyle) walk(node as Element, opacity, false, childStyle, rect)
+        if (childStyle) walk(node as Element, opacity, false, childStyle, rect, childClip)
         else if (node.nodeType === Node.TEXT_NODE) {
           ctx.globalAlpha = opacity
-          drawText(ctx, node as Text, style, originX, originY, lang, intersects, range)
+          drawText(ctx, node as Text, style, originX, originY, lang, isVisible, range)
         }
       }
     }
     if (style.display === 'contents') {
-      drawChildren()
+      drawChildren(clip)
       return
     }
     // (Nothing on the page moves during a walk: a box measured among its siblings is still right.)
     const rect = measured ?? element.getBoundingClientRect()
     // Screen-reader-only text (a 1 px square) and empty boxes are not painted, a hairline is;
     // nothing outside the region is visited.
-    if (isEmpty(rect) || !intersects(rect)) return
+    if (isEmpty(rect) || !hits(rect, clip)) return
     if (found) {
       if (isDeferred) found.touched = true
       else if (!found.loose) {
@@ -737,12 +766,20 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       ctx.clip(shape)
     }
     try {
-      paintBox(element, style, rect, box, opacity, drawChildren)
+      paintBox(element, style, rect, box, opacity, drawChildren, clip)
     } finally {
       if (shape) ctx.restore()
     }
   }
-  const paintBox = (element: Element, style: CSSStyleDeclaration, rect: DOMRect, box: Box, opacity: number, drawChildren: () => void) => {
+  const paintBox = (
+    element: Element,
+    style: CSSStyleDeclaration,
+    rect: DOMRect,
+    box: Box,
+    opacity: number,
+    drawChildren: (childClip: RectLike | undefined) => void,
+    clip: RectLike | undefined,
+  ) => {
     const radius = Math.min(parseFloat(style.borderTopLeftRadius) || 0, rect.width / 2, rect.height / 2)
     // Frosted veil (backdrop-filter: blur): blur what is already painted beneath it first,
     // otherwise text behind a translucent veil shows up sharp in the glass.
@@ -758,13 +795,13 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       ctx.fill()
     }
     if (hasBox && style.backgroundImage !== 'none') {
-      // The part of the box inside the region: only the tiles that reach it are painted.
+      // The part of the box inside the clip: only the tiles that reach it are painted.
       const bounds = { ...box }
-      if (region) {
-        bounds.x = Math.max(box.x, region.left - originX)
-        bounds.y = Math.max(box.y, region.top - originY)
-        bounds.w = Math.min(box.x + box.w, region.right - originX) - bounds.x
-        bounds.h = Math.min(box.y + box.h, region.bottom - originY) - bounds.y
+      if (clip) {
+        bounds.x = Math.max(box.x, clip.left - originX)
+        bounds.y = Math.max(box.y, clip.top - originY)
+        bounds.w = Math.min(box.x + box.w, clip.right - originX) - bounds.x
+        bounds.h = Math.min(box.y + box.h, clip.bottom - originY) - bounds.y
       }
       // A fixed background is laid out in the viewport, whatever the element's box.
       const area: Box = style.backgroundAttachment.includes('fixed') ? { x: -originX, y: -originY, w: innerWidth, h: innerHeight } : box
@@ -806,14 +843,31 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       if (element.readyState >= 2 && element.videoWidth && isClean(element, element.currentSrc)) drawFitted(ctx, element, element.videoWidth, element.videoHeight, box, radius, style)
       return
     }
-    const clips = element !== root && style.overflow !== 'visible' && element !== document.body && element !== document.documentElement
+    const clipsAll = isClippingOverflow(style.overflow)
+    const clipsX = clipsAll || isClippingOverflow(style.overflowX)
+    const clipsY = clipsAll || isClippingOverflow(style.overflowY)
+    const clips =
+      element !== root &&
+      element !== document.body &&
+      element !== document.documentElement &&
+      (clipsX || clipsY)
+    let nextClip = clip
     if (clips) {
       ctx.save()
       ctx.beginPath()
       ctx.roundRect(box.x, box.y, box.w, box.h, radius)
       ctx.clip()
+      const left = clipsX ? (clip ? Math.max(clip.left, rect.left) : rect.left) : (clip?.left ?? -Infinity)
+      const right = clipsX ? (clip ? Math.min(clip.right, rect.right) : rect.right) : (clip?.right ?? Infinity)
+      const top = clipsY ? (clip ? Math.max(clip.top, rect.top) : rect.top) : (clip?.top ?? -Infinity)
+      const bottom = clipsY ? (clip ? Math.min(clip.bottom, rect.bottom) : rect.bottom) : (clip?.bottom ?? Infinity)
+      nextClip = { left, top, right, bottom }
+      if (nextClip.right <= nextClip.left || nextClip.bottom <= nextClip.top) {
+        ctx.restore()
+        return
+      }
     }
-    drawChildren()
+    drawChildren(nextClip)
     if (clips) ctx.restore()
   }
   walk(root, 1)
