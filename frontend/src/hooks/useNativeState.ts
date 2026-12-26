@@ -147,6 +147,7 @@ export function useNativeState(callbacks?: {
   onStorageChanged?: () => void
   onMeetingDirty?: (meetingId?: string) => void
   onSpeechSettingsChanged?: () => void
+  onSpeechInputChange?: (kind: 'live' | 'file', source?: NativeState['audioSource']) => void
 }) {
   const [nativeState, setNativeState] = useState<NativeState | null>(() => readInitialNativeState())
   const nativeStateRef = useRef<NativeState | null>(nativeState)
@@ -170,6 +171,22 @@ export function useNativeState(callbacks?: {
         publishAudioLevels(detail)
         if (nativeStatesEqualIgnoringAudioLevels(nativeStateRef.current, detail)) {
           return
+        }
+        // Two native events may be batched into a single render. Observe
+        // A → B → A at the event boundary before React drops the middle state.
+        const previous = nativeStateRef.current
+        if (previous) {
+          if (detail.speechLiveProvider && previous.speechLiveProvider &&
+              detail.speechLiveProvider !== previous.speechLiveProvider) {
+            callbacksRef.current?.onSpeechInputChange?.('live')
+          } else if (detail.audioSourceRevision !== previous.audioSourceRevision ||
+                     (detail.audioSource && detail.audioSource !== (previous.audioSource || 'system'))) {
+            callbacksRef.current?.onSpeechInputChange?.('live', detail.audioSource)
+          }
+          if (detail.speechFileProvider && previous.speechFileProvider &&
+              detail.speechFileProvider !== previous.speechFileProvider) {
+            callbacksRef.current?.onSpeechInputChange?.('file')
+          }
         }
         nativeStateRef.current = detail
         setNativeState(detail)

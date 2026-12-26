@@ -149,6 +149,43 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifyLiveInputSelection() throws {
+        let domain = "vera.source-test." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: domain)!
+        defer { preferences.removePersistentDomain(forName: domain) }
+        preferences.set("microphone", forKey: "liveAudioInput")
+        let host = DesktopController()
+        host.liveInput = LiveInputSelection(defaults: preferences)
+        precondition(host.liveInput.input == .microphone && host.liveInput.revision == 0)
+
+        func registeredRevision(_ input: LiveAudioInput, provider: String = "dashscope") throws -> Int? {
+            let data = try host.recordingBody(epoch: "fixture", input: input, provider: provider, speakerReady: true)
+            let request = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(request["sources"] as? [String] == input.sources.map(\.rawValue))
+            return request["source_revision"] as? Int
+        }
+        let planned = try registeredRevision(.both)
+        precondition(planned == 1 && host.liveInput.revision == 0, "Registration changed the selection before startup")
+        host.selectInput(.both)
+        host.selectInput(.both)
+        let registered = try registeredRevision(.both)
+        precondition(registered == planned && host.liveInput.revision == 1)
+        host.selectInput(.microphone)
+        let restored = LiveInputSelection(defaults: UserDefaults(suiteName: domain)!)
+        precondition(restored.input == .microphone && restored.revision == 2,
+                     "Returning to the previous source must not restore a prior cloud grant")
+        for local in ["apple_local", "qwen_local"] {
+            let revision = try registeredRevision(.system, provider: local)
+            precondition(revision == nil)
+        }
+        preferences.set(9_007_199_254_740_991, forKey: "liveAudioInputRevision")
+        host.liveInput = LiveInputSelection(defaults: preferences)
+        let wrapped = try registeredRevision(.system)
+        host.selectInput(.system)
+        precondition(wrapped == 1 && host.liveInput.revision == 1)
+        print("Audio input revision passed (projection, repeat, reload, local registration, JS upper bound).")
+    }
+
     @MainActor static func verifySpeechSelectionIsolation() async throws {
         let host = DesktopController()
         host.port = 9999
@@ -159,7 +196,23 @@ extension DesktopController {
         defer { host.session.invalidateAndCancel() }
         let local = ExpectedSpeech(message: ["expectedSpeechProvider": "apple_local"])!
         try host.verifySpeechSelection(local, provider: host.speechFileProvider)
+        let menuChoices = ["apple_local", "qwen_local"].map { provider in
+            let choice = ExpectedSpeech(localProvider: provider)!
+            precondition(choice.provider == provider && choice.revision == nil)
+            return choice
+        }
         try await host.refreshSpeechConfiguration()
+        precondition(ExpectedSpeech(localProvider: host.speechLiveProvider) == nil,
+                     "Cloud speech must go through the workbench confirmation flow")
+        for choice in menuChoices {
+            try host.verifySpeechSelection(choice, provider: choice.provider)
+            do {
+                try host.verifySpeechSelection(choice, provider: host.speechLiveProvider)
+                preconditionFailure("A local menu action changed to cloud during refresh")
+            } catch let error as DesktopError {
+                precondition(error.message.contains("重新确认"))
+            }
+        }
         for provider in [host.speechFileProvider, host.speechLiveProvider] {
             let prior = ExpectedSpeech(message: ["expectedSpeechProvider": provider, "expectedSpeechRevision": 7])!
             for stale in [local, prior] {
@@ -176,7 +229,7 @@ extension DesktopController {
         }
         precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek"]) == nil)
         precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek", "expectedSpeechRevision": true]) == nil)
-        print("Speech selection refresh passed (file/live, provider change, revision change, retry, legacy).")
+        print("Speech selection refresh passed (file/live, provider change, revision change, retry, legacy, local menu).")
     }
 
     @MainActor static func verifyAudioSelectionIsolation() async throws {
@@ -1940,6 +1993,7 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        try DesktopController.verifyLiveInputSelection()
         try await DesktopController.verifySpeechSelectionIsolation()
         try await DesktopController.verifyAudioSelectionIsolation()
         try await DesktopController.verifyHostAuditContracts()

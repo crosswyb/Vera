@@ -35,6 +35,7 @@ async function boot(options: {
   duplicate?: boolean
   missingSpeechSettings?: boolean
   permissionsGate?: Promise<void>
+  failedCloudImport?: boolean
   speech?: { revision: number; provider: string }
 } = {}) {
   const calls: Record<string, unknown>[] = []
@@ -98,6 +99,15 @@ async function boot(options: {
     if (url.endsWith('/snapshot')) return Response.json({
       meeting: options.archived ? {
         ...meeting, state: 'ended', audio_import: { import_id: 'imp', state: 'completed', audio_digest: file.digest },
+        recordings: [{ id: 'imp:file', source: 'file', epoch: 'imp', state: 'saved', duration_ms: 2000 }],
+      } : created && options.failedCloudImport ? {
+        ...meeting,
+        speech_authorization: {
+          state: 'authorized', provider: 'deepseek', kind: 'file', sources: ['file'],
+          destination: 'https://api.deepseek.com/v1/tools/asr', audio_digest: file.digest,
+          settings_revision: options.speech?.revision,
+        },
+        audio_import: { import_id: 'imp', state: 'failed', provider: 'deepseek', audio_digest: file.digest },
         recordings: [{ id: 'imp:file', source: 'file', epoch: 'imp', state: 'saved', duration_ms: 2000 }],
       } : meeting,
       questions: [], documents: [], segments: [],
@@ -270,6 +280,24 @@ describe('audio selection lifetime', () => {
     expect(dialog.getByLabelText(/允许自动检索/)).not.toBeChecked()
     fireEvent.click(dialog.getByRole('button', { name: '导入并转写' }))
     await waitFor(() => expect(edits[0]?.body).toMatchObject({ model: false, search: false, auto_search: false }))
+  })
+
+  it('reuses the newly confirmed file grant on a failed import when nothing changed after approval', async () => {
+    const speech = { provider: 'apple_local', revision: 1 }
+    const { open, pick, edits, messages } = await boot({ failedCloudImport: true, speech })
+    const dialog = await open()
+    const requestId = pick(dialog)
+    speech.provider = 'deepseek'
+    speech.revision++
+    publish({ audioSelectionRequestId: requestId, audioFile: file, speechFileProvider: 'deepseek' })
+    fireEvent(window, new CustomEvent('zsjh-speech-settings-changed'))
+    fireEvent.click(await dialog.findByLabelText('同意上传选定文件进行转写'))
+    fireEvent.click(dialog.getByRole('button', { name: '导入并转写' }))
+    await waitFor(() => expect(messages('importAudioFile')).toHaveLength(1))
+    fireEvent.click(await screen.findByRole('button', { name: '继续导入' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(messages('useMeetingAudio')).toHaveLength(1)
+    expect(edits.filter(edit => edit.path.endsWith('/speech-authorization'))).toHaveLength(1)
   })
 
   it('pins both speech settings and the source for a new live meeting', async () => {

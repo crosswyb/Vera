@@ -130,6 +130,8 @@ export interface SummaryStatusInfo {
 }
 
 export interface SpeechAuthorizationInfo {
+  settings_revision?: number
+  source_revision?: number
   audio_digest?: string
   state?: 'authorized' | 'revoked' | string
   authorized?: boolean
@@ -976,6 +978,7 @@ export interface NativeState {
   audioSelectionRequestId?: string
   audioFileError?: string
   audioSource?: AudioSourceKind
+  audioSourceRevision?: number
   sourceLevels?: Record<string, number>
   sourceFrames?: Record<string, number>
   captureProblem?: string | null

@@ -219,6 +219,118 @@ class SpeechSessionTest(unittest.TestCase):
         completed = self.wb.finish_import(agent, mid, AudioImportFinish(import_id='resume-file', state='completed'))
         self.assertEqual(completed['audio_import']['transcript_state'], 'saved')
 
+    def test_live_source_revision_must_match_after_relaunch(self):
+        def register(source_revision):
+            return self.client.post(self.url('recordings', internal=True), headers=self.native_headers, json={
+                'provider': 'dashscope', 'recording_id': 'run-1', 'sources': ['system'],
+                'settings_revision': self.wb.provider_settings.current.revision, 'source_revision': source_revision,
+            })
+
+        self.assertEqual(self.authorize().status_code, 200)
+        self.assertEqual(register(0).status_code, 409)
+        first = self.authorize(source_revision=0).get_json()
+        self.assertEqual(first['source_revision'], 0)
+        self.assertEqual(self.capture().status_code, 409)
+        # A different host session has switched to microphone and back.
+        self.assertEqual(register(2).status_code, 409)
+        refreshed = self.authorize(source_revision=2).get_json()
+        self.assertEqual(refreshed['version'], first['version'])
+        self.assertEqual(self.snapshot()['meeting']['speech_authorization']['source_revision'], 2)
+        self.assertEqual(self.authorize(source_revision=2).get_json(), refreshed)
+        self.assertEqual(register(0).status_code, 409)
+        self.assertEqual(register(2).status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+
+    def test_source_revision_is_live_only_and_a_nonnegative_safe_integer(self):
+        for invalid in (-1, True, 1.5, 2 ** 53):
+            with self.subTest(value=invalid):
+                self.assertEqual(self.authorize(source_revision=invalid).status_code, 400)
+        self.assertEqual(self.authorize(source_revision=2 ** 53 - 1).status_code, 200)
+        self.assertEqual(self.authorize(provider='deepseek', kind='file', sources=('file',),
+                                        source_revision=1, audio_digest='a' * 64).status_code, 400)
+
+    def test_new_capture_rechecks_settings_after_local_round_trip(self):
+        self.assertEqual(self.authorize().status_code, 200)
+        initial = self.wb.provider_settings.current
+        local = initial.speech.model_copy(update={'live_provider': 'apple_local'})
+        self.wb.provider_settings.commit(initial.model_copy(update={'revision': 2, 'speech': local}))
+        self.wb.provider_settings.commit(initial.model_copy(update={'revision': 3}))
+        self.assertEqual(self.capture().status_code, 409)
+        refreshed = self.authorize().get_json()
+        self.assertEqual(refreshed['settings_revision'], 3)
+        self.assertEqual(self.authorize().get_json(), refreshed)
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+
+    def test_reconfirming_unchanged_scope_does_not_cut_active_lease(self):
+        grant = self.authorize().get_json()
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+        initial = self.wb.provider_settings.current
+        self.wb.provider_settings.commit(initial.model_copy(update={'revision': 2}))
+        self.assertEqual(self.session(renew=True).status_code, 200)
+        refreshed = self.authorize().get_json()
+        self.assertEqual(refreshed['settings_revision'], 2)
+        self.assertEqual(refreshed['version'], grant['version'])
+        self.assertEqual(self.session(renew=True).status_code, 200)
+        revoke = self.client.put(self.url('speech-authorization'), headers=self.owner_headers, json={'revoke': True})
+        self.assertEqual(revoke.status_code, 200)
+        self.assertEqual(self.session(renew=True).status_code, 409)
+
+    def test_cloud_resume_after_switch_to_local_needs_current_consent(self):
+        mid, agent, _ = self._failed_file_import()
+        initial = self.wb.provider_settings.current
+        local = initial.speech.model_copy(update={'file_provider': 'qwen_local'})
+        self.wb.provider_settings.commit(initial.model_copy(update={'revision': 2, 'speech': local}))
+        resume = AudioImportResume(import_id='resume-file')
+        with self.assertRaisesRegex(LiveError, '确认'):
+            self.wb.resume_import(agent, mid, resume)
+        job = self.wb.snapshot(self.owner, mid)['meeting']['audio_import']
+        self.assertEqual((job['state'], job['processed_ms']), ('failed', 60000))
+        self.wb.speech_authorize(self.owner, mid, SpeechAuthorization(
+            provider='deepseek', kind='file', sources=['file'], revision=2))
+        resumed = self.wb.resume_import(agent, mid, resume)['audio_import']
+        self.assertEqual((resumed['provider'], resumed['resume_from_ms']), ('deepseek', 60000))
+
+    def test_legacy_live_grant_needs_confirmation_before_new_capture(self):
+        first = self.authorize().get_json()
+        with self.wb.store.transaction() as db:
+            row = self.wb.store._get(db, 'wb_meeting', self.mid)
+            row['speech_authorization'].pop('settings_revision', None)
+            self.wb.store._put(db, 'wb_meeting', self.mid, row)
+        self.assertEqual(self.capture().status_code, 409)
+        self.assertEqual(self.authorize().get_json()['version'], first['version'])
+        self.assertEqual(self.capture().status_code, 200)
+
+    def _legacy_checkpoint(self):
+        mid, agent, _ = self._failed_file_import()
+        with self.wb.store.transaction() as db:
+            row = self.wb.store._get(db, 'wb_meeting', mid)
+            row['speech_authorization'].pop('settings_revision', None)
+            self.wb.store._put(db, 'wb_meeting', mid, row)
+        return mid, agent
+
+    def test_legacy_grant_can_resume_at_original_checkpoint_revision(self):
+        mid, agent = self._legacy_checkpoint()
+        job = self.wb.resume_import(agent, mid, AudioImportResume(import_id='resume-file'))['audio_import']
+        self.assertEqual((job['provider'], job['resume_from_ms']), ('deepseek', 60000))
+
+    def test_legacy_checkpoint_cannot_attest_to_a_different_grant(self):
+        mid, agent = self._legacy_checkpoint()
+        with self.wb.store.transaction() as db:
+            row = self.wb.store._get(db, 'wb_meeting', mid)
+            row['speech_authorization']['version'] += 1
+            self.wb.store._put(db, 'wb_meeting', mid, row)
+        with self.assertRaisesRegex(LiveError, '确认'):
+            self.wb.resume_import(agent, mid, AudioImportResume(import_id='resume-file'))
+
+    def test_legacy_grant_can_resume_only_at_original_checkpoint_revision(self):
+        mid, agent = self._legacy_checkpoint()
+        initial = self.wb.provider_settings.current
+        self.wb.provider_settings.commit(initial.model_copy(update={'revision': 2}))
+        with self.assertRaisesRegex(LiveError, '确认'):
+            self.wb.resume_import(agent, mid, AudioImportResume(import_id='resume-file'))
+
     def test_scope_checks_native_token_provider_destination_and_sources(self):
         self.assertEqual(self.authorize(provider='deepseek').status_code, 400)
         self.assertEqual(self.capture(provider='deepseek').status_code, 400)

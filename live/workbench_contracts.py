@@ -39,6 +39,7 @@ class DeleteMeeting(Contract):
 
 
 class SpeechAuthorization(Contract):
+    source_revision: int | None = Field(default=None, strict=True, ge=0, le=2**53 - 1)
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     revoke: bool = False
     provider: Literal["dashscope", "deepseek"] | None = None
@@ -54,6 +55,7 @@ class SpeechAuthorization(Contract):
         else:
             allowed = {"file"} if self.kind == "file" else {"system", "microphone"}
             if (self.kind is None or self.provider is None or self.revision is None or not self.sources
+                    or (self.kind == 'file' and self.source_revision is not None)
                     or not set(self.sources) <= allowed or len(set(self.sources)) != len(self.sources)):
                 raise ValueError("invalid speech scope")
         return self
@@ -103,6 +105,7 @@ class TranscriptCorrection(Contract):
 
 
 class RecordingStart(Contract):
+    source_revision: int | None = Field(default=None, strict=True, ge=0, le=2**53 - 1)
     speaker_ready: bool = False
     recording_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
     sources: list[Literal["system", "microphone"]] = Field(min_length=1, max_length=2)

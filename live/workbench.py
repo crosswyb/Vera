@@ -1777,7 +1777,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # reconfirmed the same meeting after changing the provider
             # settings, which gives the resumed task a new authorization
             # version and endpoint snapshot.
-            speech = self._configured_speech(m, provider, "file", ["file"], self.provider_settings.current.revision)
+            speech = self._configured_speech(
+                m, provider, "file", ["file"], self.provider_settings.current.revision, resume=True)
             require(m["speech_authorization"].get("audio_digest") == actual,
                     "上传授权与录音不一致，请重新确认", 409)
             recording = next((row for row in m.get("recordings", [])

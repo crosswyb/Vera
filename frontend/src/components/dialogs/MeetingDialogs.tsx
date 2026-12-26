@@ -26,7 +26,7 @@ import type {
   NativeState,
   ServiceSettingsResponse,
 } from '../../lib/types'
-import { computeSpeechUploadScope, hasSpeechScopeChanged, type SpeechUploadScope } from '../../lib/speechConsent'
+import { computeSpeechUploadScope, type SpeechUploadScope } from '../../lib/speechConsent'
 import {
   formatBytes,
   meetingDurationText,
@@ -165,6 +165,8 @@ function SpeechSettingsUnavailable() {
 /* 1. Start Meeting Dialog */
 function StartMeetingDialogInner({
   open,
+  created = false,
+  inputVersion = 0,
   effectiveTheme = 'light',
   onOpenChange,
   settings,
@@ -185,6 +187,8 @@ function StartMeetingDialogInner({
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
+  created?: boolean
+  inputVersion?: number
   syntheticSpeaker?:boolean
   onCreate: (opts: {
     title: string
@@ -211,7 +215,6 @@ function StartMeetingDialogInner({
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const prevScopeRef = useRef<SpeechUploadScope | null>(null)
   const focusRef = useQuietDialogFocus(open)
 
   const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
@@ -228,14 +231,17 @@ function StartMeetingDialogInner({
         `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
       )
       setScope('real');setSpeakerMode('off')
-      setAudioSource(defaultAudioSource)
       setApproved(undefined)
       setApprovedSearch(undefined)
       setExampleResearch(true)
       setUploadAgreed(false)
       setError('')
     }
-  }, [open, defaultAudioSource])
+  }, [open])
+
+  useEffect(() => {
+    setAudioSource(defaultAudioSource)
+  }, [defaultAudioSource])
 
   useEffect(() => {
     setApproved(undefined)
@@ -248,15 +254,16 @@ function StartMeetingDialogInner({
 
   // Clear consent whenever speech destination or source changes
   useEffect(() => {
-    if (hasSpeechScopeChanged(prevScopeRef.current, speechScope)) {
-      setUploadAgreed(false)
-    }
-    prevScopeRef.current = speechScope
-  }, [speechScope.signature])
+    setUploadAgreed(false)
+  }, [speechScope.signature, speechScope.revision, inputVersion, scope])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!title.trim() || busy || unavailable) return
+    if (Array.from(title.trim()).length > 120 || /[\u0000-\u001f\u007f]/.test(title.trim())) {
+      setError('会议名称需为 1～120 个字符，不能包含换行或控制字符。')
+      return
+    }
     if (needsConsent && !uploadAgreed) {
       setError('请先勾选同意上传选定音源进行云端实时转写。')
       return
@@ -296,8 +303,10 @@ function StartMeetingDialogInner({
           <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
-              title="开始一场会议"
-              description="自动收音转写，同步识别待查证问题"
+              title={created ? '会议已创建' : '开始一场会议'}
+              description={created
+                ? scope === 'synthetic' ? '可重试进入示例会议，无需再次授权。' : '可继续收听，取消后仍可从会议列表进入。'
+                : '自动收音转写，同步识别待查证问题'}
               onClose={() => onOpenChange(false)}
             />
 
@@ -323,6 +332,7 @@ function StartMeetingDialogInner({
                   </label>
                   <select
                     id="meeting-scope"
+                    disabled={created}
                     value={scope}
                     onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setSpeakerMode('off');setScope(e.target.value as 'real' | 'synthetic') }}
                     className="mac-select w-full"
@@ -353,7 +363,7 @@ function StartMeetingDialogInner({
                 )}
               </div>
 
-              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
+              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset disabled={created} className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
                 <label>声音用途 <select className="mac-select" value={speakerMode} onChange={e=>setSpeakerMode(e.target.value as NewSpeakerMode)}>
                   <option value="off">关闭，不读声音库</option><option value="groups">仅本场匿名分组</option><option value="live">本场分组，并允许实时比对</option>
                 </select></label>
@@ -390,7 +400,7 @@ function StartMeetingDialogInner({
                 <input
                   type="checkbox"
                   checked={allowResearch}
-                  disabled={scope === 'real' && !recipient}
+                  disabled={created || (scope === 'real' && !recipient)}
                   onChange={(e) => {
                     if (scope === 'synthetic') setExampleResearch(e.target.checked)
                     else {
@@ -406,7 +416,7 @@ function StartMeetingDialogInner({
                 <ModelDestination recipient={recipient} />
                 <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
                   <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
-                    disabled={!allowResearch || !searchRecipient}
+                    disabled={created || !allowResearch || !searchRecipient}
                     onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
                   <span>允许向搜索服务发送公开检索词并自动查证</span>
                 </label>
@@ -433,7 +443,8 @@ function StartMeetingDialogInner({
                 disabled={busy || !title.trim() || unavailable || (needsConsent && !uploadAgreed)}
                 className="mac-btn-primary !px-4"
               >
-                {busy ? '创建中…' : scope === 'real' && nativeAvailable ? '创建并开始收听' : '创建会议'}
+                {busy ? (created ? '准备中…' : '创建中…') : scope === 'real' && nativeAvailable
+                  ? (created ? '开始收听' : '创建并开始收听') : (created ? '进入会议' : '创建会议')}
               </button>
             </div>
           </form>
@@ -459,6 +470,7 @@ function ImportAudioDialogInner({
   nativeAvailable,
   nativeState,
   selectionRequestId,
+  inputVersion = 0,
   expectedAudioDigest,
   retranscribeMeetingId,
   retranscribeMeetingTitle,
@@ -474,6 +486,7 @@ function ImportAudioDialogInner({
   nativeAvailable: boolean
   nativeState: NativeState | null
   selectionRequestId?: string
+  inputVersion?: number
   expectedAudioDigest?: string
   retranscribeMeetingId?: string | null
   retranscribeMeetingTitle?: string
@@ -568,7 +581,7 @@ function ImportAudioDialogInner({
     }
   }, [open, audioFile?.id, retranscribeMeetingTitle])
 
-  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature])
+  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature, speechScope.revision, inputVersion])
   const uploadAgreed = approvedUpload === uploadKey
   useEffect(() => {
     setApprovedUpload(undefined)
@@ -859,7 +872,7 @@ function SpeechConsentDialogInner({
               title={isFileScope ? '允许上传音频继续转写？' : '允许本场上传音频？'}
               description={
                 isFileScope
-                  ? '当前已启用云端文件语音转写，勾选确认后继续上传音频文件进行转写'
+                  ? '本次将沿用原任务的云端服务继续转写，不会更改当前偏好。'
                   : '当前已启用云端实时语音转写，勾选确认后开始上传收听音频'
               }
               onClose={() => onOpenChange(false)}

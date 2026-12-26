@@ -144,6 +144,14 @@ function expectedSpeech(settings: ServiceSettingsResponse | null, scope: SpeechU
   return { expectedSpeechProvider: scope.provider, expectedSpeechRevision: settings?.revision }
 }
 
+// New meetings select their source only after the grant is saved. Mirror
+// the native counter, including its wrap at the last safe JS integer.
+function expectedSourceRevision(state: NativeState | null, source: AudioSourceKind) {
+  const revision = state?.audioSourceRevision
+  if (revision === undefined || (state?.audioSource || 'system') === source) return revision
+  return revision === Number.MAX_SAFE_INTEGER ? 1 : revision + 1
+}
+
 function matchesSelection(session: ImportSession, state: NativeState | null) {
   if (state?.audioSelectionRequestId === session.requestId) return true
   const retry = session.retry
@@ -748,8 +756,21 @@ export function App() {
 
   // Dialog states
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
+  const [meetingCreated, setMeetingCreated] = useState(false)
+  const newMeetingAttempt = useRef<{
+    creating?: boolean
+    meeting?: MeetingRecord
+    title?: string
+    speakerReceipt?: string
+    grant?: { signature: string; revision: number; input: number }
+  }>({})
   const liveStartGeneration = useRef(0)
   const newMeetingGeneration = liveStartGeneration.current
+  const [speechInputs, setSpeechInputs] = useState({ live: 0, file: 0 })
+  const speechInputsRef = useRef(speechInputs)
+  const renewedGrants = useRef({ live: new Set<string>(), file: new Set<string>() })
+  const confirmedNewSource = useRef<{ meetingId: string; source: AudioSourceKind } | null>(null)
+  const lastLiveStart = useRef<NativeState | null>(null)
   const [importSession, setImportSession] = useState<ImportSession | null>(null)
   const importAttemptRef = useRef<{
     session: ImportSession
@@ -885,6 +906,24 @@ export function App() {
     postNative({ action: 'discardAudioSelection', requestId: pending.requestId })
   }, [])
 
+  const invalidateSpeechInput = useCallback((kind: 'live' | 'file', source?: AudioSourceKind) => {
+    const previous = speechInputsRef.current
+    speechInputsRef.current = { ...previous, [kind]: previous[kind] + 1 }
+    setSpeechInputs(speechInputsRef.current)
+    renewedGrants.current[kind].clear()
+    if (kind === 'live') {
+      // Selecting a different source while creating a meeting was part of
+      // the grant just confirmed. Its native echo is valid for that meeting.
+      const confirmed = confirmedNewSource.current
+      if (confirmed && source === confirmed.source) renewedGrants.current.live.add(confirmed.meetingId)
+      confirmedNewSource.current = null
+    } else {
+      cancelPendingResume()
+    }
+    setSpeechConsentState(state => state.open && state.scope?.kind === kind
+      ? { ...state, open: false, pendingAction: null } : state)
+  }, [cancelPendingResume])
+
   const { nativeState } = useNativeState({
     onVaultRoute: (mid, sid, rev) => {
       if (!nativeAvailable || !isOwner) return
@@ -928,8 +967,11 @@ export function App() {
       }
     },
     onSpeechSettingsChanged: () => {
+      invalidateSpeechInput('live')
+      invalidateSpeechInput('file')
       reloadAllSettingsRef.current()
     },
+    onSpeechInputChange: invalidateSpeechInput,
   })
 
   const nativeStateRef = useRef<NativeState | null>(nativeState)
@@ -2069,6 +2111,8 @@ export function App() {
 
   const handleOpenNewMeeting = useCallback(() => {
     liveStartGeneration.current++
+    newMeetingAttempt.current = {}
+    setMeetingCreated(false)
     setNewMeetingOpen(true)
   }, [])
 
@@ -2182,7 +2226,8 @@ export function App() {
       ? settings?.speech?.live_provider || current?.speechLiveProvider
       : settings?.speech?.file_provider || current?.speechFileProvider)
     const latest = computeSpeechUploadScope(settings, scope.kind, scope.sources, provider)
-    if (cloudSettingsMissing(settings, latest) || latest.signature !== scope.signature || latest.revision !== scope.revision) {
+    if (speechInputsRef.current[scope.kind] !== speechInputs[scope.kind] ||
+        cloudSettingsMissing(settings, latest) || latest.signature !== scope.signature || latest.revision !== scope.revision) {
       throw new Error('语音转写设置已变化，请重新确认后再试。')
     }
   }
@@ -2198,52 +2243,83 @@ export function App() {
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => {
+    const attempt: typeof newMeetingAttempt.current = newMeetingOpen ? newMeetingAttempt.current : {}
     const sources = opts.audioSource === 'both' ? ['system', 'microphone'] : [opts.audioSource]
     const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    const active = () => liveStartGeneration.current === newMeetingGeneration && authGenRef.current === authGeneration
     const isCurrent = () => {
-      if (liveStartGeneration.current !== newMeetingGeneration || authGenRef.current !== authGeneration) return false
+      if (!active()) return false
       if (opts.dataScope === 'real' && nativeAvailable) checkSpeechSettings(scope)
       return true
     }
     if (!isCurrent()) return
-    const created = await api<MeetingRecord>('/live/v2/meetings', {
-      method: 'POST',
-      body: {
-        title: opts.title,
-        data_scope: opts.dataScope,
-        input_kind: 'live',
-        permissions: {
-          model_recipient: opts.modelRecipient,
-          search_recipient: opts.searchRecipient,
-          model: opts.allowResearch,
-          search: Boolean(opts.allowSearch),
-          auto_search: Boolean(opts.allowSearch),
-        },
-      },
-    })
-    if (!isCurrent()) return
-    const speakerReceipt=opts.dataScope==='synthetic'&&nativeAvailable&&isOwner&&home?.capabilities?.speaker_live_match_create===true&&!homeRefreshFailed&&opts.speakerMode?
-      await registerNewSpeakerConsent(api,created.id,opts.speakerMode,()=>authGenRef.current===authGeneration):''
-    if (opts.speechScope) {
+    if (!attempt.meeting) {
+      attempt.creating = true
+      try {
+        attempt.meeting = await api<MeetingRecord>('/live/v2/meetings', {
+          method: 'POST',
+          body: {
+            title: opts.title,
+            data_scope: opts.dataScope,
+            input_kind: 'live',
+            permissions: {
+              model_recipient: opts.modelRecipient,
+              search_recipient: opts.searchRecipient,
+              model: opts.allowResearch,
+              search: Boolean(opts.allowSearch),
+              auto_search: Boolean(opts.allowSearch),
+            },
+          },
+        })
+      } finally {
+        attempt.creating = false
+      }
+      if (!active()) return
+      attempt.title = opts.title
+      if (newMeetingOpen) setMeetingCreated(true)
+      if (!isCurrent()) return
+      if (opts.dataScope === 'synthetic' && nativeAvailable && isOwner &&
+          home?.capabilities?.speaker_live_match_create === true && !homeRefreshFailed && opts.speakerMode) {
+        attempt.speakerReceipt = await registerNewSpeakerConsent(api, attempt.meeting.id, opts.speakerMode, active)
+        if (!active()) return
+      }
+    } else if (attempt.title !== opts.title) {
+      await api(`/live/v2/meetings/${encodeURIComponent(attempt.meeting.id)}`, {
+        method: 'PATCH', body: { title: opts.title },
+      })
+      attempt.title = opts.title
+      if (!isCurrent()) return
+    }
+    const created = attempt.meeting
+    if (opts.speechScope && (attempt.grant?.signature !== scope.signature ||
+        attempt.grant.revision !== scope.revision || attempt.grant.input !== speechInputs.live)) {
       await api(`/live/v2/meetings/${encodeURIComponent(created.id)}/speech-authorization`, {
         method: 'PUT',
         body: {
           provider: opts.speechScope.provider,
           kind: 'live',
           sources: opts.speechScope.sources,
+          source_revision: expectedSourceRevision(nativeState, opts.audioSource),
           revision: opts.speechScope.revision,
         },
       })
+      if (!isCurrent()) return
+      attempt.grant = { signature: scope.signature, revision: scope.revision, input: speechInputs.live }
     }
-    if (!isCurrent()) return
     await loadHome()
     if (!isCurrent()) return
+    if (newMeetingOpen) newMeetingAttempt.current = {}
     commitMeetingSelection(created.id)
     if (opts.dataScope === 'real' && nativeAvailable) {
+      if (opts.speechScope) {
+        renewedGrants.current.live.add(created.id)
+        confirmedNewSource.current = opts.audioSource === (nativeStateRef.current?.audioSource || 'system')
+          ? null : { meetingId: created.id, source: opts.audioSource }
+      }
       postNative({ action: 'setAudioSource', audioSource: opts.audioSource })
       postNative({ action: 'startCapture', meetingId: created.id, audioSource: opts.audioSource, ...expectedSpeech(serviceSettings, scope) })
     }
-    notify(`已创建会议「${created.title}」${speakerReceipt?'。'+speakerReceipt:''}`)
+    notify(`已创建会议「${opts.title}」${attempt.speakerReceipt ? '。' + attempt.speakerReceipt : ''}`)
   }
 
   const handleImportAudio = async (opts: {
@@ -2335,6 +2411,7 @@ export function App() {
         },
       })
       if (!isCurrent()) return
+      renewedGrants.current.file.add(targetId)
     }
     if (!opts.retranscribeMeetingId) {
       await loadHome()
@@ -2400,7 +2477,8 @@ export function App() {
     const generation = ++liveStartGeneration.current
     const stillCurrent = () => {
       if (generation !== liveStartGeneration.current || authGenRef.current !== authGeneration ||
-          activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting') return false
+          activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting' ||
+          speechInputsRef.current.live !== speechInputs.live) return false
       checkSpeechSettings(scope)
       if ((nativeStateRef.current?.audioSource || 'system') !== audioSource) {
         throw new Error('收听音源已变化，请重新确认。')
@@ -2410,10 +2488,14 @@ export function App() {
     const start = () => {
       if (!stillCurrent()) return
       commitMeetingSelection(activeMeetingId)
+      lastLiveStart.current = nativeStateRef.current
       postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource, ...expectedSpeech(serviceSettings, scope) })
     }
     const speechAuth = activeSnapshot?.meeting.speech_authorization
-    if (!matchesAuthorizedSpeechScope(speechAuth, scope)) {
+    if (scope.requiresConsent && (!matchesAuthorizedSpeechScope(speechAuth, scope) ||
+        speechAuth?.settings_revision !== scope.revision ||
+        speechAuth.source_revision !== nativeState?.audioSourceRevision ||
+        (speechInputs.live > 0 && !renewedGrants.current.live.has(activeMeetingId)))) {
       setSpeechConsentState({
         open: true,
         scope,
@@ -2425,9 +2507,12 @@ export function App() {
               provider: scope.provider,
               kind: 'live',
               sources: scope.sources,
+              source_revision: nativeState?.audioSourceRevision,
               revision: scope.revision,
             },
           })
+          if (!stillCurrent()) return
+          renewedGrants.current.live.add(activeMeetingId)
           start()
         },
       })
@@ -2479,7 +2564,10 @@ export function App() {
       return
     }
     const speechAuth = activeSnapshot.meeting.speech_authorization
-    if (!matchesAuthorizedSpeechScope(speechAuth, scope) || speechAuth?.audio_digest !== pending.digest) {
+    if (scope.requiresConsent && (!matchesAuthorizedSpeechScope(speechAuth, scope) ||
+        speechAuth?.audio_digest !== pending.digest || speechAuth.settings_revision !== scope.revision ||
+        scope.provider !== fileSpeechProvider ||
+        (speechInputs.file > 0 && !renewedGrants.current.file.has(activeMeetingId)))) {
       setSpeechConsentState({
         open: true, scope, resumeRequestId: pending.requestId,
         pendingAction: async () => {
@@ -2497,13 +2585,14 @@ export function App() {
           })
           if (pendingResumeRef.current !== pending) return
           checkSpeechSettings(scope, job.provider)
+          renewedGrants.current.file.add(activeMeetingId)
           dispatchResume()
         },
       })
       return
     }
     dispatchResume()
-  }, [activeMeetingId, activeSnapshot, fileSpeechProvider, serviceSettings, api, cancelPendingResume, notify])
+  }, [activeMeetingId, activeSnapshot, fileSpeechProvider, serviceSettings, speechInputs, api, cancelPendingResume, notify])
 
   const handleRestartImportFromMeeting = useCallback(() => {
     const meeting = activeSnapshot?.meeting
@@ -3263,6 +3352,28 @@ export function App() {
     }),
     [],
   )
+  useEffect(() => {
+    if (!nativeAvailable || !authed || route !== 'meeting' || !activeMeetingId ||
+        activeSnapshot?.meeting.state !== 'active' || (activeSnapshot.meeting.input_kind ?? 'live') !== 'live' ||
+        activeSnapshot.meeting.data_scope !== 'real' || snapshotFailed) return
+    const requestStart = (event: Event) => {
+      const detail = (event as CustomEvent<{ meetingId?: string }>).detail
+      const state = nativeStateRef.current
+      if (detail?.meetingId !== activeMeetingId || activeMeetingIdRef.current !== activeMeetingId ||
+          routeRef.current !== 'meeting') return
+      // Synchronously acknowledge even a duplicate while a dialog or
+      // native start is pending. The host only reports unhandled commands.
+      event.preventDefault()
+      if (speechConsentState.open || newMeetingOpen || importSession || !state?.ready || !state.canStart ||
+          isActiveCaptureState(state.captureState) || state.captureState === 'stopping' ||
+          state === lastLiveStart.current || document.querySelector('[role="dialog"]')) return
+      stableActions.startListening()
+    }
+    window.addEventListener('zsjh-request-start-capture', requestStart)
+    return () => window.removeEventListener('zsjh-request-start-capture', requestStart)
+  }, [nativeAvailable, authed, route, activeMeetingId, activeSnapshot?.meeting.state, activeSnapshot?.meeting.input_kind,
+    activeSnapshot?.meeting.data_scope, snapshotFailed, speechConsentState.open, newMeetingOpen, importSession, stableActions])
+
   const deepLinkReadScope = activeSnapshot && route === 'meeting' ? {
     meetingId: activeMeetingId,
     page: activeSnapshot.transcript_page,
@@ -3690,12 +3801,22 @@ export function App() {
         <StartMeetingDialog
           syntheticSpeaker={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.speaker_live_match_create===true}
           open={newMeetingOpen}
+          created={meetingCreated}
+          inputVersion={speechInputs.live}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           effectiveTheme={effectiveTheme}
           onOpenChange={open => {
             if (liveStartGeneration.current !== newMeetingGeneration) return
-            if (!open) liveStartGeneration.current++
+            if (!open) {
+              liveStartGeneration.current++
+              const attempt = newMeetingAttempt.current
+              if (attempt.meeting || attempt.creating) {
+                notify(attempt.creating ? '若会议已经创建，将保留在会议列表。'
+                  : attempt.meeting?.data_scope === 'synthetic' ? '示例会议已保留。' : '会议已创建，稍后可从会议列表开始收听。')
+              }
+              newMeetingAttempt.current = {}
+            }
             setNewMeetingOpen(open)
           }}
           settings={serviceSettings}
@@ -3711,6 +3832,7 @@ export function App() {
           key={importSession.requestId}
           open
           selectionRequestId={importSession.requestId}
+          inputVersion={speechInputs.file}
           expectedAudioDigest={retranscribeTarget?.digest}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}

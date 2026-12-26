@@ -194,6 +194,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var pendingSpeakerArm: (sessionID: String, continuation: CheckedContinuation<[String: UInt64]?, Never>)?
     private var markdownSaveBusy = false
     private var speechLiveProvider = "apple_local"
+    private var menuCaptureDispatchPending = false
     private var speechFileProvider = "apple_local"
     private var speechFallbackToApple = true
     private var speechLiveReady = false
@@ -287,7 +288,32 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var pageLoaded = false
     private var captureProblem: String?
     private var captureProblemCode: String?
-    private var selectedInput = LiveAudioInput(rawValue: UserDefaults.standard.string(forKey: "liveAudioInput") ?? "system") ?? .system
+    private struct LiveInputSelection {
+        private static let maxRevision = 9_007_199_254_740_991 // Number.MAX_SAFE_INTEGER in the workbench
+        private let defaults: UserDefaults
+        private(set) var input: LiveAudioInput
+        private(set) var revision: Int
+
+        init(defaults: UserDefaults = .standard) {
+            self.defaults = defaults
+            input = LiveAudioInput(rawValue: defaults.string(forKey: "liveAudioInput") ?? "system") ?? .system
+            revision = min(Self.maxRevision, max(0, defaults.integer(forKey: "liveAudioInputRevision")))
+        }
+
+        func revision(for choice: LiveAudioInput) -> Int {
+            guard choice != input else { return revision }
+            return revision == Self.maxRevision ? 1 : revision + 1
+        }
+
+        mutating func select(_ choice: LiveAudioInput) {
+            guard choice != input else { return }
+            revision = revision(for: choice)
+            input = choice
+            defaults.set(revision, forKey: "liveAudioInputRevision")
+            defaults.set(input.rawValue, forKey: "liveAudioInput")
+        }
+    }
+    private var liveInput = LiveInputSelection()
     private var sourceLevels: [String: Float] = [:]
     private var sourceFrames: [String: UInt64] = [:]
     private var pendingInterims: [String: (String, Data)] = [:]
@@ -1797,7 +1823,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "canSelectSource": speakerQA == nil && hostReady && activeMeeting == nil && !beginningCapture,
             "canImport": canImport, "fileModelState": fileModelState,
             "inputKind": activeInput, "audioFileError": selectedAudioError,
-            "audioSource": selectedInput.rawValue, "sourceLevels": sourceLevels, "sourceFrames": sourceFrames,
+            "audioSource": liveInput.input.rawValue, "audioSourceRevision": liveInput.revision,
+            "sourceLevels": sourceLevels, "sourceFrames": sourceFrames,
             "captureProblem": captureProblem as Any? ?? NSNull(), "captureProblemCode": captureProblemCode as Any? ?? NSNull(),
             "lastMeetingId": lastMeeting as Any? ?? NSNull(),
             "audioFile": selectedAudio.map { ["id": $0.id, "name": $0.info.name,
@@ -2954,22 +2981,28 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let provider: String
         let revision: Int?
 
+        init?(localProvider: String) {
+            guard localProvider == "apple_local" || localProvider == "qwen_local" else { return nil }
+            provider = localProvider
+            revision = nil
+        }
+
         init?(message: [String: Any]) {
             guard let provider = message["expectedSpeechProvider"] as? String, !provider.isEmpty else { return nil }
-            self.provider = provider
             if let raw = message["expectedSpeechRevision"] {
                 guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
                       let revision = raw as? Int, revision >= 0 else { return nil }
+                self.provider = provider
                 self.revision = revision
             } else {
-                guard provider == "apple_local" || provider == "qwen_local" else { return nil }
-                revision = nil
+                guard let local = Self(localProvider: provider) else { return nil }
+                self = local
             }
         }
     }
 
     private func verifySpeechSelection(_ expected: ExpectedSpeech?, provider: String) throws {
-        guard let expected else { return } // Native menu and older workbench messages.
+        guard let expected else { return } // Older workbench messages.
         guard expected.provider == provider, expected.revision == nil || expected.revision == speechRevision else {
             notifySpeechSettingsChanged()
             throw DesktopError(message: "转写服务或设置已变化，请重新确认转写方式和音频发送范围后重试。")
@@ -3238,7 +3271,39 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQA != nil { return /* QA owns the selected workbench action, not a global hotkey */ }
         #endif
-        beginCapture(expectedMeeting: nil)
+        guard canStart, !quitting, !startupFailed, !menuCaptureDispatchPending, let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard window.attachedSheet == nil else { return }
+        let guidance = "请在工作台打开一场进行中的实况会议，再开始收听。"
+        guard workbenchConnected, let webView, isWorkbench(webView.url) else {
+            showNativeError(guidance)
+            return
+        }
+        if let local = ExpectedSpeech(localProvider: speechLiveProvider) {
+            beginCapture(expectedMeeting: nil, expectedSpeech: local)
+            return
+        }
+        // Read the selection and request consent in one turn of the workbench's event loop.
+        let script = """
+        (() => {
+            if (location.origin !== 'http://127.0.0.1:\(port)' || location.pathname !== '/workbench') return false;
+            const meetingId = document.getElementById('meeting-select')?.value;
+            if (!meetingId) return false;
+            return !window.dispatchEvent(new CustomEvent('zsjh-request-start-capture', {
+                cancelable: true, detail: {meetingId}
+            }));
+        })()
+        """
+        menuCaptureDispatchPending = true
+        webView.evaluateJavaScript(script) { [weak self] handled, error in
+            guard let self else { return }
+            self.menuCaptureDispatchPending = false
+            guard error != nil || handled as? Bool != true, !self.closing, !self.quitting,
+                  !self.beginningCapture, self.activeMeeting == nil, self.window?.attachedSheet == nil else { return }
+            self.showNativeError(guidance)
+        }
     }
 
     nonisolated private static func audioDigest(_ url: URL) async throws -> String {
@@ -3770,16 +3835,25 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func selectInput(_ input: LiveAudioInput) {
-        selectedInput = input
-        UserDefaults.standard.set(input.rawValue, forKey: "liveAudioInput")
+        liveInput.select(input)
         publishNativeState()
+    }
+
+    private func recordingBody(epoch: String, input: LiveAudioInput, provider: String, speakerReady: Bool) throws -> Data {
+        var body: [String: Any] = ["recording_id": epoch, "sources": input.sources.map(\.rawValue),
+                                   "provider": provider, "settings_revision": speechRevision, "speaker_ready": speakerReady]
+        if ExpectedSpeech(localProvider: provider) == nil {
+            // A direct start can choose a new source before selectInput commits it.
+            body["source_revision"] = liveInput.revision(for: input)
+        }
+        return try JSONSerialization.data(withJSONObject: body)
     }
 
     private func beginCapture(expectedMeeting: String?, input: LiveAudioInput? = nil,
                               expectedSpeech: ExpectedSpeech? = nil) {
         guard canStart || (expectedSpeech != nil && canPrepareSpeech) else { publishNativeState(); return }
         cancelAudioSelectionWork()
-        let requestedInput = input ?? selectedInput
+        let requestedInput = input ?? liveInput.input
         beginningCapture = true
         status = "正在准备会议…"
         pendingSpeakerIntent = nil
@@ -3812,8 +3886,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 unopened = (manifest, outbox)
                 let speakerReady = speakerQA == nil && isSpeakerModelsInstalled &&
                     speakerLocalCoordinator?.workerAvailable() == true
-                let body = try JSONSerialization.data(withJSONObject: ["recording_id": epoch, "sources": sources.map(\.rawValue),
-                    "provider": provider, "settings_revision": speechRevision, "speaker_ready": speakerReady])
+                let body = try recordingBody(epoch: epoch, input: requestedInput, provider: provider, speakerReady: speakerReady)
                 let registration = try await request("/internal/live/v2/meetings/\(meeting)/recordings", body: body, speech: true)
                 let snapshot = try await meetingSnapshot(meeting)
                 guard let registered = try JSONSerialization.jsonObject(with: registration) as? [String: Any],
@@ -4681,7 +4754,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             // The core reports running only after every selected source starts.
             if captureState != "stopping" { captureState = "listening"; status = "正在收听" }
         case "audio.level":
-            if let source = event["source"] as? String, selectedInput.sources.map(\.rawValue).contains(source) {
+            if let source = event["source"] as? String, liveInput.input.sources.map(\.rawValue).contains(source) {
                 sourceLevels[source] = (event["rms"] as? NSNumber)?.floatValue ?? 0
                 sourceFrames[source] = (event["frames_received"] as? NSNumber)?.uint64Value ?? 0
                 publishNativeState()
