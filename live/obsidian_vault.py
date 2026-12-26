@@ -1381,6 +1381,7 @@ class VaultService:
                     "kind": kind,
                     "state": "preview",
                     "path": path,
+                    "previous_path": latest["path"] if latest else None,
                     "content": content,
                     "rev": rev,
                     "bytes": len(data),

@@ -229,6 +229,7 @@ interface ExportArtifact {
   vault_id?: string
   kind: string
   path?: string
+  previous_path?: string | null
   content?: string
   state: string
   rev?: number
@@ -262,7 +263,8 @@ interface PendingConflictState {
   vaultId: string
   kinds: string[]
   receipt: string
-  paths: string[]
+  editedPaths: string[]
+  targetPaths: string[]
 }
 
 interface SyncBannerState {
@@ -866,7 +868,12 @@ export function MinutesWorkspace({
           vaultId: vault.id,
           kinds,
           receipt: preview.receipt,
-          paths: editedItems.map((i) => i.path).filter(Boolean) as string[],
+          editedPaths: editedItems
+            .map((i) => i.previous_path)
+            .filter((p): p is string => Boolean(p)),
+          targetPaths: editedItems
+            .map((i) => i.path)
+            .filter((p): p is string => Boolean(p)),
         })
         return
       }
@@ -1002,9 +1009,9 @@ export function MinutesWorkspace({
           className="px-5 py-3 border-b border-[var(--line)] bg-[var(--warning-bg)] text-[var(--warning)] flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
         >
           <span className="min-w-0 break-all">
-            检测到笔记库中已有手改内容
-            {pendingConflict.paths.length > 0 ? `（${pendingConflict.paths.join('、')}）` : ''}
-            ，继续同步将保留原文件并另存新版本。
+            {pendingConflict.editedPaths.length > 0
+              ? `检测到笔记库中原文件已有手改内容（${pendingConflict.editedPaths.join('、')}），继续同步将保留原文件并另存为新版本${pendingConflict.targetPaths.length > 0 ? `（${pendingConflict.targetPaths.join('、')}）` : ''}。`
+              : `检测到笔记库中已有手改内容，继续同步将保留原文件并另存为新版本${pendingConflict.targetPaths.length > 0 ? `（${pendingConflict.targetPaths.join('、')}）` : ''}。`}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <button

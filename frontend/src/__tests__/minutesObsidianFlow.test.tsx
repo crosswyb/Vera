@@ -656,6 +656,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
               kind: 'minutes',
               state: 'preview',
               edited: previewMode === 'edited_flag',
+              previous_path: previewMode === 'edited_flag' ? '会议/试点-r1.md' : null,
               path: '会议/试点-r2.md',
               content:
                 previewMode === 'edited_flag'
@@ -712,14 +713,18 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     ).toHaveLength(0)
     r2.unmount()
 
-    // 3. Hand-edited preview (explicit edited: true) -> pauses until user clicks 确认另存新版
+    // 3. Hand-edited preview (explicit edited: true + previous_path) -> shows both original edited path and new target path
     api.mockClear()
     previewMode = 'edited_flag'
     const r3 = render(
       <MinutesWorkspace meetingId="m-edited" api={api as VaultApi} native={true} onLocate={() => {}} />,
     )
     fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
-    expect(await screen.findByText(/检测到笔记库中已有手改内容.*会议\/试点-r2\.md/)).toBeVisible()
+    expect(
+      await screen.findByText(
+        '检测到笔记库中原文件已有手改内容（会议/试点-r1.md），继续同步将保留原文件并另存为新版本（会议/试点-r2.md）。',
+      ),
+    ).toBeVisible()
     expect(
       api.mock.calls.filter(
         ([p, o]) => p.endsWith('/exports') && (o as { body?: { mode?: string } })?.body?.mode === 'publish',
@@ -734,14 +739,18 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     })
     r3.unmount()
 
-    // 4. Hand-edited preview (marker-only fallback without edited field) -> ALSO pauses until confirmed
+    // 4. Hand-edited preview (marker-only fallback without previous_path) -> fallback copy names only target path clearly
     api.mockClear()
     previewMode = 'edited_marker_only'
     render(
       <MinutesWorkspace meetingId="m-marker" api={api as VaultApi} native={true} onLocate={() => {}} />,
     )
     fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
-    expect(await screen.findByText(/检测到笔记库中已有手改内容.*会议\/试点-r2\.md/)).toBeVisible()
+    expect(
+      await screen.findByText(
+        '检测到笔记库中已有手改内容，继续同步将保留原文件并另存为新版本（会议/试点-r2.md）。',
+      ),
+    ).toBeVisible()
     fireEvent.click(button('确认另存新版'))
     expect(await screen.findByRole('button', { name: /已同步 · 在 Obsidian 打开/ })).toBeVisible()
   })

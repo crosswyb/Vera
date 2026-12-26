@@ -1150,6 +1150,7 @@ class SyntheticVaultServiceTests(unittest.TestCase):
         p1 = self.client.post(url, json={**base, "mode": "preview"})
         self.assertEqual(p1.status_code, 200, p1.json)
         self.assertEqual(p1.json["items"][0]["state"], "preview")
+        self.assertIsNone(p1.json["items"][0]["previous_path"])
         self.assertIs(p1.json["items"][0]["edited"], False)
         self.assertEqual(p1.json["items"][0]["source_revision"], self.rev)
 
@@ -1174,6 +1175,8 @@ class SyntheticVaultServiceTests(unittest.TestCase):
         p2_item = p2.json["items"][0]
         self.assertEqual(p2_item["state"], "preview")
         self.assertIs(p2_item["edited"], True)
+        self.assertEqual(p2_item["previous_path"], item1["path"])
+        self.assertNotEqual(p2_item["path"], item1["path"])
         self.assertEqual(p2_item["source_revision"], self.rev)
 
         w2 = self.client.post(
