@@ -191,12 +191,257 @@ enum AudioLoader {
         return LoadedAudioSlice(samples: samples, rms: rms, peak: peak, durationMS: durationMS)
     }
 
+    /// 15-tap linear-phase Kaiser-windowed sinc low-pass FIR filter (fc=0.148 @ 48 kHz,
+    /// beta=5.0, unity DC gain) for anti-aliased 3:1 decimation from 48 kHz to 16 kHz.
+    private static let decimate3xFilter15: [Float] = [
+        0.00037340, -0.00438175, -0.01715374, -0.01967491, 0.02376997,
+        0.12636819, 0.24308774, 0.29522218, 0.24308774, 0.12636819,
+        0.02376997, -0.01967491, -0.01715374, -0.00438175, 0.00037340,
+    ]
+
+    /// Direct zero-AVAssetReader loader for Vera's native 48 kHz mono 32-bit float PCM CAF recordings.
+    /// Validates `'caff'` header + `'desc'` (`lpcm`, 48 kHz, 1 ch, 32-bit float, LE or BE) + `'data'`
+    /// via `pread`, reads only the requested frame window + 7-sample FIR margin, and runs anti-aliased
+    /// 15-tap `vDSP_desamp` (3:1 to 16 kHz) + `vDSP_rmsqv` / `vDSP_maxmgv`.
+    /// Returns `nil` on any non-matching, truncated, packet-table, or compressed CAF for seamless fallback.
+    internal static func fastLoadPCMFloatMono48kCAF(url: URL, startMS: Int?, endMS: Int?) -> LoadedAudioSlice? {
+        guard url.pathExtension.lowercased() == "caf" else {
+            return nil
+        }
+        let fd = Darwin.open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        let fileSize = Int64(st.st_size)
+        guard fileSize >= 56 else { return nil }
+
+        var cafHeader = [UInt8](repeating: 0, count: 8)
+        let headerOK = cafHeader.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return preadExact(fd: fd, buffer: base, count: 8, offset: 0)
+        }
+        guard headerOK else { return nil }
+        // 'caff', mFileVersion == 1 (BE), mFileFlags == 0 (BE)
+        guard cafHeader[0] == 0x63, cafHeader[1] == 0x61, cafHeader[2] == 0x66, cafHeader[3] == 0x66,
+              cafHeader[4] == 0x00, cafHeader[5] == 0x01, cafHeader[6] == 0x00, cafHeader[7] == 0x00 else {
+            return nil
+        }
+
+        @inline(__always)
+        func readU32BE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+            (UInt32(bytes[offset]) << 24)
+                | (UInt32(bytes[offset + 1]) << 16)
+                | (UInt32(bytes[offset + 2]) << 8)
+                | UInt32(bytes[offset + 3])
+        }
+        @inline(__always)
+        func readU64BE(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+            (UInt64(readU32BE(bytes, offset)) << 32) | UInt64(readU32BE(bytes, offset + 4))
+        }
+
+        var cursor: Int64 = 8
+        var descValid = false
+        var isLittleEndian = true
+        var foundData = false
+        var pcmOffset: Int64 = 0
+        var pcmByteCount: Int64 = 0
+        var chunkHeader = [UInt8](repeating: 0, count: 12)
+        var descBytes = [UInt8](repeating: 0, count: 32)
+        var scannedChunks = 0
+        let maxChunks = 1024
+
+        while cursor + 12 <= fileSize {
+            scannedChunks += 1
+            if scannedChunks > maxChunks { return nil }
+            let hdrOK = chunkHeader.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                return preadExact(fd: fd, buffer: base, count: 12, offset: cursor)
+            }
+            guard hdrOK else { return nil }
+            let c0 = chunkHeader[0], c1 = chunkHeader[1], c2 = chunkHeader[2], c3 = chunkHeader[3]
+            let chunkSize = Int64(bitPattern: readU64BE(chunkHeader, 4))
+            let payloadStart = cursor + 12
+
+            if c0 == 0x64 && c1 == 0x65 && c2 == 0x73 && c3 == 0x63 { // "desc"
+                guard chunkSize >= 32, chunkSize <= fileSize - payloadStart else { return nil }
+                let descOK = descBytes.withUnsafeMutableBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    return preadExact(fd: fd, buffer: base, count: 32, offset: payloadStart)
+                }
+                guard descOK else { return nil }
+                let sampleRate = Double(bitPattern: readU64BE(descBytes, 0))
+                let isLPCM = descBytes[8] == 0x6C && descBytes[9] == 0x70 && descBytes[10] == 0x63 && descBytes[11] == 0x6D
+                let formatFlags = readU32BE(descBytes, 12)
+                let bytesPerPacket = readU32BE(descBytes, 16)
+                let framesPerPacket = readU32BE(descBytes, 20)
+                let channelsPerFrame = readU32BE(descBytes, 24)
+                let bitsPerChannel = readU32BE(descBytes, 28)
+                // CAF LPCM flags: bit 0 = isFloat (0x1), bit 1 = isLittleEndian (0x2).
+                guard sampleRate == 48_000.0,
+                      isLPCM,
+                      (formatFlags & ~UInt32(0x3)) == 0,
+                      (formatFlags & 0x1) != 0,
+                      bytesPerPacket == 4,
+                      framesPerPacket == 1,
+                      channelsPerFrame == 1,
+                      bitsPerChannel == 32 else {
+                    return nil
+                }
+                isLittleEndian = (formatFlags & 0x2) != 0
+                descValid = true
+            } else if c0 == 0x70 && c1 == 0x61 && c2 == 0x6B && c3 == 0x74 { // "pakt"
+                // Fall back to AVAssetReader when packet-table priming/remainder metadata exists.
+                return nil
+            } else if c0 == 0x64 && c1 == 0x61 && c2 == 0x74 && c3 == 0x61 { // "data"
+                guard payloadStart + 4 <= fileSize else { return nil }
+                pcmOffset = payloadStart + 4
+                if chunkSize == -1 {
+                    pcmByteCount = fileSize - pcmOffset
+                    foundData = true
+                    break
+                }
+                guard chunkSize >= 4, chunkSize <= fileSize - payloadStart else {
+                    // Truncated or malformed CAF data chunk -> fall back cleanly to AVAssetReader.
+                    return nil
+                }
+                pcmByteCount = chunkSize - 4
+                foundData = true
+            } else {
+                guard chunkSize >= 0, chunkSize <= fileSize - payloadStart else { return nil }
+            }
+
+            if chunkSize < 0 { break }
+            if chunkSize > Int64.max - payloadStart { return nil }
+            cursor = payloadStart + chunkSize
+        }
+
+        guard descValid, foundData, pcmOffset > 0, pcmByteCount >= 0 else { return nil }
+        let totalFrames48k = pcmByteCount / 4
+        let lowerFrame48k: Int64 = startMS.map { ms in
+            guard ms > 0 else { return 0 }
+            let frames = Int64(ms) > Int64.max / 48 ? totalFrames48k : Int64(ms) * 48
+            return min(totalFrames48k, frames)
+        } ?? 0
+        let upperFrame48k: Int64 = endMS.map { ms in
+            guard ms > 0 else { return lowerFrame48k }
+            let frames = Int64(ms) > Int64.max / 48 ? totalFrames48k : Int64(ms) * 48
+            return max(lowerFrame48k, min(totalFrames48k, frames))
+        } ?? totalFrames48k
+
+        let inputSpan48k = upperFrame48k - lowerFrame48k
+        guard inputSpan48k > 0 else {
+            return LoadedAudioSlice(samples: [], rms: 0, peak: 0, durationMS: 0)
+        }
+        let outCount64 = inputSpan48k / 3
+        guard outCount64 > 0 else { return nil }
+        guard outCount64 <= Int64(Int.max / 16) else { return nil }
+        let outCount = Int(outCount64)
+
+        let filterLen = decimate3xFilter15.count
+        let halfTap: Int64 = Int64(filterLen / 2)
+        let neededStart = lowerFrame48k - halfTap
+        let neededCount = (outCount - 1) * 3 + filterLen
+        let neededEnd = neededStart + Int64(neededCount)
+        let readStart = max(0, neededStart)
+        let readEnd = min(totalFrames48k, neededEnd)
+        let padLeft = Int(readStart - neededStart)
+        let readFrames = max(0, Int(readEnd - readStart))
+        guard padLeft >= 0, padLeft + readFrames <= neededCount else { return nil }
+
+        var readSucceeded = false
+        var input48k = [Float](unsafeUninitializedCapacity: neededCount) { buffer, initializedCount in
+            guard let base = buffer.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            for i in 0..<padLeft { base[i] = 0 }
+            let tailStart = padLeft + readFrames
+            for i in tailStart..<neededCount { base[i] = 0 }
+            if readFrames > 0 {
+                let byteCount = readFrames * MemoryLayout<Float>.size
+                let fileOffset = pcmOffset + readStart * 4
+                guard preadExact(fd: fd, buffer: UnsafeMutableRawPointer(base.advanced(by: padLeft)), count: byteCount, offset: fileOffset) else {
+                    initializedCount = 0
+                    return
+                }
+                #if _endian(little)
+                let needsSwap = !isLittleEndian
+                #else
+                let needsSwap = isLittleEndian
+                #endif
+                if needsSwap {
+                    let rawPtr = UnsafeMutableRawPointer(base.advanced(by: padLeft)).assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<readFrames {
+                        rawPtr[i] = rawPtr[i].byteSwapped
+                    }
+                }
+            }
+            initializedCount = neededCount
+            readSucceeded = true
+        }
+        guard readSucceeded else { return nil }
+
+        var rms: Float = 0
+        var peak: Float = 0
+        let length = vDSP_Length(outCount)
+        let filterLength = vDSP_Length(filterLen)
+        var samples = [Float](unsafeUninitializedCapacity: outCount) { dstBuf, initializedCount in
+            guard let dst = dstBuf.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            input48k.withUnsafeBufferPointer { srcBuf in
+                decimate3xFilter15.withUnsafeBufferPointer { fBuf in
+                    guard let src = srcBuf.baseAddress, let flt = fBuf.baseAddress else {
+                        initializedCount = 0
+                        return
+                    }
+                    vDSP_desamp(src, 3, flt, dst, length, filterLength)
+                    vDSP_rmsqv(dst, 1, &rms, length)
+                    vDSP_maxmgv(dst, 1, &peak, length)
+                    initializedCount = outCount
+                }
+            }
+        }
+        guard samples.count == outCount else { return nil }
+
+        // Sanitize rare NaN/Inf input samples cleanly without penalizing normal finite audio.
+        if !rms.isFinite || !peak.isFinite {
+            for i in 0..<input48k.count where !input48k[i].isFinite {
+                input48k[i] = 0
+            }
+            input48k.withUnsafeBufferPointer { srcBuf in
+                decimate3xFilter15.withUnsafeBufferPointer { fBuf in
+                    samples.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let src = srcBuf.baseAddress, let flt = fBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                        vDSP_desamp(src, 3, flt, dst, length, filterLength)
+                        vDSP_rmsqv(dst, 1, &rms, length)
+                        vDSP_maxmgv(dst, 1, &peak, length)
+                    }
+                }
+            }
+            if !rms.isFinite { rms = 0 }
+            if !peak.isFinite { peak = 0 }
+        }
+
+        let durationMS = Int((Double(outCount) * 1000.0 / targetSampleRate).rounded())
+        return LoadedAudioSlice(samples: samples, rms: rms, peak: peak, durationMS: durationMS)
+    }
+
     static func loadMono16k(url: URL, startMS: Int? = nil, endMS: Int? = nil) async throws -> LoadedAudioSlice {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
             throw NSError(domain: "ZSJHQwenASR", code: 2, userInfo: [NSLocalizedDescriptionKey: "Audio file does not exist or is not readable."])
         }
         if let fast = fastLoadPCM16Mono16kWAV(url: url, startMS: startMS, endMS: endMS) {
             return fast
+        }
+        if let fastCAF = fastLoadPCMFloatMono48kCAF(url: url, startMS: startMS, endMS: endMS) {
+            return fastCAF
         }
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let tracks = try await asset.loadTracks(withMediaType: .audio)

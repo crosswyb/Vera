@@ -125,8 +125,20 @@ final class LiveCaptureRecognition {
     private var generationOriginMS = 0
     private var confirmedThroughMS = 0
     private var accountedThroughMS = 0
-    private var tail: [Input] = []
+    private var tail: [Input?] = []
+    private var tailHead = 0
+    private var nextTailIndex = 0
+    private var drainingPump = false
+    private static let tailCompactionThreshold = 256
+    private static let pumpBatchLimit = 16
     private var open: [String: TranscriptChange] = [:]
+
+    internal var activeTailBufferCountForTesting: Int { tail.count - tailHead }
+    internal var tailBackingCountForTesting: Int { tail.count }
+    internal var tailHeadIndexForTesting: Int { tailHead }
+    internal var nextTailIndexForTesting: Int { nextTailIndex }
+    internal var nextFrameForTesting: Int { nextFrame }
+    internal var capturedFramesForTesting: Int { capturedFrames }
     private static let punctuationPauseSeconds = 0.55
     private static let speechPauseSeconds = 1.10
     private static let maximumUnfinalizedSeconds = 24.0
@@ -207,8 +219,55 @@ final class LiveCaptureRecognition {
         guard pausedCode == nil else { return }
         tail.append(input)
         let cutoff = max(0, capturedFrames - Int(10 * captureRate))
-        if let first = tail.firstIndex(where: { $0.end > cutoff }), first > 0 { tail.removeFirst(first) }
+        while tailHead < tail.count, let headInput = tail[tailHead], headInput.end <= cutoff {
+            tail[tailHead] = nil
+            tailHead += 1
+        }
+        if nextTailIndex < tailHead {
+            nextTailIndex = tailHead
+        }
+        compactTailIfNeeded()
         schedulePump()
+    }
+
+    private var firstTailStart: Int? {
+        tailHead < tail.count ? tail[tailHead]?.start : nil
+    }
+
+    private func compactTailIfNeeded() {
+        if tailHead == tail.count {
+            if tailHead > 0 {
+                tail.removeAll(keepingCapacity: true)
+                tailHead = 0
+                nextTailIndex = 0
+            }
+            return
+        }
+        guard tailHead >= Self.tailCompactionThreshold && tailHead * 2 >= tail.count else { return }
+        let shift = tailHead
+        tail.removeFirst(shift)
+        tailHead = 0
+        nextTailIndex = max(0, nextTailIndex - shift)
+    }
+
+    private func clearTail() {
+        tail.removeAll()
+        tailHead = 0
+        nextTailIndex = 0
+    }
+
+    private func seekTailIndex(forFrame frame: Int) -> Int {
+        var lo = tailHead
+        var hi = tail.count
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if let item = tail[mid], item.end <= frame {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
     }
 
     /// Align ASR timeline when a track receives its first real hardware audio after epoch start.
@@ -227,6 +286,7 @@ final class LiveCaptureRecognition {
         guard frames > 0 else { return }
         capturedFrames += frames
         nextFrame = max(nextFrame, capturedFrames)
+        nextTailIndex = seekTailIndex(forFrame: nextFrame)
         let origin = milliseconds(capturedFrames)
         accountedThroughMS = max(accountedThroughMS, origin)
     }
@@ -458,7 +518,8 @@ final class LiveCaptureRecognition {
         let replayFloor = max(confirmedThroughMS, accountedThroughMS)
         let retainedStart = max(0, capturedFrames - Int(replaySeconds * captureRate))
         let floorFrame = Int((Double(replayFloor) * captureRate / 1000).rounded(.up))
-        nextFrame = min(capturedFrames, max(floorFrame, retainedStart, tail.first?.start ?? 0))
+        nextFrame = min(capturedFrames, max(floorFrame, retainedStart, firstTailStart ?? 0))
+        nextTailIndex = seekTailIndex(forFrame: nextFrame)
         generationOriginMS = milliseconds(nextFrame)
         qwenRing.reset()
         vadSpeechStartSample = nil
@@ -471,32 +532,63 @@ final class LiveCaptureRecognition {
     }
 
     private func schedulePump() {
-        guard ready, nextFrame < capturedFrames, pump == nil else { return }
+        guard ready, nextFrame < capturedFrames, pump == nil, !drainingPump else { return }
         let token = generation
+        if !drainPumpBatch(token: token, limit: Self.pumpBatchLimit) {
+            return
+        }
+        guard generation == token, ready, nextFrame < capturedFrames else { return }
         pump = Task { [weak self] in
+            defer {
+                if let self, self.generation == token { self.pump = nil }
+            }
             while !Task.isCancelled, let self, self.generation == token, self.nextFrame < self.capturedFrames {
-                if let deadline = self.finishDeadline, self.clock.now >= deadline { break }
-                do { try self.sendNext() }
-                catch {
-                    // Lease expiration can synchronously invalidate this generation.
-                    guard self.generation == token else { return }
-                    if let cloud = self.cloud {
-                        let failure = (error as? CloudSpeechError) ?? .invalidAudio
-                        self.cloudFailed(failure, retryAfter: cloud.retryAfterSeconds)
-                    } else {
-                        self.appleFailed(code: "speech_input_failed", detail: "无法向 Apple 中文识别传入录音。")
-                    }
+                await Task.yield()
+                guard !Task.isCancelled, self.generation == token, self.ready else { break }
+                if !self.drainPumpBatch(token: token, limit: Self.pumpBatchLimit) {
                     return
                 }
-                await Task.yield()
+                if let deadline = self.finishDeadline, self.clock.now >= deadline { break }
             }
-            if let self, self.generation == token { self.pump = nil }
         }
+    }
+
+    private func drainPumpBatch(token: Int, limit: Int) -> Bool {
+        drainingPump = true
+        defer { drainingPump = false }
+        var sent = 0
+        while sent < limit, generation == token, ready, nextFrame < capturedFrames {
+            if let deadline = finishDeadline, clock.now >= deadline { return false }
+            do {
+                try sendNext()
+            } catch {
+                // Lease expiration can synchronously invalidate this generation.
+                guard generation == token else { return false }
+                if let cloud {
+                    let failure = (error as? CloudSpeechError) ?? .invalidAudio
+                    cloudFailed(failure, retryAfter: cloud.retryAfterSeconds)
+                } else {
+                    appleFailed(code: "speech_input_failed", detail: "无法向 Apple 中文识别传入录音。")
+                }
+                return false
+            }
+            sent += 1
+        }
+        return generation == token && ready
     }
 
     private func sendNext() throws {
         let earliest = max(0, capturedFrames - Int(10 * captureRate))
-        guard nextFrame >= earliest, let input = tail.first(where: { $0.end > nextFrame }), input.start <= nextFrame else {
+        guard nextFrame >= earliest else {
+            throw CloudSpeechError.inputOverflow
+        }
+        if nextTailIndex < tailHead {
+            nextTailIndex = tailHead
+        }
+        while nextTailIndex < tail.count, let candidate = tail[nextTailIndex], candidate.end <= nextFrame {
+            nextTailIndex += 1
+        }
+        guard nextTailIndex < tail.count, let input = tail[nextTailIndex], input.start <= nextFrame else {
             throw CloudSpeechError.inputOverflow
         }
         let offset = nextFrame - input.start
@@ -520,6 +612,7 @@ final class LiveCaptureRecognition {
             }
         }
         nextFrame = input.end
+        nextTailIndex += 1
     }
 
     private func suffix(_ buffer: AVAudioPCMBuffer, after offset: Int) throws -> AVAudioPCMBuffer {
@@ -1017,7 +1110,7 @@ final class LiveCaptureRecognition {
     private func pause(code: String, detail: String? = nil) {
         guard pausedCode == nil else { return }
         pausedCode = code
-        tail.removeAll()
+        clearTail()
         let message = "转写暂停，录音继续。"
         onEvent("asr.status", provider, "paused", code, detail.map { message + $0 } ?? message, nil)
     }
@@ -1082,7 +1175,7 @@ final class LiveCaptureRecognition {
         // invalidate also releases this capture's model lease asynchronously:
         // parking an idle worker is not part of committing the local recording.
         invalidate(cancelSession: !completed)
-        tail.removeAll()
+        clearTail()
     }
 
     private func finishApple(_ apple: LocalRecognition, deadline: ContinuousClock.Instant) async -> Bool {

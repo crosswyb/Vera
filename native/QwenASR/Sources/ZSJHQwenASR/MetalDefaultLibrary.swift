@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MLX
 import Metal
@@ -8,17 +9,20 @@ import ObjectiveC.runtime
 /// Otherwise, each MLX default `.metal` translation unit is compiled via `Metal.framework`
 /// with per-unit in-flight deduplication and optional background prewarming of core Qwen units.
 final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
+    /// Reserved key embedded inside flat `[String: String]` `mlx-default-shaders.json` bundles
+    /// containing a JSON-encoded `[kernelName: unitName]` static lookup index.
+    static let symbolIndexKey = "__symbol_index__"
+
     /// Core Metal shader units exercised during Qwen3-ASR audio encoding & text decoding,
     /// ordered heaviest-first so background parallel compilation hides behind weight loading.
+    /// `steel/attn/kernels/steel_attention.metal` (JIT-compiled via `jit_kernels.cpp`),
+    /// `conv.metal`, and `fence.metal` remain in the on-demand registry without eager prewarm.
     static let qwenCoreUnits: [String] = [
-        "steel/attn/kernels/steel_attention.metal",
         "scaled_dot_product_attention.metal",
-        "conv.metal",
         "rms_norm.metal",
         "layer_norm.metal",
         "rope.metal",
         "arg_reduce.metal",
-        "fence.metal",
     ]
 
     private final class UnitCompileFlight: @unchecked Sendable {
@@ -48,7 +52,9 @@ final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
     private let metalDevice: any MTLDevice
     private let sources: [String: String]
     private let sortedUnitKeys: [String]
+    private let staticSymbolIndex: [String: String]
     private let lock = NSLock()
+    private var sourceUTF8Cache: [String: [UInt8]]?
     private var compiled: [String: any MTLLibrary] = [:]
     private var inFlight: [String: UnitCompileFlight] = [:]
     private var compileAttempts: [String: Int] = [:]
@@ -59,12 +65,32 @@ final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
     private let prewarmGroup = DispatchGroup()
     @objc var label: String? = "com.zsjh.qwenasr.mlx-default"
 
-    init(device: any MTLDevice, sources: [String: String]) {
+    init(device: any MTLDevice, sources: [String: String], staticSymbolIndex: [String: String]? = nil) {
         self.metalDevice = device
-        self.sources = sources
-        self.sortedUnitKeys = sources.keys.sorted()
+        var cleanedSources = sources
+        let rawEmbeddedIndex = cleanedSources.removeValue(forKey: Self.symbolIndexKey)
+        var resolvedIndex: [String: String] = [:]
+        if let rawEmbeddedIndex,
+           let indexData = rawEmbeddedIndex.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: indexData) {
+            resolvedIndex.reserveCapacity(decoded.count)
+            for (symbol, unit) in decoded where cleanedSources[unit] != nil {
+                resolvedIndex[symbol] = unit
+            }
+        }
+        if let explicit = staticSymbolIndex {
+            for (symbol, unit) in explicit where cleanedSources[unit] != nil {
+                resolvedIndex[symbol] = unit
+            }
+        }
+        self.sources = cleanedSources
+        self.sortedUnitKeys = cleanedSources.keys.sorted()
+        self.staticSymbolIndex = resolvedIndex
         super.init()
     }
+
+    internal var staticSymbolCountForTesting: Int { staticSymbolIndex.count }
+    internal var registeredUnitCountForTesting: Int { sortedUnitKeys.count }
 
     @objc var device: any MTLDevice { metalDevice }
 
@@ -297,39 +323,147 @@ final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func symbolStems(for kernelName: String) -> [String] {
-        let dtypeMarkers = [
-            "_bfloat16", "_float16", "_float32", "_float64", "_half",
-            "_uint8", "_uint16", "_uint32", "_uint64",
-            "_int8", "_int16", "_int32", "_int64",
-            "_bool", "_complex64",
-        ]
-        var stems: [String] = []
-        for marker in dtypeMarkers {
-            if let range = kernelName.range(of: marker) {
-                let prefix = String(kernelName[..<range.lowerBound])
-                if prefix.count >= 4 && !stems.contains(prefix) {
-                    stems.append(prefix)
+    private static let tokRmsNorm: [UInt8] = Array("rms_norm".utf8)
+    private static let tokRms: [UInt8] = Array("rms".utf8)
+    private static let tokVjpRms: [UInt8] = Array("vjp_rms".utf8)
+    private static let tokLayerNorm: [UInt8] = Array("layer_norm".utf8)
+    private static let tokRope: [UInt8] = Array("rope".utf8)
+    private static let tokSdpaVjp: [UInt8] = Array("sdpa_vjp".utf8)
+    private static let tokSdpa: [UInt8] = Array("sdpa".utf8)
+    private static let tokAttention: [UInt8] = Array("attention".utf8)
+    private static let tokDotProduct: [UInt8] = Array("dot_product".utf8)
+    private static let tokDotPrefix: [UInt8] = Array("dot_".utf8)
+    private static let tokArgPrefix: [UInt8] = Array("arg_".utf8)
+    private static let tokArgmax: [UInt8] = Array("argmax_".utf8)
+    private static let tokArgmin: [UInt8] = Array("argmin_".utf8)
+    private static let tokConv: [UInt8] = Array("conv".utf8)
+    private static let tokIm2col: [UInt8] = Array("im2col".utf8)
+    private static let tokWinograd: [UInt8] = Array("winograd".utf8)
+    private static let tokFence: [UInt8] = Array("fence".utf8)
+    private static let tokInputCoherent: [UInt8] = Array("input_coherent".utf8)
+    private static let tokGatherMM: [UInt8] = Array("gather_mm".utf8)
+    private static let tokGatedDelta: [UInt8] = Array("gated_delta".utf8)
+    private static let tokVjp: [UInt8] = Array("vjp".utf8)
+    private static let tokRbits: [UInt8] = Array("rbits".utf8)
+    private static let tokSearchsorted: [UInt8] = Array("searchsorted".utf8)
+
+    private static let dtypeMarkerBytes: [[UInt8]] = [
+        "_bfloat16", "_float16", "_float32", "_float64", "_half",
+        "_uint8", "_uint16", "_uint32", "_uint64",
+        "_int8", "_int16", "_int32", "_int64",
+        "_bool", "_complex64",
+    ].map { Array($0.utf8) }
+
+    @inline(__always)
+    private static func utf8HasPrefix(_ haystack: [UInt8], _ prefix: [UInt8]) -> Bool {
+        let n = prefix.count
+        guard haystack.count >= n else { return false }
+        for i in 0..<n where haystack[i] != prefix[i] { return false }
+        return true
+    }
+
+    @inline(__always)
+    private static func utf8Contains(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        let nLen = needle.count
+        let hLen = haystack.count
+        guard nLen > 0, hLen >= nLen else { return false }
+        return haystack.withUnsafeBufferPointer { hBuf in
+            needle.withUnsafeBufferPointer { nBuf in
+                guard let hBase = hBuf.baseAddress, let nBase = nBuf.baseAddress else { return false }
+                if nLen == 1 {
+                    return Darwin.memchr(hBase, Int32(nBase[0]), hLen) != nil
+                }
+                let first = Int32(nBase[0])
+                let last = nBase[nLen - 1]
+                let limit = hLen - nLen + 1
+                var pos = 0
+                while pos < limit {
+                    guard let found = Darwin.memchr(hBase.advanced(by: pos), first, limit - pos) else {
+                        return false
+                    }
+                    let offset = UnsafeRawPointer(found) - UnsafeRawPointer(hBase)
+                    if hBase[offset + nLen - 1] == last
+                        && (nLen == 2 || Darwin.memcmp(hBase.advanced(by: offset + 1), nBase.advanced(by: 1), nLen - 2) == 0) {
+                        return true
+                    }
+                    pos = offset + 1
+                }
+                return false
+            }
+        }
+    }
+
+    private func utf8Sources() -> [String: [UInt8]] {
+        lock.lock()
+        if let existing = sourceUTF8Cache {
+            lock.unlock()
+            return existing
+        }
+        var built: [String: [UInt8]] = [:]
+        built.reserveCapacity(sources.count)
+        for (unit, src) in sources {
+            built[unit] = Array(src.utf8)
+        }
+        sourceUTF8Cache = built
+        lock.unlock()
+        return built
+    }
+
+    private static func symbolStemBytes(for nameBytes: [UInt8]) -> [[UInt8]] {
+        var stems: [[UInt8]] = []
+        let count = nameBytes.count
+        guard count >= 4 else { return stems }
+        nameBytes.withUnsafeBufferPointer { hBuf in
+            guard let hBase = hBuf.baseAddress else { return }
+            for marker in dtypeMarkerBytes {
+                let mLen = marker.count
+                guard count > mLen else { continue }
+                let found: UnsafeMutableRawPointer? = marker.withUnsafeBufferPointer { mBuf in
+                    guard let mBase = mBuf.baseAddress else { return nil }
+                    return Darwin.memmem(hBase, count, mBase, mLen)
+                }
+                if let ptr = found {
+                    let prefixLen = UnsafeRawPointer(ptr) - UnsafeRawPointer(hBase)
+                    if prefixLen >= 4 {
+                        let stem = Array(nameBytes[0..<prefixLen])
+                        if !stems.contains(stem) { stems.append(stem) }
+                    }
                 }
             }
         }
-        let parts = kernelName.split(separator: "_", omittingEmptySubsequences: true)
-        if parts.count >= 2 {
-            let two = "\(parts[0])_\(parts[1])"
-            if two.count >= 5 && !stems.contains(two) {
-                stems.append(two)
-            }
+        var partBounds: [(Int, Int)] = []
+        var pos = 0
+        while pos < count && partBounds.count < 3 {
+            while pos < count && nameBytes[pos] == 0x5F { pos += 1 }
+            let start = pos
+            while pos < count && nameBytes[pos] != 0x5F { pos += 1 }
+            if pos > start { partBounds.append((start, pos)) }
         }
-        if parts.count >= 3 {
-            let three = "\(parts[0])_\(parts[1])_\(parts[2])"
-            if three.count >= 6 && !stems.contains(three) {
-                stems.append(three)
-            }
+        if partBounds.count >= 2 {
+            let two = Array(nameBytes[partBounds[0].0..<partBounds[0].1]) + [0x5F] + Array(nameBytes[partBounds[1].0..<partBounds[1].1])
+            if two.count >= 5 && !stems.contains(two) { stems.append(two) }
+        }
+        if partBounds.count >= 3 {
+            let three = Array(nameBytes[partBounds[0].0..<partBounds[0].1]) + [0x5F]
+                + Array(nameBytes[partBounds[1].0..<partBounds[1].1]) + [0x5F]
+                + Array(nameBytes[partBounds[2].0..<partBounds[2].1])
+            if three.count >= 6 && !stems.contains(three) { stems.append(three) }
         }
         return stems
     }
 
     func candidateUnits(for kernelName: String) -> [String] {
+        // Tier 0: O(1) static symbol index emitted by build-qwen-asr.sh into mlx-default-shaders.json.
+        if let indexed = staticSymbolIndex[kernelName] {
+            var ordered: [String] = []
+            ordered.reserveCapacity(sortedUnitKeys.count)
+            ordered.append(indexed)
+            for key in sortedUnitKeys where key != indexed {
+                ordered.append(key)
+            }
+            return ordered
+        }
+
         var ordered: [String] = []
         var seen: Set<String> = []
         ordered.reserveCapacity(sortedUnitKeys.count)
@@ -338,58 +472,94 @@ final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
                 ordered.append(unit)
             }
         }
-        // Tier 1: Direct curated prefix/substring routes.
-        if kernelName.contains("rms_norm") {
-            prefer("rms_norm.metal")
-        } else if kernelName.contains("layer_norm") {
-            prefer("layer_norm.metal")
-        } else if kernelName.contains("rope") {
-            prefer("rope.metal")
-        } else if kernelName.contains("sdpa_vjp") {
-            prefer("scaled_dot_product_attention_vjp.metal")
-        } else if kernelName.contains("sdpa") {
-            prefer("scaled_dot_product_attention.metal")
-            prefer("steel/attn/kernels/steel_attention.metal")
-        } else if kernelName.contains("attention") {
-            prefer("steel/attn/kernels/steel_attention.metal")
-            prefer("scaled_dot_product_attention.metal")
-        } else if kernelName.contains("dot_product") || kernelName.hasPrefix("dot_") {
-            prefer("dot.metal")
-        } else if kernelName.hasPrefix("arg_") {
-            prefer("arg_reduce.metal")
-        } else if kernelName.contains("conv") || kernelName.contains("im2col") || kernelName.contains("winograd") {
-            prefer("conv.metal")
-        } else if kernelName.contains("fence") || kernelName.contains("input_coherent") {
-            prefer("fence.metal")
-        } else if kernelName.contains("gather_mm") {
-            prefer("gather_mm_offsets.metal")
-        } else if kernelName.contains("gated_delta_update_vjp") {
-            prefer("gated_delta_update_vjp.metal")
-        } else if kernelName.contains("gated_delta_update") {
-            prefer("gated_delta_update.metal")
-        } else if kernelName.contains("rbits") {
-            prefer("random.metal")
-        } else if kernelName.contains("searchsorted") {
-            prefer("searchsorted.metal")
+
+        let nameBytes = Array(kernelName.utf8)
+        // Tier 1: Direct curated ASCII prefix/substring routes.
+        if !nameBytes.isEmpty {
+            if Self.utf8Contains(nameBytes, Self.tokRmsNorm)
+                || Self.utf8HasPrefix(nameBytes, Self.tokRms)
+                || Self.utf8HasPrefix(nameBytes, Self.tokVjpRms) {
+                prefer("rms_norm.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokLayerNorm) {
+                prefer("layer_norm.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokRope) {
+                prefer("rope.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokSdpaVjp) {
+                prefer("scaled_dot_product_attention_vjp.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokSdpa) {
+                prefer("scaled_dot_product_attention.metal")
+                prefer("steel/attn/kernels/steel_attention.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokAttention) {
+                prefer("steel/attn/kernels/steel_attention.metal")
+                prefer("scaled_dot_product_attention.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokDotProduct)
+                || Self.utf8HasPrefix(nameBytes, Self.tokDotPrefix) {
+                prefer("dot.metal")
+            } else if Self.utf8HasPrefix(nameBytes, Self.tokArgPrefix)
+                || Self.utf8HasPrefix(nameBytes, Self.tokArgmax)
+                || Self.utf8HasPrefix(nameBytes, Self.tokArgmin) {
+                prefer("arg_reduce.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokConv)
+                || Self.utf8Contains(nameBytes, Self.tokIm2col)
+                || Self.utf8Contains(nameBytes, Self.tokWinograd) {
+                prefer("conv.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokFence)
+                || Self.utf8Contains(nameBytes, Self.tokInputCoherent) {
+                prefer("fence.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokGatherMM) {
+                prefer("gather_mm_offsets.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokGatedDelta) {
+                if Self.utf8Contains(nameBytes, Self.tokVjp) {
+                    prefer("gated_delta_update_vjp.metal")
+                } else {
+                    prefer("gated_delta_update.metal")
+                }
+            } else if Self.utf8Contains(nameBytes, Self.tokRbits) {
+                prefer("random.metal")
+            } else if Self.utf8Contains(nameBytes, Self.tokSearchsorted) {
+                prefer("searchsorted.metal")
+            }
         }
 
-        // Tier 2: Lightweight text pre-screening for exact kernel name.
-        if !kernelName.isEmpty {
+        // Skip Tier-2/3 scans completely whenever Tier-1 matched a curated route.
+        if ordered.isEmpty && !nameBytes.isEmpty {
+            let byteSources = utf8Sources()
+            let stems = Self.symbolStemBytes(for: nameBytes)
+            // Shortest stem that is a prefix of `nameBytes` acts as a sound necessary-condition gate:
+            // if a unit does not contain that prefix, it cannot contain `nameBytes` either.
+            let gatePrefix: [UInt8]? = stems
+                .filter { Self.utf8HasPrefix(nameBytes, $0) }
+                .min { $0.count < $1.count }
+
+            var stemMatched: [String] = []
+            // Single pass over units: Tier-2 exact hits first, Tier-3 stem hits second.
             for key in sortedUnitKeys where !seen.contains(key) {
-                if let src = sources[key], src.contains(kernelName) {
-                    prefer(key)
+                guard let srcBytes = byteSources[key] else { continue }
+                if let gate = gatePrefix, !Self.utf8Contains(srcBytes, gate) {
+                    // Check only non-prefix stems (rare) when the prefix gate missed.
+                    var otherHit = false
+                    for stem in stems where !Self.utf8HasPrefix(stem, gate) {
+                        if Self.utf8Contains(srcBytes, stem) {
+                            otherHit = true
+                            break
+                        }
+                    }
+                    if otherHit { stemMatched.append(key) }
+                    continue
                 }
-            }
-            // Tier 3: Stem pre-screening for macro-instantiated kernel families (e.g. `"foo_" #dtype`).
-            let stems = Self.symbolStems(for: kernelName)
-            if !stems.isEmpty {
-                for key in sortedUnitKeys where !seen.contains(key) {
-                    guard let src = sources[key] else { continue }
-                    for stem in stems where src.contains(stem) {
-                        prefer(key)
+                if Self.utf8Contains(srcBytes, nameBytes) {
+                    prefer(key)
+                } else if gatePrefix != nil {
+                    stemMatched.append(key)
+                } else {
+                    for stem in stems where Self.utf8Contains(srcBytes, stem) {
+                        stemMatched.append(key)
                         break
                     }
                 }
+            }
+            for key in stemMatched {
+                prefer(key)
             }
         }
 
@@ -402,8 +572,14 @@ final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
 }
 
 enum MetalDefaultLibraryBootstrap {
+    private struct StructuredShaderBundle: Decodable {
+        let units: [String: String]
+        let symbols: [String: String]?
+    }
+
     private nonisolated(unsafe) static var sentinelPath: String = ""
     private nonisolated(unsafe) static var shaderUnits: [String: String] = [:]
+    private nonisolated(unsafe) static var shaderSymbolIndex: [String: String]? = nil
     private nonisolated(unsafe) static var originalIMP: IMP?
     private nonisolated(unsafe) static var cachedLibrary: RuntimeCompositeMetalLibrary?
     private static let lock = NSLock()
@@ -430,9 +606,19 @@ enum MetalDefaultLibraryBootstrap {
 
         guard let shaderURL = jsonCandidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }),
               let data = try? Data(contentsOf: shaderURL),
-              let parsed = try? JSONDecoder().decode([String: String].self, from: data),
-              !parsed.isEmpty,
               let device = MTLCopyAllDevices().first ?? MTLCreateSystemDefaultDevice() else {
+            return
+        }
+
+        let parsedUnits: [String: String]
+        let parsedSymbols: [String: String]?
+        if let flat = try? JSONDecoder().decode([String: String].self, from: data), !flat.isEmpty {
+            parsedUnits = flat
+            parsedSymbols = nil
+        } else if let structured = try? JSONDecoder().decode(StructuredShaderBundle.self, from: data), !structured.units.isEmpty {
+            parsedUnits = structured.units
+            parsedSymbols = structured.symbols
+        } else {
             return
         }
 
@@ -444,7 +630,8 @@ enum MetalDefaultLibraryBootstrap {
             return
         }
 
-        shaderUnits = parsed
+        shaderUnits = parsedUnits
+        shaderSymbolIndex = parsedSymbols
         // `device.cpp` checks `get_metallib_path()` and passes it directly to `newLibraryWithFile:error:`.
         let virtualPath = shaderURL.deletingLastPathComponent().appendingPathComponent("__zsjh_runtime_mlx__.metallib").path
         sentinelPath = virtualPath
@@ -457,7 +644,7 @@ enum MetalDefaultLibraryBootstrap {
             return
         }
 
-        let eagerComposite = RuntimeCompositeMetalLibrary(device: device, sources: parsed)
+        let eagerComposite = RuntimeCompositeMetalLibrary(device: device, sources: parsedUnits, staticSymbolIndex: parsedSymbols)
         cachedLibrary = eagerComposite
 
         typealias OrigFn = @convention(c) (AnyObject, Selector, NSString, UnsafeMutablePointer<NSError?>?) -> UnsafeMutableRawPointer?
@@ -473,7 +660,11 @@ enum MetalDefaultLibraryBootstrap {
                        existing.device.registryID == mtlDev.registryID {
                         return Unmanaged.passRetained(existing).toOpaque()
                     }
-                    let composite = RuntimeCompositeMetalLibrary(device: mtlDev, sources: MetalDefaultLibraryBootstrap.shaderUnits)
+                    let composite = RuntimeCompositeMetalLibrary(
+                        device: mtlDev,
+                        sources: MetalDefaultLibraryBootstrap.shaderUnits,
+                        staticSymbolIndex: MetalDefaultLibraryBootstrap.shaderSymbolIndex
+                    )
                     MetalDefaultLibraryBootstrap.cachedLibrary = composite
                     return Unmanaged.passRetained(composite).toOpaque()
                 }

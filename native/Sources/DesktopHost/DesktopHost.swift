@@ -3311,66 +3311,82 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func claimRelistenIfIdle() {
         guard canRelisten, relistenTask == nil else { return }
         relistenTask = Task(priority: .utility) { [self] in
-            defer { relistenWorker = nil; relistenTask = nil }
-            guard let claim = try? await request("/internal/live/v2/transcript-relisten/claim",
-                                                  body: Data("{}".utf8), speech: true),
-                  let job = try? JSONSerialization.jsonObject(with: claim) as? [String: Any],
-                  let meeting = job["meeting_id"] as? String, validMeetingID(meeting),
-                  let recording = job["recording_id"] as? String, let lease = job["lease"] as? String,
-                  let start = job["start_ms"] as? Int, let end = job["end_ms"] as? Int,
-                  let from = job["from_ms"] as? Int, let until = job["until_ms"] as? Int,
-                  0 <= from, from <= start, start < end, end <= until, until - from <= 34_000,
-                  canRelisten, !Task.isCancelled else { return }
-            var text = ""
-            var relistenProvider = "apple_local"
-            do {
-                let snapshot = try await meetingSnapshot(meeting)
-                guard let info = snapshot["meeting"] as? [String: Any],
-                      let records = info["recordings"] as? [[String: Any]],
-                      let record = records.first(where: { $0["id"] as? String == recording }),
-                      ["saved", "partial"].contains(record["state"] as? String ?? ""),
-                      let path = record["path"] as? String, canRelisten, !Task.isCancelled else { return }
-                let url = try meetingFileURL(path, meeting: info)
-                let worker = FileTranscription()
-                relistenWorker = worker
-                worker.onEvent = { [weak self] event in
-                    guard self?.canRelisten == true, !Task.isCancelled else { throw CancellationError() }
-                    guard event.type == "transcript.final", let a = event.audioStartMS,
-                          let b = event.audioEndMS, a >= max(0, start - 120), b <= end + 120,
-                          a < end, b > start, let words = event.text else { return }
-                    text.append(words)
-                    if text.count > 5000 { throw DesktopError(message: "复听未能定位到这句原话。") }
+            var usedQwenInBurst = false
+            defer {
+                relistenWorker = nil
+                relistenTask = nil
+                if usedQwenInBurst {
+                    Task { await QwenASRClient.shared.shutdownIfIdle() }
                 }
-                let timeout = Task {
-                    try await Task.sleep(for: .seconds(45))
-                    await worker.cancel()
-                }
-                defer { timeout.cancel() }
-                let relistenHotwords = job["hotwords"] as? [String] ?? []
-                let requestedProvider = job["provider"] as? String
-                let useQwenForRelisten = (requestedProvider == "qwen_local" && isQwenInstalled)
-                    || (requestedProvider != "qwen_local" && fileModelState != "installed" && isQwenInstalled)
-                relistenProvider = useQwenForRelisten ? "qwen_local" : "apple_local"
-                let relistenSpeech: SpeechSessionConfig? = useQwenForRelisten
-                    ? .localQwen(hotwords: relistenHotwords, fallbackToApple: speechFallbackToApple, revision: speechRevision)
-                    : nil
-                let targetWindow: Range<Int>
-                if relistenSpeech != nil {
-                    let qLow = max(from, max(0, start - 120))
-                    let qHigh = min(until, end + 120)
-                    guard qLow < qHigh else { return }
-                    targetWindow = qLow..<qHigh
-                } else {
-                    targetWindow = from..<until
-                }
-                try await worker.run(url: url, meetingID: meeting, epoch: lease, speech: relistenSpeech, localWindowMS: targetWindow)
-            } catch {
-                text = ""
             }
-            guard canRelisten, !Task.isCancelled else { return }
-            if let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text, "provider": relistenProvider]) {
-                _ = try? await request("/internal/live/v2/meetings/\(meeting)/transcript-relisten/finish",
-                                       body: body, speech: true)
+            let maxBurstJobs = 16
+            burst: for _ in 0..<maxBurstJobs {
+                guard canRelisten, !Task.isCancelled else { break burst }
+                guard let claim = try? await request("/internal/live/v2/transcript-relisten/claim",
+                                                      body: Data("{}".utf8), speech: true),
+                      let job = try? JSONSerialization.jsonObject(with: claim) as? [String: Any],
+                      let meeting = job["meeting_id"] as? String, validMeetingID(meeting),
+                      let recording = job["recording_id"] as? String, let lease = job["lease"] as? String,
+                      let start = job["start_ms"] as? Int, let end = job["end_ms"] as? Int,
+                      let from = job["from_ms"] as? Int, let until = job["until_ms"] as? Int,
+                      0 <= from, from <= start, start < end, end <= until, until - from <= 34_000,
+                      canRelisten, !Task.isCancelled else { break burst }
+                var text = ""
+                var relistenProvider = "apple_local"
+                do {
+                    let snapshot = try await meetingSnapshot(meeting)
+                    guard let info = snapshot["meeting"] as? [String: Any],
+                          let records = info["recordings"] as? [[String: Any]],
+                          let record = records.first(where: { $0["id"] as? String == recording }),
+                          ["saved", "partial"].contains(record["state"] as? String ?? ""),
+                          let path = record["path"] as? String, canRelisten, !Task.isCancelled else { break burst }
+                    let url = try meetingFileURL(path, meeting: info)
+                    let worker = FileTranscription()
+                    relistenWorker = worker
+                    defer { if relistenWorker === worker { relistenWorker = nil } }
+                    worker.onEvent = { [weak self] event in
+                        guard self?.canRelisten == true, !Task.isCancelled else { throw CancellationError() }
+                        guard event.type == "transcript.final", let a = event.audioStartMS,
+                              let b = event.audioEndMS, a >= max(0, start - 120), b <= end + 120,
+                              a < end, b > start, let words = event.text else { return }
+                        text.append(words)
+                        if text.count > 5000 { throw DesktopError(message: "复听未能定位到这句原话。") }
+                    }
+                    let timeout = Task {
+                        try await Task.sleep(for: .seconds(45))
+                        await worker.cancel()
+                    }
+                    defer { timeout.cancel() }
+                    let relistenHotwords = job["hotwords"] as? [String] ?? []
+                    let requestedProvider = job["provider"] as? String
+                    let useQwenForRelisten = (requestedProvider == "qwen_local" && isQwenInstalled)
+                        || (requestedProvider != "qwen_local" && fileModelState != "installed" && isQwenInstalled)
+                    relistenProvider = useQwenForRelisten ? "qwen_local" : "apple_local"
+                    let relistenSpeech: SpeechSessionConfig? = useQwenForRelisten
+                        ? .localQwen(hotwords: relistenHotwords, fallbackToApple: speechFallbackToApple, revision: speechRevision)
+                        : nil
+                    let targetWindow: Range<Int>
+                    if relistenSpeech != nil {
+                        let qLow = max(from, max(0, start - 120))
+                        let qHigh = min(until, end + 120)
+                        guard qLow < qHigh else { break burst }
+                        targetWindow = qLow..<qHigh
+                        usedQwenInBurst = true
+                    } else {
+                        targetWindow = from..<until
+                    }
+                    try await worker.run(url: url, meetingID: meeting, epoch: lease, speech: relistenSpeech,
+                                         localWindowMS: targetWindow, deferShutdownIfIdle: false)
+                } catch {
+                    text = ""
+                }
+                guard canRelisten, !Task.isCancelled else { break burst }
+                guard let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text, "provider": relistenProvider]),
+                      (try? await request("/internal/live/v2/meetings/\(meeting)/transcript-relisten/finish",
+                                          body: body, speech: true)) != nil else {
+                    break burst
+                }
+                await Task.yield()
             }
         }
     }
