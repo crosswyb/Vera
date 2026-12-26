@@ -536,6 +536,7 @@ class LiveStore:
         self._probe_conn = None
         self._last_probe_dv = None
         self._invalidation_listeners = []
+        self._close_hooks = []
         self.external_version = 0
         self._pool_lock = threading.Lock()
         self._write_pool = []
@@ -551,18 +552,18 @@ class LiveStore:
         with self._instances_lock:
             self._instances.add(self)
         with FileLock(str(self.path) + ".schema.lock", timeout=10):
-            setup_db = sqlite3.connect(self.path, timeout=10)
+            setup_db, poolable = self._acquire_conn(write=True)
             try:
-                setup_db.execute("PRAGMA busy_timeout=10000")
-                setup_db.execute("PRAGMA journal_mode=WAL")
-                setup_db.execute("PRAGMA synchronous=FULL")
+                if (setup_db.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
+                    setup_db.execute("PRAGMA journal_mode=WAL")
             finally:
-                setup_db.close()
+                self._release_conn(setup_db, write=True, reusable=poolable)
             with self.transaction() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT,data TEXT NOT NULL,PRIMARY KEY(kind,id))")
                 db.execute("CREATE TABLE IF NOT EXISTS events(meeting TEXT,seq INTEGER,source TEXT,data TEXT NOT NULL,PRIMARY KEY(meeting,seq),UNIQUE(meeting,source))")
                 db.execute("CREATE TABLE IF NOT EXISTS ops(artifact TEXT,seq INTEGER,op_id TEXT,digest TEXT,data TEXT NOT NULL,PRIMARY KEY(artifact,seq),UNIQUE(artifact,op_id))")
-                existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                existing_index_sql = {r[0]: r[1] for r in db.execute("SELECT name, sql FROM sqlite_master WHERE type='index'")}
+                existing_indexes = set(existing_index_sql)
                 expected_indexes = {
                     "idx_records_meeting_id", "idx_records_project_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
@@ -579,7 +580,8 @@ class LiveStore:
                     "idx_spk_analysis_job_id", "idx_wb_local_material_mid_created",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
-                    "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
+                    "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_meta_nonfinal",
+                    "idx_wb_seg_fts_dirty",
                     "idx_wb_ask_turn_single_mid", "idx_wb_ask_turn_multi_or_legacy", "idx_wb_ask_turn_active_artifact",
                     "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
                     "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
@@ -598,126 +600,121 @@ class LiveStore:
                 ):
                     if obsolete in existing_indexes:
                         db.execute(f"DROP INDEX IF EXISTS {obsolete}")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_records_project_id
-                    ON records(kind, json_extract(data, '$.project_id'))
-                    WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')""")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_records_reading_due
-                    ON records(json_extract(data, '$.transcript_reading.not_before'), id)
-                    WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_relisten_support ON records(kind, id) WHERE kind='wb_segment' AND json_type(data,'$.relisten_support')='object'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_manual_corr ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data,'$.manually_corrected')=1")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state_v2 ON records(json_extract(data,'$.summary.state'), id) WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state_v2 ON records(json_extract(data,'$.claim_audit.state'), id) WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state_v2 ON records(json_extract(data,'$.coordinator_state'), id) WHERE {WB_MEETING_COORD_ACTIVE_WHERE}")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state_v2 ON records(json_extract(data,'$.merged_audio.state'), id) WHERE {WB_MEETING_MERGED_ACTIVE_WHERE}")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_active_del ON records(json_extract(data,'$.state'), id) WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')")
+                # Schema-drift checks always run so modified/legacy definitions
+                # are replaced even when all index names are present.
                 archive_index = "idx_wb_m_audio_arch_pend_v2"
                 archive_sql = f"CREATE INDEX {archive_index} ON records(id) WHERE {WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE}"
-                prior_index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
-                                         (archive_index,)).fetchone()
-                if not prior_index or prior_index[0] != archive_sql:
+                if existing_index_sql.get(archive_index) != archive_sql:
                     db.execute(f"DROP INDEX IF EXISTS {archive_index}")
                     db.execute(archive_sql)
                     existing_indexes.discard(archive_index)
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_m_audio_digest
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.audio_import.audio_digest'), id)
-                    WHERE kind='wb_meeting' AND json_extract(data,'$.audio_import.audio_digest') IS NOT NULL""")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_no_output_root ON records(id) WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_recover_extra ON records(id) WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered_v2
-                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), coalesce(json_extract(data,'$.event_seq'), 0))
-                    WHERE {WB_SEG_REORDERED_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_dual_pass
-                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.event_seq'), json_extract(data,'$.asr_state'))
-                    WHERE {WB_SEG_DUAL_PASS_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_legacy
-                    ON records(id) WHERE {WB_SEG_LEGACY_STREAM_WHERE}""")
-                # The early stream index had the same name but did not cover
-                # the record id used to enforce the original stream boundary.
+                # The legacy stream index did not cover the record id.
                 stream_index = "idx_wb_seg_stream_audio_end"
                 if stream_index in existing_indexes:
                     columns = db.execute("PRAGMA index_info(idx_wb_seg_stream_audio_end)").fetchall()
                     if len(columns) != 8 or columns[-1][2] != "id":
                         db.execute("DROP INDEX idx_wb_seg_stream_audio_end")
                         existing_indexes.discard(stream_index)
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_audio_end
-                    ON records(
-                        kind,
-                        json_extract(data,'$.meeting_id'),
-                        json_extract(data,'$.capture_epoch'),
-                        json_extract(data,'$.stream_id'),
-                        json_extract(data,'$.audio_end_ms'),
-                        json_extract(data,'$.type'),
-                        json_extract(data,'$.transcript_disputed'),
-                        id
-                    ) WHERE kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL""")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
-                db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
-                db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
-                # Pre-release databases can already have these two index names
-                # with the earlier length-only split. Replace only stale definitions.
                 for name, keys, predicate in (
                     ("idx_wb_ask_turn_single_mid", "json_extract(data,'$.source_meeting_ids[0]'), id",
                      WB_ASK_TURN_SINGLE_MID_WHERE),
                     ("idx_wb_ask_turn_multi_or_legacy", "id", WB_ASK_TURN_MULTI_OR_LEGACY_WHERE),
                 ):
                     sql = f"CREATE INDEX {name} ON records(json_extract(data,'$.project'), {keys}) WHERE {predicate}"
-                    if name in existing_indexes:
-                        stored = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
-                        if stored[0] == sql:
-                            continue
-                        db.execute(f"DROP INDEX {name}")
-                        existing_indexes.remove(name)
-                    db.execute(sql)
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_active_artifact
-                    ON records(json_extract(data,'$.project'), id)
-                    WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_mtok
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.meeting_token'))
-                    WHERE {WB_OBS_ART_MTOK_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_xmid
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), id)
-                    WHERE {WB_OBS_ART_XMID_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
-                    ON records(json_extract(data,'$.project_id'), id)
-                    WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
-                    WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
-                    WHERE {WB_SPK_OWNER_REC_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_sample_proj_active
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.state'), id)
-                    WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_hist_active
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.purpose'), json_extract(data,'$.expires_at'), json_extract(data,'$.meeting_id'))
-                    WHERE {WB_SPK_EV_HIST_ACTIVE_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_link_person
-                    ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
-                    WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
-                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.analysis_job.job_id'))
-                    WHERE kind='wb_voice_local_meeting' AND json_extract(data,'$.analysis_job.job_id') IS NOT NULL""")
-                db.execute("""CREATE INDEX IF NOT EXISTS idx_obs_binding_source_binding
-                    ON records(json_extract(data,'$.vault_id'), json_extract(data,'$.source_binding'))
-                    WHERE kind='wb_obsidian_binding' AND json_extract(data,'$.source_binding') IS NOT NULL""")
-                self._init_derived_schema(db)
+                    if existing_index_sql.get(name) != sql:
+                        db.execute(f"DROP INDEX IF EXISTS {name}")
+                        db.execute(sql)
+                        existing_indexes.discard(name)
+                if not expected_indexes <= existing_indexes:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_records_project_id
+                        ON records(kind, json_extract(data, '$.project_id'))
+                        WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')""")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_records_reading_due
+                        ON records(json_extract(data, '$.transcript_reading.not_before'), id)
+                        WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_relisten_support ON records(kind, id) WHERE kind='wb_segment' AND json_type(data,'$.relisten_support')='object'")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_manual_corr ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data,'$.manually_corrected')=1")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state_v2 ON records(json_extract(data,'$.summary.state'), id) WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state_v2 ON records(json_extract(data,'$.claim_audit.state'), id) WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state_v2 ON records(json_extract(data,'$.coordinator_state'), id) WHERE {WB_MEETING_COORD_ACTIVE_WHERE}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state_v2 ON records(json_extract(data,'$.merged_audio.state'), id) WHERE {WB_MEETING_MERGED_ACTIVE_WHERE}")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_active_del ON records(json_extract(data,'$.state'), id) WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_m_audio_digest
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.audio_import.audio_digest'), id)
+                        WHERE kind='wb_meeting' AND json_extract(data,'$.audio_import.audio_digest') IS NOT NULL""")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_no_output_root ON records(id) WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_recover_extra ON records(id) WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered_v2
+                        ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), coalesce(json_extract(data,'$.event_seq'), 0))
+                        WHERE {WB_SEG_REORDERED_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_dual_pass
+                        ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.event_seq'), json_extract(data,'$.asr_state'))
+                        WHERE {WB_SEG_DUAL_PASS_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_legacy
+                        ON records(id) WHERE {WB_SEG_LEGACY_STREAM_WHERE}""")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_audio_end
+                        ON records(
+                            kind,
+                            json_extract(data,'$.meeting_id'),
+                            json_extract(data,'$.capture_epoch'),
+                            json_extract(data,'$.stream_id'),
+                            json_extract(data,'$.audio_end_ms'),
+                            json_extract(data,'$.type'),
+                            json_extract(data,'$.transcript_disputed'),
+                            id
+                        ) WHERE kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL""")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
+                    db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
+                    db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_active_artifact
+                        ON records(json_extract(data,'$.project'), id)
+                        WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_mtok
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.meeting_token'))
+                        WHERE {WB_OBS_ART_MTOK_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_xmid
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), id)
+                        WHERE {WB_OBS_ART_XMID_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
+                        ON records(json_extract(data,'$.project_id'), id)
+                        WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
+                        WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
+                        WHERE {WB_SPK_OWNER_REC_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_sample_proj_active
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.state'), id)
+                        WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_hist_active
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.purpose'), json_extract(data,'$.expires_at'), json_extract(data,'$.meeting_id'))
+                        WHERE {WB_SPK_EV_HIST_ACTIVE_WHERE}""")
+                    db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_link_person
+                        ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
+                        WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
+                        ON records(json_extract(data,'$.project_id'), json_extract(data,'$.analysis_job.job_id'))
+                        WHERE kind='wb_voice_local_meeting' AND json_extract(data,'$.analysis_job.job_id') IS NOT NULL""")
+                    db.execute("""CREATE INDEX IF NOT EXISTS idx_obs_binding_source_binding
+                        ON records(json_extract(data,'$.vault_id'), json_extract(data,'$.source_binding'))
+                        WHERE kind='wb_obsidian_binding' AND json_extract(data,'$.source_binding') IS NOT NULL""")
+                self._init_derived_schema(db, existing_indexes=existing_indexes)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
-                self.init_local_materials(db)
+                self.init_local_materials(db, existing_indexes=existing_indexes)
                 if not expected_indexes <= existing_indexes:
                     self._analyze_if_populated(db)
                 auth_ver = self._read_auth_db_version(db)
@@ -748,14 +745,15 @@ class LiveStore:
                 db.execute("DELETE FROM sqlite_stat1 WHERE tbl='records'")
 
     @staticmethod
-    def init_local_materials(db):
+    def init_local_materials(db, *, existing_indexes=None):
         # Additive tables, intentionally not the experimental v3 "wb_reference_*" schema.
         db.execute("""CREATE TABLE IF NOT EXISTS wb_local_material(
             doc_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, file_name TEXT NOT NULL,
             chunk_count INTEGER NOT NULL, created_at REAL NOT NULL, extraction_note TEXT NOT NULL DEFAULT '',
             UNIQUE(meeting_id, file_name))""")
-        db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_local_material_mid_created
-            ON wb_local_material(meeting_id, created_at, doc_id)""")
+        if existing_indexes is None or "idx_wb_local_material_mid_created" not in existing_indexes:
+            db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_local_material_mid_created
+                ON wb_local_material(meeting_id, created_at, doc_id)""")
         if "extraction_note" not in {row[1] for row in db.execute("PRAGMA table_info(wb_local_material)")}:
             db.execute("ALTER TABLE wb_local_material ADD COLUMN extraction_note TEXT NOT NULL DEFAULT ''")
             db.execute("""UPDATE wb_local_material SET extraction_note='旧版资料未记录逐页提取情况，仅检索已提取的文字。'
@@ -785,31 +783,38 @@ class LiveStore:
         return bool(row and row[0] > row[1])
 
     @staticmethod
-    def _init_derived_schema(db):
+    def _init_derived_schema(db, *, existing_indexes=None):
         db.execute("""CREATE TABLE IF NOT EXISTS wb_question_meta(
             id TEXT PRIMARY KEY, meeting_id TEXT, title TEXT, state TEXT,
             origin TEXT, manual_requested INTEGER, created_at REAL, updated_at REAL
         )""")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_q_meta_mid ON wb_question_meta(meeting_id)")
         db.execute("""CREATE TABLE IF NOT EXISTS wb_document_meta(
             id TEXT PRIMARY KEY, meeting_id TEXT, question_id TEXT, question_version INTEGER,
             state TEXT, basis_stale INTEGER, path TEXT, hash TEXT, created_at REAL
         )""")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_d_meta_mid ON wb_document_meta(meeting_id)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_doc_meta_unsaved ON wb_document_meta(meeting_id) WHERE state IN ('pending','save_failed')")
         db.execute("""CREATE TABLE IF NOT EXISTS wb_segment_meta(
             id TEXT PRIMARY KEY, meeting_id TEXT, event_seq INTEGER, type TEXT,
             transcript_disputed INTEGER, text_len INTEGER
         )""")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq ON wb_segment_meta(meeting_id, event_seq)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq_id ON wb_segment_meta(meeting_id, event_seq, id)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_disputed ON wb_segment_meta(transcript_disputed, meeting_id, event_seq) WHERE transcript_disputed=1")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_retracted ON wb_segment_meta(meeting_id, id) WHERE type='transcript.retracted'")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS wb_segment_fts USING fts5(seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')")
         db.execute("CREATE TABLE IF NOT EXISTS wb_segment_fts_state(id TEXT PRIMARY KEY, dirty INTEGER NOT NULL)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_fts_dirty ON wb_segment_fts_state(dirty) WHERE dirty=1")
         db.execute("CREATE TABLE IF NOT EXISTS wb_auth_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL)")
         db.execute("INSERT OR IGNORE INTO wb_auth_meta VALUES(1, 0)")
+        derived_indexes = {
+            "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_doc_meta_unsaved",
+            "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id", "idx_wb_seg_meta_disputed",
+            "idx_wb_seg_meta_retracted", "idx_wb_seg_meta_nonfinal", "idx_wb_seg_fts_dirty",
+        }
+        if existing_indexes is None or not derived_indexes <= existing_indexes:
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_q_meta_mid ON wb_question_meta(meeting_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_d_meta_mid ON wb_document_meta(meeting_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_doc_meta_unsaved ON wb_document_meta(meeting_id) WHERE state IN ('pending','save_failed')")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq ON wb_segment_meta(meeting_id, event_seq)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq_id ON wb_segment_meta(meeting_id, event_seq, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_disputed ON wb_segment_meta(transcript_disputed, meeting_id, event_seq) WHERE transcript_disputed=1")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_retracted ON wb_segment_meta(meeting_id, id) WHERE type='transcript.retracted'")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_nonfinal ON wb_segment_meta(id) WHERE type IS NOT 'transcript.final'")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_fts_dirty ON wb_segment_fts_state(dirty) WHERE dirty=1")
 
         # Pure built-in SQL triggers using ON CONFLICT DO UPDATE (safe under outer ON CONFLICT statements).
         expected_triggers = {
@@ -923,8 +928,9 @@ class LiveStore:
                        json_extract(data,'$.hash'), json_extract(data,'$.created_at')
                 FROM records WHERE kind='wb_document'""")
         seg_count = db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_segment'").fetchone()[0]
+        seg_meta_count = db.execute("SELECT COUNT(*) FROM wb_segment_meta").fetchone()[0]
         if (triggers_rebuilt
-                or db.execute("SELECT COUNT(*) FROM wb_segment_meta").fetchone()[0] != seg_count
+                or seg_meta_count != seg_count
                 or db.execute("SELECT 1 FROM wb_segment_meta WHERE meeting_id IS NULL LIMIT 1").fetchone()):
             db.execute("DELETE FROM wb_segment_meta")
             db.execute("""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
@@ -934,7 +940,11 @@ class LiveStore:
                        json_extract(data,'$.type'), CASE WHEN json_extract(data,'$.transcript_disputed') THEN 1 ELSE 0 END,
                        length(coalesce(json_extract(data,'$.text'),''))
                 FROM records WHERE kind='wb_segment'""")
-        final_seg_count = db.execute("SELECT COUNT(*) FROM wb_segment_meta WHERE type='transcript.final'").fetchone()[0]
+            seg_meta_count = seg_count
+        non_final_count = db.execute(
+            "SELECT COUNT(*) FROM wb_segment_meta WHERE type IS NOT 'transcript.final'"
+        ).fetchone()[0]
+        final_seg_count = seg_meta_count - non_final_count
         if triggers_rebuilt or db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0] != final_seg_count:
             db.execute("DELETE FROM wb_segment_fts")
             db.execute("DELETE FROM wb_segment_fts_state")
@@ -1121,6 +1131,10 @@ class LiveStore:
         with self._version_lock:
             self._invalidation_listeners.append(callback)
 
+    def add_close_hook(self, callback):
+        with self._version_lock:
+            self._close_hooks.append(callback)
+
     @staticmethod
     def _connection_data_version(db):
         try:
@@ -1242,6 +1256,16 @@ class LiveStore:
         cleanup = getattr(self, "_obsidian_shutdown", None)
         if cleanup is not None and (stop := cleanup()) is not None:
             stop()
+        with self._version_lock:
+            close_hooks = tuple(self._close_hooks)
+            self._close_hooks.clear()
+        for hook in close_hooks:
+            cb = hook() if isinstance(hook, weakref.ref) else hook
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    logging.getLogger(__name__).exception("Store close hook failed")
         minutes_cache = getattr(self, "_minutes_query_cache", None)
         if minutes_cache is not None:
             minutes_cache.clear()

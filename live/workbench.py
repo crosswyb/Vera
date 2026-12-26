@@ -1228,11 +1228,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if ask is not None:
             ask.forget_meeting(mid)
         error = None
-        with self.store.transaction() as db:
-            db.execute("PRAGMA secure_delete=ON")
+        with self.store.read_transaction() as db:
             m = self._meeting_for_deletion(db, principal, mid)
             try:
                 directory = self._deletion_directory(db, m)
+            except (OSError, LiveError) as exc:
+                directory = None
+                error = ("没有权限清理会议文件夹，请检查文件夹权限后重试删除。" if isinstance(exc, PermissionError)
+                         else str(exc) if isinstance(exc, LiveError) else "会议文件夹未能完全清理，请检查磁盘或文件占用后重试删除。")
+        if error is None:
+            try:
                 if m.get("directory"):
                     self.writer_for(m).clean_temporaries(m["directory"])
                 if directory and directory.exists():
@@ -1240,6 +1245,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             except (OSError, LiveError) as exc:
                 error = ("没有权限清理会议文件夹，请检查文件夹权限后重试删除。" if isinstance(exc, PermissionError)
                          else str(exc) if isinstance(exc, LiveError) else "会议文件夹未能完全清理，请检查磁盘或文件占用后重试删除。")
+        with self.store.transaction() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            m = self._meeting_for_deletion(db, principal, mid)
+            if error is not None:
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:

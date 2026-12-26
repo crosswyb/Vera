@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -27,6 +27,7 @@ from live.business_memory import (
 from live.meeting_references import has_local_material
 from live.model_budget import ModelBudget, ModelBudgetExhausted
 from live.model_transport import ModelHTTPError, ModelSessions, model_headers, model_http_error, retry_after_seconds
+from live.search_providers import install_keepalive_adapter
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.detection import DetectionBatch, normalize_question_reference, parse_detection, quote_options, utterance_spans
@@ -694,6 +695,7 @@ class TextModel:
             meter, cost_ticket = minutes_meter.get(), None
             response_received, size = False, 0
             with self.sessions.acquire() as session:
+                install_keepalive_adapter(session)
                 endpoint += "/chat/completions"
                 transport = {"stream": True, "timeout": (connect_timeout, timeout), "allow_redirects": False}
                 prepared = None
@@ -1717,6 +1719,8 @@ class WorkbenchRuntime:
         self.audio_pool.shutdown(wait=False, cancel_futures=True)
         self.refiner_pool.shutdown(wait=False, cancel_futures=True)
         self.retire_configuration((self.model, self.researcher))
+        if close_vocab := getattr(self.wb, "close_vocab_sync", None):
+            close_vocab()
         if self.lock.is_locked:
             self.lock.release()
 
@@ -1742,9 +1746,17 @@ class WorkbenchRuntime:
         if self.stop_event.is_set() or not settings.current.model.enabled or getattr(service, 'config', None) != settings.current.model:
             return ""
         if readonly:
-            with closing(sqlite3.connect(self.wb.store.path.as_uri() + "?mode=ro", uri=True, timeout=.008)) as db:
-                recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
-                return recipient["recipient_id"] if recipient is not None else ""
+            with self.wb.store.read_transaction() as db:
+                prev_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                db.execute("PRAGMA busy_timeout=8")
+                try:
+                    recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
+                    return recipient["recipient_id"] if recipient is not None else ""
+                finally:
+                    try:
+                        db.execute(f"PRAGMA busy_timeout={int(prev_timeout)}")
+                    except sqlite3.Error:
+                        pass
         return self.wb.meeting_ask.current_recipient()["recipient_id"]
 
     def _run_learning(self, actor, work, service):
