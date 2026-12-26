@@ -101,7 +101,7 @@ def local_speaker_answer(db,service,actor,meeting_id,query,*,read_allowed):
             pass
         else:
             if bounds is None or bounds[0] <= meeting["created_at"] < bounds[1]:
-                rows.extend(service._rows(db,actor,meeting,grant))
+                rows.extend(service._rows(db,actor,meeting,grant,exact_name=query.who))
     if bounds is not None:
         # Only consider scopes with their own live, owner-issued history
         # permission. Do not search any other transcripts or model evidence.
@@ -116,7 +116,7 @@ def local_speaker_answer(db,service,actor,meeting_id,query,*,read_allowed):
             except LiveError:
                 continue
             if bounds[0] <= historical["created_at"] < bounds[1]:
-                rows.extend(service._rows(db,actor,historical,grant,history=True))
+                rows.extend(service._rows(db,actor,historical,grant,history=True,exact_name=query.who))
     matching=[row for row in rows if _name(row["display_name"])==_name(query.who)]
     subjects={row["person_id"] for row in matching}
     if len(subjects)>1:

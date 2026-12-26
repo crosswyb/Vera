@@ -1,5 +1,6 @@
 """Owner-scoped, opt-in vault grants and immutable local artifacts. No cloud client."""
 
+import collections
 from datetime import datetime, timezone
 import errno
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 import unicodedata
 import weakref
@@ -39,6 +41,9 @@ from live.store import (
     JSON_IDENTIFIER_CANDIDATE,
     LiveError,
     WB_OBS_ART_KNOW_SOURCES_WHERE,
+    WB_OBS_ART_SERIES_WHERE,
+    WB_OBS_REL_SOURCE_MID_WHERE,
+    database_files_signature,
     require,
     safe_json_instr_needle,
 )
@@ -218,6 +223,225 @@ def _published_task_blocks(receipt, content, wanted, by_block):
         yield tid, {**target, "missing": not (usable and checkbox)}, proof
 
 
+def _artifact_witness_token(store, db):
+    fence = getattr(store, "_minutes_restore_fence", None)
+    return fence.token(db) if fence is not None else None
+
+
+def vault_cache_signature(store, db):
+    """Only a clean, fenced snapshot of the current database may use either vault cache."""
+    from live.minutes_restore import check_current
+
+    check_current(store, db)
+    tx_ctx = getattr(store, "tx_cache_context", None)
+    info = tx_ctx(db) if tx_ctx else None
+    if info is None:
+        return None
+    clean, entry_wv, entry_files = info
+    if not clean or store.sync_external_version() != entry_wv or store.write_version != entry_wv:
+        return None
+    path = store._resolved_path
+    files = database_files_signature(path)
+    if files[0] is None or getattr(db, "file_identity", None) != files[0][:2]:
+        return None
+    if entry_files is not None and entry_files != files:
+        return None
+    data_version = db.execute("PRAGMA data_version").fetchone()[0]
+    return path, entry_wv, data_version, files, _artifact_witness_token(store, db)
+
+
+def load_artifact_suppression(service, db, principal, v):
+    """Fetch immutable (all_paths, written_paths, known_lines, Denials), using VaultService cache when available."""
+    snap_fn = getattr(service, "artifact_suppression_snapshot", None)
+    if snap_fn is not None:
+        return snap_fn(db, principal, v)
+    return _read_artifact_suppression(db, principal, v)
+
+
+def _read_artifact_suppression(db, principal, v):
+    from live.obsidian_suppression import load as load_denials
+
+    records = scoped(db, ART, principal, v["id"])
+    denied = load_denials(db, principal, v, records)
+    all_paths = frozenset(r["path"] for r in records)
+    written_paths = frozenset(r["path"] for r in records if r["state"] == "written")
+    known_lines = frozenset(h for r in records for h in r.get("line_hashes", ()))
+    return all_paths, written_paths, known_lines, denied
+
+
+class _ArtifactSuppressionCache:
+    """Bounded, thread-safe LRU cache for immutable (all_paths, written_paths, known_lines, Denials)."""
+
+    def __init__(self, *, maxsize=32, max_bytes=96 * 1024 * 1024):
+        self._lock = threading.Lock()
+        self._items = collections.OrderedDict()
+        self._sizes = {}
+        self._total_bytes = 0
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    def get(self, key):
+        with self._lock:
+            payload = self._items.get(key)
+            if payload is None:
+                return None
+            self._items.move_to_end(key)
+            return payload
+
+    def put(self, key, snapshot, size_estimate):
+        if size_estimate > self._max_bytes:
+            return
+        with self._lock:
+            old_size = self._sizes.pop(key, None)
+            if old_size is not None:
+                self._items.pop(key, None)
+                self._total_bytes -= old_size
+            self._items[key] = snapshot
+            self._sizes[key] = size_estimate
+            self._total_bytes += size_estimate
+            while (
+                len(self._items) > self._maxsize
+                or self._total_bytes > self._max_bytes
+            ) and self._items:
+                old_k, _ = self._items.popitem(last=False)
+                self._total_bytes -= self._sizes.pop(old_k, 0)
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
+
+
+class _VeraIdFolderIndex:
+    """Per-root incremental stamp cache of frontmatter vera_id values."""
+
+    __slots__ = ("lock", "stamps", "dev_ino", "ids_by_path", "paths_by_id")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stamps = {}
+        self.dev_ino = {}
+        self.ids_by_path = {}
+        self.paths_by_id = {}
+
+    def _remove(self, path):
+        self.stamps.pop(path, None)
+        self.dev_ino.pop(path, None)
+        old_ids = self.ids_by_path.pop(path, None)
+        if old_ids:
+            for vid in old_ids:
+                bucket = self.paths_by_id.get(vid)
+                if bucket is not None:
+                    bucket.discard(path)
+                    if not bucket:
+                        self.paths_by_id.pop(vid, None)
+
+    def _put(self, path, stamp, dev_ino, ids):
+        self._remove(path)
+        self.stamps[path] = stamp
+        self.dev_ino[path] = dev_ino
+        if ids:
+            self.ids_by_path[path] = ids
+            for vid in ids:
+                bucket = self.paths_by_id.get(vid)
+                if bucket is None:
+                    self.paths_by_id[vid] = {path}
+                else:
+                    bucket.add(path)
+
+
+class _VeraIdHeaderCache:
+    """Bounded LRU cache reusing VaultFS.scan_entity_headers incremental stat verification."""
+
+    _APFS_RACY_NS = 10_000_000       # 10 ms on high-res birthtime FS (e.g. macOS APFS)
+    _COARSE_RACY_NS = 2_000_000_000  # 2 s on coarse-tick FS (Linux jiffy / FAT / exFAT / NFS / SMB)
+
+    def __init__(self, *, maxsize=16, clock_ns=time.time_ns):
+        self.lock = threading.Lock()
+        self.items = collections.OrderedDict()
+        self.maxsize = maxsize
+        self._clock_ns = clock_ns
+
+    @classmethod
+    def _is_racy_stamp(cls, stamp, scan_start_ns, scan_end_ns):
+        if stamp is None:
+            return True
+        mtime_ns, ctime_ns, born = stamp[3], stamp[4], stamp[5]
+        if mtime_ns == 0:
+            return True
+        latest_ns = mtime_ns if mtime_ns >= ctime_ns else ctime_ns
+        if born is not None and (mtime_ns % 1_000_000) != 0 and (ctime_ns % 1_000_000) != 0:
+            tick_ns = cls._APFS_RACY_NS
+        else:
+            tick_ns = cls._COARSE_RACY_NS
+        return (scan_start_ns - tick_ns) <= latest_ns <= (scan_end_ns + tick_ns)
+
+    def drop(self, vault_id):
+        with self.lock:
+            for key in [k for k in self.items if k[0] == vault_id]:
+                self.items.pop(key, None)
+
+    def clear(self):
+        with self.lock:
+            self.items.clear()
+
+    def has_duplicate(self, fs, vault_id, existing_roots, receipt_path, identity, target_id):
+        if not existing_roots:
+            return False
+        key = (vault_id, str(fs.root), tuple(fs.identity), tuple(existing_roots))
+        with self.lock:
+            entry = self.items.get(key)
+            if entry is None:
+                entry = _VeraIdFolderIndex()
+                self.items[key] = entry
+                while len(self.items) > self.maxsize:
+                    self.items.popitem(last=False)
+            else:
+                self.items.move_to_end(key)
+        with entry.lock:
+            scan_start_ns = self._clock_ns()
+            try:
+                seen_valid, updated, _dirs, _root_dev_ino, _all = fs.scan_entity_headers(
+                    existing_roots, entry.stamps if entry.stamps else None
+                )
+            except (OSError, LiveError):
+                entry.stamps.clear()
+                entry.dev_ino.clear()
+                entry.ids_by_path.clear()
+                entry.paths_by_id.clear()
+                with self.lock:
+                    if self.items.get(key) is entry:
+                        self.items.pop(key, None)
+                raise
+            scan_end_ns = self._clock_ns()
+            gone = entry.stamps.keys() - seen_valid
+            for path in gone:
+                entry._remove(path)
+            unstable_dup = False
+            for path, stamp, raw, seal in updated:
+                ids = frozenset(frontmatter_all_vera_ids(raw))
+                dev_ino = list(seal[:2])
+                if stamp is None or self._is_racy_stamp(stamp, scan_start_ns, scan_end_ns):
+                    entry._remove(path)
+                    if path != receipt_path and dev_ino != identity and target_id in ids:
+                        unstable_dup = True
+                else:
+                    entry._put(path, stamp, dev_ino, ids)
+            if unstable_dup:
+                return True
+            matches = entry.paths_by_id.get(target_id)
+            if not matches:
+                return False
+            for other_path in matches:
+                if other_path == receipt_path:
+                    continue
+                if entry.dev_ino.get(other_path) == identity:
+                    continue
+                return True
+            return False
+
+
 class VaultService:
     def __init__(self, wb, project_minutes):
         self.wb, self.store, self.minutes = wb, wb.store, project_minutes
@@ -232,15 +456,21 @@ class VaultService:
         self.audio = AudioOutput(self)
         self.indexes = IndexPool()
         self.entity_indexes = EntityIndexPool()
+        self._vera_id_cache = _VeraIdHeaderCache()
         self._knowledge_active_cache = _KnowledgeActiveCache()
+        self._artifact_suppression_cache = _ArtifactSuppressionCache()
         cache_ref = weakref.ref(self._knowledge_active_cache)
+        art_cache_ref = weakref.ref(self._artifact_suppression_cache)
 
-        def _clear_knowledge_cache(_external):
+        def _clear_vault_caches(_external):
             cache = cache_ref()
             if cache is not None:
                 cache.clear()
+            art_cache = art_cache_ref()
+            if art_cache is not None:
+                art_cache.clear()
 
-        self.store.add_invalidation_listener(_clear_knowledge_cache)
+        self.store.add_invalidation_listener(_clear_vault_caches)
         from live.obsidian_monitor import IndexMonitor
 
         self.index_monitor = IndexMonitor(self)
@@ -250,7 +480,40 @@ class VaultService:
         self.index_monitor.close()
         self.indexes.close()
         self.entity_indexes.close()
+        self._vera_id_cache.clear()
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
+
+    def artifact_suppression_snapshot(self, db, principal, v):
+        """Return immutable (all_paths, written_paths, known_lines, Denials) under fenced cache."""
+        signature = vault_cache_signature(self.store, db)
+        cache = self._artifact_suppression_cache
+        if signature is not None:
+            key = (
+                signature,
+                v["id"],
+                v["epoch"],
+                principal["id"],
+                principal["project_id"],
+                v.get("owner"),
+                v.get("project_id"),
+                v.get("suppression_salt") or "",
+            )
+            hit = cache.get(key)
+            if hit is not None:
+                return hit
+        snapshot = _read_artifact_suppression(db, principal, v)
+        if signature is not None and vault_cache_signature(self.store, db) == signature:
+            all_paths, written_paths, known_lines, denied = snapshot
+            size_estimate = (
+                len(all_paths)
+                + len(written_paths)
+                + len(known_lines)
+                + len(denied.tokens)
+                + sum(len(s) for s in denied.curr.values())
+            ) * 96 + 512
+            cache.put(key, snapshot, size_estimate)
+        return snapshot
 
     def owner(self, db, principal):
         from live.minutes_restore import check_current
@@ -282,7 +545,9 @@ class VaultService:
         if reconnect is not None:
             self.indexes.drop(result["id"])
             self.entity_indexes.drop(result["id"])
+            self._vera_id_cache.drop(result["id"])
             self._knowledge_active_cache.clear()
+            self._artifact_suppression_cache.clear()
             self.shares.forget(result["id"])
             self.index_monitor.refresh_registrations()
         return result
@@ -486,7 +751,9 @@ class VaultService:
         result = self._configure(principal, vid, value, disconnect=disconnect)
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
+        self._vera_id_cache.drop(vid)
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return result
@@ -722,8 +989,9 @@ class VaultService:
                 (kind, project_id, mid),
             )
         db.execute(
-            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.source_mid')=?",
-            (REL, project_id, mid),
+            f"DELETE FROM records WHERE {WB_OBS_REL_SOURCE_MID_WHERE} "
+            "AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.source_mid')=?",
+            (project_id, mid),
         )
         # Invalidate composite receipts containing this origin, without writing to the user vault.
         # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
@@ -763,7 +1031,9 @@ class VaultService:
             )
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
+        self._vera_id_cache.drop(vid)
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return {"excluded": value}
@@ -1227,21 +1497,53 @@ class VaultService:
                     existing_roots.append(root)
             except (OSError, LiveError):
                 continue
-        for other_path, other_stamp in fs.walk_md_stamps(existing_roots):
-            if other_path == receipt["path"]:
-                continue
-            try:
-                if list(other_stamp[:2]) == identity:
-                    continue
-                hdr = fs.read_header(other_path)
-            except (OSError, LiveError):
-                continue
-            require(
-                receipt["id"] not in frontmatter_all_vera_ids(hdr),
-                "检测到重复页标识，请先清理副本后手动重连",
-                409,
-            )
+        cache = getattr(self, "_vera_id_cache", None)
+        if cache is None:
+            cache = _VeraIdHeaderCache()
+            self._vera_id_cache = cache
+        require(
+            not cache.has_duplicate(
+                fs, v["id"], existing_roots, receipt["path"], identity, receipt["id"]
+            ),
+            "检测到重复页标识，请先清理副本后手动重连",
+            409,
+        )
         return True, content
+
+    @staticmethod
+    def _export_knowledge_rows(db, p, vid, mid, series):
+        # Use UNION ALL + Python dedup by record id so SQLite's MERGE (UNION)
+        # sort-order heuristic never derails either branch off its target index.
+        rows = db.execute(
+            "SELECT id, data FROM records WHERE kind='wb_obsidian_artifact' "
+            "AND json_extract(data,'$.meeting_id')=? "
+            "AND json_extract(data,'$.project_id')=? "
+            "AND json_extract(data,'$.owner')=? "
+            "AND json_extract(data,'$.vault_id')=? "
+            "UNION ALL "
+            f"SELECT id, data FROM records WHERE {WB_OBS_ART_SERIES_WHERE} "
+            "AND json_extract(data,'$.project_id')=? "
+            "AND json_extract(data,'$.owner')=? "
+            "AND json_extract(data,'$.vault_id')=? "
+            "AND json_extract(data,'$.series')=?",
+            (
+                mid,
+                p["project_id"],
+                p["id"],
+                vid,
+                p["project_id"],
+                p["id"],
+                vid,
+                series,
+            ),
+        ).fetchall()
+        out, seen = [], set()
+        for row_id, raw in rows:
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            out.append(json.loads(raw))
+        return out
 
     def _export_one(
         self,
@@ -1286,17 +1588,7 @@ class VaultService:
                 409,
             )
             if kind == "knowledge":
-                rows = [
-                    json.loads(row[0])
-                    for row in db.execute(
-                        "SELECT data FROM records WHERE kind=? "
-                        "AND json_extract(data,'$.project_id')=? "
-                        "AND json_extract(data,'$.owner')=? "
-                        "AND json_extract(data,'$.vault_id')=? "
-                        "AND (json_extract(data, '$.meeting_id')=? OR json_extract(data,'$.series')=?)",
-                        (ART, p["project_id"], p["id"], vid, mid, series),
-                    )
-                ]
+                rows = self._export_knowledge_rows(db, p, vid, mid, series)
             else:
                 rows = scoped(db, ART, p, vid, meeting_id=mid)
             same = sorted(

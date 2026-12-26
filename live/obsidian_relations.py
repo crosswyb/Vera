@@ -155,24 +155,43 @@ def apply(s, p, mid, vid, rid, expected):
 
 def _newest(db, p, v, mid):
     vid = v["id"]
+    allowed_kinds = [k for k in ("minutes", "personal") if k in v["outputs"]]
+    if not allowed_kinds:
+        return {}
+    placeholders = ",".join("?" for _ in allowed_kinds)
     newest = {}
-    for a in scoped(db, ART, p, vid):
-        other = a["meeting_id"]
-        if (
-            other == mid
-            or a["kind"] not in {"minutes", "personal"}
-            or a["kind"] not in v["outputs"]
-            or a["state"] != "written"
-            or not enclosed(v["match_folders"], a["path"])
-        ):
+    rows = db.execute(
+        "SELECT id, json_extract(data,'$.meeting_id'), json_extract(data,'$.kind'), "
+        "json_extract(data,'$.path'), json_extract(data,'$.clock'), "
+        "json_extract(data,'$.rev'), CASE WHEN json_type(data,'$.file_id')='array' "
+        "THEN json_extract(data,'$.file_id') END "
+        "FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? "
+        "AND json_extract(data,'$.owner')=? AND json_extract(data,'$.vault_id')=? "
+        f"AND json_extract(data,'$.state')='written' "
+        f"AND json_extract(data,'$.kind') IN ({placeholders}) "
+        "AND json_extract(data,'$.meeting_id')!=?",
+        (ART, p["project_id"], p["id"], vid, *allowed_kinds, mid),
+    )
+    folders = v["match_folders"]
+    for aid, other, kind, path, clock, rev, file_id_raw in rows:
+        if not isinstance(path, str) or not enclosed(folders, path):
             continue
         old = newest.get(other)
-        if old is None or (a["clock"], a["rev"], a["kind"] == "minutes") > (
+        if old is None or (clock, rev, kind == "minutes") > (
             old["clock"],
             old["rev"],
             old["kind"] == "minutes",
         ):
-            newest[other] = a
+            file_id = json.loads(file_id_raw) if file_id_raw is not None else None
+            newest[other] = {
+                "id": aid,
+                "meeting_id": other,
+                "kind": kind,
+                "path": path,
+                "clock": clock,
+                "rev": rev,
+                "file_id": file_id,
+            }
     return newest
 
 
@@ -191,13 +210,43 @@ def history(s, p, mid, vid, q):
             403,
         )
         newest = _newest(db, p, v, mid)
+        if not newest:
+            return {"candidates": [], "epoch": v["epoch"]}
+        sources = list(newest.keys())
+        ex_ids = {opaque(vid, src): src for src in sources}
+        excluded_mids = set()
+        ex_id_list = list(ex_ids)
+        for offset in range(0, len(ex_id_list), 400):
+            chunk = ex_id_list[offset : offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for eid, is_ex in db.execute(
+                f"SELECT id, json_extract(data,'$.excluded') FROM records "
+                f"WHERE kind=? AND id IN ({placeholders})",
+                (EXCLUDE, *chunk),
+            ):
+                if is_ex:
+                    excluded_mids.add(ex_ids[eid])
+        candidate_sources = [src for src in sources if src not in excluded_mids]
+        titles = {}
+        for offset in range(0, len(candidate_sources), 400):
+            chunk = candidate_sources[offset : offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for m_id, title in db.execute(
+                f"SELECT id, json_extract(data,'$.title') FROM records "
+                f"WHERE kind='wb_meeting' AND id IN ({placeholders}) "
+                "AND json_extract(data,'$.project_id')=? "
+                "AND json_extract(data,'$.state')='ended'",
+                (*chunk, p["project_id"]),
+            ):
+                titles[m_id] = title
         found = []
         fs = VaultFS(v["root"], v["identity"])
+        q_folded = q.casefold()
         for source, a in newest.items():
+            title = titles.get(source)
+            if not isinstance(title, str) or q_folded not in title.casefold():
+                continue
             try:
-                m = accessible(s, db, p, source, v)
-                if q.casefold() not in m["title"].casefold():
-                    continue
                 if list(fs.file_stamp(a["path"])[:2]) != a["file_id"]:
                     continue
             except (LiveError, OSError):
@@ -208,7 +257,7 @@ def history(s, p, mid, vid, q):
             found.append(
                 {
                     "candidate": token,
-                    "title": m["title"],
+                    "title": title,
                     "path": a["path"],
                     "source": source,
                     "artifact": a["id"],
@@ -301,6 +350,29 @@ def move_binding(s, p, mid, vid, rid, inp, query):
         return view(r)
 
 
+_NATIVE_HEADER_METHODS = {
+    name: getattr(VaultFS, name)
+    for name in ("walk_md", "read_header", "file_stamp", "folder")
+}
+
+
+def _moved_note_headers(fs, folders):
+    if isinstance(fs, VaultFS) and all(
+        getattr(type(fs), name) is original and name not in vars(fs)
+        for name, original in _NATIVE_HEADER_METHODS.items()
+    ):
+        _, scanned, _, _, _ = fs.scan_entity_headers(folders)
+        for path, _stamp, header, seal in scanned:
+            yield path, header, seal[:2]
+    else:
+        for path in fs.walk_md(folders):
+            try:
+                header = fs.read_header(path)
+            except (LiveError, OSError):
+                continue
+            yield path, header, None
+
+
 def moved_note(s, p, mid, vid, aid, inp=None):
     with (
         s.store.transaction()
@@ -327,30 +399,28 @@ def moved_note(s, p, mid, vid, aid, inp=None):
         fs = VaultFS(v["root"], v["identity"])
         candidates = []
         matched_paths = []
-        for path in fs.walk_md(v["match_folders"]):
-            try:
-                header = fs.read_header(path)
-                if aid not in frontmatter_all_vera_ids(header):
-                    continue
-                matched_paths.append(path)
-                if frontmatter_vera_id(header) != aid:
-                    continue
-                identity = list(fs.file_stamp(path)[:2])
-                token = opaque(
-                    vid, v["epoch"], aid, path, identity, fingerprint(header)
-                )
-                candidates.append(
-                    {
-                        "path": path,
-                        "candidate": token,
-                        "same_object": identity == a["file_id"],
-                        "same_path": path == a["path"],
-                        "atomic_saved": path == a["path"] and identity != a["file_id"],
-                        "_identity": identity,
-                    }
-                )
-            except (LiveError, OSError):
+        for path, header, identity in _moved_note_headers(fs, v["match_folders"]):
+            if aid not in frontmatter_all_vera_ids(header):
                 continue
+            matched_paths.append(path)
+            if frontmatter_vera_id(header) != aid:
+                continue
+            if identity is None:
+                try:
+                    identity = list(fs.file_stamp(path)[:2])
+                except (LiveError, OSError):
+                    continue
+            token = opaque(vid, v["epoch"], aid, path, identity, fingerprint(header))
+            candidates.append(
+                {
+                    "path": path,
+                    "candidate": token,
+                    "same_object": identity == a["file_id"],
+                    "same_path": path == a["path"],
+                    "atomic_saved": path == a["path"] and identity != a["file_id"],
+                    "_identity": identity,
+                }
+            )
         if len(matched_paths) > 1:
             visible = [
                 {k: val for k, val in c.items() if k != "_identity"}
@@ -443,12 +513,32 @@ def moved_note(s, p, mid, vid, aid, inp=None):
 
 
 def projected(s, db, p, mid, v):
-    return [
-        {
-            "order": i + 1,
-            "path": row["path"],
-            "label": RELATION.get(row.get("relation"), "关联"),
-        }
-        for i, row in enumerate(scoped(db, REL, p, v["id"]))
-        if row["meeting_id"] == mid and live(s, db, p, v, row)
-    ]
+    own_rows = scoped(db, REL, p, v["id"], meeting_id=mid)
+    if not own_rows:
+        return []
+    own_live = [row for row in own_rows if live(s, db, p, v, row)]
+    if not own_live:
+        return []
+    target_map = {row["id"]: row for row in own_live}
+    out = []
+    remaining = len(target_map)
+    for i, (rid,) in enumerate(
+        db.execute(
+            "SELECT id FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? "
+            "AND json_extract(data,'$.owner')=? AND json_extract(data,'$.vault_id')=?",
+            (REL, p["project_id"], p["id"], v["id"]),
+        )
+    ):
+        row = target_map.get(rid)
+        if row is not None:
+            out.append(
+                {
+                    "order": i + 1,
+                    "path": row["path"],
+                    "label": RELATION.get(row.get("relation"), "关联"),
+                }
+            )
+            remaining -= 1
+            if remaining == 0:
+                break
+    return out

@@ -2359,6 +2359,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._clear_retranscription(db, mid)
         self._save(db, meeting)
 
+    @staticmethod
+    def _import_saved_seq(db, mid, import_id):
+        stream_id = "file-" + import_id
+        # Legacy sources may be NULL or use a different key convention. Index
+        # the stream itself so every event type contributes its original watermark.
+        return db.execute(
+            """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
+               FROM events WHERE meeting=?
+                 AND substr(json_extract(data,'$.payload.stream_id'),1,5)='file-'
+                 AND json_extract(data,'$.payload.capture_epoch')=?
+                 AND json_extract(data,'$.payload.stream_id')=?""",
+            (mid, import_id, stream_id),
+        ).fetchone()[0] or 0
+
     def resume_import(self, principal, mid, value):
         # Hash the archived copy without holding the SQLite writer lock.
         with self.store.read_transaction() as db:
@@ -2410,10 +2424,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(0 <= start_ms <= duration, "音频断点超出范围", 409)
             # Older clients restarted this stream at seq=1, colliding with
             # durable transcript events. Also recover their sequence watermark.
-            saved_seq = db.execute("""SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
-                FROM events WHERE meeting=? AND json_extract(data,'$.payload.capture_epoch')=?
-                AND json_extract(data,'$.payload.stream_id')=?""",
-                (mid, value.import_id, "file-" + value.import_id)).fetchone()[0] or 0
+            saved_seq = self._import_saved_seq(db, mid, value.import_id)
             job.update(state="processing", processed_ms=start_ms, resume_from_ms=start_ms,
                        last_event_seq=max(int(job.get("last_event_seq") or 0), saved_seq),
                        resume_count=int(job.get("resume_count") or 0) + 1,

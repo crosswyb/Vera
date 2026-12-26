@@ -15,6 +15,7 @@ from live.obsidian_files import VaultFS, fingerprint, is_vera_generated_header
 from live.store import LiveError, require
 
 _TOKEN_RE = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
+_EMPTY_SHA256 = fingerprint(b"")
 
 
 def normalized(s):
@@ -141,6 +142,7 @@ class LocalIndex:
 
     def refresh(self, fs, folders, knownpaths, fingerprints, authorize, denied=None):
         from live.obsidian_query import body_lines
+        from live.obsidian_suppression import Denials
 
         require(self.conn is not None, "索引已撤销", 403)
         if time.monotonic() < self.next_refresh:
@@ -150,6 +152,9 @@ class LocalIndex:
         prev_next_rowid = self._next_rowid
         seen = set()
         total = 0
+        # Custom policies can reject a line without any persisted tokens.
+        fast_denials = type(denied) is Denials
+        has_denials = bool(denied and (not fast_denials or denied.tokens or denied.curr))
         use_fast_walk = (
             isinstance(fs, VaultFS)
             and type(fs).file_stamp is VaultFS.file_stamp
@@ -200,10 +205,14 @@ class LocalIndex:
                 start_rid = self._next_rowid
                 rid = start_rid
                 for ix, raw in body_lines(payload):
-                    if denied and denied.line(raw):
-                        continue
                     norm_raw = normalized(raw)
-                    h = fingerprint(norm_raw.encode())
+                    h = fingerprint(norm_raw.encode()) if norm_raw else _EMPTY_SHA256
+                    if has_denials:
+                        if fast_denials:
+                            if denied.line(raw, norm=norm_raw, raw_hash=h):
+                                continue
+                        elif denied.line(raw):
+                            continue
                     if h in indexed:
                         continue
                     indexed.add(h)

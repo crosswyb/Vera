@@ -538,15 +538,71 @@ class MeetingAskEvidence:
     def needs_scope(question):
         return _denies_lookup(question) or bool(_CURRENT.search(_scope_text(question)))
 
-    def needs_meeting_evidence(self, db, principal, question):
+    @staticmethod
+    @functools.lru_cache(maxsize=2048)
+    def _title_prefilter_anchors(title):
+        """Return sound casefolded >=2-char ASCII-alnum / CJK anchor tokens, or () for fallback."""
+        tokens = _TITLE_TOKEN.findall(title.strip())
+        if not tokens:
+            return ()
+        anchors = []
+        for tok in tokens:
+            if len(tok) < 2:
+                continue
+            if tok.isascii() and tok.isalnum():
+                anchors.append(tok.casefold())
+            elif "\u4e00" <= tok[0] <= "\u9fff":
+                anchors.append(tok)
+        if not anchors:
+            return ()
+        anchors.sort(key=len, reverse=True)
+        return tuple(anchors)
+
+    def readable_meeting_titles(self, db, project_id):
+        if self.archive is None:
+            return tuple(
+                title
+                for (title,) in db.execute(
+                    """SELECT json_extract(data,'$.title') FROM records
+                       WHERE kind='wb_meeting'
+                         AND json_extract(data,'$.project_id')=?
+                         AND json_extract(data,'$.state') IN ('active','ended')""",
+                    (project_id,),
+                )
+                if isinstance(title, str) and len(title.strip()) >= 2
+            )
+        return tuple(
+            meeting["title"]
+            for meeting in self._readable_meetings(db, project_id)
+            if isinstance(meeting.get("title"), str) and len(meeting["title"].strip()) >= 2
+        )
+
+    def needs_meeting_evidence(self, db, principal, question, *, readable_titles=None):
         """Use archive intent/title recognition before a different source class answers."""
         scope = _scope_text(question)
         if (self.needs_scope(question) or asks_history(question)
                 or _EXPLICIT_MULTI.search(scope) or _FACT_OR_ATTRIBUTION.search(scope)
                 or _DATE.search(scope) or _meeting_date(scope)):
             return True
-        meetings = self._readable_meetings(db, principal["project_id"])
-        return any(_named_meeting(question, meeting["title"]) for meeting in meetings)
+        titles = (
+            self.readable_meeting_titles(db, principal["project_id"])
+            if readable_titles is None
+            else readable_titles
+        )
+        if not titles:
+            return False
+        q_norm = question
+        if "\u0130" in q_norm or "\u0131" in q_norm:
+            q_norm = q_norm.replace("\u0130", "i").replace("\u0131", "i")
+        q_folded = q_norm.casefold()
+        anchors_for = self._title_prefilter_anchors
+        for title in titles:
+            anchors = anchors_for(title)
+            if anchors and not all(tok in q_folded for tok in anchors):
+                continue
+            if _named_meeting(question, title):
+                return True
+        return False
 
     def meeting(self, principal, meeting_id):
         with self._read() as db:

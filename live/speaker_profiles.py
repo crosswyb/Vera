@@ -340,6 +340,208 @@ class SpeakerProfiles:
         except LiveError:
             return False
 
+    def _verify_samples_batch(self, db, samples, *, fence_verified=False, need_review_rows=True):
+        """Verify active samples grouped by meeting in one batched pass.
+
+        Returns {sample_id: verified_review_row} (or {sample_id: True} when
+        need_review_rows=False and _source_current/_source is monkeypatched).
+        """
+        active = [
+            (sid, sample)
+            for sid, sample in samples
+            if sample["state"] not in {"cleanup_pending", "removed"}
+        ]
+        if not active:
+            return {}
+        if (
+            "_source_current" in self.__dict__
+            or type(self)._source_current is not SpeakerProfiles._source_current
+            or "_source" in self.__dict__
+            or type(self)._source is not SpeakerProfiles._source
+            or not hasattr(self.speaker, "_review_in")
+            or not hasattr(self.speaker, "_grant")
+        ):
+            verified_map = {}
+            for sid, sample in active:
+                if not self._source_current(db, sample):
+                    continue
+                if not need_review_rows:
+                    verified_map[sid] = True
+                    continue
+                owner = _get(db, "member", sample["owner_id"])
+                basis = sample["source"]
+                ref = AttributionReference(segment_id=basis["segment_id"], revision=basis["revision"])
+                try:
+                    meeting, grant = self.speaker._owner_grant(db, owner, basis["meeting_id"])
+                    verified = self.speaker._edit_basis(db, owner, meeting, grant, [ref])[0]
+                    if verified["state"] == "confirmed":
+                        verified_map[sid] = verified
+                except LiveError:
+                    continue
+            return verified_map
+
+        if not self.speaker.experimental:
+            return {}
+        if not fence_verified:
+            require_current_speaker_state(self.wb.store, db)
+
+        owners_cache = {}
+        projects_cache = {}
+        grouped = {}
+        for sid, sample in active:
+            if (sample.get("consent") or {}).get("expires_at", 0) <= self.now():
+                continue
+            source = sample["source"]
+            if not source.get("subject_generation"):
+                continue
+            oid = sample["owner_id"]
+            if oid not in owners_cache:
+                owners_cache[oid] = _get(db, "member", oid)
+            owner = owners_cache[oid]
+            if (
+                not owner
+                or not owner.get("enabled")
+                or owner["role"] != "owner"
+                or owner["project_id"] != sample["project_id"]
+            ):
+                continue
+            pid = owner["project_id"]
+            if pid not in projects_cache:
+                projects_cache[pid] = _get(db, "project", pid)
+            project = projects_cache[pid]
+            if not project or project.get("data_scope") != "synthetic":
+                continue
+            grouped.setdefault((oid, pid, sample["meeting_id"]), []).append((sid, sample))
+
+        if not grouped:
+            return {}
+
+        meetings_cache = {}
+        grants_cache = {}
+        track_ok_cache = {}
+        verified_map = {}
+
+        for (oid, pid, mid), group in grouped.items():
+            owner = owners_cache[oid]
+            if mid not in meetings_cache:
+                meetings_cache[mid] = _get(db, "wb_meeting", mid)
+            meeting = meetings_cache[mid]
+            if (
+                not meeting
+                or meeting["project_id"] != pid
+                or meeting["state"] not in {"active", "ended"}
+                or meeting.get("input_kind", "live") != "live"
+                or meeting.get("data_scope") != "synthetic"
+                or meeting.get("mode") == "demo"
+            ):
+                continue
+            if mid not in grants_cache:
+                grants_cache[mid] = self.speaker._grant(db, meeting)
+            grant = grants_cache[mid]
+            if not grant["enabled"] or grant.get("owner_id") != oid:
+                continue
+
+            seg_keys = tuple(dict.fromkeys(mid + ":" + s["source"]["segment_id"] for _, s in group))
+            bindings = {}
+            for i in range(0, len(seg_keys), 500):
+                chunk = seg_keys[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for bid, braw in db.execute(
+                    f"SELECT id,data FROM records WHERE kind='wb_speaker_subject_binding' AND id IN ({placeholders})",
+                    chunk,
+                ):
+                    bindings[bid] = json.loads(braw)
+
+            bound_group = []
+            for sid, sample in group:
+                source = sample["source"]
+                brow = bindings.get(mid + ":" + source["segment_id"])
+                if (
+                    brow
+                    and brow["owner_id"] == owner["id"]
+                    and brow["project_id"] == owner["project_id"]
+                    and sample["profile_id"]
+                    and brow["profile_id"] == sample["profile_id"]
+                    and brow["generation"] == source["subject_generation"]
+                ):
+                    bound_group.append((sid, sample))
+            if not bound_group:
+                continue
+
+            bound_keys = tuple(dict.fromkeys(mid + ":" + s["source"]["segment_id"] for _, s in bound_group))
+            segments = {}
+            for i in range(0, len(bound_keys), 500):
+                chunk = bound_keys[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for skey, sraw in db.execute(
+                    f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                    chunk,
+                ):
+                    segments[skey] = json.loads(sraw)
+
+            unique_refs = {}
+            for _, sample in bound_group:
+                src = sample["source"]
+                ref_key = (src["segment_id"], src["revision"])
+                if ref_key not in unique_refs:
+                    unique_refs[ref_key] = AttributionReference(
+                        segment_id=src["segment_id"], revision=src["revision"]
+                    )
+            review_items = self.speaker._review_in(
+                db, owner, meeting, grant, list(unique_refs.values()), prefetched_segments=segments
+            )["items"]
+            reviewed_by_ref = {(r["segment_id"], r["revision"]): r for r in review_items}
+
+            recordings = meeting.get("recordings", ())
+            capture_epochs = meeting.get("capture_epochs", {})
+            for sid, sample in bound_group:
+                source = sample["source"]
+                row = reviewed_by_ref.get((source["segment_id"], source["revision"]))
+                if not row or row["state"] != "confirmed":
+                    continue
+                item = segments.get(mid + ":" + source["segment_id"])
+                epoch = capture_epochs.get(row["epoch"], {})
+                matches = [
+                    r
+                    for r in recordings
+                    if r.get("epoch") == row["epoch"]
+                    and r.get("source") == row["source"]
+                    and r.get("state") == "saved"
+                    and r.get("path")
+                    and r.get("closed_identity")
+                ]
+                if len(matches) != 1 or epoch.get("state") != "complete" or epoch.get("gaps"):
+                    continue
+                recording = matches[0]
+                tkey = (mid, recording["id"])
+                if tkey not in track_ok_cache:
+                    try:
+                        self._track_representation(db, meeting, recording)
+                        track_ok_cache[tkey] = True
+                    except LiveError:
+                        track_ok_cache[tkey] = False
+                if not track_ok_cache[tkey]:
+                    continue
+                if not (
+                    item
+                    and 0 <= item["audio_start_ms"] < item["audio_end_ms"] <= recording.get("duration_ms", 0)
+                ):
+                    continue
+                current = {
+                    "meeting_id": mid,
+                    "segment_id": source["segment_id"],
+                    "revision": source["revision"],
+                    "scope": [row["epoch"], row["source"], row.get("manual_group") or row["group"]],
+                    "grant": grant["version"],
+                    "source_range": [item["audio_start_ms"], item["audio_end_ms"]],
+                    "recording_id": recording["id"],
+                    "sealed_source": _hash(json.dumps(recording["closed_identity"], separators=(",", ":"))),
+                }
+                if current == {k: v for k, v in source.items() if k != "subject_generation"}:
+                    verified_map[sid] = row
+
+        return verified_map
+
     def sweep(self, mid=None, *, project=None, owner_id=None):
         with self.wb.store.transaction() as db:
             if not speaker_state_current(self.wb.store, db):
@@ -356,11 +558,19 @@ class SpeakerProfiles:
                         " AND json_extract(data,'$.state') IN ('waiting_vault','prepared','active')"
                     )
                 ]
-            for sid,sample in samples:
-                if ((project is None or sample["project_id"] == project) and
-                        (owner_id is None or sample["owner_id"] == owner_id) and
-                        sample["state"] not in {"cleanup_pending","removed"} and not self._source_current(db,sample)):
-                    self._freeze(db,sid,sample)
+            candidates = [
+                (sid, sample)
+                for sid, sample in samples
+                if (project is None or sample["project_id"] == project)
+                and (owner_id is None or sample["owner_id"] == owner_id)
+                and sample["state"] not in {"cleanup_pending", "removed"}
+            ]
+            verified = self._verify_samples_batch(
+                db, candidates, fence_verified=True, need_review_rows=False
+            )
+            for sid, sample in candidates:
+                if sid not in verified:
+                    self._freeze(db, sid, sample)
 
     def invalidate_meeting(self, db, mid, project):
         for sid, sample in _all(db, SAMPLE, "meeting_id", mid):
@@ -400,7 +610,7 @@ class SpeakerProfiles:
             self.wb.store._put(db,PROFILE,pid,profile)
             return self._summary(db,pid,profile)
 
-    def _summary(self, db, pid, profile, *, owner=None, details=False, samples=None):
+    def _summary(self, db, pid, profile, *, owner=None, details=False, samples=None, verified_samples=None):
         counts = {name: 0 for name in ("waiting_vault", "prepared", "active", "cleanup_pending", "removed")}
         if samples is None:
             samples = [
@@ -417,32 +627,49 @@ class SpeakerProfiles:
         for _, sample in samples:
             counts[sample["state"]] += 1
         owner = owner or _get(db, "member", profile["owner_id"])
-        projection = project_profile_details(self, db, owner, profile, samples)
+        projection = project_profile_details(
+            self, db, owner, profile, samples, verified_samples=verified_samples
+        )
         if not details:
             projection = {k: v for k, v in projection.items() if k not in ("identity", "sources", "sources_partial")}
         return {"profile_id": pid, "version": profile["version"], "state": profile["state"], "samples": counts,
                 "matching_available": False, **projection}
 
     def list_profiles(self, actor):
-        with self.wb.store.read_transaction() as db:
-            owner = self.member(db, actor, "owner")
-        self.sweep(project=owner["project_id"], owner_id=owner["id"])
-        with self.wb.store.read_transaction() as db:
-            owner = self.member(db, actor, "owner")
-            rows = _all(db, PROFILE, "project_id", owner["project_id"])
-            by_profile = {}
-            for sid, sample in _owner_samples(db, owner["project_id"], owner["id"]):
-                # Unbound tombstones did not match the former per-profile lookup.
-                if isinstance(profile_id := sample.get("profile_id"), str):
-                    by_profile.setdefault(profile_id, []).append((sid, sample))
-            return {
-                "profiles": [
-                    self._summary(db, key, profile, owner=owner, samples=by_profile.get(key, ()))
-                    for key, profile in rows
-                    if profile["owner_id"] == owner["id"]
-                ],
-                "voice_matching": "not_validated",
-            }
+        for attempt in range(2):
+            with self.wb.store.read_transaction() as db:
+                owner = self.member(db, actor, "owner")
+                rows = _all(db, PROFILE, "project_id", owner["project_id"])
+                all_samples = _owner_samples(db, owner["project_id"], owner["id"])
+                active_samples = [
+                    (sid, sample)
+                    for sid, sample in all_samples
+                    if sample["state"] not in {"cleanup_pending", "removed"}
+                ]
+                verified_map = self._verify_samples_batch(db, active_samples, fence_verified=True)
+                has_invalid = any(sid not in verified_map for sid, _ in active_samples)
+                if not has_invalid or attempt == 1:
+                    by_profile = {}
+                    for sid, sample in all_samples:
+                        # Unbound tombstones did not match the former per-profile lookup.
+                        if isinstance(profile_id := sample.get("profile_id"), str):
+                            by_profile.setdefault(profile_id, []).append((sid, sample))
+                    return {
+                        "profiles": [
+                            self._summary(
+                                db,
+                                key,
+                                profile,
+                                owner=owner,
+                                samples=by_profile.get(key, ()),
+                                verified_samples=verified_map,
+                            )
+                            for key, profile in rows
+                            if profile["owner_id"] == owner["id"]
+                        ],
+                        "voice_matching": "not_validated",
+                    }
+            self.sweep(project=owner["project_id"], owner_id=owner["id"])
 
     def details(self, actor, pid):
         with self.wb.store.read_transaction() as db:
