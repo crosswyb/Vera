@@ -51,6 +51,11 @@ fi
 chmod 0755 "$task_app_dir/Contents/Helpers/SpeakerWorker"
 codesign --force --sign - --identifier com.zsjh.speakerworker "$task_app_dir/Contents/Helpers/SpeakerWorker"
 cp "$task_native_dir/build/mlx-default-shaders.json" "$task_app_dir/Contents/Resources/mlx-default-shaders.json"
+if [[ -s "$task_native_dir/build/mlx.metallib" ]]; then
+  cp "$task_native_dir/build/mlx.metallib" "$task_app_dir/Contents/Resources/mlx.metallib"
+else
+  rm -f -- "$task_app_dir/Contents/Resources/mlx.metallib"
+fi
 
 _vera_tree_fingerprint() {
   local -a flags=()

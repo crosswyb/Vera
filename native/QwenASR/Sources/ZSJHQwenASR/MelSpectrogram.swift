@@ -39,10 +39,7 @@ final class WhisperMelFrontend {
         let numFrames = freqs.dim(0)
         let kept = numFrames > 1 ? freqs[0..<(numFrames - 1)] : freqs
         let magnitudes = MLX.abs(kept).square()
-        eval(magnitudes)
-
         var melSpec = MLX.matmul(magnitudes, filters)
-        eval(melSpec)
 
         melSpec = MLX.maximum(melSpec, MLXArray(Float(1e-10)))
         melSpec = MLX.log10(melSpec)
@@ -62,15 +59,6 @@ final class WhisperMelFrontend {
         return MLXArray(values)
     }
 
-    private static func reverseArray(_ arr: MLXArray) -> MLXArray {
-        let len = arr.shape[0]
-        var indices = [Int32](repeating: 0, count: len)
-        for i in 0..<len {
-            indices[i] = Int32(len - 1 - i)
-        }
-        return arr[MLXArray(indices)]
-    }
-
     private static func stft(
         audio: MLXArray,
         window: MLXArray,
@@ -80,13 +68,17 @@ final class WhisperMelFrontend {
         let padding = nFft / 2
         let audioLen = audio.shape[0]
         let prefixEnd = min(padding + 1, audioLen)
-        let prefix = prefixEnd > 1 ? reverseArray(audio[1..<prefixEnd]) : MLXArray.zeros([padding])
+        let prefix = prefixEnd > 1 ? audio[1..<prefixEnd][.stride(by: -1)] : MLXArray.zeros([padding])
         let suffixStart = max(0, audioLen - padding - 1)
         let suffixEnd = max(1, audioLen - 1)
-        let suffix = suffixEnd > suffixStart ? reverseArray(audio[suffixStart..<suffixEnd]) : MLXArray.zeros([padding])
-        let padded = MLX.concatenated([prefix, audio, suffix])
-        let paddedLen = padded.shape[0]
-        let numFrames = 1 + max(0, paddedLen - nFft) / hopLength
+        let suffix = suffixEnd > suffixStart ? audio[suffixStart..<suffixEnd][.stride(by: -1)] : MLXArray.zeros([padding])
+        var padded = MLX.concatenated([prefix, audio, suffix])
+        var paddedLen = padded.shape[0]
+        if paddedLen < nFft {
+            padded = MLX.padded(padded, widths: [IntOrPair((0, nFft - paddedLen))])
+            paddedLen = nFft
+        }
+        let numFrames = 1 + (paddedLen - nFft) / hopLength
         let framesStacked = asStrided(padded, [numFrames, nFft], strides: [hopLength, 1], offset: 0)
         let windowed = framesStacked * window
         return MLXFFT.rfft(windowed, axis: 1)

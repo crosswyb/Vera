@@ -5,16 +5,58 @@ import ObjectiveC.runtime
 
 /// Runtime Metal default-library provider for CommandLineTools builds without `xcrun metal`.
 /// When a precompiled `mlx.metallib` exists beside the executable, MLX loads it directly.
-/// Otherwise, each MLX default `.metal` translation unit is compiled on demand via `Metal.framework`.
-final class RuntimeCompositeMetalLibrary: NSObject {
+/// Otherwise, each MLX default `.metal` translation unit is compiled via `Metal.framework`
+/// with per-unit in-flight deduplication and optional background prewarming of core Qwen units.
+final class RuntimeCompositeMetalLibrary: NSObject, @unchecked Sendable {
+    /// Core Metal shader units exercised during Qwen3-ASR audio encoding & text decoding,
+    /// ordered heaviest-first so background parallel compilation hides behind weight loading.
+    static let qwenCoreUnits: [String] = [
+        "steel/attn/kernels/steel_attention.metal",
+        "scaled_dot_product_attention.metal",
+        "conv.metal",
+        "rms_norm.metal",
+        "layer_norm.metal",
+        "rope.metal",
+        "arg_reduce.metal",
+        "fence.metal",
+    ]
+
+    private final class UnitCompileFlight: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var finished = false
+        private var result: Result<(any MTLLibrary, Set<String>), Error>?
+
+        func wait() throws -> (any MTLLibrary, Set<String>) {
+            condition.lock()
+            while !finished {
+                condition.wait()
+            }
+            let outcome = result!
+            condition.unlock()
+            return try outcome.get()
+        }
+
+        func complete(_ outcome: Result<(any MTLLibrary, Set<String>), Error>) {
+            condition.lock()
+            result = outcome
+            finished = true
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
     private let metalDevice: any MTLDevice
     private let sources: [String: String]
     private let sortedUnitKeys: [String]
     private let lock = NSLock()
     private var compiled: [String: any MTLLibrary] = [:]
+    private var inFlight: [String: UnitCompileFlight] = [:]
+    private var compileAttempts: [String: Int] = [:]
     private var functionToUnit: [String: String] = [:]
     private var unitFunctions: [String: Set<String>] = [:]
     private var missingFunctions: Set<String> = []
+    private var prewarmStarted = false
+    private let prewarmGroup = DispatchGroup()
     @objc var label: String? = "com.zsjh.qwenasr.mlx-default"
 
     init(device: any MTLDevice, sources: [String: String]) {
@@ -139,22 +181,90 @@ final class RuntimeCompositeMetalLibrary: NSObject {
         )
     }
 
+    /// Compile the core Qwen3-ASR Metal shader units concurrently in the background so their
+    /// compilation overlaps with reading model weights from disk. Safe to call alongside on-demand
+    /// kernel lookups: per-unit `UnitCompileFlight` deduplication guarantees each unit is compiled
+    /// at most once.
+    func prewarmCoreUnitsInBackground(units: [String]? = nil) {
+        lock.lock()
+        guard !prewarmStarted else {
+            lock.unlock()
+            return
+        }
+        prewarmStarted = true
+        lock.unlock()
+
+        let requested = units ?? Self.qwenCoreUnits
+        let targets = requested.filter { sources[$0] != nil }
+        guard !targets.isEmpty else { return }
+
+        let maxConcurrent = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let semaphore = DispatchSemaphore(value: maxConcurrent)
+        let queue = DispatchQueue(
+            label: "com.zsjh.qwenasr.metal-prewarm",
+            qos: .userInitiated,
+            attributes: .concurrent
+        )
+        for unit in targets {
+            prewarmGroup.enter()
+            queue.async { [weak self] in
+                semaphore.wait()
+                defer {
+                    semaphore.signal()
+                    self?.prewarmGroup.leave()
+                }
+                guard let self else { return }
+                _ = try? self.libraryAndFunctions(forUnit: unit)
+            }
+        }
+    }
+
+    func waitForPrewarm() {
+        prewarmGroup.wait()
+    }
+
+    func compileAttemptsSnapshot() -> [String: Int] {
+        lock.lock()
+        let copy = compileAttempts
+        lock.unlock()
+        return copy
+    }
+
+    func compiledUnitNames() -> Set<String> {
+        lock.lock()
+        let names = Set(compiled.keys)
+        lock.unlock()
+        return names
+    }
+
     private func libraryAndFunctions(forUnit unit: String) throws -> (any MTLLibrary, Set<String>) {
+        let flight: UnitCompileFlight
+        let source: String
+
         lock.lock()
         if let cached = compiled[unit], let names = unitFunctions[unit] {
             lock.unlock()
             return (cached, names)
         }
-        let source = sources[unit]
-        lock.unlock()
-
-        guard let source else {
+        if let existingFlight = inFlight[unit] {
+            lock.unlock()
+            return try existingFlight.wait()
+        }
+        guard let unitSource = sources[unit] else {
+            lock.unlock()
             throw NSError(
                 domain: "ZSJHQwenASR.Metal",
                 code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Missing shader unit: \(unit)"]
             )
         }
+        let newFlight = UnitCompileFlight()
+        inFlight[unit] = newFlight
+        compileAttempts[unit, default: 0] += 1
+        flight = newFlight
+        source = unitSource
+        lock.unlock()
+
         let options = MTLCompileOptions()
         // Match upstream CMakeLists.txt `-fno-fast-math` for default.metallib numerical stability.
         options.mathMode = .safe
@@ -163,21 +273,28 @@ final class RuntimeCompositeMetalLibrary: NSObject {
         } else {
             options.languageVersion = .version3_2
         }
-        let built = try metalDevice.makeLibrary(source: source, options: options)
-        let builtNames = Set(built.functionNames)
-        lock.lock()
-        if let existing = compiled[unit], let existingNames = unitFunctions[unit] {
+
+        do {
+            let built = try metalDevice.makeLibrary(source: source, options: options)
+            let builtNames = Set(built.functionNames)
+            lock.lock()
+            compiled[unit] = built
+            unitFunctions[unit] = builtNames
+            for fn in builtNames {
+                functionToUnit[fn] = unit
+                missingFunctions.remove(fn)
+            }
+            inFlight.removeValue(forKey: unit)
             lock.unlock()
-            return (existing, existingNames)
+            flight.complete(.success((built, builtNames)))
+            return (built, builtNames)
+        } catch {
+            lock.lock()
+            inFlight.removeValue(forKey: unit)
+            lock.unlock()
+            flight.complete(.failure(error))
+            throw error
         }
-        compiled[unit] = built
-        unitFunctions[unit] = builtNames
-        for fn in builtNames {
-            functionToUnit[fn] = unit
-            missingFunctions.remove(fn)
-        }
-        lock.unlock()
-        return (built, builtNames)
     }
 
     private static func symbolStems(for kernelName: String) -> [String] {
@@ -320,8 +437,12 @@ enum MetalDefaultLibraryBootstrap {
         }
 
         lock.lock()
-        defer { lock.unlock() }
-        guard originalIMP == nil else { return }
+        guard originalIMP == nil else {
+            let existing = cachedLibrary
+            lock.unlock()
+            existing?.prewarmCoreUnitsInBackground()
+            return
+        }
 
         shaderUnits = parsed
         // `device.cpp` checks `get_metallib_path()` and passes it directly to `newLibraryWithFile:error:`.
@@ -332,8 +453,12 @@ enum MetalDefaultLibraryBootstrap {
         let selector = NSSelectorFromString("newLibraryWithFile:error:")
         guard let deviceClass: AnyClass = object_getClass(device),
               let method = class_getInstanceMethod(deviceClass, selector) else {
+            lock.unlock()
             return
         }
+
+        let eagerComposite = RuntimeCompositeMetalLibrary(device: device, sources: parsed)
+        cachedLibrary = eagerComposite
 
         typealias OrigFn = @convention(c) (AnyObject, Selector, NSString, UnsafeMutablePointer<NSError?>?) -> UnsafeMutableRawPointer?
         let previousIMP = method_getImplementation(method)
@@ -343,10 +468,11 @@ enum MetalDefaultLibraryBootstrap {
             if (path as String) == MetalDefaultLibraryBootstrap.sentinelPath {
                 MetalDefaultLibraryBootstrap.lock.lock()
                 defer { MetalDefaultLibraryBootstrap.lock.unlock() }
-                if let existing = MetalDefaultLibraryBootstrap.cachedLibrary {
-                    return Unmanaged.passRetained(existing).toOpaque()
-                }
                 if let mtlDev = recv as? (any MTLDevice) {
+                    if let existing = MetalDefaultLibraryBootstrap.cachedLibrary,
+                       existing.device.registryID == mtlDev.registryID {
+                        return Unmanaged.passRetained(existing).toOpaque()
+                    }
                     let composite = RuntimeCompositeMetalLibrary(device: mtlDev, sources: MetalDefaultLibraryBootstrap.shaderUnits)
                     MetalDefaultLibraryBootstrap.cachedLibrary = composite
                     return Unmanaged.passRetained(composite).toOpaque()
@@ -358,5 +484,16 @@ enum MetalDefaultLibraryBootstrap {
         }
         let newIMP = imp_implementationWithBlock(replacementBlock)
         method_setImplementation(method, newIMP)
+        lock.unlock()
+
+        // Start compiling core Qwen3-ASR Metal shader units concurrently while weights load from disk.
+        prewarmCoreUnitsInBackground()
+    }
+
+    static func prewarmCoreUnitsInBackground() {
+        lock.lock()
+        let library = cachedLibrary
+        lock.unlock()
+        library?.prewarmCoreUnitsInBackground()
     }
 }
