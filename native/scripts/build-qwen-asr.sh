@@ -5,6 +5,21 @@ task_invoked_project_dir="${0:a:h:h:h}"
 task_project_dir="${task_native_dir:h}"
 task_qwen_pkg="$task_native_dir/QwenASR"
 task_home_dir="${HOME:-}"
+mkdir -p "$task_native_dir/build"
+task_out_bin="$task_native_dir/build/ZSJHQwenASR"
+task_shaders_out="$task_native_dir/build/mlx-default-shaders.json"
+
+if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && "${ZSJH_FORCE_QWEN_BUILD:-0}" != "1" \
+      && -x "$task_out_bin" && -s "$task_shaders_out" ]]; then
+  task_qwen_stale="$(find "$task_qwen_pkg/Sources" "$task_qwen_pkg/Package.swift" "$task_qwen_pkg/Package.resolved" \
+      "$task_native_dir/scripts/build-qwen-asr.sh" \
+      -type f \( -newer "$task_out_bin" -o -newer "$task_shaders_out" \) \
+      -print -quit 2>/dev/null || true)"
+  if [[ -z "$task_qwen_stale" ]]; then
+    print -r -- "$task_out_bin"
+    exit 0
+  fi
+fi
 
 task_build_flags=(--build-system native -c release -Xswiftc -gnone)
 for task_source_dir in "$task_invoked_project_dir" "$task_project_dir"; do
@@ -22,13 +37,10 @@ fi
 
 swift build --package-path "$task_qwen_pkg" "${task_build_flags[@]}"
 task_bin_dir="$(swift build --build-system native --package-path "$task_qwen_pkg" -c release --show-bin-path)"
-mkdir -p "$task_native_dir/build"
-task_out_bin="$task_native_dir/build/ZSJHQwenASR"
 cp "$task_bin_dir/ZSJHQwenASR" "$task_out_bin"
 chmod 0755 "$task_out_bin"
 xcrun strip -S "$task_out_bin"
 
-task_shaders_out="$task_native_dir/build/mlx-default-shaders.json"
 task_kernels_dir="$task_qwen_pkg/.build/checkouts/mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels"
 /usr/bin/python3 - "$task_kernels_dir" "$task_shaders_out" <<'PY'
 import json
