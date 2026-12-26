@@ -1975,6 +1975,7 @@ export function App() {
       if (!isRetry && summaryInFlightRef.current === flightKey) return
       summaryInFlightRef.current = flightKey
       const seq = ++summaryReqSeqRef.current
+      const reqAuthGen = authGenRef.current
       setSummaryLoading(true)
       try {
         const prefetch = !isRetry ? bootPrefetchRef.current : null
@@ -1983,7 +1984,7 @@ export function App() {
             prefetch.homeAuthorized &&
             !prefetch.summaryConsumed &&
             prefetch.summaryPromise &&
-            prefetch.generation === authGenRef.current &&
+            prefetch.generation === reqAuthGen &&
             prefetch.meetingId === targetMid &&
             !prefetch.summaryController?.signal.aborted,
         )
@@ -1994,12 +1995,41 @@ export function App() {
         if (canAdoptSummary && prefetch) {
           prefetch.summaryPromise = null
         }
-        const res = summaryPrefetchPromise
-          ? await summaryPrefetchPromise
-          : await api<{ content?: string; saved_content?: string; state?: string }>(
-              `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`,
-            )
-        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        const summaryPath = `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`
+        let res: { content?: string; saved_content?: string; state?: string }
+        if (summaryPrefetchPromise) {
+          try {
+            res = await summaryPrefetchPromise
+          } catch (prefetchErr) {
+            if (
+              summaryReqSeqRef.current !== seq ||
+              activeMeetingIdRef.current !== targetMid ||
+              authGenRef.current !== reqAuthGen
+            ) {
+              return
+            }
+            const isAbort =
+              (prefetchErr instanceof DOMException || prefetchErr instanceof Error) &&
+              prefetchErr.name === 'AbortError'
+            if (isAbort) {
+              if (meetingTabRef.current !== 'summary') return
+              res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+            } else if (prefetchErr instanceof ApiError && prefetchErr.status === 401) {
+              res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+            } else {
+              throw prefetchErr
+            }
+          }
+        } else {
+          res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+        }
+        if (
+          summaryReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== targetMid ||
+          authGenRef.current !== reqAuthGen
+        ) {
+          return
+        }
         const note = res.state === 'external_edit' ? '> 磁盘文件已另行修改，以下显示应用内保存稿。可在「会议文件」中对照。\n\n'
           : res.state === 'unavailable' ? '> 原文件不可用，以下为应用内保存稿。\n\n' : ''
         setSummaryCache({
@@ -2009,7 +2039,16 @@ export function App() {
         })
         setSummaryError((prev) => (prev?.meetingId === targetMid ? null : prev))
       } catch (err) {
-        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        if (
+          summaryReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== targetMid ||
+          authGenRef.current !== reqAuthGen
+        ) {
+          return
+        }
+        if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') {
+          return
+        }
         const curMeeting =
           snapshotRef.current?.meeting.id === targetMid ? snapshotRef.current.meeting : null
         const summaryExpected = Boolean(

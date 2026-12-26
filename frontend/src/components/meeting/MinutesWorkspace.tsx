@@ -459,7 +459,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
     const requestPromise = prefetched
       ? (prefetched as Promise<Page>).catch((err) => {
-          if (err instanceof DOMException && err.name === 'AbortError' && !ctrl.signal.aborted) {
+          const isAbort =
+            (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError'
+          const isUnauthorized = err instanceof ApiError && err.status === 401
+          if ((isAbort || isUnauthorized) && !ctrl.signal.aborted && id === seq.current && active.current) {
             return api<Page>(path, { signal: ctrl.signal })
           }
           throw err

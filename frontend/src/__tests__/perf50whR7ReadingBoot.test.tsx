@@ -6,6 +6,22 @@ import { SpeakerReadingDialog, type NamedDoc } from '../components/meeting/Speak
 import { clearApiEtagCache, createApiClient } from '../lib/api'
 import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 
+const deferredLag = vi.hoisted(() => ({
+  hold: false,
+  heldValue: '' as unknown,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useDeferredValue: <T,>(value: T, initialValue?: T): T => {
+      const real = actual.useDeferredValue(value, initialValue as T)
+      return deferredLag.hold ? (deferredLag.heldValue as T) : real
+    },
+  }
+})
+
 let READING_JS = ''
 let READING_CSS = ''
 
@@ -108,6 +124,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  deferredLag.hold = false
+  deferredLag.heldValue = ''
   cleanup()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -341,6 +359,140 @@ describe('50WH R7-2: SpeakerReadingDialog virtualization & deferred search', () 
     render(<SpeakerReadingDialog doc={doc} startAt={0} close={vi.fn()} unavailable={vi.fn()} />)
     const region = screen.getByRole('region', { name: '实名稿正文' })
     expect(region.querySelectorAll('p[data-reading-line]').length).toBe(120)
+  })
+
+  it('keeps [data-active] mounted under variable-height non-zero getBoundingClientRect and refines via rAF with cancelAnimationFrame cleanup', () => {
+    const doc = buildSyntheticNamedDoc(5000)
+    const rafQueue = new Map<number, FrameRequestCallback>()
+    let nextRafId = 1
+    const cancelSpy = vi.fn((id: number) => {
+      rafQueue.delete(id)
+    })
+    vi.stubGlobal(
+      'requestAnimationFrame',
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextRafId++
+        rafQueue.set(id, cb)
+        return id
+      }),
+    )
+    vi.stubGlobal('cancelAnimationFrame', cancelSpy)
+
+    const origGetRect = Element.prototype.getBoundingClientRect
+    const origScrollIntoView = Element.prototype.scrollIntoView
+    const scrollIntoViewSpy = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoViewSpy
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      if (this.getAttribute('role') === 'region') {
+        return { top: 0, bottom: 600, height: 600, width: 720, left: 0, right: 720, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.hasAttribute('data-reading-line')) {
+        // Simulate real browser unmeasured multi-line variable height pushing target 900px below viewport top
+        return { top: 900, bottom: 1040, height: 140, width: 680, left: 20, right: 700, x: 20, y: 900, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
+    try {
+      const { unmount } = render(
+        <SpeakerReadingDialog doc={doc} startAt={0} close={vi.fn()} unavailable={vi.fn()} />,
+      )
+      const region = screen.getByRole('region', { name: '实名稿正文' })
+      const search = screen.getByRole('searchbox', { name: '在实名稿内查找' })
+
+      fireEvent.change(search, { target: { value: '预算120万元' } })
+      fireEvent.keyDown(search, { key: 'Enter', shiftKey: true })
+      expect(screen.getByRole('status')).toHaveTextContent('第 199 / 199 段')
+
+      // Immediately after Phase 1 commit: MUST NOT synchronously scroll off estimates and unmount [data-active]!
+      expect(region.querySelector('[data-reading-line="4975"][data-active="true"]')).not.toBeNull()
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled()
+
+      // Flush both rAF ticks for Phase 2 refinement after ResizeObserver settles
+      act(() => {
+        const firstBatch = [...rafQueue.entries()]
+        rafQueue.clear()
+        for (const [, cb] of firstBatch) cb(16)
+      })
+      act(() => {
+        const secondBatch = [...rafQueue.entries()]
+        rafQueue.clear()
+        for (const [, cb] of secondBatch) cb(32)
+      })
+
+      expect(region.querySelector('[data-reading-line="4975"][data-active="true"]')).not.toBeNull()
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'center' })
+
+      // Jump to paragraph 5,000, then unmount mid-flight to verify cancelAnimationFrame cleanup
+      scrollIntoViewSpy.mockClear()
+      fireEvent.change(search, { target: { value: '终审标记9999' } })
+      expect(region.querySelector('[data-reading-line="5000"][data-active="true"]')).not.toBeNull()
+      expect(rafQueue.size).toBeGreaterThan(0)
+
+      unmount()
+      expect(cancelSpy).toHaveBeenCalled()
+      expect(rafQueue.size).toBe(0)
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView
+    }
+  })
+
+  it('preserves origin scroll restoration on clear and gates jump()/Enter/buttons while useDeferredValue lags', () => {
+    const doc = buildSyntheticNamedDoc(5000)
+    const onClose = vi.fn()
+    const onUnavailable = vi.fn()
+    const { rerender } = render(
+      <SpeakerReadingDialog doc={doc} startAt={0} close={onClose} unavailable={onUnavailable} />,
+    )
+
+    const region = screen.getByRole('region', { name: '实名稿正文' })
+    const search = screen.getByRole('searchbox', { name: '在实名稿内查找' })
+    region.scrollTop = 140
+
+    // Jump to 2nd hit (index=1, ordinal=50)
+    fireEvent.change(search, { target: { value: '预算120万元' } })
+    expect(screen.getByRole('status')).toHaveTextContent('第 1 / 199 段')
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.getByRole('status')).toHaveTextContent('第 2 / 199 段')
+    expect(region.scrollTop).toBeGreaterThan(140)
+
+    // 1. Simulate deferred lag while typing a new query -> searchPending must gate Enter & prev/next buttons
+    deferredLag.hold = true
+    deferredLag.heldValue = '预算120万元'
+    fireEvent.change(search, { target: { value: '预算120' } })
+    expect(screen.getByRole('status')).toHaveTextContent('正在查找…')
+    expect(screen.getByRole('button', { name: '上一段' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '下一段' })).toBeDisabled()
+    expect(region.querySelector('[data-active]')).toBeNull()
+
+    // Pressing Enter while pending MUST NOT advance index against stale hits
+    fireEvent.keyDown(search, { key: 'Enter' })
+    fireEvent.keyDown(search, { key: 'Enter' })
+
+    // Release deferred lag WITHOUT calling change() (so index is NOT reset by change()) -> must still be 1 / 199!
+    deferredLag.hold = false
+    rerender(<SpeakerReadingDialog doc={doc} startAt={0} close={onClose} unavailable={onUnavailable} />)
+    expect(screen.getByRole('status')).toHaveTextContent('第 1 / 199 段')
+    expect(screen.getByRole('button', { name: '上一段' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '下一段' })).toBeEnabled()
+
+    // Move to index=1 again so clearing resets index 1 -> 0 while deferredValue still lags behind
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.getByRole('status')).toHaveTextContent('第 2 / 199 段')
+
+    // 2. Simulate deferred lag during clear: urgent render sees words==='' while deferredWords==='预算120'
+    deferredLag.hold = true
+    deferredLag.heldValue = '预算120'
+    fireEvent.change(search, { target: { value: '' } })
+
+    // Synchronous urgent render must NOT emit a stale locateKey that overwrites origin.current (140)
+    expect(region.scrollTop).toBe(140)
+    expect(region.querySelector('[data-active]')).toBeNull()
+
+    // Once deferred value catches up via rerender, scrollTop remains preserved at 140
+    deferredLag.hold = false
+    rerender(<SpeakerReadingDialog doc={doc} startAt={0} close={onClose} unavailable={onUnavailable} />)
+    expect(region.scrollTop).toBe(140)
   })
 })
 
@@ -851,4 +1003,267 @@ describe('50WH R7-4: Auth-gated parallel deep-link boot prefetch adversarial mat
     expect(screen.queryByRole('heading', { name: '旧代过期会议标题' })).toBeNull()
     expect(authHeaders).toEqual(['Bearer old-token', 'Bearer fresh-token'])
   })
+
+  it('ignores AbortError without setting summaryError when switching tabs mid-summary-prefetch and reloads cleanly on return', async () => {
+    window.sessionStorage.setItem('wb_access', 'synth-token')
+    window.history.replaceState(null, '', '#meeting/m-tab-abort?view=summary')
+
+    const firstSummaryDef = deferred<Response>()
+    let summaryCalls = 0
+    let firstSummarySignal: AbortSignal | undefined
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('/home')) {
+          return Promise.resolve(
+            Response.json({
+              member: { id: 'u1', role: 'owner' },
+              capabilities: { minutes_v2: true },
+              meetings: [makeEndedMeeting('m-tab-abort', '切签中止合成会')],
+              materials: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-tab-abort/snapshot')) {
+          return Promise.resolve(
+            Response.json({
+              meeting: makeEndedMeeting('m-tab-abort', '切签中止合成会'),
+              capabilities: { minutes_v2: true },
+              segments: [],
+              documents: [],
+              questions: [],
+              activity: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-tab-abort/minutes?section=focus')) {
+          return Promise.resolve(
+            Response.json({
+              enabled: true,
+              complete: true,
+              revision: 2,
+              run: 'r2',
+              section: 'focus',
+              state: 'complete',
+              total: 0,
+              coverage: {},
+              next_cursor: null,
+              items: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-tab-abort/files/summary')) {
+          summaryCalls += 1
+          if (summaryCalls === 1) {
+            firstSummarySignal = init?.signal ?? undefined
+            return new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener('abort', () =>
+                reject(new DOMException('Aborted', 'AbortError')),
+              )
+              firstSummaryDef.promise.then(resolve, reject)
+            })
+          }
+          return Promise.resolve(Response.json({ content: '## 切回后无误加载的纪要' }))
+        }
+        return Promise.resolve(Response.json({}))
+      }),
+    )
+
+    render(<App />)
+    expect(await screen.findByRole('heading', { name: '切签中止合成会' })).toBeInTheDocument()
+    expect(summaryCalls).toBe(1)
+    expect(firstSummarySignal?.aborted).toBe(false)
+
+    // Switch away to transcript while loadSummaryMarkdown has adopted the in-flight boot summary prefetch
+    await act(async () => {
+      window.history.replaceState(null, '', '#meeting/m-tab-abort?view=transcript')
+      fireEvent(window, new HashChangeEvent('hashchange'))
+    })
+    expect(firstSummarySignal?.aborted).toBe(true)
+
+    // Flush microtasks so the AbortError catch runs while on transcript tab
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Switch back to summary -> MUST NOT show AbortError banner and MUST fetch fresh immediately
+    await act(async () => {
+      window.history.replaceState(null, '', '#meeting/m-tab-abort?view=summary')
+      fireEvent(window, new HashChangeEvent('hashchange'))
+    })
+
+    expect(await screen.findByText('切回后无误加载的纪要')).toBeInTheDocument()
+    expect(summaryCalls).toBe(2)
+    expect(screen.queryByText(/Aborted|AbortError|读取会议纪要失败/)).toBeNull()
+  })
+
+  it('retries adopted summary prefetch immediately if AbortError settles while still on summary tab', async () => {
+    window.sessionStorage.setItem('wb_access', 'synth-token')
+    window.history.replaceState(null, '', '#meeting/m-bounce?view=summary')
+
+    const firstSummaryDef = deferred<Response>()
+    let summaryCalls = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('/home')) {
+          return Promise.resolve(
+            Response.json({
+              member: { id: 'u1', role: 'owner' },
+              capabilities: { minutes_v2: true },
+              meetings: [makeEndedMeeting('m-bounce', '速切回弹合成会')],
+              materials: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-bounce/snapshot')) {
+          return Promise.resolve(
+            Response.json({
+              meeting: makeEndedMeeting('m-bounce', '速切回弹合成会'),
+              capabilities: { minutes_v2: true },
+              segments: [],
+              documents: [],
+              questions: [],
+              activity: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-bounce/minutes?section=focus')) {
+          return Promise.resolve(
+            Response.json({
+              enabled: true,
+              complete: true,
+              revision: 2,
+              run: 'r2',
+              section: 'focus',
+              state: 'complete',
+              total: 0,
+              coverage: {},
+              next_cursor: null,
+              items: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-bounce/files/summary')) {
+          summaryCalls += 1
+          if (summaryCalls === 1) {
+            return new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener('abort', () =>
+                reject(new DOMException('Aborted', 'AbortError')),
+              )
+              firstSummaryDef.promise.then(resolve, reject)
+            })
+          }
+          return Promise.resolve(Response.json({ content: '## 速切自动重试成功的纪要' }))
+        }
+        return Promise.resolve(Response.json({}))
+      }),
+    )
+
+    render(<App />)
+    expect(await screen.findByRole('heading', { name: '速切回弹合成会' })).toBeInTheDocument()
+    expect(summaryCalls).toBe(1)
+
+    // Switch summary -> transcript -> summary synchronously before the AbortError microtask settles
+    await act(async () => {
+      window.history.replaceState(null, '', '#meeting/m-bounce?view=transcript')
+      fireEvent(window, new HashChangeEvent('hashchange'))
+      window.history.replaceState(null, '', '#meeting/m-bounce?view=summary')
+      fireEvent(window, new HashChangeEvent('hashchange'))
+    })
+
+    expect(await screen.findByText('速切自动重试成功的纪要')).toBeInTheDocument()
+    expect(summaryCalls).toBe(2)
+    expect(screen.queryByText(/Aborted|AbortError|读取会议纪要失败/)).toBeNull()
+  })
+
+  it.each(['summary', 'minutes'] as const)(
+    'retries adopted %s boot prefetch once on HTTP 401 without suppressUnauthorized to trigger onUnauthorized',
+    async (failingEndpoint) => {
+      window.sessionStorage.setItem('wb_access', 'expiring-token')
+      window.history.replaceState(null, '', `#meeting/m-401-${failingEndpoint}?view=summary`)
+
+      const mid = `m-401-${failingEndpoint}`
+      let summaryCalls = 0
+      let minutesCalls = 0
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.endsWith('/home')) {
+            return Promise.resolve(
+              Response.json({
+                member: { id: 'u1', role: 'owner' },
+                capabilities: { minutes_v2: true },
+                meetings: [makeEndedMeeting(mid, '凭证失效合成会')],
+                materials: [],
+              }),
+            )
+          }
+          if (url.includes(`/meetings/${mid}/snapshot`)) {
+            return Promise.resolve(
+              Response.json({
+                meeting: makeEndedMeeting(mid, '凭证失效合成会'),
+                capabilities: { minutes_v2: true },
+                segments: [],
+                documents: [],
+                questions: [],
+                activity: [],
+              }),
+            )
+          }
+          if (url.includes(`/meetings/${mid}/minutes?section=focus`)) {
+            minutesCalls += 1
+            if (failingEndpoint === 'minutes') {
+              return Promise.resolve(
+                new Response(JSON.stringify({ error: '访问凭证无效或已过期' }), { status: 401 }),
+              )
+            }
+            return Promise.resolve(
+              Response.json({
+                enabled: true,
+                complete: true,
+                revision: 2,
+                run: 'r2',
+                section: 'focus',
+                state: 'complete',
+                total: 0,
+                coverage: {},
+                next_cursor: null,
+                items: [],
+              }),
+            )
+          }
+          if (url.includes(`/meetings/${mid}/files/summary`)) {
+            summaryCalls += 1
+            if (failingEndpoint === 'summary') {
+              return Promise.resolve(
+                new Response(JSON.stringify({ error: '访问凭证无效或已过期' }), { status: 401 }),
+              )
+            }
+            return Promise.resolve(Response.json({ content: '## 正常纪要' }))
+          }
+          return Promise.resolve(Response.json({}))
+        }),
+      )
+
+      render(<App />)
+
+      // Adopted prefetch 401 must retry once without suppressUnauthorized and drop to login via onUnauthorized!
+      expect(await screen.findByLabelText('工作区访问码')).toBeInTheDocument()
+      expect(await screen.findByText('访问码无效或已过期，请重新输入。')).toBeInTheDocument()
+      expect(window.sessionStorage.getItem('wb_access')).toBeNull()
+      if (failingEndpoint === 'summary') {
+        expect(summaryCalls).toBe(2)
+      } else {
+        expect(minutesCalls).toBe(2)
+      }
+    },
+  )
 })
