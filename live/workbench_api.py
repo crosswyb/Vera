@@ -1,5 +1,6 @@
 """Register v2 routes under the existing authentication/Origin boundary."""
 
+import math
 import os
 import secrets
 import threading
@@ -18,7 +19,7 @@ from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
-from live.store import LiveError, require
+from live.store import LiveError, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
@@ -338,33 +339,55 @@ def register_workbench(app, store):
     if speaker_local_service is not None and "speaker_local_meeting_view" in app.view_functions:
         from live.speaker_local import UNAVAILABLE as _SL_UNAVAILABLE
 
-        _orig_sl_view = app.view_functions["speaker_local_meeting_view"]
         _sl_etag_lock = threading.Lock()
         _sl_etag_cache = {}
 
+        def _clear_sl_etag_cache(_external=False):
+            with _sl_etag_lock:
+                _sl_etag_cache.clear()
+
+        store.add_invalidation_listener(_clear_sl_etag_cache)
+
         def _speaker_local_meeting_view_with_etag(mid):
             require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", _SL_UNAVAILABLE, 404)
-            ver_before = wb._home_version
-            cache_key = (ver_before, g.member["project_id"], g.member["id"], mid)
+            db_ver_before = store.sync_external_version()
+            vault_health_sig = speaker_local_service.vault_health_signature(
+                g.member["project_id"], g.member["id"],
+            )
+            cache_key = (db_ver_before, g.member["project_id"], g.member["id"], mid, vault_health_sig)
             inm = request.headers.get("If-None-Match")
             now_ts = speaker_local_service.now()
             if inm:
                 with _sl_etag_lock:
                     cached = _sl_etag_cache.get(cache_key)
-                if cached is not None and cached[0] == inm and cached[1] <= now_ts < cached[2]:
-                    return "", 304, {"ETag": inm, "Cache-Control": "no-store"}
-            resp = app.make_response(_orig_sl_view(mid))
-            if resp.status_code == 200 and wb._home_version == ver_before:
-                data = resp.get_json(silent=True) or {}
-                analysis_state = (data.get("analysis") or {}).get("state")
-                ttl = 10.0 if analysis_state in {"queued", "running"} else 60.0
-                etag = f'"sl:{wb.boot_id}:{ver_before}:{g.member["id"]}:{mid}:{data.get("version", 0)}"'
+                if cached is not None:
+                    cached_etag, valid_from, min_next_expiry_ts = cached
+                    if valid_from <= now_ts < min_next_expiry_ts:
+                        matched = match_if_none_match(inm, cached_etag)
+                        if matched is not None:
+                            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+            meta = {}
+            payload = speaker_local_service.meeting_view(g.member, mid, meta_out=meta)
+            resp = app.make_response((jsonify(payload), 200, {"Cache-Control": "no-store"}))
+            db_ver_after = store.sync_external_version()
+            vault_health_after = speaker_local_service.vault_health_signature(
+                g.member["project_id"], g.member["id"],
+            )
+            if db_ver_after == db_ver_before and vault_health_after == vault_health_sig:
+                valid_from = float(meta.get("valid_from", float("-inf")))
+                min_next_expiry_ts = float(meta.get("min_next_expiry_ts", float("inf")))
+                meeting_version = int(meta.get("meeting_version", payload.get("version", 0)))
+                expiry_tag = "inf" if math.isinf(min_next_expiry_ts) else repr(min_next_expiry_ts)
+                etag = (
+                    f'"sl:{wb.boot_id}:{db_ver_before}:{g.member["id"]}:{mid}:'
+                    f'{meeting_version}:{expiry_tag}:{vault_health_sig}"'
+                )
                 resp.headers["ETag"] = etag
                 resp.headers["Cache-Control"] = "no-store"
                 with _sl_etag_lock:
                     if len(_sl_etag_cache) >= 64:
                         _sl_etag_cache.clear()
-                    _sl_etag_cache[cache_key] = (etag, now_ts, now_ts + ttl)
+                    _sl_etag_cache[cache_key] = (etag, valid_from, min_next_expiry_ts)
             return resp
 
         app.view_functions["speaker_local_meeting_view"] = _speaker_local_meeting_view_with_etag
@@ -437,8 +460,10 @@ def register_workbench(app, store):
     def workbench_business_memory():
         settings_owner()
         with settings.lock:
-            recipient = memory_recipient()
             is_get = request.method == "GET"
+            if is_get:
+                store.sync_external_version()
+            recipient = memory_recipient()
             ver_before = None
             etag_before = None
             if is_get:
@@ -454,12 +479,14 @@ def register_workbench(app, store):
                     f'{int(bool(wb.business_memory._quality_trial()))}:'
                     f'{int(bool(wb.business_memory._artifact_ask_available()))}:{_today()}"'
                 )
-                if request.headers.get("If-None-Match") == etag_before:
-                    return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+                if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+                    return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             value = wb.business_memory.settings(g.member, recipient["recipient_id"])
             response = jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
-            if is_get and etag_before and wb._home_version == ver_before:
-                response.headers["ETag"] = etag_before
+            if is_get and etag_before:
+                store.sync_external_version()
+                if wb._home_version == ver_before:
+                    response.headers["ETag"] = etag_before
             return response
 
     @app.put("/live/v2/settings/business-memory")
@@ -628,8 +655,8 @@ def register_workbench(app, store):
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "home")
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
         payload = wb.home(g.member)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
@@ -732,8 +759,8 @@ def register_workbench(app, store):
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "snapshot", mid)
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
         payload = wb.snapshot(g.member, mid, include_document_content=False)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True

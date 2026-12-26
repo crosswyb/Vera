@@ -676,7 +676,7 @@ class BusinessMemory:
             self._migrate_artifact_sources(db)
             self._migrate_seg_refs(db)
             if not expected_indexes <= existing_indexes:
-                db.execute("ANALYZE")
+                self.store._analyze_if_populated(db)
 
     @staticmethod
     def _entry_seg_refs(entry):

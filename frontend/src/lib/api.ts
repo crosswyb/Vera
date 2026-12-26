@@ -32,6 +32,7 @@ export interface ApiClientConfig {
 }
 
 const DEFAULT_GET_TIMEOUT_MS = 15_000
+const SLOW_READ_GET_TIMEOUT_MS = 45_000
 const MAX_ETAG_ENTRIES = 48
 const MAX_ETAG_TOTAL_BYTES = 8 * 1024 * 1024
 const MAX_STATIC_BLOB_BYTES = 512 * 1024
@@ -51,8 +52,20 @@ function isPolledEtagPath(path: string): boolean {
   return (
     path === '/live/v2/home' ||
     path === '/live/v2/settings/business-memory' ||
-    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes)(?:[/?]|$)/.test(path)
+    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes)(?:[?]|$)/.test(path)
   )
+}
+
+function isSlowReadPath(path: string): boolean {
+  return /^\/live\/v2\/meetings\/[^/]+\/(?:deletion|minutes\/search|search|transcript|transcript-reading|files\/[^/?]+)(?:[?]|$)/.test(
+    path,
+  )
+}
+
+function stripWeakEtag(tag: string | null): string | null {
+  if (tag === null) return null
+  const trimmed = tag.trim()
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed
 }
 
 function deleteEtagEntry(key: string) {
@@ -123,8 +136,8 @@ export function createApiClient(config: ApiClientConfig) {
     }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
-    const speakerLocalMeetingRead = /^\/live\/v2\/meetings\/[^/]+\/speaker-local(?:[/?]|$)/.test(path)
-    const minutesSectionRead = /^\/live\/v2\/meetings\/[^/]+\/minutes(?:[/?]|$)/.test(path)
+    const speakerLocalMeetingRead = /^\/live\/v2\/meetings\/[^/]+\/speaker-local(?:[?]|$)/.test(path)
+    const minutesSectionRead = /^\/live\/v2\/meetings\/[^/]+\/minutes(?:[?]|$)/.test(path)
     const noDiskCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
     const skipMemoryEtag =
       opts.fresh === true ||
@@ -154,7 +167,9 @@ export function createApiClient(config: ApiClientConfig) {
       }
     }
 
-    const timeoutMs = opts.timeoutMs ?? (method === 'GET' ? DEFAULT_GET_TIMEOUT_MS : 0)
+    const timeoutMs =
+      opts.timeoutMs ??
+      (method === 'GET' ? (isSlowReadPath(path) ? SLOW_READ_GET_TIMEOUT_MS : DEFAULT_GET_TIMEOUT_MS) : 0)
     let controller: AbortController | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let timedOut = false
@@ -195,7 +210,11 @@ export function createApiClient(config: ApiClientConfig) {
       if (res.status === 304) {
         if (config.getAuthGeneration() !== generation) throw new DOMException('登录已变化', 'AbortError')
         const tag = res.headers.get('ETag')
-        if (cached && cached.etag === headers['If-None-Match'] && (tag === null || tag === cached.etag)) {
+        if (
+          cached &&
+          cached.etag === headers['If-None-Match'] &&
+          (tag === null || tag === cached.etag || stripWeakEtag(tag) === stripWeakEtag(cached.etag))
+        ) {
           if (key) touchEtagEntry(key)
           return cached.data as T
         }

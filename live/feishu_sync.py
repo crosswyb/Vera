@@ -10,6 +10,7 @@ recent returns a list of {id,title,state,stage,error,url,...}; state awaiting/qu
 
 import hashlib
 import json
+import math
 import secrets
 import time
 from contextlib import nullcontext
@@ -122,8 +123,10 @@ def _automatic(question):
 
 
 def _segment_sort_key(seg):
-    seq = seg.get('event_seq', 0)
-    return (seg.get('transcript_order', seq), seq)
+    seq = seg.get('event_seq')
+    seq = 0 if seq is None else seq
+    order = seg.get('transcript_order')
+    return (seq if order is None else order, seq)
 
 
 def _is_reordered_segment(seg):
@@ -136,94 +139,144 @@ def _window_segments_for_ref(db, mid, target, cache=None):
     target_key = _segment_sort_key(target)
     order_s, seq_s = target_key
     target_rec_key = f"{mid}:{target['id']}"
+    target_full_key = (order_s, seq_s, target_rec_key)
 
     if cache is not None:
         reordered_ids = cache.reordered_ids()
     else:
         reordered_ids = frozenset(
             r[0] for r in db.execute(
-                f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered
+                f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered_v2
                     WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?""",
                 (mid,),
             )
         )
 
     # Un-reordered segments have transcript_order == event_seq, so their order in
-    # wb_segment_meta(meeting_id, event_seq) matches their final sorted position.
+    # wb_segment_meta(meeting_id, event_seq, id) matches their final sorted position.
+    # Use (event_seq, id) keyset pagination so tied event_seq rows never get skipped across pages.
     unreordered_before_ids = []
-    upper = order_s
-    first_pass = True
+    cursor_seq = None
+    cursor_id = None
     while len(unreordered_before_ids) < 4:
-        op = "<=" if first_pass else "<"
-        first_pass = False
-        rows = db.execute(
-            f"""SELECT id, event_seq FROM wb_segment_meta
-                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
-                ORDER BY event_seq DESC LIMIT 8""",
-            (mid, upper),
-        ).fetchall()
+        if cursor_seq is None:
+            rows = db.execute(
+                """SELECT id, event_seq FROM wb_segment_meta
+                   WHERE meeting_id=? AND type='transcript.final' AND event_seq <= ?
+                   ORDER BY event_seq DESC, id DESC LIMIT 8""",
+                (mid, order_s),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT id, event_seq FROM wb_segment_meta
+                   WHERE meeting_id=? AND type='transcript.final'
+                     AND (event_seq < ? OR (event_seq = ? AND id < ?))
+                   ORDER BY event_seq DESC, id DESC LIMIT 8""",
+                (mid, cursor_seq, cursor_seq, cursor_id),
+            ).fetchall()
         if not rows:
             break
         for rec_id, ev_seq in rows:
             if rec_id == target_rec_key or rec_id in reordered_ids:
                 continue
-            if (ev_seq, ev_seq) < target_key:
+            if (ev_seq, ev_seq, rec_id) < target_full_key:
                 unreordered_before_ids.append(rec_id)
                 if len(unreordered_before_ids) == 4:
                     break
         if len(rows) < 8:
             break
-        upper = rows[-1][1]
+        cursor_id, cursor_seq = rows[-1][0], rows[-1][1]
+
+    if len(unreordered_before_ids) < 4 and (0, 0, "") < target_full_key:
+        for rec_id, in db.execute(
+            """SELECT id FROM wb_segment_meta
+               WHERE meeting_id=? AND type='transcript.final' AND event_seq IS NULL
+               ORDER BY id DESC""",
+            (mid,),
+        ):
+            if rec_id == target_rec_key or rec_id in reordered_ids:
+                continue
+            if (0, 0, rec_id) < target_full_key:
+                unreordered_before_ids.append(rec_id)
+                if len(unreordered_before_ids) == 4:
+                    break
 
     unreordered_after_ids = []
-    lower = order_s
-    first_pass = True
+    if (0, 0, target_rec_key) >= target_full_key and order_s <= 0:
+        for rec_id, in db.execute(
+            """SELECT id FROM wb_segment_meta
+               WHERE meeting_id=? AND type='transcript.final' AND event_seq IS NULL
+               ORDER BY id ASC""",
+            (mid,),
+        ):
+            if rec_id == target_rec_key or rec_id in reordered_ids:
+                continue
+            if (0, 0, rec_id) > target_full_key:
+                unreordered_after_ids.append(rec_id)
+                break
+    cursor_seq = None
+    cursor_id = None
     while len(unreordered_after_ids) < 1:
-        op = ">=" if first_pass else ">"
-        first_pass = False
-        rows = db.execute(
-            f"""SELECT id, event_seq FROM wb_segment_meta
-                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
-                ORDER BY event_seq ASC LIMIT 4""",
-            (mid, lower),
-        ).fetchall()
+        if cursor_seq is None:
+            rows = db.execute(
+                """SELECT id, event_seq FROM wb_segment_meta
+                   WHERE meeting_id=? AND type='transcript.final' AND event_seq >= ?
+                   ORDER BY event_seq ASC, id ASC LIMIT 4""",
+                (mid, order_s),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT id, event_seq FROM wb_segment_meta
+                   WHERE meeting_id=? AND type='transcript.final'
+                     AND (event_seq > ? OR (event_seq = ? AND id > ?))
+                   ORDER BY event_seq ASC, id ASC LIMIT 4""",
+                (mid, cursor_seq, cursor_seq, cursor_id),
+            ).fetchall()
         if not rows:
             break
         for rec_id, ev_seq in rows:
             if rec_id == target_rec_key or rec_id in reordered_ids:
                 continue
-            if (ev_seq, ev_seq) > target_key:
+            if (ev_seq, ev_seq, rec_id) > target_full_key:
                 unreordered_after_ids.append(rec_id)
                 break
         if len(rows) < 4:
             break
-        lower = rows[-1][1]
+        cursor_id, cursor_seq = rows[-1][0], rows[-1][1]
 
     reordered_before = []
     reordered_after = []
     if reordered_ids:
         for rec_id, raw in db.execute(
-            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
+            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered_v2
                 WHERE {WB_SEG_REORDERED_WHERE}
                   AND {WB_SEG_REORDERED_MID_EXPR}=?
                   AND (json_extract(data,'$.transcript_order') < ?
-                       OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') < ?))
-                ORDER BY json_extract(data,'$.transcript_order') DESC, json_extract(data,'$.event_seq') DESC
+                       OR (json_extract(data,'$.transcript_order') = ?
+                           AND (coalesce(json_extract(data,'$.event_seq'), 0) < ?
+                                OR (coalesce(json_extract(data,'$.event_seq'), 0) = ? AND id < ?))))
+                ORDER BY json_extract(data,'$.transcript_order') DESC,
+                         coalesce(json_extract(data,'$.event_seq'), 0) DESC,
+                         id DESC
                 LIMIT 4""",
-            (mid, order_s, order_s, seq_s),
+            (mid, order_s, order_s, seq_s, seq_s, target_rec_key),
         ):
             if rec_id != target_rec_key:
                 seg = cache.store_segment(rec_id, raw) if cache is not None else json.loads(raw)
                 reordered_before.append(seg)
         for rec_id, raw in db.execute(
-            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
+            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered_v2
                 WHERE {WB_SEG_REORDERED_WHERE}
                   AND {WB_SEG_REORDERED_MID_EXPR}=?
                   AND (json_extract(data,'$.transcript_order') > ?
-                       OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') > ?))
-                ORDER BY json_extract(data,'$.transcript_order') ASC, json_extract(data,'$.event_seq') ASC
+                       OR (json_extract(data,'$.transcript_order') = ?
+                           AND (coalesce(json_extract(data,'$.event_seq'), 0) > ?
+                                OR (coalesce(json_extract(data,'$.event_seq'), 0) = ? AND id > ?))))
+                ORDER BY json_extract(data,'$.transcript_order') ASC,
+                         coalesce(json_extract(data,'$.event_seq'), 0) ASC,
+                         id ASC
                 LIMIT 1""",
-            (mid, order_s, order_s, seq_s),
+            (mid, order_s, order_s, seq_s, seq_s, target_rec_key),
         ):
             if rec_id != target_rec_key:
                 seg = cache.store_segment(rec_id, raw) if cache is not None else json.loads(raw)
@@ -248,8 +301,9 @@ def _window_segments_for_ref(db, mid, target, cache=None):
 
     unreordered_before = [s for rec_id in unreordered_before_ids if (s := _resolve(rec_id)) is not None]
     unreordered_after = [s for rec_id in unreordered_after_ids if (s := _resolve(rec_id)) is not None]
-    before_all = sorted((*unreordered_before, *reordered_before), key=_segment_sort_key)[-4:]
-    after_all = sorted((*unreordered_after, *reordered_after), key=_segment_sort_key)[:1]
+    full_key = lambda s: (*_segment_sort_key(s), f"{mid}:{s['id']}")
+    before_all = sorted((*unreordered_before, *reordered_before), key=full_key)[-4:]
+    after_all = sorted((*unreordered_after, *reordered_after), key=full_key)[:1]
     return [*before_all, target, *after_all]
 
 
@@ -304,7 +358,7 @@ class _SnapshotProjectionCache:
         if self._reordered_ids is None:
             self._reordered_ids = frozenset(
                 r[0] for r in self.db.execute(
-                    f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered
+                    f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered_v2
                         WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?""",
                     (self.meeting['id'],),
                 )
@@ -670,14 +724,67 @@ class FeishuSync:
                         job['retryable'] = bool(self._payload(db, job))
             return jobs
 
-    def pending(self, principal, offset, *, db=None):
+    def pending(self, principal, offset=0, *, cursor=None, db=None):
         with self.store.read_transaction() if db is None else nullcontext(db) as db:
-            self.store._acl(db, principal, principal['project_id'], {'owner'})
-            rows = db.execute("""SELECT id, json_extract(data,'$.title') FROM records WHERE kind='wb_feishu_job'
-                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='awaiting'
-                    ORDER BY json_extract(data,'$.created_at') DESC,id LIMIT 21 OFFSET ?""",
-                    (principal['project_id'], offset)).fetchall()
-            return dict(items=[dict(id=row[0], title=row[1]) for row in rows[:20]], more=len(rows) > 20)
+            pid = principal['project_id']
+            self.store._acl(db, principal, pid, {'owner'})
+            anchor = None
+            if cursor is not None:
+                require(isinstance(cursor, str) and ':' in cursor and len(cursor) <= 256, '页码无效', 400)
+                ts_raw, anchor_id = cursor.split(':', 1)
+                try:
+                    anchor_ts = float(ts_raw)
+                except ValueError:
+                    raise LiveError('页码无效', 400) from None
+                require(math.isfinite(anchor_ts) and bool(anchor_id), '页码无效', 400)
+                anchor = (anchor_ts, anchor_id)
+            elif offset:
+                require(isinstance(offset, int) and offset >= 0, '页码无效', 400)
+                boundary = db.execute(
+                    """SELECT coalesce(json_extract(data,'$.created_at'), 0), id
+                       FROM records
+                       WHERE kind='wb_feishu_job'
+                         AND json_extract(data,'$.project_id')=?
+                         AND json_extract(data,'$.state')='awaiting'
+                       ORDER BY coalesce(json_extract(data,'$.created_at'), 0) DESC, id ASC
+                       LIMIT 1 OFFSET ?""",
+                    (pid, offset - 1),
+                ).fetchone()
+                if boundary is None:
+                    return dict(items=[], more=False, next_cursor=None)
+                anchor = (float(boundary[0]), boundary[1])
+            if anchor is None:
+                rows = db.execute(
+                    """SELECT id, json_extract(data,'$.title'), coalesce(json_extract(data,'$.created_at'), 0)
+                       FROM records
+                       WHERE kind='wb_feishu_job'
+                         AND json_extract(data,'$.project_id')=?
+                         AND json_extract(data,'$.state')='awaiting'
+                       ORDER BY coalesce(json_extract(data,'$.created_at'), 0) DESC, id ASC
+                       LIMIT 21""",
+                    (pid,),
+                ).fetchall()
+            else:
+                anchor_ts, anchor_id = anchor
+                rows = db.execute(
+                    """SELECT id, json_extract(data,'$.title'), coalesce(json_extract(data,'$.created_at'), 0)
+                       FROM records
+                       WHERE kind='wb_feishu_job'
+                         AND json_extract(data,'$.project_id')=?
+                         AND json_extract(data,'$.state')='awaiting'
+                         AND (coalesce(json_extract(data,'$.created_at'), 0) < ?
+                              OR (coalesce(json_extract(data,'$.created_at'), 0) = ? AND id > ?))
+                       ORDER BY coalesce(json_extract(data,'$.created_at'), 0) DESC, id ASC
+                       LIMIT 21""",
+                    (pid, anchor_ts, anchor_ts, anchor_id),
+                ).fetchall()
+            more = len(rows) > 20
+            next_cursor = f"{float(rows[19][2])!r}:{rows[19][0]}" if more else None
+            return dict(
+                items=[dict(id=row[0], title=row[1]) for row in rows[:20]],
+                more=more,
+                next_cursor=next_cursor,
+            )
 
     def _payload(self, db, job, *, preview=False, _cache=None):
         pid = job['project_id']

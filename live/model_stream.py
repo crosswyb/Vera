@@ -71,8 +71,7 @@ def short_answer_preview(content):
     return _short_answer_state(content)[0]
 
 
-def read_completion(response, check, progress=None):
-    _set_raw_socket_idle_timeout(response, STREAM_IDLE_TIMEOUT)
+def read_completion(response, check, progress=None, *, timeout_seconds=None):
     headers = getattr(response, "headers", {})
     streaming = "text/event-stream" in str(headers.get("Content-Type", "")).lower()
     if not streaming:
@@ -83,6 +82,12 @@ def read_completion(response, check, progress=None):
             check(len(chunk))
             chunks.append(chunk)
         return json.loads(b"".join(chunks))
+
+    if timeout_seconds is not None:
+        idle_timeout = min(max(float(STREAM_IDLE_TIMEOUT), float(timeout_seconds)), 90.0)
+    else:
+        idle_timeout = float(STREAM_IDLE_TIMEOUT)
+    _set_raw_socket_idle_timeout(response, idle_timeout)
 
     content_parts, content_chars = [], 0
     reasoning_chars, finish_reason, usage = 0, None, {}
@@ -231,28 +236,50 @@ def read_completion(response, check, progress=None):
 
     def lines():
         pending = bytearray()
+        skip_leading_lf = False
         # Unbuffered read1 / chunked streaming yields incoming SSE bytes immediately
         # without 1-byte Python loop overhead or waiting to fill a large read buffer.
+        # Support LF, CRLF, and lone CR line terminators per WHATWG SSE §9.2.6.
         for chunk in _raw_chunks():
             if not chunk:
                 continue
             check(len(chunk))
+            if skip_leading_lf:
+                skip_leading_lf = False
+                if chunk.startswith(b"\n"):
+                    chunk = chunk[1:]
+                    if not chunk:
+                        continue
             pending.extend(chunk)
             pos = 0
-            while True:
-                end = pending.find(b"\n", pos)
-                if end < 0:
+            plen = len(pending)
+            while pos < plen:
+                nl = pending.find(b"\n", pos)
+                cr = pending.find(b"\r", pos)
+                if nl < 0 and cr < 0:
                     break
-                if end - pos > DECODED_LIMIT:
-                    raise CompletionLimit("event", DECODED_LIMIT)
-                yield bytes(pending[pos:end]).rstrip(b"\r")
-                pos = end + 1
+                if cr >= 0 and (nl < 0 or cr < nl):
+                    end = cr
+                    if end - pos > DECODED_LIMIT:
+                        raise CompletionLimit("event", DECODED_LIMIT)
+                    yield bytes(pending[pos:end])
+                    if end + 1 < plen:
+                        pos = end + 2 if pending[end + 1] == 10 else end + 1
+                    else:
+                        pos = end + 1
+                        skip_leading_lf = True
+                else:
+                    end = nl
+                    if end - pos > DECODED_LIMIT:
+                        raise CompletionLimit("event", DECODED_LIMIT)
+                    yield bytes(pending[pos:end]).rstrip(b"\r")
+                    pos = end + 1
             if pos:
                 del pending[:pos]
             if len(pending) > DECODED_LIMIT:
                 raise CompletionLimit("event", DECODED_LIMIT)
         if pending:
-            yield bytes(pending)
+            yield bytes(pending).rstrip(b"\r")
 
     for line in lines():
         if not line:

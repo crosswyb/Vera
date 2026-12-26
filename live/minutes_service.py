@@ -21,7 +21,7 @@ from live.minutes_pipeline import (
     stable,
     width,
 )
-from live.store import LiveError, encode, require
+from live.store import LiveError, encode, match_if_none_match, require
 from live.minutes_restore import check_current
 from live import minutes_budget as fees
 
@@ -1285,6 +1285,7 @@ def register_minutes(app, wb):
             check_current(wb.store, db)
             desired = request.args.get("run") or ""
             cursor = request.args.get("cursor") or ""
+            wb.store.sync_external_version()
             ver_before = getattr(wb, "_home_version", wb.store.write_version)
             speaker_fence_ok = 1
             if getattr(wb.store, "_speaker_restore_fence", None) is not None:
@@ -1313,8 +1314,8 @@ def register_minutes(app, wb):
                 )[:32]
                 + '"'
             )
-            if request.headers.get("If-None-Match") == etag_before:
-                return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+            if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
                 wb,
                 db,
@@ -1392,6 +1393,7 @@ def register_minutes(app, wb):
                 if offset + size < len(arr)
                 else None,
             )
+            wb.store.sync_external_version()
             if getattr(wb, "_home_version", wb.store.write_version) == ver_before:
                 response.headers["ETag"] = etag_before
             response.headers["Cache-Control"] = "no-store"

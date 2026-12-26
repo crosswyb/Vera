@@ -38,6 +38,28 @@ _ORIG_SQLITE_CONNECT = sqlite3.connect
 _FTS_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
 
+WB_MEETING_SUMMARY_ACTIVE_WHERE = (
+    "kind='wb_meeting' AND json_extract(data,'$.summary.state') IN ('pending','running')"
+)
+WB_MEETING_AUDIT_ACTIVE_WHERE = (
+    "kind='wb_meeting' AND json_extract(data,'$.claim_audit.state') IN ('pending','running')"
+)
+WB_MEETING_COORD_ACTIVE_WHERE = (
+    "kind='wb_meeting' AND json_extract(data,'$.coordinator_state') IN ('pending','running','retry_wait')"
+)
+WB_MEETING_MERGED_ACTIVE_WHERE = (
+    "kind='wb_meeting' AND json_extract(data,'$.merged_audio.state') IN ('pending','merging')"
+)
+WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE = (
+    "kind='wb_meeting' AND json_extract(data,'$.state')='ended' AND ("
+    "data LIKE '%\"archive_state\":\"pending\"%'"
+    " OR data LIKE '%\"archive_state\": \"pending\"%'"
+    " OR data LIKE '%\"archive_state\":\"converting\"%'"
+    " OR data LIKE '%\"archive_state\": \"converting\"%'"
+    " OR data LIKE '%\"archive_state\":\"cleanup\"%'"
+    " OR data LIKE '%\"archive_state\": \"cleanup\"%'"
+    ")"
+)
 WB_MEETING_NO_OUTPUT_ROOT_WHERE = (
     "kind='wb_meeting' AND (json_extract(data,'$.output_root') IS NULL OR json_extract(data,'$.output_root')='')"
 )
@@ -67,15 +89,52 @@ WB_SEG_REORDERED_WHERE = (
     "kind='wb_segment'"
     " AND json_extract(data,'$.type')='transcript.final'"
     " AND json_extract(data,'$.transcript_order') IS NOT NULL"
-    " AND json_extract(data,'$.transcript_order') != json_extract(data,'$.event_seq')"
+    " AND (json_extract(data,'$.event_seq') IS NULL"
+    "      OR json_extract(data,'$.transcript_order') != json_extract(data,'$.event_seq'))"
 )
 WB_MEETING_NESTED_PATH_WHERE = (
     "kind='wb_meeting' AND ("
     "instr(coalesce(json_extract(data,'$.directory'),''), '/') > 0"
     " OR instr(coalesce(json_extract(data,'$.directory'),''), '..') > 0"
+    " OR instr(coalesce(json_extract(data,'$.directory'),''), '/.') > 0"
+    " OR instr(coalesce(json_extract(data,'$.directory'),''), '//') > 0"
+    " OR coalesce(json_extract(data,'$.directory'),'') = '.'"
     " OR instr(coalesce(json_extract(data,'$.output_root'),''), '..') > 0"
+    " OR instr(coalesce(json_extract(data,'$.output_root'),''), '/.') > 0"
+    " OR instr(coalesce(json_extract(data,'$.output_root'),''), '//') > 0"
     ")"
 )
+_ETAG_TOKEN_RE = re.compile(r'(?:W/)?"[^"]*"')
+
+
+def _etag_opaque(tag):
+    if not isinstance(tag, str):
+        return ""
+    s = tag.strip()
+    if s.startswith("W/"):
+        s = s[2:].strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        if inner.endswith("-gzip"):
+            inner = inner[:-5]
+        return inner
+    return ""
+
+
+def match_if_none_match(header_value, current_etag):
+    """RFC 9110 §8.8.3.2 weak ETag comparison supporting W/ and -gzip variants.
+
+    Returns the matched entity-tag token to echo in a 304 ETag header, or None.
+    """
+    if not header_value or not current_etag:
+        return None
+    target = _etag_opaque(current_etag)
+    if not target:
+        return None
+    for candidate in _ETAG_TOKEN_RE.findall(header_value):
+        if _etag_opaque(candidate) == target:
+            return candidate
+    return None
 
 
 def fts_segment_tokens(text):
@@ -128,6 +187,10 @@ class LiveStore:
         require_private_state_directory(self.path.parent)
         self.write_version = 0
         self._version_lock = threading.Lock()
+        self._version_probe_lock = threading.Lock()
+        self._probe_conn = None
+        self._last_probe_dv = None
+        self._invalidation_listeners = []
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
@@ -153,15 +216,26 @@ class LiveStore:
                     "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_records_seg_disputed",
-                    "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
-                    "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
-                    "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
-                    "idx_wb_seg_reordered", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path",
-                    "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
+                    "idx_wb_m_summary_state_v2", "idx_wb_m_audit_state_v2", "idx_wb_m_coord_state_v2",
+                    "idx_wb_m_merged_state_v2", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
+                    "idx_wb_m_audio_arch_pend_v2", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
+                    "idx_wb_seg_reordered_v2", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
+                    "wb_feishu_dispatch", "wb_feishu_versions",
+                    "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                 }
-                if "idx_events_non_interim" in existing_indexes:
-                    db.execute("DROP INDEX IF EXISTS idx_events_non_interim")
+                for obsolete in (
+                    "idx_events_non_interim",
+                    "idx_wb_m_summary_state",
+                    "idx_wb_m_audit_state",
+                    "idx_wb_m_coord_state",
+                    "idx_wb_m_merged_state",
+                    "idx_wb_m_audio_arch_pend",
+                    "idx_wb_m_nested_path",
+                    "idx_wb_seg_reordered",
+                ):
+                    if obsolete in existing_indexes:
+                        db.execute(f"DROP INDEX IF EXISTS {obsolete}")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
@@ -170,27 +244,51 @@ class LiveStore:
                     WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state ON records(json_extract(data,'$.summary.state'), id) WHERE kind='wb_meeting'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state ON records(json_extract(data,'$.claim_audit.state'), id) WHERE kind='wb_meeting'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state ON records(json_extract(data,'$.coordinator_state'), id) WHERE kind='wb_meeting'")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state ON records(json_extract(data,'$.merged_audio.state'), id) WHERE kind='wb_meeting'")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state_v2 ON records(json_extract(data,'$.summary.state'), id) WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state_v2 ON records(json_extract(data,'$.claim_audit.state'), id) WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state_v2 ON records(json_extract(data,'$.coordinator_state'), id) WHERE {WB_MEETING_COORD_ACTIVE_WHERE}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state_v2 ON records(json_extract(data,'$.merged_audio.state'), id) WHERE {WB_MEETING_MERGED_ACTIVE_WHERE}")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_active_del ON records(json_extract(data,'$.state'), id) WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audio_arch_pend ON records(json_extract(data,'$.audio_archive_pending'), id) WHERE kind='wb_meeting'")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audio_arch_pend_v2 ON records(id) WHERE {WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_no_output_root ON records(id) WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_recover_extra ON records(id) WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered
-                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), json_extract(data,'$.event_seq'))
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered_v2
+                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), coalesce(json_extract(data,'$.event_seq'), 0))
                     WHERE {WB_SEG_REORDERED_WHERE}""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
+                db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
                 self.init_local_materials(db)
                 if not expected_indexes <= existing_indexes:
-                    db.execute("ANALYZE")
+                    self._analyze_if_populated(db)
+        with self._version_probe_lock:
+            self._last_probe_dv = self._read_probe_data_version()
         self._chmod_files()
+
+    @staticmethod
+    def _analyze_if_populated(db):
+        """Run ANALYZE only when records has enough rows to avoid tiny-table stat1 skew."""
+        has_stat1_tbl = bool(
+            db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'").fetchone()
+        )
+        sample_count = db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM records LIMIT 25)").fetchone()[0]
+        if sample_count >= 25:
+            db.execute("ANALYZE")
+        elif has_stat1_tbl:
+            has_pk_stat = bool(
+                db.execute(
+                    "SELECT 1 FROM sqlite_stat1 WHERE tbl='records' AND idx='sqlite_autoindex_records_1' LIMIT 1"
+                ).fetchone()
+            )
+            if has_pk_stat and sample_count >= 10:
+                db.execute("ANALYZE")
+            elif has_pk_stat:
+                db.execute("DELETE FROM sqlite_stat1 WHERE tbl='records'")
 
     @staticmethod
     def init_local_materials(db):
@@ -245,6 +343,7 @@ class LiveStore:
             transcript_disputed INTEGER, text_len INTEGER
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq ON wb_segment_meta(meeting_id, event_seq)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq_id ON wb_segment_meta(meeting_id, event_seq, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_disputed ON wb_segment_meta(transcript_disputed, meeting_id, event_seq) WHERE transcript_disputed=1")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_retracted ON wb_segment_meta(meeting_id, id) WHERE type='transcript.retracted'")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS wb_segment_fts USING fts5(seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')")
@@ -461,18 +560,73 @@ class LiveStore:
             if p.exists():
                 p.chmod(0o600)
 
-    def bump_write_version(self):
+    def add_invalidation_listener(self, callback):
+        with self._version_lock:
+            self._invalidation_listeners.append(callback)
+
+    def _read_probe_data_version(self):
+        if not self.path.exists():
+            return None
+        try:
+            if self._probe_conn is None:
+                conn = _ORIG_SQLITE_CONNECT(
+                    self.path, timeout=2, isolation_level=None, check_same_thread=False
+                )
+                conn.execute("PRAGMA query_only=ON")
+                self._probe_conn = conn
+            row = self._probe_conn.execute("PRAGMA data_version").fetchone()
+            return int(row[0]) if row else None
+        except sqlite3.Error:
+            if self._probe_conn is not None:
+                try:
+                    self._probe_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._probe_conn = None
+            return None
+
+    def sync_external_version(self):
+        """Detect out-of-process SQLite commits via lightweight PRAGMA data_version."""
+        changed = False
+        with self._version_probe_lock:
+            dv = self._read_probe_data_version()
+            if dv is not None:
+                if self._last_probe_dv is None:
+                    self._last_probe_dv = dv
+                elif dv != self._last_probe_dv:
+                    self._last_probe_dv = dv
+                    changed = True
+        if changed:
+            self.bump_write_version(external=True)
+        return self.write_version
+
+    def bump_write_version(self, *, external=False):
         with self._version_lock:
             self.write_version += 1
             self._auth_cache_version = -1
             self._auth_cache.clear()
             self._member_acl_cache.clear()
+            listeners = list(self._invalidation_listeners)
+        for callback in listeners:
+            try:
+                callback(external)
+            except Exception:
+                pass
 
     def close(self):
         # End any owner-authorized local vault watch before recycling DB handles.
         cleanup = getattr(self, "_obsidian_shutdown", None)
         if cleanup is not None and (stop := cleanup()) is not None:
             stop()
+        with self._version_probe_lock:
+            probe = self._probe_conn
+            self._probe_conn = None
+            self._last_probe_dv = None
+        if probe is not None:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                pass
         with self._pool_lock:
             conns = [*self._write_pool, *self._read_pool]
             self._write_pool.clear()
@@ -547,15 +701,44 @@ class LiveStore:
             if speaker_fence is not None:
                 speaker_fence.seal(db)
             changes = db.total_changes - before_changes
+            external_before = False
+            w_dv_before = None
+            with self._version_probe_lock:
+                dv_pre = self._read_probe_data_version()
+                if dv_pre is not None and self._last_probe_dv is not None and dv_pre != self._last_probe_dv:
+                    self._last_probe_dv = dv_pre
+                    external_before = True
+                try:
+                    row = db.execute("PRAGMA data_version").fetchone()
+                    w_dv_before = int(row[0]) if row else None
+                except sqlite3.Error:
+                    w_dv_before = None
+
+            def _after_commit():
+                if changes > 0:
+                    external_raced = False
+                    with self._version_probe_lock:
+                        dv_post = self._read_probe_data_version()
+                        try:
+                            row = db.execute("PRAGMA data_version").fetchone()
+                            w_dv_after = int(row[0]) if row else None
+                        except sqlite3.Error:
+                            w_dv_after = None
+                        if dv_post is not None and w_dv_before is not None and w_dv_after == w_dv_before:
+                            self._last_probe_dv = dv_post
+                        elif dv_post is not None:
+                            external_raced = True
+                    self.bump_write_version(external=(external_before or external_raced))
+                elif external_before:
+                    self.bump_write_version(external=True)
+
             if minutes_fence is None:
                 db.execute("COMMIT")
-                if changes > 0:
-                    self.bump_write_version()
+                _after_commit()
             else:
                 with minutes_fence.committing(db):
                     db.execute("COMMIT")
-                    if changes > 0:
-                        self.bump_write_version()
+                    _after_commit()
         except BaseException:
             try:
                 if db.in_transaction:
@@ -626,7 +809,7 @@ class LiveStore:
     def authenticate(self, token):
         require(isinstance(token, str) and 8 <= len(token) <= 512, "请先使用成员访问码登录", 401)
         key = hashlib.sha256(token.encode()).hexdigest()
-        ver = self.write_version
+        ver = self.sync_external_version()
         with self._version_lock:
             if self._auth_cache_version == ver and key in self._auth_cache:
                 return dict(self._auth_cache[key])
@@ -635,14 +818,15 @@ class LiveStore:
             require(row, "访问码无效或已撤销", 401)
             member = self._get(db, "member", json.loads(row[0])["member_id"])
             require(member["enabled"], "成员身份已停用", 401)
-            with self._version_lock:
-                if ver == self.write_version:
-                    if self._auth_cache_version != ver:
-                        self._auth_cache.clear()
-                        self._member_acl_cache.clear()
-                        self._auth_cache_version = ver
-                    self._auth_cache[key] = dict(member)
-                    self._member_acl_cache[member["id"]] = dict(member)
+            if self.sync_external_version() == ver:
+                with self._version_lock:
+                    if ver == self.write_version:
+                        if self._auth_cache_version != ver:
+                            self._auth_cache.clear()
+                            self._member_acl_cache.clear()
+                            self._auth_cache_version = ver
+                        self._auth_cache[key] = dict(member)
+                        self._member_acl_cache[member["id"]] = dict(member)
             return member
 
     def _acl(self, db, principal, project_id, roles=None):

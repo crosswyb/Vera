@@ -21,9 +21,14 @@ from live.source_reader import restricted_meeting_context
 from live.store import (
     LiveError,
     LiveStore,
+    WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE,
+    WB_MEETING_AUDIT_ACTIVE_WHERE,
+    WB_MEETING_COORD_ACTIVE_WHERE,
+    WB_MEETING_MERGED_ACTIVE_WHERE,
     WB_MEETING_NESTED_PATH_WHERE,
     WB_MEETING_NO_OUTPUT_ROOT_WHERE,
     WB_MEETING_RECOVER_EXTRA_WHERE,
+    WB_MEETING_SUMMARY_ACTIVE_WHERE,
     WB_SEG_REORDERED_MID_EXPR,
     WB_SEG_REORDERED_WHERE,
     encode,
@@ -164,11 +169,11 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
 
             # Downgrade indexes to N-1 layout
             for idx in (
-                "idx_events_non_interim_seq", "idx_wb_m_summary_state", "idx_wb_m_audit_state",
-                "idx_wb_m_coord_state", "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved",
-                "idx_wb_m_active_del", "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root",
-                "idx_wb_m_recover_extra", "idx_wb_seg_reordered", "idx_wb_m_dir",
-                "idx_wb_m_out_root", "idx_wb_m_nested_path",
+                "idx_events_non_interim_seq", "idx_wb_m_summary_state_v2", "idx_wb_m_audit_state_v2",
+                "idx_wb_m_coord_state_v2", "idx_wb_m_merged_state_v2", "idx_wb_doc_meta_unsaved",
+                "idx_wb_m_active_del", "idx_wb_m_audio_arch_pend_v2", "idx_wb_m_no_output_root",
+                "idx_wb_m_recover_extra", "idx_wb_seg_reordered_v2", "idx_wb_m_dir",
+                "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
             ):
                 db.execute(f"DROP INDEX IF EXISTS {idx}")
             db.execute(
@@ -187,25 +192,23 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
             idxs = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             self.assertNotIn("idx_events_non_interim", idxs)
             for expected in (
-                "idx_events_non_interim_seq", "idx_wb_m_summary_state", "idx_wb_m_audit_state",
-                "idx_wb_m_coord_state", "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved",
-                "idx_wb_m_active_del", "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root",
-                "idx_wb_m_recover_extra", "idx_wb_seg_reordered",
+                "idx_events_non_interim_seq", "idx_wb_m_summary_state_v2", "idx_wb_m_audit_state_v2",
+                "idx_wb_m_coord_state_v2", "idx_wb_m_merged_state_v2", "idx_wb_doc_meta_unsaved",
+                "idx_wb_m_active_del", "idx_wb_m_audio_arch_pend_v2", "idx_wb_m_no_output_root",
+                "idx_wb_m_recover_extra", "idx_wb_seg_reordered_v2", "idx_wb_m_nested_path_v2",
+                "wb_feishu_dispatch",
             ):
                 self.assertIn(expected, idxs)
             # Missing output_root backfilled by _init_storage()
             self.assertEqual(store2._get(db, "wb_meeting", m_no_root["id"])["output_root"], out_str)
-            # audio_archive_pending backfilled by Workbench.__init__()
-            self.assertTrue(store2._get(db, "wb_meeting", m_audio["id"])["audio_archive_pending"])
-            self.assertFalse(store2._get(db, "wb_meeting", m_disconn["id"])["audio_archive_pending"])
 
-        # next_audio_archive finds legacy pending audio immediately
+        # next_audio_archive finds legacy pending audio immediately without derived field
         self.assertEqual(wb2.next_audio_archive(), (m_audio["id"], "ep1:system"))
 
-        # Even a raw N-1 row injected without audio_archive_pending after startup is still found
+        # Even a stale N-1 row with audio_archive_pending=False is still found via native archive_state
         with store2.transaction() as db:
             raw_m = store2._get(db, "wb_meeting", m_audio["id"])
-            raw_m.pop("audio_archive_pending", None)
+            raw_m["audio_archive_pending"] = False
             store2._put(db, "wb_meeting", m_audio["id"], raw_m)
         self.assertEqual(wb2.next_audio_archive(), (m_audio["id"], "ep1:system"))
 
@@ -280,23 +283,23 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
 
         checks = [
             (
-                "idx_wb_m_summary_state",
-                "SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state WHERE kind='wb_meeting' AND json_extract(data,'$.summary.state')='pending' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.project_id')=? LIMIT 1",
+                "idx_wb_m_summary_state_v2",
+                f"SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state_v2 WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE} AND json_extract(data,'$.summary.state')='pending' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.project_id')=? LIMIT 1",
                 (self.pid,),
             ),
             (
-                "idx_wb_m_audit_state",
-                "SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state WHERE kind='wb_meeting' AND json_extract(data,'$.claim_audit.state')='pending' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.project_id')=? LIMIT 1",
+                "idx_wb_m_audit_state_v2",
+                f"SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state_v2 WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE} AND json_extract(data,'$.claim_audit.state')='pending' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.project_id')=? LIMIT 1",
                 (self.pid,),
             ),
             (
-                "idx_wb_m_coord_state",
-                "SELECT data FROM records INDEXED BY idx_wb_m_coord_state WHERE kind='wb_meeting' AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait') AND json_extract(data,'$.state') IN ('active','ended') AND json_extract(data,'$.project_id')=?",
+                "idx_wb_m_coord_state_v2",
+                f"SELECT data FROM records INDEXED BY idx_wb_m_coord_state_v2 WHERE {WB_MEETING_COORD_ACTIVE_WHERE} AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait') AND json_extract(data,'$.state') IN ('active','ended') AND json_extract(data,'$.project_id')=?",
                 (self.pid,),
             ),
             (
-                "idx_wb_m_merged_state",
-                "SELECT data FROM records INDEXED BY idx_wb_m_merged_state WHERE kind='wb_meeting' AND json_extract(data,'$.merged_audio.state') IN ('pending','merging') AND json_extract(data,'$.state')='ended'",
+                "idx_wb_m_merged_state_v2",
+                f"SELECT data FROM records INDEXED BY idx_wb_m_merged_state_v2 WHERE {WB_MEETING_MERGED_ACTIVE_WHERE} AND json_extract(data,'$.state')='ended'",
                 (),
             ),
             (
@@ -305,8 +308,8 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
                 (),
             ),
             (
-                "idx_wb_m_audio_arch_pend",
-                "SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending')=1",
+                "idx_wb_m_audio_arch_pend_v2",
+                f"SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend_v2 WHERE {WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE}",
                 (),
             ),
             (
@@ -325,8 +328,8 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
                 (),
             ),
             (
-                "idx_wb_seg_reordered",
-                f"SELECT id FROM records INDEXED BY idx_wb_seg_reordered WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?",
+                "idx_wb_seg_reordered_v2",
+                f"SELECT id FROM records INDEXED BY idx_wb_seg_reordered_v2 WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?",
                 ("wb-plan-0000",),
             ),
             (
@@ -340,8 +343,8 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
                 (out_str,),
             ),
             (
-                "idx_wb_m_nested_path",
-                f"SELECT id FROM records INDEXED BY idx_wb_m_nested_path WHERE {WB_MEETING_NESTED_PATH_WHERE}",
+                "idx_wb_m_nested_path_v2",
+                f"SELECT id FROM records INDEXED BY idx_wb_m_nested_path_v2 WHERE {WB_MEETING_NESTED_PATH_WHERE}",
                 (),
             ),
             (

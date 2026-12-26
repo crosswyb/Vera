@@ -41,7 +41,12 @@ from live.memory_preferences import MemoryPreferences, folded, mentions
 from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
 from live.source_reader import PERPLEXITY_EXTRACT, SEARCH_CLIENT_CLASSES, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, build_search_client, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, source_contains_quote, validate_result
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_MEETING_AUDIT_ACTIVE_WHERE,
+    WB_MEETING_COORD_ACTIVE_WHERE,
+    require,
+)
 from live.claim_audit import (
     LISTEN_DELEGATION_ONLY_INSTRUCTION,
     SCENE_GATE_SYSTEM,
@@ -732,7 +737,12 @@ class TextModel:
                                                               routing=routing, memory_phase=memory_phase, audit=audit)
                                 self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                                 raise OutcomeUnknown(diagnostic=diagnostic)
-                        result = read_completion(response, check, None if routing else progress)
+                        result = read_completion(
+                            response,
+                            check,
+                            None if routing else progress,
+                            timeout_seconds=timeout,
+                        )
                 except CompletionLimit as exc:
                     diagnostic = request_details("response_too_large", timeout=timeout,
                         elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
@@ -2073,18 +2083,29 @@ class WorkbenchRuntime:
                     break
         if submitted or (self.audio_job is not None and not self.audio_job.done()):
             return True
+        model_ready = self.model is not None and bool(self.wb.capabilities.get("model_enabled"))
         with self.wb.store.read_transaction() as db:
+            if not model_ready:
+                return db.execute(
+                    """SELECT 1 FROM records INDEXED BY idx_wb_m_active_del
+                       WHERE kind='wb_meeting'
+                         AND json_extract(data,'$.state') IN ('active','deleting')
+                         AND json_extract(data,'$.state')='active'
+                         AND json_extract(data,'$.mode')='demo'
+                       LIMIT 1"""
+                ).fetchone() is not None
             return db.execute(
-                """SELECT 1 WHERE
+                f"""SELECT 1 WHERE
                    EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_active_del
                           WHERE kind='wb_meeting'
                             AND json_extract(data,'$.state') IN ('active','deleting')
                             AND json_extract(data,'$.state')='active' LIMIT 1)
-                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_coord_state
-                             WHERE kind='wb_meeting'
-                               AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait') LIMIT 1)
-                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state
-                             WHERE kind='wb_meeting'
+                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_coord_state_v2
+                             WHERE {WB_MEETING_COORD_ACTIVE_WHERE}
+                               AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait')
+                               AND COALESCE(json_extract(data,'$.research_paused'),0)=0 LIMIT 1)
+                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state_v2
+                             WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}
                                AND json_extract(data,'$.claim_audit.state')='pending'
                                AND json_extract(data,'$.state')='ended' LIMIT 1)"""
             ).fetchone() is not None

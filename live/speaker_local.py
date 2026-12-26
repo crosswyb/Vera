@@ -1613,7 +1613,8 @@ class SpeakerLocalService:
         use_cache: bool = False,
     ) -> dict:
         now = self.now()
-        ver = getattr(self.wb.store, "write_version", None) if use_cache else None
+        sync = getattr(self.wb.store, "sync_external_version", None) if use_cache else None
+        ver = sync() if callable(sync) else (getattr(self.wb.store, "write_version", None) if use_cache else None)
         if use_cache and ver is not None:
             with self._cache_lock:
                 if self._cache_version == ver:
@@ -1789,6 +1790,10 @@ class SpeakerLocalService:
             "colliding_profiles": req.colliding_profiles,
         }
         return {"ok": True}
+
+    def vault_health_signature(self, project_id: str, owner_id: str) -> str:
+        health = self._vault_health.get((project_id, owner_id))
+        return _sha256_json(health)[:12] if health else "none"
 
     def _resolve_vault_warning(
         self,
@@ -2915,7 +2920,8 @@ class SpeakerLocalService:
         can_analyze = enabled and bool(tracks) and 0 < len(segs_by_id) <= MAX_ANALYZE_SEGMENTS
 
         # Project expired job state cleanly even in read transactions.
-        job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
+        raw_job = mstate.get("analysis_job") or {"state": "idle"}
+        job_view = dict(raw_job)
         expired, exp_msg = self._is_job_expired(job_view, now)
         if expired:
             job_view = {
@@ -2925,6 +2931,28 @@ class SpeakerLocalService:
                 "attempt": int(job_view.get("attempt", 1)),
                 "error": exp_msg,
             }
+        if out_ctx is not None:
+            valid_from = float(cohort.get("valid_from", float("-inf")))
+            min_next_expiry = float(cohort.get("valid_until", float("inf")))
+            raw_st = raw_job.get("state")
+            raw_exp = (
+                raw_job.get("queued_expires_at")
+                if raw_st == "queued"
+                else raw_job.get("lease_expires_at")
+                if raw_st == "running"
+                else None
+            )
+            if isinstance(raw_exp, (int, float)):
+                exp_val = float(raw_exp)
+                if exp_val <= now:
+                    if exp_val > valid_from:
+                        valid_from = exp_val
+                elif exp_val < min_next_expiry:
+                    min_next_expiry = exp_val
+            out_ctx["valid_from"] = valid_from
+            out_ctx["min_next_expiry_ts"] = min_next_expiry
+            out_ctx["meeting_version"] = int(mstate.get("version", 0))
+            out_ctx["now"] = now
         public_job = {
             "state": job_view.get("state", "idle"),
             "job_id": job_view.get("job_id"),
@@ -3397,7 +3425,7 @@ class SpeakerLocalService:
         view["suggestions_stale"] = has_stale_raw_sugg
         return view
 
-    def meeting_view(self, actor: dict, mid: str) -> dict:
+    def meeting_view(self, actor: dict, mid: str, *, meta_out: dict | None = None) -> dict:
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -3405,7 +3433,9 @@ class SpeakerLocalService:
             state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
             if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
                 self._verify_import(meeting, self.wb.writer_for(meeting).root)
-            return self._project_meeting_view(db, owner, meeting, settings, mstate=state, use_cache=True)
+            return self._project_meeting_view(
+                db, owner, meeting, settings, mstate=state, use_cache=True, out_ctx=meta_out,
+            )
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
         if req.enabled:
