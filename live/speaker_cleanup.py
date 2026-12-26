@@ -22,7 +22,7 @@ from live.speaker_attribution import LOCAL_CLIENTS, SPEAKER_GRANT, _delete_range
 from live.speaker_named_reading import NAMED_READING, NAMED_VERSION, SpeakerNamedReading
 from live.speaker_restore_fence import SpeakerRestoreFence, speaker_state_current
 from live.speaker_subject_binding import remove_meeting_bindings
-from live.store import LiveError, WB_SPK_OWNER_REC_WHERE, require
+from live.store import LiveError, WB_SPK_OWNER_LOOKUP, require
 
 SAMPLE = "wb_speaker_profile_sample"
 PROFILE = "wb_speaker_profile"
@@ -214,9 +214,7 @@ class SpeakerCleanup:
     @staticmethod
     def _owner_has_records(db, actor):
         return db.execute(
-            f"""SELECT 1 FROM records WHERE {WB_SPK_OWNER_REC_WHERE}
-                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
-                LIMIT 1""",
+            f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
             (actor["project_id"], actor["id"]),
         ).fetchone()
 

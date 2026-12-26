@@ -157,6 +157,12 @@ WB_SPK_OWNER_REC_WHERE = (
     "kind IN ('wb_speaker_profile','wb_speaker_profile_sample',"
     "'wb_speaker_named_reading','wb_speaker_local_grant')"
 )
+# With one owner in sqlite_stat1, SQLite can cost equality as a full scan.
+# A closed range on the same parameter keeps exact owner matching and a seek.
+WB_SPK_OWNER_LOOKUP = (
+    f"{WB_SPK_OWNER_REC_WHERE} AND json_extract(data,'$.project_id')=?1"
+    " AND json_extract(data,'$.owner_id') BETWEEN ?2 AND ?2"
+)
 WB_SPK_SAMPLE_ACTIVE_WHERE = (
     "kind='wb_speaker_profile_sample'"
     " AND json_extract(data,'$.state')!='removed'"

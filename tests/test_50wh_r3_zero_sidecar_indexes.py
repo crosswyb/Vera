@@ -47,7 +47,7 @@ from live.store import (
     WB_OBS_BIND_REUSABLE_WHERE,
     WB_SPK_EV_HIST_ACTIVE_WHERE,
     WB_SPK_EV_LINK_PERSON_WHERE,
-    WB_SPK_OWNER_REC_WHERE,
+    WB_SPK_OWNER_LOOKUP,
     WB_SPK_SAMPLE_ACTIVE_WHERE,
 )
 from tests.workbench_search_fixture import create_app
@@ -355,8 +355,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
                 ),
                 (
                     "idx_wb_spk_owner_rec",
-                    f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_REC_WHERE}"
-                    " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=? LIMIT 1",
+                    f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
                     (self.pid, self.uid),
                 ),
                 (
@@ -1053,6 +1052,22 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
             low_conn.execute("PRAGMA cache_size=-512")
             low_conn.execute("PRAGMA temp_store=MEMORY")
             t_low_mhr = _median_ms(lambda: SpeakerCleanup._meeting_has_records(low_conn, "m-none", self.pid), iters=7)
+            # ANALYZE sees a single owner in the partial index. Missing owners
+            # must still be index seeks even on a CPU fast enough to hide a scan.
+            visits = []
+            low_conn.set_progress_handler(lambda: visits.append(1) or 0, 1000)
+            try:
+                self.assertFalse(SpeakerCleanup._owner_has_records(
+                    low_conn, {"project_id": self.pid, "id": self.uid}))
+                self.assertFalse(_owner_samples(low_conn, self.pid, self.uid))
+            finally:
+                low_conn.set_progress_handler(None, 0)
+            self.assertEqual(len(visits), 0, "missing owner lookup exceeded 1000 VM steps")
+            self.assertTrue(SpeakerCleanup._owner_has_records(
+                low_conn, {"project_id": self.pid, "id": "other"}))
+            self.assertFalse(SpeakerCleanup._owner_has_records(
+                low_conn, {"project_id": self.pid + "-other", "id": "other"}))
+            self.assertFalse(_owner_samples(low_conn, self.pid, "other "))
             t_low_ohr = _median_ms(lambda: SpeakerCleanup._owner_has_records(low_conn, {"project_id": self.pid, "id": self.uid}), iters=7)
             t_low_samples = _median_ms(lambda: _active_samples(low_conn, self.pid, state="active"), iters=7)
             self.assertLess(t_low_mhr, 10.0)

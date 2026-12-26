@@ -22,7 +22,7 @@ from live.recording_archive import VERIFIED_TRACK_AAC
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.store import (
     LiveError,
-    WB_SPK_OWNER_REC_WHERE,
+    WB_SPK_OWNER_LOOKUP,
     WB_SPK_SAMPLE_ACTIVE_WHERE,
     require,
 )
@@ -145,10 +145,8 @@ def _owner_samples(db, project_id, owner_id):
     rows = [
         (key, json.loads(raw))
         for key, raw in db.execute(
-            f"SELECT id,data FROM records WHERE {WB_SPK_OWNER_REC_WHERE}"
-            " AND kind='wb_speaker_profile_sample'"
-            " AND json_extract(data,'$.project_id')=?"
-            " AND json_extract(data,'$.owner_id')=?",
+            f"SELECT id,data FROM records WHERE {WB_SPK_OWNER_LOOKUP}"
+            " AND kind='wb_speaker_profile_sample'",
             (project_id, owner_id),
         )
     ]
