@@ -28,11 +28,15 @@ it.each([{...suggest,reference:{...ref,revision:1}},{...suggest,state:'unavailab
   expect(screen.queryByText(/合成午/)).toBeNull();expect(screen.queryByRole('button',{name:'确认本句是此人'})).toBeNull()
 })
 it('withdraws a visible suggestion if the local status read fails and rejects late replies after blur',async()=>{
-  let resolve!:(v:unknown)=>void
-  const api=vi.fn().mockResolvedValueOnce(suggest).mockRejectedValueOnce(Error('denied')).mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
-  render(<SpeakerMatchCheck {...common} api={api as LocalApi}/>);click(start);await screen.findByText('建议：合成午')
-  await screen.findByText(/无法核对当前授权或原话版本/,{},{timeout:1700});expect(screen.queryByText(/合成午/)).toBeNull()
-  click('重新核对状态');fireEvent.blur(window);await act(async()=>resolve(suggest));expect(screen.queryByText(/合成午/)).toBeNull()
+  vi.useFakeTimers({shouldAdvanceTime:true})
+  try{
+    let resolve!:(v:unknown)=>void
+    const api=vi.fn().mockResolvedValueOnce(suggest).mockRejectedValueOnce(Error('denied')).mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
+    render(<SpeakerMatchCheck {...common} api={api as LocalApi}/>);click(start);await screen.findByText('建议：合成午')
+    await act(async()=>{await vi.advanceTimersByTimeAsync(700)})
+    await screen.findByText(/无法核对当前授权或原话版本/,{},{timeout:1700});expect(screen.queryByText(/合成午/)).toBeNull()
+    click('重新核对状态');fireEvent.blur(window);await act(async()=>resolve(suggest));expect(screen.queryByText(/合成午/)).toBeNull()
+  }finally{vi.useRealTimers()}
 })
 it('sends a second, explicit purpose only for the selected source and separately selected target',async()=>{
  const api=vi.fn().mockResolvedValueOnce({voice_matching:'not_validated',profiles:[]})
