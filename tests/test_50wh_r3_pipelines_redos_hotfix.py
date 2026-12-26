@@ -314,6 +314,115 @@ class P1EndedImportArchiveHotfixTests(unittest.TestCase):
         self.assertIn("活跃态补记一句", tr_active["content"])
         self.assertEqual(0, spy_archive_active.call_count)
 
+    def _ended_import_with_pending_edit(self):
+        mid = self._create_completed_import()
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="tail", revision=1, text="导入原句。"))
+        ended = self.wb.control(self.owner, mid, "end")
+        folder = self.root / "meetings" / ended["directory"]
+        self.assertTrue((folder / "02-全量转录.md").is_file())
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="tail", revision=2, text="修订后星云九号。"))
+        return mid, folder
+
+    def _assert_archive_blocked(self, mid):
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+        self.assertTrue(meeting.get("transcript_archive_pending"))
+        self.assertEqual("save_failed", meeting["transcript_reading"]["state"])
+        self.assertEqual("original", meeting["transcript_reading"]["failure"])
+        self.assertNotEqual("saved", meeting["base_files"]["transcript"]["state"])
+        self.assertNotEqual("saved", meeting["audio_import"]["transcript_state"])
+
+    def _assert_archive_recovered(self, mid, folder):
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            self.assertFalse(meeting.get("transcript_archive_pending"))
+            self.assertEqual("ready", meeting["transcript_reading"]["state"])
+            self.assertEqual("saved", meeting["audio_import"]["transcript_state"])
+            self.assertTrue(db.execute(
+                "SELECT 1 FROM wb_segment_fts WHERE mid=? AND tokens MATCH '星云 云九 九号'", (mid,)
+            ).fetchone())
+        self.assertIn("修订后星云九号", (self.root / "meetings" / meeting["audio_import"]["transcript_path"]).read_text())
+        self.assertIn("修订后星云九号", (folder / meeting["transcript_reading"]["last_saved"]["filename"]).read_text())
+
+    def test_ended_import_moved_folder_not_recreated_by_due_worker_or_recovery(self):
+        mid, folder = self._ended_import_with_pending_edit()
+        moved = folder.with_name(folder.name + "-moved")
+        folder.rename(moved)
+        with patch("time.time", return_value=time.time() + 120):
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+            self.assertFalse(folder.exists())
+            self._assert_archive_blocked(mid)
+            self.wb.recover()
+            self.assertFalse(folder.exists())
+            moved.rename(folder)
+            self.wb.recover()
+            self._assert_archive_recovered(mid, folder)
+
+    def test_ended_import_late_flush_does_not_replay_completed_archive(self):
+        mid, folder = self._ended_import_with_pending_edit()
+        archive = self.wb.archive_meeting
+
+        def another_reader_won(*args, **kwargs):
+            archive(*args, **kwargs)
+            folder.rename(folder.with_name(folder.name + "-moved"))
+            return archive(*args, **kwargs)
+
+        with patch.object(self.wb, "archive_meeting", side_effect=another_reader_won):
+            self.wb._flush_pending_transcript_archive(mid, force_reading=True)
+        self.assertFalse(folder.exists())
+
+    def test_ended_import_interrupted_after_end_recovers_full_archive(self):
+        mid = self._create_completed_import()
+        self.wb.utterance(self.owner, mid, Utterance(text="修订后星云九号。"))
+        with patch.object(self.wb, "archive_meeting", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.wb.control(self.owner, mid, "end")
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            self.assertEqual("ended", meeting["state"])
+            self.assertTrue(meeting["transcript_archive_reading_refresh"])
+        with patch("time.time", return_value=time.time() + 120):
+            self.wb.recover()
+        self._assert_archive_recovered(mid, self.root / "meetings" / meeting["directory"])
+
+    def test_ended_import_shared_folder_blocks_forced_read_then_retries_full_archive(self):
+        mid, folder = self._ended_import_with_pending_edit()
+        other = self.wb.create(self.owner, NewMeeting(title="合成重叠目录"))["id"]
+        with self.wb.store.transaction() as db:
+            duplicate = self.wb.store._get(db, "wb_meeting", other)
+            previous = duplicate["directory"]
+            duplicate["directory"] = folder.name
+            self.wb._save(db, duplicate)
+        before = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+        with self.assertRaises(LiveError) as exc:
+            self.wb.meeting_file(self.owner, mid, "transcript")
+        self.assertEqual(409, exc.exception.status)
+        self._assert_archive_blocked(mid)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()})
+        with self.wb.store.transaction() as db:
+            duplicate["directory"] = previous
+            self.wb._save(db, duplicate)
+        self.assertIn("修订后星云九号", self.wb.meeting_file(self.owner, mid, "transcript")["content"])
+        self._assert_archive_recovered(mid, folder)
+
+    def test_ended_import_original_io_failure_does_not_serve_old_file(self):
+        mid, folder = self._ended_import_with_pending_edit()
+        original = folder / "02-全量转录.md"
+        previous = original.read_bytes()
+        read_bytes = Path.read_bytes
+
+        def fail_original_hash(path):
+            if path == original:
+                raise OSError("synthetic read failure")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", fail_original_hash), self.assertRaises(LiveError) as exc:
+            self.wb.meeting_file(self.owner, mid, "transcript")
+        self.assertEqual(409, exc.exception.status)
+        self._assert_archive_blocked(mid)
+        self.wb.retry_original_for_reading(self.owner, mid)
+        self._assert_archive_recovered(mid, folder)
+        self.assertEqual(previous, original.read_bytes())
+
 
 class StorageFenceHardeningTests(unittest.TestCase):
     """Target 2: storage() reads wb_local_material_maintenance under fenced=True and fails closed 409."""

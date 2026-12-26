@@ -1131,14 +1131,33 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         return bool((meeting.get("permissions") or {}).get("model")
                     and self.meeting_model_allowed(db, meeting, claimed))
 
-    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False):
+    def _deferred_import_archive(self, meeting):
+        return meeting.get("input_kind") == "audio_file" and self._deferred_transcript_archive(meeting)
+
+    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False, deferred_only=False):
         if reading_refresh:
-            # New derivative refresh/recovery cannot schedule summaries, claim
-            # audits, or memory. The original End / import callers are unchanged.
+            # A reading-only refresh stays local. An interrupted End may
+            # instead still have a full import archive to complete.
             return self._refresh_original_for_reading(mid)
         with self.store.transaction() as db:
-            m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
+            if deferred_only:
+                # A competing open or a deletion may have finished while the
+                # due worker was waiting for this transaction.
+                m = self._read_reading_meeting(db, mid)
+                if not m or not self._deferred_transcript_archive(m):
+                    return None
+            else:
+                m = self.store._get(db, "wb_meeting", mid)
+            m = self._hydrate_meeting_summary(db, m)
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
+            # A deferred import edits an existing archive. Check its ownership
+            # again inside the writing transaction, including on startup retry.
+            # The first archive may still create the meeting folder.
+            deferred_import = self._deferred_import_archive(m)
+            if deferred_import and not self._reading_folder_ready(db, m):
+                m["transcript_reading"].update(state="save_failed", failure="original")
+                self._save(db, m)
+                return m
             transcript_segments = final_segments(self, db, m, include_disputed=True)
             segments = [s for s in transcript_segments if not s.get("transcript_disputed")]
             refresh = m.get("transcript_archive_pending")
@@ -1153,7 +1172,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             reading_basis_needed = (reading and reading.get("needs_original_pass") and
                                     (reading.get("original_basis") or {}).get("source") != reading_source)
             if normal_archive_write or (reading_basis_needed and self._reading_folder_ready(db, m)):
-                self._write_original_transcript(db, m, transcript_segments, reading_source=reading_source)
+                original = self._write_original_transcript(db, m, transcript_segments, reading_source=reading_source)
+                if deferred_import and original.get("state") != "saved":
+                    # The last file may still exist at this path. Keep the
+                    # pending flag until we can prove the new text was saved.
+                    reading.update(state="save_failed", failure="original")
+                    self._save(db, m)
+                    return m
 
             # A passive archive is not consent to regenerate a delivered or attempted summary.
             if old.get("state") in {"pending", "running"} and old.get("target", old.get("fingerprint")) != fingerprint:
@@ -1201,7 +1226,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 fresh = self._read_reading_meeting(db, mid)
                 if fresh is not None:
                     m = self._hydrate_meeting_summary(db, fresh)
-        self.publish_index(mid)
+        self.publish_index(mid, reading_refresh=deferred_import)
         if named := getattr(self, "speaker_named_reading", None):
             named.sweep(mid)
         self._notify_work()
@@ -1691,7 +1716,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             meeting = self._read_reading_meeting(db, mid)
             if not meeting:
                 return None
-            saved = self._refresh_original_in(db, meeting)
+            # End may commit while an active import's debounce marker is
+            # still set. Recovery must finish the outstanding full archive.
+            pending_tail = meeting["state"] == "ended" and self._deferred_import_archive(meeting)
+            if not pending_tail:
+                saved = self._refresh_original_in(db, meeting)
+        if pending_tail:
+            return self.archive_meeting(mid, deferred_only=True)
         if saved is not None:
             self._publish_original_reading_refresh(mid, original_saved=saved)
         return meeting
@@ -1706,7 +1737,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             named.sweep(mid)
 
     def retry_original_for_reading(self, principal, mid):
-        """Only the explicitly requested original file, also for a completed active import."""
+        """Retry the original, completing any outstanding end-of-meeting archive."""
         with self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})
@@ -1715,8 +1746,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             require(reading["state"] == "save_failed" and reading.get("failure") == "original",
                     "本场原始转写无需从此入口重试", 409)
             require(self._reading_folder_ready(db, meeting), "无法核对本场会议文件夹", 409)
-            saved = self._save_original_for_reading_only(db, meeting)
-        self._publish_original_reading_refresh(mid, original_saved=saved)
+            pending_tail = meeting["state"] == "ended" and self._deferred_import_archive(meeting)
+            if not pending_tail:
+                saved = self._save_original_for_reading_only(db, meeting)
+        if pending_tail:
+            self._flush_pending_transcript_archive(mid, force_reading=True)
+        else:
+            self._publish_original_reading_refresh(mid, original_saved=saved)
         with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})
@@ -1741,6 +1777,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if pending_minutes:
                 # This is the general local-save action, not just a minutes button.
                 # Retry other local artifacts too, without scheduling model or learning.
+                if self._deferred_import_archive(m):
+                    require(self._reading_folder_ready(db, m), "无法核对本场会议文件夹", 409)
                 transcript = m.get("base_files", {}).get("transcript", {})
                 if m.get("transcript_archive_pending") or not self._saved_file_exists(m, transcript):
                     segments = final_segments(self, db, m, include_disputed=True)
@@ -1812,7 +1850,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 # End or recovery may already have saved the original.
                 self._save(db, meeting)
         if deferred and not reading_refresh:
-            self.archive_meeting(mid)  # The live HTML tail fence stays in force.
+            self.archive_meeting(mid, deferred_only=True)  # The live HTML tail fence stays in force.
         elif deferred:
             self._publish_original_reading_refresh(mid, original_saved=saved)
             return saved
