@@ -1090,5 +1090,134 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertIn(r2["path"].removesuffix(".md") + "#^t-", md3)
 
 
+class LegacyPlainTaskTests(unittest.TestCase):
+    def _fixture(self, *, stale_links=False, legacy_plain=True):
+        from live.obsidian_files import fingerprint
+        from live.obsidian_query import body_lines
+        from live.obsidian_suppression import line_hashes
+        from live.obsidian_vault import ART
+        from tests.test_obsidian_vault import SyntheticVaultServiceTests
+
+        case = SyntheticVaultServiceTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.configure(enabled=True, outputs=["minutes", "personal"], ack_local_visibility=True)
+        first = case.publish(kinds=["minutes"])[0]
+        original = case.vault / first["path"]
+        case.title += " · 修订版"
+        case.rev += 1
+        if stale_links:
+            # Earlier releases linked both later outputs to the same plain block.
+            case.publish()
+        if legacy_plain:
+            # 840cecf emitted "- text ^t-id" and reserved its block even in plain layout.
+            raw = original.read_bytes().replace(b"- [ ] ", b"- ")
+            original.write_bytes(raw)
+            with case.store.transaction() as db:
+                record = case.store._get(db, ART, first["id"])
+                record.update(
+                    hash=fingerprint(raw),
+                    line_hashes=sorted({h for _, line in body_lines(raw) for h in line_hashes(line)}),
+                )
+                case.store._put(db, ART, first["id"], record)
+        return case, original
+
+    def test_legacy_plain_republishes_once_even_with_existing_same_revision_links(self):
+        for stale_links in (False, True):
+            with self.subTest(stale_links=stale_links):
+                case, original = self._fixture(stale_links=stale_links)
+                original.write_text(original.read_text() + "\n保留手写批注\n")
+                before = {p: p.read_bytes() for p in case.vault.rglob("*.md")}
+                params = {"vault_id": case.vid, "kinds": ["minutes", "personal"]}
+                preview = case.service.export_request(case.owner, case.mid, {**params, "mode": "preview"})
+                self.assertEqual(preview["items"][0].get("content", "").count("- [ ] "), 1)
+                self.assertEqual(before, {p: p.read_bytes() for p in case.vault.rglob("*.md")})
+                minted, linked = case.service.export_request(
+                    case.owner, case.mid, {**params, "mode": "publish", "receipt": preview["receipt"]}
+                )["items"]
+                self.assertEqual((case.vault / minted["path"]).read_text().count("- [ ] "), 1)
+                self.assertIn(minted["path"].removesuffix(".md") + "#^t-", (case.vault / linked["path"]).read_text())
+                self.assertEqual([x["state"] for x in case.publish()], ["unchanged", "unchanged"])
+                self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+                self.assertEqual(sum(p.read_text().count("- [ ] ") for p in case.vault.rglob("*.md")), 1)
+
+    def test_never_recreates_user_removed_or_ambiguous_task(self):
+        for mode in ("removed-checkbox", "completed", "edited", "duplicate", "missing", "converted", "extra-box", "fenced"):
+            with self.subTest(mode=mode):
+                case, original = self._fixture(legacy_plain=mode != "removed-checkbox")
+                page = original.read_text()
+                line = next(x for x in page.splitlines() if " ^t-" in x)
+                changed = {
+                    "removed-checkbox": line.replace("- [ ] ", "- "),
+                    "completed": line.replace("- ", "- [x] ", 1),
+                    "edited": line.replace("- ", "- 已调整 ", 1),
+                    "duplicate": line + "\n" + line,
+                    "missing": "",
+                    "converted": "正文 " + line[2:],
+                    "extra-box": line + "\n- [x] " + line[2:].split(" ^t-", 1)[0],
+                    "fenced": "~~~\n" + line + "\n~~~",
+                }[mode]
+                original.write_text(page.replace(line, changed))
+                before = original.read_bytes()
+                written = case.publish(kinds=["minutes"])[0]
+                note = (case.vault / written["path"]).read_text()
+                self.assertNotIn("- [ ] ", note)
+                self.assertIn("首次任务位置" if mode == "completed" else "请重新绑定", note)
+                self.assertEqual(original.read_bytes(), before)
+
+    def test_rechecks_legacy_ownership_before_publish_and_on_resume(self):
+        from live.store import LiveError
+        from live.obsidian_files import VaultFS
+
+        case, original = self._fixture()
+        page = original.read_text()
+        line = next(x for x in page.splitlines() if " ^t-" in x)
+        checked = page.replace(line, line.replace("- ", "- [x] ", 1))
+        params = {"vault_id": case.vid, "kinds": ["minutes"]}
+        preview = case.service.export_request(case.owner, case.mid, {**params, "mode": "preview"})
+        original.write_text(checked)
+        with self.assertRaises(LiveError):
+            case.service.export_request(
+                case.owner, case.mid, {**params, "mode": "publish", "receipt": preview["receipt"]}
+            )
+        self.assertEqual(list(case.vault.rglob("*.md")), [original])
+        original.write_text(page)
+        fill_stage = VaultFS.fill_stage
+
+        def edit_after_preview(fs, *args, **kwargs):
+            fill_stage(fs, *args, **kwargs)
+            original.write_text(checked)
+
+        with patch.object(VaultFS, "fill_stage", edit_after_preview), self.assertRaises(LiveError):
+            case.publish(kinds=["minutes"])
+        self.assertEqual(list(case.vault.rglob("*.md")), [original])
+        with self.assertRaises(LiveError):
+            case.publish(kinds=["minutes"])
+        self.assertEqual(original.read_text(), checked)
+        original.write_text(page)
+        with self.assertRaises(LiveError):
+            case.publish(kinds=["personal"])
+        self.assertEqual(case.publish(kinds=["minutes"])[0]["state"], "written")
+        self.assertEqual(case.publish(kinds=["personal"])[0]["state"], "written")
+        self.assertEqual(sum(p.read_text().count("- [ ] ") for p in case.vault.rglob("*.md")), 1)
+
+    def test_legacy_transfer_receipt_loss_recovers_without_duplicate(self):
+        case, original = self._fixture()
+        before = original.read_bytes()
+        put = case.store._put
+
+        def lose(db, kind, key, value):
+            if kind == "wb_obsidian_artifact" and value.get("state") == "written" and value.get("rev") == 2:
+                raise RuntimeError("lost publication receipt")
+            put(db, kind, key, value)
+
+        with patch.object(case.store, "_put", side_effect=lose), self.assertRaisesRegex(RuntimeError, "lost publication"):
+            case.publish(kinds=["minutes"])
+        self.assertEqual(case.publish(kinds=["minutes"])[0]["state"], "written")
+        self.assertEqual(case.publish(kinds=["minutes"])[0]["state"], "unchanged")
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(sum(p.read_text().count("- [ ] ") for p in case.vault.rglob("*.md")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
