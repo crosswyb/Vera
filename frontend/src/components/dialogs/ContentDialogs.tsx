@@ -28,10 +28,10 @@ import type {
   TranscriptSourceDetail,
 } from '../../lib/types'
 import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS } from '../../lib/format'
-import { useLiveClockMs } from '../../hooks/useLiveClock'
 import { hasActiveSummaryTermCorrection } from '../meeting/questionPresentation'
 import { postNative } from '../../lib/nativeBridge'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+import { useLiveClock } from '../../hooks/useLiveClock'
 
 function SheetHeader({
   title,
@@ -93,8 +93,11 @@ function MeetingInfoDialogInner({
   lastSyncLabel: string
 }) {
   const meeting = snapshot?.meeting
-  const effectiveNowMs = useLiveClockMs(Boolean(open && meeting?.state === 'active'), nowMs)
-  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, effectiveNowMs) : null
+  const liveNowMs = useLiveClock(
+    Boolean(open && meeting?.state === 'active' && meeting.input_kind !== 'audio_file'),
+    nowMs,
+  )
+  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, liveNowMs) : null
   const detection = detectionStatus(snapshot, snapshotFailed, detectionPending)
   const focusRef = useQuietDialogFocus(open)
 

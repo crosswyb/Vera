@@ -6,6 +6,7 @@ import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadin
 import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLiveClock } from '../../hooks/useLiveClock'
 import {
   Activity,
   AlertTriangle,
@@ -81,7 +82,6 @@ import {
   SPEECH_SOURCE_LABELS,
   summaryPresentation,
 } from '../../lib/format'
-import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 const AUDIO_IMPORT_STATE_LABELS: Record<string, string> = {
   processing: '正在转写',
@@ -250,6 +250,7 @@ export interface MeetingViewProps {
   detailTab: DetailTabKey
   queueFilter: QueueFilterKind
   selectedQuestionId: string | null
+  questionLocateSeq?: number
   summaryContent: string | null
   summaryLoading: boolean
   summaryLoadError?: string | null
@@ -356,34 +357,6 @@ export interface MeetingViewProps {
   onSearchFilterChange: (filter: SearchFilterKind) => void
   onLoadMoreSearch: () => void
   onCloseFullSearch: () => void
-}
-
-function MeetingDurationBadge({
-  meeting,
-  serverOffsetMs,
-  nowMs,
-}: {
-  meeting: MeetingRecord
-  serverOffsetMs: number
-  nowMs?: number
-}) {
-  const effectiveNowMs = useLiveClockMs(meeting.state === 'active', nowMs)
-  const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, effectiveNowMs)
-  if (!durationInfo) return null
-  return (
-    <>
-      <span>·</span>
-      <span
-        id="meeting-duration"
-        data-live={durationInfo.live ? 'true' : 'false'}
-        className={`mono-num ${
-          durationInfo.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
-        }`}
-      >
-        {durationInfo.label}
-      </span>
-    </>
-  )
 }
 
 export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
@@ -576,6 +549,29 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     onMeetingTabChange: props.onMeetingTabChange,
     setSpeakerFilter: speakerLocal.setFilter,
   }
+
+  const handleAddQuestion = useCallback(() => {
+    props.onOpenQuestionDialog()
+  }, [props.onOpenQuestionDialog])
+
+  const handleBackFromDossier = useCallback(() => {
+    props.onSelectQuestion(null)
+    props.onMeetingTabChange('questions')
+  }, [props.onSelectQuestion, props.onMeetingTabChange])
+
+  const handleEditDossierQuestion = useCallback(
+    (q: QuestionRecord) => {
+      props.onOpenQuestionDialog(undefined, q)
+    },
+    [props.onOpenQuestionDialog],
+  )
+
+  const handleOpenQuestionFromComposer = useCallback(
+    (prefill: string) => {
+      props.onOpenQuestionDialog(prefill)
+    },
+    [props.onOpenQuestionDialog],
+  )
 
   const evidenceContext = useMemo(() => {
     if (!snapshot || !props.localApi || !props.evidenceCurrent || props.authGeneration === undefined) {
@@ -893,7 +889,11 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
           <div className="flex items-center gap-2 text-[12px] text-[var(--muted)] flex-wrap">
             <span>创建于 {formatTime(meeting.created_at)}</span>
-            <MeetingDurationBadge meeting={meeting} serverOffsetMs={serverOffsetMs} nowMs={nowMs} />
+            <MeetingHeaderDuration
+              meeting={meeting}
+              serverOffsetMs={serverOffsetMs}
+              nowMs={nowMs}
+            />
             {isAudioFileMeeting ? (
               <>
                 <span>·</span>
@@ -1807,9 +1807,9 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         onLoadOlder={props.onLoadOlderSegments}
                         onReturnToLatest={props.onReturnToLatestSegments}
                         onInspectSegment={props.onInspectSegment}
-                        onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
+                        onSelectQuestion={props.onSelectQuestion}
                         onAddUtterance={props.onAddUtterance}
-                        onOpenQuestionFromComposer={(prefill) => props.onOpenQuestionDialog(prefill)}
+                        onOpenQuestionFromComposer={handleOpenQuestionFromComposer}
                         speakerLocalView={speakerLocalContextOk ? speakerLocal.view : null}
                         speakerProfiles={speakerLocal.profiles}
                         speakerModelsInstalled={speakerModelsInstalled}
@@ -2064,6 +2064,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               meetingId={meeting.id}
               evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
+              questionLocateSeq={props.questionLocateSeq}
               filter={queueFilter}
               isEnded={isEnded}
               isOwner={isOwner}
@@ -2076,8 +2077,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               searchQuery={searchQuery}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
-              onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
-              onAddQuestion={() => props.onOpenQuestionDialog()}
+              onSelectQuestion={props.onSelectQuestion}
+              onAddQuestion={handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           ) : (
@@ -2125,6 +2126,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               meetingId={meeting.id}
               evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
+              questionLocateSeq={props.questionLocateSeq}
               filter={queueFilter}
               isEnded={isEnded}
               isOwner={isOwner}
@@ -2137,8 +2139,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               searchQuery={searchQuery}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
-              onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
-              onAddQuestion={() => props.onOpenQuestionDialog()}
+              onSelectQuestion={props.onSelectQuestion}
+              onAddQuestion={handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           </div>
@@ -2162,24 +2164,52 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             effectiveTheme={effectiveTheme}
             serverOffsetMs={serverOffsetMs}
             nowMs={nowMs}
-            onBack={() => {
-              props.onSelectQuestion(null)
-              props.onMeetingTabChange('questions')
-            }}
+            onBack={handleBackFromDossier}
             onDetailTabChange={props.onDetailTabChange}
             evidenceContext={evidenceContext}
             isOwner={isOwner}
             questionFeedback={props.questionFeedback}
             onOpenFeishuSettings={props.onOpenFeishuSettings}
-            onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
+            onSelectQuestion={props.onSelectQuestion}
             onLocateSegment={props.onLocateSegment}
             onQuestionAction={props.onQuestionAction}
-            onEditQuestion={(q) => props.onOpenQuestionDialog(undefined, q)}
+            onEditQuestion={handleEditDossierQuestion}
             onSetPublicQuery={props.onOpenPublicQueryDialog}
             onMemoryEntryAction={props.onMemoryEntryAction}
           />
         </div>
       </div>
     </section>
+  )
+})
+
+const MeetingHeaderDuration = memo(function MeetingHeaderDuration({
+  meeting,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingSnapshot['meeting']
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const liveNowMs = useLiveClock(
+    meeting.state === 'active' && meeting.input_kind !== 'audio_file',
+    nowMs,
+  )
+  const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, liveNowMs)
+  if (!durationInfo) return null
+  return (
+    <>
+      <span>·</span>
+      <span
+        id="meeting-duration"
+        data-live={durationInfo.live ? 'true' : 'false'}
+        className={`mono-num ${
+          durationInfo.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
+        }`}
+      >
+        {durationInfo.label}
+      </span>
+    </>
   )
 })

@@ -96,7 +96,7 @@ export function MeetingSearchPane({
         </span>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-3">
+      <div data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-3">
         {!loading && total === 0 && (
           <div className="py-16 text-center text-[13.5px] text-[var(--muted)]">
             本场会议未找到与「{query}」匹配的发言或问题。

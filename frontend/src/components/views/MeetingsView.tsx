@@ -19,9 +19,9 @@ import {
   GlassDropdownMenuItem,
 } from '../liquid-glass/glass-dropdown-menu'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { useLiveClock } from '../../hooks/useLiveClock'
 import type { MeetingRecord } from '../../lib/types'
 import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../lib/format'
-import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
@@ -44,6 +44,52 @@ export interface MeetingsViewProps {
   onDeleteMeeting: (meeting: MeetingRecord) => void
   onSaveDeletedOriginal?: (meetingId: string) => void
 }
+
+const ActiveMeetingSpotlightMeta = memo(function ActiveMeetingSpotlightMeta({
+  meeting,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingRecord
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const liveNowMs = useLiveClock(
+    meeting.state === 'active' && meeting.input_kind !== 'audio_file',
+    nowMs,
+  )
+  return (
+    <p className="text-[12.5px] text-[var(--body-ink)] mono-num">
+      {libraryCurrentMetaText(meeting, serverOffsetMs, liveNowMs)}
+    </p>
+  )
+})
+
+const MeetingRowDuration = memo(function MeetingRowDuration({
+  meeting,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingRecord
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const liveNowMs = useLiveClock(
+    meeting.state === 'active' && meeting.input_kind !== 'audio_file',
+    nowMs,
+  )
+  const dur = meetingDurationInfo(meeting, serverOffsetMs, liveNowMs)
+  return (
+    <div
+      data-live-duration-id={dur?.live ? meeting.id : undefined}
+      className={`text-[12.5px] mono-num ${
+        dur?.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
+      }`}
+    >
+      {dur ? dur.label : '—'}
+    </div>
+  )
+})
 
 export const MeetingsView = memo(function MeetingsView({
   meetings,
@@ -106,7 +152,6 @@ export const MeetingsView = memo(function MeetingsView({
     }
   }, [meetings])
 
-  const effectiveNowMs = useLiveClockMs(activeCount > 0, nowMs)
   const q = searchQuery.trim().toLowerCase()
 
   const filtered = useMemo(() => {
@@ -244,9 +289,11 @@ export const MeetingsView = memo(function MeetingsView({
               <h2 className="text-[15.5px] font-semibold text-[var(--text)] truncate">
                 {activeMeeting.title}
               </h2>
-              <p className="text-[12.5px] text-[var(--body-ink)] mono-num">
-                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, effectiveNowMs)}
-              </p>
+              <ActiveMeetingSpotlightMeta
+                meeting={activeMeeting}
+                serverOffsetMs={serverOffsetMs}
+                nowMs={nowMs}
+              />
             </div>
           </div>
           <button
@@ -333,7 +380,6 @@ export const MeetingsView = memo(function MeetingsView({
               <div aria-hidden="true" className="!border-0" style={{ height: virtual.paddingTop }} />
             )}
             {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => {
-              const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
               const isLive = m.state === 'active'
               return (
                 <div
@@ -376,14 +422,11 @@ export const MeetingsView = memo(function MeetingsView({
                     </span>
                   </div>
 
-                  <div
-                    data-live-duration-id={dur?.live ? m.id : undefined}
-                    className={`text-[12.5px] mono-num ${
-                      dur?.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
-                    }`}
-                  >
-                    {dur ? dur.label : '—'}
-                  </div>
+                  <MeetingRowDuration
+                    meeting={m}
+                    serverOffsetMs={serverOffsetMs}
+                    nowMs={nowMs}
+                  />
 
                   <div className="text-[12.5px] text-[var(--muted)] mono-num">
                     {m.file_count ?? m.document_count ?? 0} 份 · {m.question_count ?? 0} 问

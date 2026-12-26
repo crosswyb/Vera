@@ -15,6 +15,8 @@ export interface UseVirtualWindowOptions {
   overscan?: number
   threshold?: number
   resetKey?: string | number
+  /** A sibling may share this scroll container and own its reset position. */
+  resetScroll?: boolean
   measureVariable?: boolean
   getItemKey?: (index: number) => string
   /**
@@ -88,6 +90,7 @@ export function useVirtualWindow({
   overscan = 8,
   threshold = 80,
   resetKey,
+  resetScroll = true,
   measureVariable = false,
   getItemKey,
   locateIndex = null,
@@ -178,7 +181,7 @@ export function useVirtualWindow({
     pendingAnchorDeltaRef.current = 0
     scrollTopRef.current = 0
     hasScrolledRef.current = false
-    pendingScrollResetRef.current = true
+    pendingScrollResetRef.current = resetScroll
     pendingLayoutLocateRef.current = null
   }
 
@@ -274,6 +277,13 @@ export function useVirtualWindow({
     locateIndex !== undefined &&
     locateIndex >= 0 &&
     locateIndex < count
+
+  // Dismissing a selection ends that request. A later explicit selection
+  // of the same ID is a new request, while ordinary refreshes stay put.
+  if (locateKey == null || locateKey === '') {
+    lastAppliedLocateKeyRef.current = null
+    pendingLayoutLocateRef.current = null
+  }
 
   if (hasValidLocate && lastAppliedLocateKeyRef.current !== locateKey) {
     widthAnchorRef.current = null
@@ -661,6 +671,14 @@ export function useVirtualWindow({
     }
     return undefined
   }, [scrollEl, externalScrollRef, viewportHeightOverride, measureListOffset, count])
+
+  // A nested window's layout effects run before the parent scroller's ref is
+  // attached. Bind once after commit so its initial locate and resize observer
+  // are not lost when the selected topic is already virtualized on mount.
+  useEffect(() => {
+    const parent = externalScrollRef?.current
+    if (parent && !scrollElRef.current) setScrollContainerRef(parent)
+  }, [externalScrollRef, setScrollContainerRef])
 
   // Attach passive scroll listener (re-binds cleanly when conditional container mounts/unmounts)
   useEffect(() => {

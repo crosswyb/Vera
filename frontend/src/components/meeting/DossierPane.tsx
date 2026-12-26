@@ -23,8 +23,8 @@ import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge
 import { MarkdownView } from '../common/MarkdownView'
 import type { DetailTabKey, DocumentRecord, QuestionRecord, SummaryStatusInfo } from '../../lib/types'
 import { isWorkingQuestion, meetingClock, safeURL } from '../../lib/format'
-import { useLiveClockMs } from '../../hooks/useLiveClock'
 import { downloadMarkdownFile } from '../../lib/nativeBridge'
+import { useLiveClock } from '../../hooks/useLiveClock'
 
 export interface DossierPaneProps {
   question: QuestionRecord | null
@@ -80,7 +80,7 @@ export function computeResearchElapsedLabel(
   return ''
 }
 
-function ResearchElapsedLabel({
+const ResearchElapsedText = memo(function ResearchElapsedText({
   question,
   serverOffsetMs,
   nowMs,
@@ -91,10 +91,14 @@ function ResearchElapsedLabel({
   serverOffsetMs: number
   nowMs?: number
   prefix?: string
-  className: string
+  className?: string
 }) {
-  const effectiveNowMs = useLiveClockMs(isWorkingQuestion(question.state), nowMs)
-  const label = computeResearchElapsedLabel(question, serverOffsetMs, effectiveNowMs)
+  const prog = question.progress
+  const hasExplicitElapsed = typeof prog?.elapsed_ms === 'number' && prog.elapsed_ms >= 0
+  const hasStarted = typeof (prog?.started_at ?? question.started_at) === 'number'
+  const needsLiveTick = !hasExplicitElapsed && hasStarted && isWorkingQuestion(question.state)
+  const liveNowMs = useLiveClock(needsLiveTick, nowMs)
+  const label = computeResearchElapsedLabel(question, serverOffsetMs, liveNowMs)
   if (!label) return null
   return (
     <span className={className}>
@@ -102,7 +106,7 @@ function ResearchElapsedLabel({
       {label}
     </span>
   )
-}
+})
 
 export const DossierPane = memo(function DossierPane({
   question,
@@ -162,6 +166,7 @@ export const DossierPane = memo(function DossierPane({
       <section
         id="results-panel"
         aria-label="参考资料"
+        data-glass-skip=""
         className="h-full min-h-0 flex flex-col items-center justify-center bg-[var(--surface)] px-8 text-center"
       >
         <p className="text-[14px] font-medium text-[var(--text)] text-balance">选择一个查证问题查看案卷</p>
@@ -214,6 +219,7 @@ export const DossierPane = memo(function DossierPane({
   const showFullAnswerBody = Boolean(answerText && normalizeDisplayText(answerText) !== shortAnswerNorm)
   const failureInfo = question.error_details ?? question.failure ?? null
   const usedMemory = result ? question.memory_used ?? [] : []
+  const showElapsed = Boolean(progress || result)
   const originalHref = safeURL(result?.original_evidence?.url)?.href
   const originalLabel = result?.original_evidence?.label ?? '查看原文'
   const canApprove = ['candidate', 'needs_approval'].includes(question.state)
@@ -295,15 +301,15 @@ export const DossierPane = memo(function DossierPane({
       )}
 
       {/* Independently scrollable reading body */}
-      <div id="dossier-reader" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">
+      <div id="dossier-reader" data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">
         {/* Heading & badges */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
               <QuestionStateBadge state={state} />
               {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
-              {(progress || result) && (
-                <ResearchElapsedLabel
+              {showElapsed && (
+                <ResearchElapsedText
                   question={question}
                   serverOffsetMs={serverOffsetMs}
                   nowMs={nowMs}
@@ -647,8 +653,8 @@ export const DossierPane = memo(function DossierPane({
                         (working ? '正在查证中…' : '查证过程记录')}
                     </span>
                   </div>
-                  {(progress || result) && (
-                    <ResearchElapsedLabel
+                  {showElapsed && (
+                    <ResearchElapsedText
                       question={question}
                       serverOffsetMs={serverOffsetMs}
                       nowMs={nowMs}

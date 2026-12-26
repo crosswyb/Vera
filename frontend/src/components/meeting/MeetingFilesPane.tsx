@@ -247,6 +247,7 @@ export function MeetingFilesPane({
     <section
       id="meeting-files-panel"
       aria-labelledby="meeting-files-heading"
+      data-glass-skip=""
       className="h-full min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4 bg-[var(--surface)]"
     >
       {/* Header */}
