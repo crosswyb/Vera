@@ -174,6 +174,32 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. Zero sidecar tables/triggers/user_version + N-1 upgrade + EXPLAIN
     # ------------------------------------------------------------------
+    def test_early_ask_partial_indexes_upgrade_once_without_rewriting_turns(self):
+        with self.store.transaction() as db:
+            for name, comparison in (("single_mid", "=1"), ("multi_or_legacy", "!=1")):
+                db.execute(f"DROP INDEX idx_wb_ask_turn_{name}")
+                db.execute(f"""CREATE INDEX idx_wb_ask_turn_{name}
+                    ON records(json_extract(data,'$.project'), id) WHERE kind='wb_ask_turn'
+                    AND json_array_length(data,'$.source_meeting_ids'){comparison}""")
+            row = json.dumps({"project": self.pid, "source_meeting_ids": ["old"], "meeting_id": "new"})
+            db.execute("INSERT INTO records VALUES ('wb_ask_turn','session:turn',?)", (row,))
+        self.store.close()
+        for attempt in range(2):
+            store = LiveStore(self.db_path)
+            try:
+                with store.read_transaction() as db:
+                    version = db.execute("PRAGMA schema_version").fetchone()[0]
+                    indexed = db.execute(
+                        "SELECT data FROM records INDEXED BY idx_wb_ask_turn_multi_or_legacy"
+                        f" WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE} AND id='session:turn'"
+                    ).fetchall()
+                    self.assertEqual([row], [item[0] for item in indexed])
+                    if attempt:
+                        self.assertEqual(first_version, version)
+                    first_version = version
+            finally:
+                store.close()
+
     def test_01_zero_sidecar_schema_upgrade_and_explain_all_11_indexes(self):
         with self.store.read_transaction() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_USER_VERSION)
@@ -452,6 +478,9 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
             "coverage": {"coverage": [{"meeting_id": mid}]},
             "authorization": {"authorized_sources": {mid: {"version": 1}}},
             "null-id": {"source_meeting_ids": [None], "provenance": [ref]},
+            "late-coverage": {"coverage": [{"meeting_id": other}, {"meeting_id": mid}]},
+            "mixed-grants": {"authorized_sources": {other: {}, mid: {"version": 1}}},
+            "odd-key": {"source_meeting_ids": ['x.y"z'], "authorized_sources": {mid: {}}},
         }
         unaffected = {
             "survivor": {"provenance": [{**ref, "meeting_id": other}]},
@@ -895,8 +924,10 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
     def test_missing_profile_on_removed_sample_does_not_hide_other_profiles(self):
         authority = tempfile.TemporaryDirectory()
         self.addCleanup(authority.cleanup)
-        install_speaker_restore_fence(self.store, authority_root=Path(authority.name) / "authority",
-                                      backup_root=self.root)
+        fence = install_speaker_restore_fence(
+            self.store, authority_root=Path(authority.name).resolve() / "authority", backup_root=self.root,
+        )
+        self.assertTrue(fence.initialized)
         profiles = SpeakerProfiles(SimpleNamespace(wb=self.wb, experimental=True))
         pid = "ab" * 16
         with self.store.transaction() as db:
@@ -1100,6 +1131,20 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
                 rows.append((LINK, f"{mid}:seg-{i:05d}", json.dumps(d, separators=(",", ":"))))
             db.executemany("INSERT OR REPLACE INTO records VALUES (?,?,?)", rows)
             db.execute("ANALYZE")
+
+        # A repair for stale single-source metadata must not rescan all
+        # 5,000 unrelated modern turns on every segment or meeting removal.
+        with self.store.transaction() as db:
+            visits = []
+            db.set_progress_handler(lambda: visits.append(1) or 0, 1000)
+            try:
+                ask = self.wb.meeting_ask
+                ask.purge_segments(db, "absent", self.pid, {f"seg-{i}": 1 for i in range(200)})
+                ask.purge_segment(db, "absent", self.pid, "seg-1", 1)
+                ask.purge_meeting(db, "absent", self.pid)
+            finally:
+                db.set_progress_handler(None, 0)
+            self.assertLess(len(visits), 20, "Ask cleanup traversed unrelated single-source turns")
 
         # (a) Large DB indexed latency & speedup over unindexed scan
         target_tok = opaque(vid, "m-0499", "meeting")

@@ -628,19 +628,13 @@ class MeetingAsk:
 
     @staticmethod
     def _other_turn_candidates(project, mid):
-        # A single cached ID can disagree with the original evidence. Keep
-        # the exact index lookup separate and recheck the other rows just
-        # like legacy turns. A text hit alone never authorizes a purge.
+        # The sparse index also covers rows whose evidence disagrees with
+        # their source cache. A text hit alone never authorizes a purge.
+        sql = f"{WB_ASK_TURN_MULTI_OR_LEGACY_WHERE} AND json_extract(data,'$.project')=?"
         needle = safe_json_instr_needle(mid)
-        candidate = JSON_IDENTIFIER_CANDIDATE if needle is not None else ""
-        args = (needle,) if needle is not None else ()
-        return (
-            (f"{WB_ASK_TURN_MULTI_OR_LEGACY_WHERE} AND json_extract(data,'$.project')=?{candidate}",
-             (project, *args)),
-            (f"{WB_ASK_TURN_SINGLE_MID_WHERE} AND json_extract(data,'$.project')=?"
-             f" AND json_extract(data,'$.source_meeting_ids[0]') IS NOT ?{candidate}",
-             (project, mid, *args)),
-        )
+        if needle is None:
+            return sql, (project,)
+        return sql + JSON_IDENTIFIER_CANDIDATE, (project, needle)
 
     def _purge_source_turns_batch(self, db, mid, project, pairs):
         target_pairs = {(sid, rev) for sid, rev in pairs}
@@ -662,7 +656,7 @@ class MeetingAsk:
         lookups = (
             (f"{WB_ASK_TURN_SINGLE_MID_WHERE} AND json_extract(data,'$.project')=?"
              " AND json_extract(data,'$.source_meeting_ids[0]')=?", (project, mid)),
-            *self._other_turn_candidates(project, mid),
+            self._other_turn_candidates(project, mid),
         )
         matched = []
         for predicate, params in lookups:
@@ -740,10 +734,9 @@ class MeetingAsk:
         )
         # Wiping clears source_meeting_ids. Process multi/legacy rows first
         # so they cannot pick up a single-source row wiped in this transaction.
-        affected_turn_rows = []
-        for predicate, params in self._other_turn_candidates(project, mid):
-            affected_turn_rows.extend(db.execute(
-                f"""{wipe_set}
+        predicate, params = self._other_turn_candidates(project, mid)
+        affected_turn_rows = db.execute(
+            f"""{wipe_set}
                WHERE {predicate}
                  AND (json_extract(data,'$.meeting_id')=?
                       OR json_extract(data,'$.source')=?
@@ -760,8 +753,8 @@ class MeetingAsk:
                           AND EXISTS(SELECT 1 FROM json_each(data,'$.source_meeting_ids') AS sm
                                      WHERE sm.value=?)))
                RETURNING id""",
-                (*params, mid, mid, mid, mid, mid, mid, mid),
-            ).fetchall())
+            (*params, mid, mid, mid, mid, mid, mid, mid),
+        ).fetchall()
         affected_turn_rows.extend(
             db.execute(
                 f"""{wipe_set}

@@ -116,16 +116,35 @@ WB_MEETING_NESTED_PATH_WHERE = (
     " OR instr(coalesce(json_extract(data,'$.output_root'),''), '//') > 0"
     ")"
 )
-WB_ASK_TURN_SINGLE_MID_WHERE = (
-    "kind='wb_ask_turn'"
-    " AND json_type(data,'$.source_meeting_ids')='array'"
-    " AND json_array_length(data,'$.source_meeting_ids')=1"
+# Split turns into disjoint sets at index time. One cached meeting ID is
+# sufficient only if the other scope fields agree. Keep complex or legacy
+# records in the sparse fallback index for exact inspection during removal.
+_ASK_MID = "json_extract(data,'$.source_meeting_ids[0]')"
+_ASK_SIMPLE_SOURCE_TESTS = [
+    "json_type(data,'$.source_meeting_ids') IS 'array'",
+    "json_array_length(data,'$.source_meeting_ids')=1",
+    "json_type(data,'$.source_meeting_ids[0]') IS 'text'",
+    f"{_ASK_MID} != ''",
+    f"{_ASK_MID} NOT GLOB '*[^a-zA-Z0-9_-]*'",
+    f"coalesce(json_extract(data,'$.meeting_id'),'') IN ('',{_ASK_MID})",
+    f"coalesce(json_extract(data,'$.source'),'') IN ('',{_ASK_MID})",
+]
+for _field in ("provenance", "citations", "coverage"):
+    _ASK_SIMPLE_SOURCE_TESTS.extend((
+        f"coalesce(json_type(data,'$.{_field}'),'null') IN ('null','array')",
+        f"coalesce(json_array_length(data,'$.{_field}'),0)<=1",
+        f"coalesce(json_extract(data,'$.{_field}[0].meeting_id'),'') IN ('',{_ASK_MID})",
+    ))
+# CASE keeps dynamic JSON paths away from nonstandard identifiers, including
+# legacy keys with dots and quotes. A remaining key means another grant exists.
+_ASK_SIMPLE_SOURCE = (
+    "CASE WHEN " + " AND ".join(_ASK_SIMPLE_SOURCE_TESTS)
+    + " THEN CASE WHEN json_type(data,'$.authorized_sources') IS 'object'"
+    + f" THEN json_remove(json_extract(data,'$.authorized_sources'),'$.'||{_ASK_MID})='{{}}'"
+    + " ELSE 1 END ELSE 0 END"
 )
-WB_ASK_TURN_MULTI_OR_LEGACY_WHERE = (
-    "kind='wb_ask_turn'"
-    " AND (json_type(data,'$.source_meeting_ids') IS NOT 'array'"
-    "      OR json_array_length(data,'$.source_meeting_ids')!=1)"
-)
+WB_ASK_TURN_SINGLE_MID_WHERE = f"kind='wb_ask_turn' AND ({_ASK_SIMPLE_SOURCE})"
+WB_ASK_TURN_MULTI_OR_LEGACY_WHERE = f"kind='wb_ask_turn' AND NOT ({_ASK_SIMPLE_SOURCE})"
 WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE = (
     "kind='wb_ask_turn'"
     " AND json_extract(data,'$.status')!='forgotten'"
@@ -415,12 +434,21 @@ class LiveStore:
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
                 db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
                 db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_single_mid
-                    ON records(json_extract(data,'$.project'), json_extract(data,'$.source_meeting_ids[0]'), id)
-                    WHERE {WB_ASK_TURN_SINGLE_MID_WHERE}""")
-                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_multi_or_legacy
-                    ON records(json_extract(data,'$.project'), id)
-                    WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}""")
+                # Pre-release databases can already have these two index names
+                # with the earlier length-only split. Replace only stale definitions.
+                for name, keys, predicate in (
+                    ("idx_wb_ask_turn_single_mid", "json_extract(data,'$.source_meeting_ids[0]'), id",
+                     WB_ASK_TURN_SINGLE_MID_WHERE),
+                    ("idx_wb_ask_turn_multi_or_legacy", "id", WB_ASK_TURN_MULTI_OR_LEGACY_WHERE),
+                ):
+                    sql = f"CREATE INDEX {name} ON records(json_extract(data,'$.project'), {keys}) WHERE {predicate}"
+                    if name in existing_indexes:
+                        stored = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+                        if stored[0] == sql:
+                            continue
+                        db.execute(f"DROP INDEX {name}")
+                        existing_indexes.remove(name)
+                    db.execute(sql)
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_active_artifact
                     ON records(json_extract(data,'$.project'), id)
                     WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}""")
