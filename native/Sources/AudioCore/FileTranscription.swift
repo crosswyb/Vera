@@ -5,21 +5,62 @@ import Foundation
 import Speech
 
 enum QwenTempWAV {
+    static func writeExclusive0600(_ data: Data, to fileURL: URL) throws {
+        let fd = fileURL.withUnsafeFileSystemRepresentation { pathPtr -> Int32 in
+            guard let pathPtr else { return -1 }
+            return Darwin.open(pathPtr, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    closed = true
+                    _ = Darwin.close(fd)
+                    try? FileManager.default.removeItem(at: fileURL)
+                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+                }
+                if written == 0 {
+                    closed = true
+                    _ = Darwin.close(fd)
+                    try? FileManager.default.removeItem(at: fileURL)
+                    throw POSIXError(.EIO)
+                }
+                offset += written
+            }
+        }
+        closed = true
+        if Darwin.close(fd) != 0 {
+            let err = errno
+            try? FileManager.default.removeItem(at: fileURL)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+
     static func withTempWAV<T>(_ samples: [Int16], body: (URL) async throws -> T) async throws -> T {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(
             "zsjh-qwen-slices-\(ProcessInfo.processInfo.processIdentifier)",
             isDirectory: true
         )
-        if !fm.fileExists(atPath: dir.path) {
+        if Darwin.mkdir(dir.path, 0o700) != 0 && errno != EEXIST {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         _ = Darwin.chmod(dir.path, 0o700)
         let fileURL = dir.appendingPathComponent("slice-\(UUID().uuidString).wav", isDirectory: false)
-        defer { try? fm.removeItem(at: fileURL) }
         let wavData = SpeechPCM.wav(samples)
-        try wavData.write(to: fileURL, options: .atomic)
-        _ = Darwin.chmod(fileURL.path, 0o600)
+        try writeExclusive0600(wavData, to: fileURL)
+        defer { try? fm.removeItem(at: fileURL) }
         return try await body(fileURL)
     }
 }

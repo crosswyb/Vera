@@ -372,8 +372,12 @@ struct Qwen3ASRSinusoidalPE {
         eval(self.positionalEmbedding)
     }
 
-    func callAsFunction(_ seqLen: Int) -> MLXArray {
-        positionalEmbedding[0..<seqLen]
+    func callAsFunction(_ seqLen: Int, dtype: DType? = nil) -> MLXArray {
+        let slice = positionalEmbedding[0..<seqLen]
+        if let dtype, slice.dtype != dtype {
+            return slice.asType(dtype)
+        }
+        return slice
     }
 }
 
@@ -468,6 +472,11 @@ final class Qwen3ASRAudioEncoder: Module {
     func callAsFunction(_ inputFeatures: MLXArray, featureAttentionMask: MLXArray? = nil) -> MLXArray {
         let batchSize = inputFeatures.dim(0)
         let nFrames = inputFeatures.dim(2)
+        // Align input features & sinusoidal PE to the conv weight dtype (BF16 in real checkpoints,
+        // or FP16/FP32 in synthetic models) to prevent silent FP32 promotion across all 24 layers.
+        let targetDType = conv2d1.weight.dtype
+        let typedFeatures = inputFeatures.dtype == targetDType ? inputFeatures : inputFeatures.asType(targetDType)
+
         let featureLens: [Int]
         if let mask = featureAttentionMask {
             let lens = mask.sum(axis: -1).asType(.int32)
@@ -484,7 +493,7 @@ final class Qwen3ASRAudioEncoder: Module {
         for i in 0..<batchSize {
             let featLen = featureLens[i]
             let numChunks = Int(ceil(Double(featLen) / Double(chunkSize)))
-            let feat = inputFeatures[i]
+            let feat = typedFeatures[i]
             chunkCountsPerInput.append(numChunks)
             var pos = 0
             for j in 0..<numChunks {
@@ -501,6 +510,10 @@ final class Qwen3ASRAudioEncoder: Module {
             }
         }
 
+        guard !chunks.isEmpty else {
+            return MLXArray.zeros([0, proj2.weight.dim(0)], dtype: targetDType)
+        }
+
         var paddedChunks: [MLXArray] = []
         paddedChunks.reserveCapacity(chunks.count)
         for (idx, chunk) in chunks.enumerated() {
@@ -513,8 +526,11 @@ final class Qwen3ASRAudioEncoder: Module {
         }
 
         let featureLensAfterCnn = chunkLengths.map(featureLengthAfterConvStem)
+        let chunkPeLen = featureLengthAfterConvStem(chunkSize)
+        let cachedChunkPE = positionalEmbedding(chunkPeLen, dtype: targetDType).expandedDimensions(axis: 0)
         let convBatchSize = 128
         var hiddenList: [MLXArray] = []
+        hiddenList.reserveCapacity(paddedChunks.count)
         var chunkIdx = 0
 
         for batchStart in stride(from: 0, to: paddedChunks.count, by: convBatchSize) {
@@ -527,7 +543,10 @@ final class Qwen3ASRAudioEncoder: Module {
             x = gelu(conv2d3(x))
             let f = x.dim(1), t = x.dim(2), c = x.dim(3)
             x = convOut(x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f))
-            x = x + positionalEmbedding(x.dim(1)).expandedDimensions(axis: 0)
+            let pe = x.dim(1) == chunkPeLen
+                ? cachedChunkPE
+                : positionalEmbedding(x.dim(1), dtype: targetDType).expandedDimensions(axis: 0)
+            x = x + pe
             eval(x)
             for i in 0..<batchLen {
                 hiddenList.append(x[i, 0..<featureLensAfterCnn[chunkIdx]])
@@ -544,35 +563,156 @@ final class Qwen3ASRAudioEncoder: Module {
         )
 
         let seqLen = hiddenStates.dim(0)
-        var windowsByLen: [Int: [(index: Int, data: MLXArray)]] = [:]
+        var windows: [(len: Int, data: MLXArray)] = []
+        windows.reserveCapacity(windowLengths.count + 1)
         var windowOffset = 0
-        var windowIndex = 0
         for winLen in windowLengths {
             let end = min(windowOffset + winLen, seqLen)
             guard windowOffset < end else { continue }
-            windowsByLen[end - windowOffset, default: []].append((index: windowIndex, data: hiddenStates[windowOffset..<end]))
+            windows.append((len: end - windowOffset, data: hiddenStates[windowOffset..<end]))
             windowOffset = end
-            windowIndex += 1
         }
         if windowOffset < seqLen {
-            windowsByLen[seqLen - windowOffset, default: []].append((index: windowIndex, data: hiddenStates[windowOffset..<seqLen]))
+            windows.append((len: seqLen - windowOffset, data: hiddenStates[windowOffset..<seqLen]))
+        }
+        guard !windows.isEmpty else {
+            return proj2(gelu(proj1(lnPost(hiddenStates))))
         }
 
-        var processedWindows: [(index: Int, data: MLXArray)] = []
-        for (_, group) in windowsByLen {
-            var batch = MLX.stacked(group.map(\.data), axis: 0)
-            for layer in layers {
-                batch = layer(batch, mask: nil)
+        // Single-pass batched encoder forward: right-pad shorter tail windows to `maxW` with a
+        // [B, 1, 1, maxW] additive -inf key-padding mask so 24 encoder layers stream weights once.
+        let maxW = windows.reduce(0) { max($0, $1.len) }
+        let needsMask = windows.contains { $0.len < maxW }
+        let paddedWindows: [MLXArray]
+        let attnMask: MLXArray?
+        if needsMask {
+            paddedWindows = windows.map { win in
+                if win.len < maxW {
+                    return MLX.padded(win.data, widths: [IntOrPair((0, maxW - win.len)), IntOrPair((0, 0))])
+                }
+                return win.data
             }
-            eval(batch)
-            for (j, item) in group.enumerated() {
-                processedWindows.append((index: item.index, data: batch[j]))
-            }
+            let lengths = MLXArray(windows.map { Int32($0.len) }).reshaped(windows.count, 1, 1, 1)
+            let positions = MLXArray(Int32(0)..<Int32(maxW)).reshaped(1, 1, 1, maxW)
+            let valid = positions .< lengths
+            attnMask = MLX.where(valid, MLXArray(Float(0)), MLXArray(-Float.infinity)).asType(hiddenStates.dtype)
+        } else {
+            paddedWindows = windows.map(\.data)
+            attnMask = nil
         }
-        processedWindows.sort { $0.index < $1.index }
-        hiddenStates = MLX.concatenated(processedWindows.map(\.data), axis: 0)
+
+        var batch = MLX.stacked(paddedWindows, axis: 0)
+        for layer in layers {
+            batch = layer(batch, mask: attnMask)
+        }
+        eval(batch)
+
+        var processedWindows: [MLXArray] = []
+        processedWindows.reserveCapacity(windows.count)
+        for (j, win) in windows.enumerated() {
+            processedWindows.append(win.len == maxW ? batch[j] : batch[j, 0..<win.len])
+        }
+        hiddenStates = MLX.concatenated(processedWindows, axis: 0)
         return proj2(gelu(proj1(lnPost(hiddenStates))))
     }
+}
+
+// MARK: - Projection Fusion Helpers
+
+private func makeEmptyPlaceholderLinear() -> Linear {
+    Linear(weight: MLXArray.zeros([0, 0], dtype: .float16), bias: nil)
+}
+
+/// Fuse multiple `Linear` or `QuantizedLinear` projections sharing the same input space along
+/// output axis 0. Returns `nil` safely whenever types, dtypes, shapes, biases, or quantization
+/// parameters differ.
+func fuseLinearProjections(_ projections: [Linear]) -> Linear? {
+    guard projections.count >= 2 else { return nil }
+
+    let qLayers = projections.compactMap { $0 as? QuantizedLinear }
+    if qLayers.count == projections.count {
+        let first = qLayers[0]
+        let inPacked = first.weight.dim(1)
+        let scaleCols = first.scales.dim(1)
+        let hasQBiases = first.biases != nil
+        let hasBias = first.bias != nil
+
+        for q in qLayers {
+            guard q.groupSize == first.groupSize,
+                  q.bits == first.bits,
+                  q.mode == first.mode,
+                  q.globalScale == nil,
+                  q.weight.ndim == 2,
+                  q.weight.dim(1) == inPacked,
+                  q.weight.dtype == first.weight.dtype,
+                  q.scales.ndim == 2,
+                  q.scales.dim(0) == q.weight.dim(0),
+                  q.scales.dim(1) == scaleCols,
+                  q.scales.dtype == first.scales.dtype,
+                  (q.biases != nil) == hasQBiases,
+                  (q.bias != nil) == hasBias else {
+                return nil
+            }
+            if let qb = q.biases, let fb = first.biases {
+                guard qb.ndim == 2,
+                      qb.dim(0) == q.weight.dim(0),
+                      qb.dim(1) == fb.dim(1),
+                      qb.dtype == fb.dtype else {
+                    return nil
+                }
+            }
+            if let b = q.bias, let fb = first.bias {
+                guard b.ndim == 1,
+                      b.dim(0) == q.weight.dim(0),
+                      b.dtype == fb.dtype else {
+                    return nil
+                }
+            }
+        }
+
+        let fusedWeight = MLX.concatenated(qLayers.map(\.weight), axis: 0)
+        let fusedScales = MLX.concatenated(qLayers.map(\.scales), axis: 0)
+        let fusedQBiases: MLXArray? = hasQBiases
+            ? MLX.concatenated(qLayers.compactMap(\.biases), axis: 0)
+            : nil
+        let fusedBias: MLXArray? = hasBias
+            ? MLX.concatenated(qLayers.compactMap(\.bias), axis: 0)
+            : nil
+        return QuantizedLinear(
+            weight: fusedWeight,
+            bias: fusedBias,
+            scales: fusedScales,
+            biases: fusedQBiases,
+            groupSize: first.groupSize,
+            bits: first.bits,
+            mode: first.mode
+        )
+    }
+
+    guard qLayers.isEmpty else { return nil }
+    let first = projections[0]
+    guard type(of: first) == Linear.self, first.weight.ndim == 2 else { return nil }
+    let inDim = first.weight.dim(1)
+    let hasBias = first.bias != nil
+    for p in projections {
+        guard type(of: p) == Linear.self,
+              p.weight.ndim == 2,
+              p.weight.dim(1) == inDim,
+              p.weight.dtype == first.weight.dtype,
+              (p.bias != nil) == hasBias else {
+            return nil
+        }
+        if let b = p.bias, let fb = first.bias {
+            guard b.ndim == 1, b.dim(0) == p.weight.dim(0), b.dtype == fb.dtype else {
+                return nil
+            }
+        }
+    }
+    let fusedWeight = MLX.concatenated(projections.map(\.weight), axis: 0)
+    let fusedBias: MLXArray? = hasBias
+        ? MLX.concatenated(projections.compactMap(\.bias), axis: 0)
+        : nil
+    return Linear(weight: fusedWeight, bias: fusedBias)
 }
 
 // MARK: - Text Decoder Modules
@@ -590,6 +730,7 @@ final class Qwen3ASRTextAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
+    private(set) var fusedQKV: Linear?
     let rope: RoPE
 
     init(_ config: Qwen3TextConfig) {
@@ -606,6 +747,28 @@ final class Qwen3ASRTextAttention: Module {
         self.rope = RoPE(dimensions: headDim, traditional: false, base: config.ropeTheta)
     }
 
+    @discardableResult
+    func fuseQKVProjection() -> Bool {
+        if fusedQKV != nil { return true }
+        let qDim = numHeads * headDim
+        let kvDim = numKvHeads * headDim
+        guard qProj.shape.0 == qDim,
+              kProj.shape.0 == kvDim,
+              vProj.shape.0 == kvDim,
+              let fused = fuseLinearProjections([qProj, kProj, vProj]) else {
+            return false
+        }
+        eval(fused)
+        self.fusedQKV = fused
+        let empty = makeEmptyPlaceholderLinear()
+        self.update(modules: ModuleChildren.unflattened([
+            "q_proj": empty,
+            "k_proj": empty,
+            "v_proj": empty,
+        ]))
+        return true
+    }
+
     func callAsFunction(
         _ hiddenStates: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
@@ -613,9 +776,22 @@ final class Qwen3ASRTextAttention: Module {
     ) -> MLXArray {
         let B = hiddenStates.dim(0)
         let L = hiddenStates.dim(1)
-        var q = qNorm(qProj(hiddenStates).reshaped(B, L, numHeads, headDim)).transposed(0, 2, 1, 3)
-        var k = kNorm(kProj(hiddenStates).reshaped(B, L, numKvHeads, headDim)).transposed(0, 2, 1, 3)
-        var v = vProj(hiddenStates).reshaped(B, L, numKvHeads, headDim).transposed(0, 2, 1, 3)
+        var q: MLXArray
+        var k: MLXArray
+        var v: MLXArray
+        if let fusedQKV {
+            let qDim = numHeads * headDim
+            let kvDim = numKvHeads * headDim
+            let qkv = fusedQKV(hiddenStates)
+            let parts = qkv.split(indices: [qDim, qDim + kvDim], axis: -1)
+            q = qNorm(parts[0].reshaped(B, L, numHeads, headDim)).transposed(0, 2, 1, 3)
+            k = kNorm(parts[1].reshaped(B, L, numKvHeads, headDim)).transposed(0, 2, 1, 3)
+            v = parts[2].reshaped(B, L, numKvHeads, headDim).transposed(0, 2, 1, 3)
+        } else {
+            q = qNorm(qProj(hiddenStates).reshaped(B, L, numHeads, headDim)).transposed(0, 2, 1, 3)
+            k = kNorm(kProj(hiddenStates).reshaped(B, L, numKvHeads, headDim)).transposed(0, 2, 1, 3)
+            v = vProj(hiddenStates).reshaped(B, L, numKvHeads, headDim).transposed(0, 2, 1, 3)
+        }
 
         if let cache {
             q = rope(q, offset: cache.offset)
@@ -634,9 +810,16 @@ final class Qwen3ASRTextAttention: Module {
 }
 
 final class Qwen3ASRTextMLP: Module {
+    private static let compiledSwiGLU: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(shapeless: true) { gate, up in
+        silu(gate) * up
+    }
+
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+
+    private(set) var fusedGateUp: Linear?
+    private var gateDim: Int = 0
 
     init(_ config: Qwen3TextConfig) {
         self._gateProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
@@ -644,8 +827,40 @@ final class Qwen3ASRTextMLP: Module {
         self._downProj.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: false)
     }
 
+    @discardableResult
+    func fuseGateUpProjection() -> Bool {
+        if fusedGateUp != nil { return true }
+        let gDim = gateProj.shape.0
+        let uDim = upProj.shape.0
+        guard gDim > 0, uDim > 0, let fused = fuseLinearProjections([gateProj, upProj]) else {
+            return false
+        }
+        eval(fused)
+        self.gateDim = gDim
+        self.fusedGateUp = fused
+        let empty = makeEmptyPlaceholderLinear()
+        self.update(modules: ModuleChildren.unflattened([
+            "gate_proj": empty,
+            "up_proj": empty,
+        ]))
+        return true
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        if let fusedGateUp {
+            let gateUp = fusedGateUp(x)
+            let gate: MLXArray
+            let up: MLXArray
+            if gateUp.dim(-1) == gateDim * 2 {
+                (gate, up) = gateUp.split(axis: -1)
+            } else {
+                let parts = gateUp.split(indices: [gateDim], axis: -1)
+                gate = parts[0]
+                up = parts[1]
+            }
+            return downProj(Self.compiledSwiGLU(gate, up))
+        }
+        return downProj(Self.compiledSwiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -699,23 +914,19 @@ final class Qwen3ASRTextModel: Module {
         }
 
         let L = h.dim(1)
-        let offset = cache?.first?.offset ?? 0
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode
-        if L <= 1 {
-            mask = .none
-        } else {
-            let rinds = MLXArray(Int32(0)..<Int32(offset + L)).reshaped(1, offset + L)
-            let linds = MLXArray(Int32(offset)..<Int32(offset + L)).reshaped(L, 1)
-            let invalid = linds .< rinds
-            let additive = MLX.where(invalid, MLXArray(Float(-1e9)), MLXArray(Float(0))).asType(h.dtype)
-                .reshaped(1, 1, L, offset + L)
-            mask = .array(additive)
-        }
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode = L <= 1 ? .none : .causal
 
         for (i, layer) in layers.enumerated() {
             h = layer(h, mask: mask, cache: cache?[i])
         }
         return norm(h)
+    }
+
+    func fuseProjections() {
+        for layer in layers {
+            _ = layer.selfAttn.fuseQKVProjection()
+            _ = layer.mlp.fuseGateUpProjection()
+        }
     }
 }
 
@@ -763,7 +974,7 @@ final class Qwen3ASRModel: Module {
             let part = try MLX.loadArrays(url: file)
             rawWeights.merge(part) { _, new in new }
         }
-        let sanitized = Self.sanitize(weights: rawWeights, skipLmHead: config.textConfig.tieWordEmbeddings)
+        var sanitized = Self.sanitize(weights: rawWeights, skipLmHead: config.textConfig.tieWordEmbeddings)
         rawWeights.removeAll()
 
         if let q = config.quantization {
@@ -775,7 +986,9 @@ final class Qwen3ASRModel: Module {
         }
 
         try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+        sanitized.removeAll()
         eval(model)
+        model.model.fuseProjections()
         Memory.clearCache()
         return model
     }
@@ -896,49 +1109,133 @@ final class Qwen3ASRModel: Module {
         let lastIds = inputIds[0..., processed..<totalTokens]
         let lastEmbeds = inputsEmbeds[0..., processed..<totalTokens, 0...]
         let firstLogits = forward(inputIds: lastIds, inputEmbeddings: lastEmbeds, cache: cache)
-        var prevTokenArr = firstLogits[0..., -1, 0...].argMax(axis: -1)
-        asyncEval(prevTokenArr)
+        let firstTokenArr = firstLogits[0..., -1, 0...].argMax(axis: -1)
 
-        var generatedTokens: [Int] = []
-        let eosSet = tokenizer.eosTokenIDs
-
-        for step in 0..<maxTokens {
-            let tokenID = prevTokenArr.item(Int.self)
-            if eosSet.contains(tokenID) { break }
-            generatedTokens.append(tokenID)
-
-            if repetitionPenalty == 1.0 && generatedTokens.count >= 24 {
-                if Set(generatedTokens.suffix(24)).count <= 3 { break }
-            }
-            if step == maxTokens - 1 { break }
-
-            let nextInput = MLXArray([Int32(tokenID)]).expandedDimensions(axis: 0)
-            let nextLast = forward(inputIds: nextInput, cache: cache)[0..., -1, 0...]
-            if repetitionPenalty != 1.0 && !generatedTokens.isEmpty {
-                let recent = Array(generatedTokens.suffix(32)).map { Int32($0) }
-                let recentArr = MLXArray(recent)
-                let logitsForRecent = nextLast[0..., recentArr]
-                let penalty = MLXArray(repetitionPenalty)
-                nextLast[0..., recentArr] = MLX.where(
-                    logitsForRecent .> 0,
-                    logitsForRecent / penalty,
-                    logitsForRecent * penalty
-                )
-            }
-            let nextTokenArr = nextLast.argMax(axis: -1)
-            asyncEval(nextTokenArr)
-            prevTokenArr = nextTokenArr
-
-            if step > 0 && step % 256 == 0 {
-                Memory.clearCache()
-            }
-        }
+        let generatedTokens = decodeTokens(
+            firstToken: firstTokenArr,
+            cache: cache,
+            maxTokens: maxTokens,
+            eosSet: tokenizer.eosTokenIDs,
+            repetitionPenalty: repetitionPenalty
+        )
 
         let decoded = tokenizer.decode(generatedTokens, skipSpecialTokens: true)
         return parseGeneratedChunk(decoded, forcedLanguage: forcedLanguage)
     }
 
-    private func forward(
+    func decodeTokens(
+        firstToken: MLXArray,
+        cache: [SimpleKVCache],
+        maxTokens: Int,
+        eosSet: Set<Int>,
+        repetitionPenalty: Float,
+        syncEvery: Int = 4
+    ) -> [Int] {
+        guard maxTokens > 0 else { return [] }
+        var generatedTokens: [Int] = []
+        generatedTokens.reserveCapacity(min(maxTokens, 128))
+
+        if repetitionPenalty != 1.0 || syncEvery <= 1 {
+            var prevTokenArr = firstToken
+            asyncEval(prevTokenArr)
+            for step in 0..<maxTokens {
+                let tokenID = prevTokenArr.item(Int.self)
+                if eosSet.contains(tokenID) { break }
+                generatedTokens.append(tokenID)
+
+                if repetitionPenalty == 1.0 && generatedTokens.count >= 24 {
+                    if Set(generatedTokens.suffix(24)).count <= 3 { break }
+                }
+                if step == maxTokens - 1 { break }
+
+                let nextInput = MLXArray([Int32(tokenID)]).expandedDimensions(axis: 0)
+                let nextLast = forward(inputIds: nextInput, cache: cache)[0..., -1, 0...]
+                if repetitionPenalty != 1.0 && !generatedTokens.isEmpty {
+                    let recent = Array(generatedTokens.suffix(32)).map { Int32($0) }
+                    let recentArr = MLXArray(recent)
+                    let logitsForRecent = nextLast[0..., recentArr]
+                    let penalty = MLXArray(repetitionPenalty)
+                    nextLast[0..., recentArr] = MLX.where(
+                        logitsForRecent .> 0,
+                        logitsForRecent / penalty,
+                        logitsForRecent * penalty
+                    )
+                }
+                let nextTokenArr = nextLast.argMax(axis: -1)
+                asyncEval(nextTokenArr)
+                prevTokenArr = nextTokenArr
+
+                if step > 0 && step % 256 == 0 {
+                    Memory.clearCache()
+                }
+            }
+            return generatedTokens
+        }
+
+        // Pipelined GPU decode for default repetitionPenalty == 1.0:
+        // Chain `curTokenArr.reshaped(1, 1)` directly on GPU with `asyncEval` and sync every
+        // `syncEvery` tokens (truncating 0..syncEvery-1 speculative tokens on EOS/repeat).
+        var curTokenArr = firstToken
+        asyncEval(curTokenArr)
+        var lastCacheClearCount = 0
+
+        while generatedTokens.count < maxTokens {
+            let remaining = maxTokens - generatedTokens.count
+            let batchCount = min(syncEvery, remaining)
+            var batchTokens: [MLXArray] = []
+            batchTokens.reserveCapacity(batchCount)
+            batchTokens.append(curTokenArr)
+
+            for _ in 1..<batchCount {
+                let nextInput = curTokenArr.reshaped(1, 1)
+                let nextTokenArr = forward(inputIds: nextInput, cache: cache)[0..., -1, 0...].argMax(axis: -1)
+                asyncEval(nextTokenArr)
+                batchTokens.append(nextTokenArr)
+                curTokenArr = nextTokenArr
+            }
+
+            var shouldStop = false
+            var nextPrefetched: MLXArray? = nil
+            for (idx, tokenArr) in batchTokens.enumerated() {
+                if idx == batchCount - 1 && generatedTokens.count + 1 < maxTokens {
+                    // Previous tokens in this batch did not stop; overlap the next batch's first
+                    // decode step on GPU before synchronizing on this batch's tail token.
+                    let prefetched = forward(inputIds: curTokenArr.reshaped(1, 1), cache: cache)[0..., -1, 0...].argMax(axis: -1)
+                    asyncEval(prefetched)
+                    nextPrefetched = prefetched
+                }
+                let tokenID = tokenArr.item(Int.self)
+                if eosSet.contains(tokenID) {
+                    shouldStop = true
+                    break
+                }
+                generatedTokens.append(tokenID)
+                if generatedTokens.count >= 24 && Set(generatedTokens.suffix(24)).count <= 3 {
+                    shouldStop = true
+                    break
+                }
+            }
+            if shouldStop || generatedTokens.count >= maxTokens {
+                break
+            }
+
+            if generatedTokens.count - lastCacheClearCount >= 256 {
+                Memory.clearCache()
+                lastCacheClearCount = generatedTokens.count
+            }
+
+            if let nextPrefetched {
+                curTokenArr = nextPrefetched
+            } else {
+                curTokenArr = forward(inputIds: curTokenArr.reshaped(1, 1), cache: cache)[0..., -1, 0...].argMax(axis: -1)
+                asyncEval(curTokenArr)
+            }
+        }
+
+        return generatedTokens
+    }
+
+    func forward(
         inputIds: MLXArray,
         inputEmbeddings: MLXArray? = nil,
         cache: [SimpleKVCache]? = nil

@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Dispatch
 import Foundation
 
@@ -18,33 +19,41 @@ struct QwenRingBuffer16k: Sendable {
     }
 
     mutating func append(_ samples: [Int16]) {
-        guard !samples.isEmpty else { return }
+        let count = samples.count
+        guard count > 0 else { return }
         if storage.count != capacity {
             storage = Array(repeating: 0, count: capacity)
             writeCursor = 0
             totalSamples = 0
         }
-        if samples.count >= capacity {
-            let suffix = samples.suffix(capacity)
-            for (idx, s) in suffix.enumerated() {
-                storage[idx] = s
+        let sampleSize = MemoryLayout<Int16>.stride
+        if count >= capacity {
+            let startOffset = count - capacity
+            samples.withUnsafeBufferPointer { src in
+                storage.withUnsafeMutableBufferPointer { dst in
+                    guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
+                    Darwin.memcpy(dstBase, srcBase.advanced(by: startOffset), capacity * sampleSize)
+                }
             }
             writeCursor = 0
-            totalSamples += samples.count
+            totalSamples += count
             return
         }
-        let firstCount = min(samples.count, capacity - writeCursor)
-        for i in 0..<firstCount {
-            storage[writeCursor + i] = samples[i]
-        }
-        let secondCount = samples.count - firstCount
-        if secondCount > 0 {
-            for i in 0..<secondCount {
-                storage[i] = samples[firstCount + i]
+        let cursor = writeCursor
+        let firstCount = min(count, capacity - cursor)
+        let secondCount = count - firstCount
+        samples.withUnsafeBufferPointer { src in
+            storage.withUnsafeMutableBufferPointer { dst in
+                guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
+                Darwin.memcpy(dstBase.advanced(by: cursor), srcBase, firstCount * sampleSize)
+                if secondCount > 0 {
+                    Darwin.memcpy(dstBase, srcBase.advanced(by: firstCount), secondCount * sampleSize)
+                }
             }
         }
-        writeCursor = (writeCursor + samples.count) % capacity
-        totalSamples += samples.count
+        let nextCursor = cursor + count
+        writeCursor = nextCursor >= capacity ? (nextCursor - capacity) : nextCursor
+        totalSamples += count
     }
 
     func slice(startSample: Int, endSample: Int) -> [Int16]? {
