@@ -187,7 +187,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         for attempt in range(2):
             store = LiveStore(self.db_path)
             try:
-                with store.read_transaction() as db:
+                with store.read_transaction(fenced=True) as db:
                     version = db.execute("PRAGMA schema_version").fetchone()[0]
                     indexed = db.execute(
                         "SELECT data FROM records INDEXED BY idx_wb_ask_turn_multi_or_legacy"
@@ -324,7 +324,8 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         reopened = LiveStore(self.db_path)
         self.addCleanup(reopened.close)
 
-        with reopened.read_transaction() as db:
+        # The plan matrix reads Obsidian rows and the speaker cleanup recursive CTE.
+        with reopened.read_transaction(fenced=True) as db:
             existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             for idx in NEW_INDEXES:
                 self.assertIn(idx, existing, f"Missing upgraded index: {idx}")
@@ -1165,7 +1166,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
 
         # (a) Large DB indexed latency & speedup over unindexed scan
         target_tok = opaque(vid, "m-0499", "meeting")
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             t_old_mhr = _median_ms(lambda: db.execute(
                 "SELECT 1 FROM records WHERE kind GLOB 'wb_speaker_*' AND json_extract(data,'$.project_id')=?"
                 " AND (id=? OR json_extract(data,'$.meeting_id')=? OR (id>=? AND id<?))"
@@ -1232,7 +1233,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         def reader_worker(idx):
             try:
                 for step in range(15):
-                    with self.store.read_transaction() as db:
+                    with self.store.read_transaction(fenced=True) as db:
                         SpeakerCleanup._meeting_has_records(db, f"m-{(idx + step) % 500:04d}", self.pid)
                         SpeakerCleanup._owner_has_records(db, {"project_id": self.pid, "id": self.uid})
                         _active_samples(db, self.pid, state="active")
@@ -1258,7 +1259,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         self.assertEqual(errors, [])
 
         # (d) Transaction rollback atomicity & B-tree index integrity after mid-tx failure
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             before_turn = self.store._get(db, "wb_ask_turn", "sess-0499:t-04999")
             before_art_cnt = db.execute("SELECT COUNT(*) FROM records WHERE kind=?", (ART,)).fetchone()[0]
 
@@ -1268,7 +1269,7 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
                 VaultService.forget_meeting(db, "m-0499", self.pid)
                 raise RuntimeError("simulated mid-transaction crash")
 
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             after_turn = self.store._get(db, "wb_ask_turn", "sess-0499:t-04999")
             after_art_cnt = db.execute("SELECT COUNT(*) FROM records WHERE kind=?", (ART,)).fetchone()[0]
             self.assertEqual(after_turn, before_turn)
