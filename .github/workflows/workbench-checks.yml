@@ -5,12 +5,162 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: workbench-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  offline-workbench:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      python: ${{ steps.filter.outputs.python }}
+      native: ${{ steps.filter.outputs.native }}
+      darwin_python: ${{ steps.filter.outputs.darwin_python }}
+      reason: ${{ steps.filter.outputs.reason }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - name: Classify changed verification scopes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            python3 tools/ci_changes.py --full --github-output "$GITHUB_OUTPUT"
+          else
+            python3 tools/ci_changes.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Check proposed changes for whitespace errors
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        shell: bash
+        run: echo "store_path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Restore pnpm store cache
+        id: pnpm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.store_path }}
+          key: ${{ runner.os }}-pnpm-v10-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-v10-
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+      - name: Save pnpm store cache (main only)
+        if: github.event_name != 'pull_request' && steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.store_path }}
+          key: ${{ runner.os }}-pnpm-v10-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+      - name: Frontend typecheck, unit tests, bundle parity, and JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+
+          pnpm --dir frontend run typecheck >"$tmp_dir/typecheck.log" 2>&1 &
+          pid_tsc=$!
+          pnpm --dir frontend test >"$tmp_dir/vitest.log" 2>&1 &
+          pid_test=$!
+
+          rc_tsc=0
+          wait "$pid_tsc" || rc_tsc=$?
+          rc_test=0
+          wait "$pid_test" || rc_test=$?
+
+          echo "=== Frontend typecheck (exit=$rc_tsc) ==="
+          cat "$tmp_dir/typecheck.log"
+          echo "=== Frontend unit tests (exit=$rc_test) ==="
+          cat "$tmp_dir/vitest.log"
+
+          if (( rc_tsc != 0 || rc_test != 0 )); then
+            exit 1
+          fi
+
+          # Typecheck already validated frontend/tsconfig.json; build bundle directly without duplicate tsc pass.
+          pnpm --dir frontend exec vite build
+          git diff --exit-code -- static/app
+          python3 tools/ci_test_shard.py --js-syntax
+
+  python-linux:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Restore pip cache
+        id: pip-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-pip-${{ hashFiles('requirements-workbench.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-pip-
+      - name: Install workbench dependencies
+        run: python -m pip install -r requirements-workbench.txt
+      - name: Save pip cache (main only, shard 1)
+        if: github.event_name != 'pull_request' && matrix.shard == 1 && steps.pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-pip-${{ hashFiles('requirements-workbench.txt') }}
+      - name: Run Linux Python test shard ${{ matrix.shard }}/4
+        env:
+          CI: 'true'
+          VERA_SKIP_VITEST_SUBPROCESS: '1'
+          SHARD_INDEX: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$SHARD_INDEX" == "1" ]]; then
+            extra_args+=(--js-syntax)
+          fi
+          python tools/ci_test_shard.py \
+            --platform linux \
+            --shard "${SHARD_INDEX}/4" \
+            --workers 3 \
+            --output ".zsjh/ci-python-shard-${SHARD_INDEX}" \
+            "${extra_args[@]}"
+
+  macos-native:
+    needs: changes
+    if: needs.changes.outputs.native == 'true' || needs.changes.outputs.darwin_python == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -19,44 +169,146 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Restore pip cache
+        id: macos-pip-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          version: 10
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+          path: ~/Library/Caches/pip
+          key: ${{ runner.os }}-py312-pip-${{ hashFiles('requirements-workbench.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-pip-
+      - name: Restore SwiftPM and smoke caches
+        id: swiftpm-cache
+        if: needs.changes.outputs.native == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          node-version: '22'
-          cache: 'pnpm'
-          cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm --dir frontend install --frozen-lockfile
-      - name: Frontend typecheck, unit tests, and bundle parity
-        run: |
-          pnpm --dir frontend run typecheck
-          pnpm --dir frontend test
-          pnpm --dir frontend run build
-          git diff --exit-code -- static/app
+          path: |
+            native/.build
+            native/build/smoke-cache
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
       - name: Install workbench dependencies
         run: python -m pip install -r requirements-workbench.txt
-      - name: Verify workbench contracts and lifecycle offline
+      - name: Run Darwin Python tests and macOS native smokes
         env:
           CI: 'true'
           VERA_SKIP_VITEST_SUBPROCESS: '1'
-        run: python tools/verify_meeting_workbench.py --native
-      - name: Print failed offline checks
-        if: failure()
+          RUN_DARWIN_PYTHON: ${{ needs.changes.outputs.darwin_python }}
+          RUN_NATIVE: ${{ needs.changes.outputs.native }}
+        shell: bash
         run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
 
-          root = Path('.zsjh/workbench-verification')
-          report = root / 'report.json'
-          if report.is_file():
-              for check in json.loads(report.read_text(encoding='utf-8'))['checks']:
-                  if check['status'] != 'passed' and 'evidence' in check:
-                      print(f"--- {check['name']} ---")
-                      print((root / check['evidence']).read_text(encoding='utf-8', errors='replace')[-12000:])
+          pid_darwin=""
+          pid_native=""
+          if [[ "$RUN_DARWIN_PYTHON" == "true" ]]; then
+            python tools/ci_test_shard.py \
+              --platform darwin \
+              --workers 2 \
+              --timeout 240 \
+              --output .zsjh/ci-darwin-python >"$tmp_dir/darwin-python.log" 2>&1 &
+            pid_darwin=$!
+          fi
+          if [[ "$RUN_NATIVE" == "true" ]]; then
+            python tools/ci_test_shard.py \
+              --native-smokes \
+              --jobs 2 \
+              --timeout 240 \
+              --output .zsjh/ci-native-smokes >"$tmp_dir/native-smokes.log" 2>&1 &
+            pid_native=$!
+          fi
+
+          rc_darwin=0
+          if [[ -n "$pid_darwin" ]]; then
+            wait "$pid_darwin" || rc_darwin=$?
+          fi
+          rc_native=0
+          if [[ -n "$pid_native" ]]; then
+            wait "$pid_native" || rc_native=$?
+          fi
+
+          if [[ -f "$tmp_dir/darwin-python.log" ]]; then
+            echo "=== Darwin-only Python tests (exit=$rc_darwin) ==="
+            cat "$tmp_dir/darwin-python.log"
+          fi
+          if [[ -f "$tmp_dir/native-smokes.log" ]]; then
+            echo "=== macOS native Swift smokes (exit=$rc_native) ==="
+            cat "$tmp_dir/native-smokes.log"
+          fi
+
+          if (( rc_darwin != 0 || rc_native != 0 )); then
+            exit 1
+          fi
+      - name: Save pip cache (main only)
+        if: github.event_name != 'pull_request' && steps.macos-pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/pip
+          key: ${{ runner.os }}-py312-pip-${{ hashFiles('requirements-workbench.txt') }}
+      - name: Save SwiftPM and smoke caches (main only)
+        if: github.event_name != 'pull_request' && needs.changes.outputs.native == 'true' && steps.swiftpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            native/.build
+            native/build/smoke-cache
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift') }}
+
+  offline-workbench:
+    if: always()
+    needs: [changes, frontend, python-linux, macos-native]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required workbench checks
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          NEED_FRONTEND: ${{ needs.changes.outputs.frontend }}
+          NEED_PYTHON: ${{ needs.changes.outputs.python }}
+          NEED_NATIVE: ${{ needs.changes.outputs.native }}
+          NEED_DARWIN_PYTHON: ${{ needs.changes.outputs.darwin_python }}
+          REASON: ${{ needs.changes.outputs.reason }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          PYTHON_RESULT: ${{ needs.python-linux.result }}
+          MACOS_RESULT: ${{ needs.macos-native.result }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys
+
+          changes_res = os.environ["CHANGES_RESULT"]
+          need_fe = os.environ["NEED_FRONTEND"] == "true"
+          need_py = os.environ["NEED_PYTHON"] == "true"
+          need_mac = os.environ["NEED_NATIVE"] == "true" or os.environ["NEED_DARWIN_PYTHON"] == "true"
+
+          checks = [
+              ("changes", True, changes_res),
+              ("frontend", need_fe, os.environ["FRONTEND_RESULT"]),
+              ("python-linux", need_py, os.environ["PYTHON_RESULT"]),
+              ("macos-native", need_mac, os.environ["MACOS_RESULT"]),
+          ]
+
+          ok = True
+          lines = [f"### Workbench Checks Summary (`{os.environ['REASON']}`)", "", "| Job | Required | Result | Status |", "|---|---|---|---|"]
+          for name, required, result in checks:
+              if required:
+                  passed = result == "success"
+              else:
+                  passed = result in ("skipped", "success")
+              if not passed:
+                  ok = False
+              badge = "PASS" if passed else "FAIL"
+              lines.append(f"| `{name}` | `{required}` | `{result}` | **{badge}** |")
+
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+
+          sys.exit(0 if ok else 1)
           PY
-      - name: Check proposed changes for whitespace errors
-        if: github.event_name == 'pull_request'
-        run: git diff --check HEAD^1 HEAD
