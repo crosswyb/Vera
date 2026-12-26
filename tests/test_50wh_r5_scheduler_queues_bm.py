@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -130,7 +130,37 @@ def _reference_review_segments(bm, ordered, candidate, revisions):
     return result
 
 
+class _WakeEvent(threading.Event):
+    """Timestamp the first worker callback, before the waiting test thread is rescheduled."""
+
+    def set(self):
+        if not self.is_set():
+            self.received_at = time.perf_counter()
+        super().set()
+
+
 class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
+    @contextmanager
+    def _expect_learning_wake(self, source, signal):
+        # Exercise the real caller. Exclude its SQLite writes and response construction,
+        # but include notification dispatch, scheduler latency and the actual worker probe.
+        method = "notify" if isinstance(source, WorkbenchRuntime) else "_notify_work"
+        notify = getattr(source, method)
+        sent = []
+
+        def record_dispatch(*args, **kwargs):
+            if "learning" in kwargs.get("scopes", args):
+                signal.clear()
+                sent.append(time.perf_counter())
+            return notify(*args, **kwargs)
+
+        with patch.object(source, method, record_dispatch):
+            yield
+        self.assertEqual(len(sent), 1, "expected one explicit learning notification")
+        self.assertTrue(signal.wait(timeout=0.5), "worker did not respond to learning notification")
+        self.assertGreaterEqual(signal.received_at, sent[0])
+        self.assertLess(signal.received_at - sent[0], 0.2)
+
     # ------------------------------------------------------------------
     # 1. WorkbenchRuntime scheduler wakeup + scoped throttle reset + no busy-spin
     # ------------------------------------------------------------------
@@ -153,9 +183,9 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             rt.model = dummy_model
             rt._recipient_for = lambda _svc, **_kw: "synth-recipient"
 
-            audio_hit = threading.Event()
-            reading_hit = threading.Event()
-            learning_hit = threading.Event()
+            audio_hit = _WakeEvent()
+            reading_hit = _WakeEvent()
+            learning_hit = _WakeEvent()
             armed = [False]
             counts = {"audio": 0, "reading": 0, "learning": 0}
 
@@ -213,7 +243,7 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 t0 = time.perf_counter()
                 rt.notify(scopes=("audio",))
                 self.assertTrue(audio_hit.wait(timeout=0.5), "audio did not wake promptly")
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertLess(audio_hit.received_at - t0, 0.2)
                 self.assertEqual(counts["reading"], 0)
                 self.assertEqual(counts["learning"], 0)
 
@@ -224,7 +254,7 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 t0 = time.perf_counter()
                 rt.notify(scopes=("reading",))
                 self.assertTrue(reading_hit.wait(timeout=0.5), "reading did not wake promptly")
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertLess(reading_hit.received_at - t0, 0.2)
                 self.assertEqual(counts["learning"], 0)
 
                 # Scoped notify(scopes=("learning",)) resets ONLY learning and wakes promptly
@@ -234,7 +264,7 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 t0 = time.perf_counter()
                 rt.notify(scopes=("learning",))
                 self.assertTrue(learning_hit.wait(timeout=0.5), "learning did not wake promptly")
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertLess(learning_hit.received_at - t0, 0.2)
 
                 # Explicit reset_throttles=True resets all three and dispatches immediately
                 rt.next_audio_check = time.monotonic() + 3.0
@@ -248,7 +278,8 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 self.assertTrue(audio_hit.wait(timeout=0.5))
                 self.assertTrue(reading_hit.wait(timeout=0.5))
                 self.assertTrue(learning_hit.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                for signal in (audio_hit, reading_hit, learning_hit):
+                    self.assertLess(signal.received_at - t0, 0.2)
 
                 # Without further notify(), idle loop must back off (no busy-spin)
                 armed[0] = False
@@ -363,6 +394,99 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 self.assertEqual(claim.call_count, 1)
                 self.assertGreater(runtime.next_refiner_check, time.monotonic())
 
+    def test_configure_wakes_only_after_the_caller_commits(self):
+        with tempfile.TemporaryDirectory(prefix="vera-r5-commit-") as tmp:
+            root = Path(tmp)
+            with closing(LiveStore(root / "state.sqlite3")) as store:
+                wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
+                owner = store.authenticate(store.seed(fixture=True)["members"][0]["token"])
+                notified = []
+                wb.on_work_available = lambda *, scopes: notified.append(scopes)
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    with store.transaction() as db:
+                        wb.business_memory.configure(owner, "synth", True, connection=db, include_view=False)
+                        raise RuntimeError("rollback")
+                self.assertEqual(notified, [], "rolled-back configuration woke the worker")
+                with store.transaction() as db:
+                    wb.business_memory.configure(owner, "synth", True, connection=db, include_view=False)
+                    self.assertEqual(notified, [], "notification preceded the caller's commit")
+                self.assertEqual(notified, [("learning",)])
+
+    def test_failed_inflight_worker_preserves_one_explicit_wake(self):
+        from live.meeting_ask import MeetingAsk
+        with tempfile.TemporaryDirectory(prefix="vera-r5-inflight-") as tmp:
+            root = Path(tmp)
+            with closing(LiveStore(root / "state.sqlite3")) as store:
+                wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
+                store.seed(fixture=True)
+                wb.provider_settings = ProviderSettings(root / "providers.json")
+                wb.meeting_ask = MeetingAsk(wb, wb.provider_settings)
+                wb.business_memory.finish = lambda *_args, **_kwargs: False
+                for kind in ("learning", "audio_archive", "audio_merge"):
+                    scope = "learning" if kind == "learning" else "audio"
+                    for crash in (False, True):
+                        with self.subTest(kind=kind, crash=crash), closing(WorkbenchRuntime(wb)) as rt:
+                            entered, release = threading.Event(), threading.Event()
+                            claims = []
+
+                            def claim(*_args):
+                                claims.append(scope)
+                                if len(claims) == 1:
+                                    if kind == "audio_archive":
+                                        return ("synthetic", "mic")
+                                    if kind == "audio_merge":
+                                        return "synthetic"
+                                    return {"meeting_id": "synthetic", "recipient_id": "synth"}
+
+                            def fail(*_args):
+                                entered.set()
+                                release.wait(timeout=2)
+                                if crash:
+                                    raise RuntimeError("synthetic failure")
+                                return False
+
+                            wb.next_audio_archive = claim if kind == "audio_archive" else lambda: None
+                            wb.next_audio_merge = claim if kind == "audio_merge" else lambda: None
+                            wb.archive_recording = fail
+                            wb.merge_meeting_audio = fail
+                            rt._fail_unhandled_audio_archive = lambda *_args: None
+                            rt._fail_unhandled_audio_merge = lambda *_args: None
+                            if scope == "learning":
+                                rt.model = object.__new__(TextModel)
+                                rt.model.config = wb.provider_settings.current.model
+                                rt.model.close = lambda: None
+                                rt._recipient_for = lambda *_args: "synth"
+                                wb.business_memory.claim = claim
+                                rt._learn = fail
+                            rt.tick()
+                            job = rt.learning_job if scope == "learning" else rt.audio_job
+                            try:
+                                self.assertTrue(entered.wait(timeout=1))
+                                rt.notify(scopes=(scope,))
+                                self.assertTrue(rt.wake_event.is_set())
+                                rt.wake_event.clear()
+                                rt.tick()  # consume the notification while the old worker is still busy
+                                self.assertEqual(claims, [scope])
+                            finally:
+                                release.set()
+                            if crash:
+                                with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
+                                    job.result(timeout=2)
+                                if scope == "learning":
+                                    # The worker can fail between _reap_workers() and _tick_learning().
+                                    # Keep the wake until the local failure is persisted on the next tick.
+                                    rt._tick_learning()
+                                    self.assertEqual(claims, [scope], "claimed before persisting the failed job")
+                            else:
+                                self.assertFalse(job.result(timeout=2))
+                            self.assertTrue(rt.wake_event.wait(timeout=1), "completion did not wake the scheduler")
+                            rt.wake_event.clear()
+                            rt.tick()
+                            self.assertEqual(claims, [scope, scope], "worker failure erased an explicit wake")
+                            rt.notify()
+                            rt.tick()
+                            self.assertEqual(claims, [scope, scope], "generic wake retried throttled work")
+
     def test_tick_learning_clears_next_learning_check_only_on_success_and_explicit_wakes(self):
         with tempfile.TemporaryDirectory(prefix="vera-r5-learn-cfg-") as tmp:
             root = Path(tmp)
@@ -375,10 +499,17 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             wb.control(owner, m["id"], "end")
 
             rt = WorkbenchRuntime(wb)
-            cfg_woke = threading.Event()
-            perm_woke = threading.Event()
-            learn_woke = threading.Event()
+            cfg_woke = _WakeEvent()
+            perm_woke = _WakeEvent()
+            learn_woke = _WakeEvent()
             mode = ["idle"]
+            idle = threading.Event()
+            real_wait = rt.wake_event.wait
+
+            def observe_wait(timeout=None):
+                if timeout is not None and timeout >= 1.0 and not rt.wake_event.is_set():
+                    idle.set()
+                return real_wait(timeout)
 
             def spy_summary(_actor):
                 if mode[0] == "cfg":
@@ -392,10 +523,11 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
 
             wb.summary_work = spy_summary
             wb.coordinator_work = spy_coord
+            rt.wake_event.wait = observe_wait
             rt.start()
             try:
-                # Let idle_wait back off well past 1.0s
-                time.sleep(1.2)
+                self.assertTrue(idle.wait(5), "scheduler never reached a long idle wait")
+                idle.clear()
 
                 # install_configuration() must wake immediately and reset learning throttle (not audio/reading)
                 rt.next_audio_check = time.monotonic() + 3.0
@@ -403,21 +535,17 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 rt.next_learning_check = time.monotonic() + 1.0
                 saved_audio, saved_reading = rt.next_audio_check, rt.next_reading_check
                 mode[0] = "cfg"
-                t0 = time.perf_counter()
-                rt.install_configuration((object(), None), {"model_enabled": True})
-                self.assertTrue(cfg_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                with self._expect_learning_wake(rt, cfg_woke):
+                    rt.install_configuration((object(), None), {"model_enabled": True})
                 self.assertEqual(rt.next_audio_check, saved_audio)
                 self.assertEqual(rt.next_reading_check, saved_reading)
 
                 # Let idle_wait back off again, then permissions() must wake immediately
                 mode[0] = "idle"
-                time.sleep(1.2)
+                self.assertTrue(idle.wait(5), "scheduler did not return to idle")
                 mode[0] = "perm"
-                t0 = time.perf_counter()
-                wb.permissions(owner, m["id"], MeetingPermissions(model=True, search=False, auto_search=False))
-                self.assertTrue(perm_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                with self._expect_learning_wake(wb, perm_woke):
+                    wb.permissions(owner, m["id"], MeetingPermissions(model=True, search=False, auto_search=False))
 
                 # Verify explicit business_memory configure/backfill/control_learning wake learning immediately
                 from live.meeting_ask import MeetingAsk
@@ -439,25 +567,17 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 wb.business_memory.claim = spy_claim
                 mode[0] = "learn"
                 rt.next_learning_check = time.monotonic() + 10.0
-                t0 = time.perf_counter()
-                wb.business_memory.configure(owner, rec_id, True, realtime=True, history=True, artifact_contract=1)
-                self.assertTrue(learn_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                with self._expect_learning_wake(wb, learn_woke):
+                    wb.business_memory.configure(owner, rec_id, True, realtime=True, history=True, artifact_contract=1)
 
-                learn_woke.clear()
                 rt.next_learning_check = time.monotonic() + 10.0
-                t0 = time.perf_counter()
-                wb.business_memory.backfill(owner, rec_id, [m["id"]])
-                self.assertTrue(learn_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                with self._expect_learning_wake(wb, learn_woke):
+                    wb.business_memory.backfill(owner, rec_id, [m["id"]])
 
                 wb.business_memory.control_learning(owner, rec_id, "pause")
-                learn_woke.clear()
                 rt.next_learning_check = time.monotonic() + 10.0
-                t0 = time.perf_counter()
-                wb.business_memory.control_learning(owner, rec_id, "resume")
-                self.assertTrue(learn_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.2)
+                with self._expect_learning_wake(wb, learn_woke):
+                    wb.business_memory.control_learning(owner, rec_id, "resume")
             finally:
                 rt.close()
 
