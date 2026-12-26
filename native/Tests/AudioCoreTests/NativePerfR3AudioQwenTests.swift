@@ -309,6 +309,55 @@ final class NativePerfR3AudioQwenTests: XCTestCase {
         XCTAssertTrue(zeroFrameFallback.lastResumeFellBackToFullDecode)
         XCTAssertEqual(zeroEvents.filter { $0.type == "transcript.final" }.first?.text, "回退成功-零帧")
 
+        // 3b. Missing/non-finite or out-of-range firstPTS (seek overshot > requestedStartMS or too early < prerollStartMS - 500)
+        //     must immediately cancel the ranged decoder and cleanly fall back to t=0 full decode instead of guessing prerollStartFrame.
+        XCTAssertNil(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: nil, prerollStartMS: 47_000, requestedStartMS: 48_000))
+        XCTAssertNil(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: .nan, prerollStartMS: 47_000, requestedStartMS: 48_000))
+        XCTAssertNil(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: .infinity, prerollStartMS: 47_000, requestedStartMS: 48_000))
+        XCTAssertNil(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 46.49, prerollStartMS: 47_000, requestedStartMS: 48_000))
+        XCTAssertNil(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 48.01, prerollStartMS: 47_000, requestedStartMS: 48_000))
+        XCTAssertEqual(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 46.5, prerollStartMS: 47_000, requestedStartMS: 48_000),
+                       Int((46.5 * Double(SpeechPCM.rate)).rounded()))
+        XCTAssertEqual(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 48.0, prerollStartMS: 47_000, requestedStartMS: 48_000),
+                       48 * SpeechPCM.rate)
+
+        for (label, forcedSeekMS) in [("overshot", 49_200), ("too_early", 45_000)] {
+            var fullOpens = 0
+            let oobFallback = FileTranscription(
+                cloudTransport: { req in
+                    (Data("{\"output\":{\"text\":\"越界回退-\(label)\"}}".utf8),
+                     HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                decoderOpener: { asset, format, range in
+                    if range != nil {
+                        let badRange = CMTimeRange(start: CMTime(value: Int64(forcedSeekMS), timescale: 1000), duration: .positiveInfinity)
+                        return try await FileAudioDecoder.open(asset, format: format, range: badRange)
+                    }
+                    fullOpens += 1
+                    return try await FileAudioDecoder.open(asset, format: format, range: nil)
+                }
+            )
+            var oobEvents: [AudioEvent] = []
+            oobFallback.onEvent = { oobEvents.append($0) }
+            try await oobFallback.run(
+                url: wavURL,
+                meetingID: "synthetic-r3",
+                epoch: "fallback-oob-\(label)",
+                speech: config,
+                lease: SpeechLease(seconds: 30),
+                startMS: 48_000
+            )
+            XCTAssertFalse(oobFallback.lastResumeUsedTimeRange, "Expected ranged decoder rejected for \(label) firstPTS")
+            XCTAssertTrue(oobFallback.lastResumeFellBackToFullDecode, "Expected t=0 fallback for \(label) firstPTS")
+            XCTAssertEqual(fullOpens, 1)
+            let oobFinals = oobEvents.filter { $0.type == "transcript.final" }
+            XCTAssertEqual(oobFinals.count, 1)
+            XCTAssertEqual(oobFinals.first?.text, "越界回退-\(label)")
+            XCTAssertEqual(oobFinals.first?.audioStartMS, 48_000)
+            XCTAssertEqual(oobFinals.first?.audioEndMS, 60_000)
+            XCTAssertEqual(oobEvents.last?.audioEndMS, 60_000)
+        }
+
         // 4. Cancellation during ranged open must propagate CancellationError (never swallowed by fallback).
         var fullDecodeCalledAfterCancel = false
         let cancelWorker = FileTranscription(

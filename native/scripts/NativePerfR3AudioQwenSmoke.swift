@@ -496,6 +496,51 @@ struct NativePerfR3AudioQwenSmoke {
         let fellBackZero = await MainActor.run { ftZero.lastResumeFellBackToFullDecode }
         try require(fellBackZero, "Expected t=0 fallback when ranged open yields 0 frames")
 
+        // Out-of-range or missing/non-finite firstPTS must immediately reject and fall back to t=0 (never guess prerollStartFrame)
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: nil, prerollStartMS: 47_000, requestedStartMS: 48_000) == nil,
+                    "nil firstPTS must fail closed")
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: .nan, prerollStartMS: 47_000, requestedStartMS: 48_000) == nil,
+                    "NaN firstPTS must fail closed")
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: .infinity, prerollStartMS: 47_000, requestedStartMS: 48_000) == nil,
+                    "Infinite firstPTS must fail closed")
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 46.4, prerollStartMS: 47_000, requestedStartMS: 48_000) == nil,
+                    "Too-early firstPTS (< prerollStartMS - 500) must fail closed")
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 48.1, prerollStartMS: 47_000, requestedStartMS: 48_000) == nil,
+                    "Overshot firstPTS (> requestedStartMS) must fail closed")
+        try require(FileTranscription.validatedResumeSeekFrame(firstPTSSeconds: 47.0, prerollStartMS: 47_000, requestedStartMS: 48_000) == 47 * SpeechPCM.rate,
+                    "Valid in-window firstPTS must return exact frame")
+
+        for (label, forcedStartMS) in [("overshot", 49_200), ("too_early", 45_000)] {
+            var fullDecodeCount = 0
+            let ftOOB = await MainActor.run {
+                FileTranscription(
+                    cloudTransport: { req in
+                        (Data("{\"output\":{\"text\":\"越界回退-\(label)\"}}".utf8),
+                         HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                    },
+                    decoderOpener: { asset, format, range in
+                        if range != nil {
+                            let badRange = CMTimeRange(start: CMTime(value: Int64(forcedStartMS), timescale: 1000), duration: .positiveInfinity)
+                            return try await FileAudioDecoder.open(asset, format: format, range: badRange)
+                        }
+                        fullDecodeCount += 1
+                        return try await FileAudioDecoder.open(asset, format: format, range: nil)
+                    }
+                )
+            }
+            var oobEvs: [AudioEvent] = []
+            await MainActor.run { ftOOB.onEvent = { oobEvs.append($0) } }
+            try await ftOOB.run(url: wav60, meetingID: "m-r3", epoch: "e-\(label)", speech: speechCfg,
+                                lease: SpeechLease(seconds: 30), startMS: 48_000)
+            let oobUsed = await MainActor.run { ftOOB.lastResumeUsedTimeRange }
+            let oobFell = await MainActor.run { ftOOB.lastResumeFellBackToFullDecode }
+            try require(!oobUsed && oobFell && fullDecodeCount == 1,
+                        "Expected clean t=0 fallback for \(label) firstPTS (\(forcedStartMS)ms)")
+            try require(oobEvs.filter { $0.type == "transcript.final" }.first?.audioStartMS == 48_000 &&
+                        oobEvs.last?.audioEndMS == 60_000,
+                        "Unexpected event bounds after \(label) firstPTS fallback")
+        }
+
         // Cancellation during ranged open must propagate CancellationError without falling back
         var fullCalledAfterCancel = false
         let ftCancel = await MainActor.run {

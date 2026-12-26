@@ -342,57 +342,79 @@ public final class FileTranscription {
         let usedTimeRange: Bool
     }
 
+    internal static func validatedResumeSeekFrame(
+        firstPTSSeconds: Double?,
+        prerollStartMS: Int,
+        requestedStartMS: Int
+    ) -> Int? {
+        guard let firstPTSSeconds, firstPTSSeconds.isFinite else { return nil }
+        let ptsMS = firstPTSSeconds * 1000.0
+        guard ptsMS >= Double(prerollStartMS) - 500.0, ptsMS <= Double(requestedStartMS) else {
+            return nil
+        }
+        return Int((firstPTSSeconds * Double(SpeechPCM.rate)).rounded())
+    }
+
     /// Opens a decoder for resuming at `requestedStartMS`. When `requestedStartMS >= 5_000`,
     /// seeks with a 1,000 ms preroll to warm AAC/MP3 MDCT overlap and the resampler; if opening
-    /// or probing the first buffer fails or yields 0 frames, transparently falls back to t=0.
+    /// or probing the first buffer fails, yields 0 frames, or reports a missing/out-of-range
+    /// first PTS outside `[prerollStartMS - 500, requestedStartMS]`, transparently falls back to t=0.
+    private func tryOpenRangedResumeDecoder(
+        asset: AVURLAsset,
+        requestedStartMS: Int,
+        startFrame: Int
+    ) async throws -> ResumeDecoderAttempt? {
+        guard requestedStartMS >= Self.timeRangeResumeMinStartMS else { return nil }
+        let prerollStartMS = max(0, requestedStartMS - Self.timeRangeResumePrerollMS)
+        let range = CMTimeRange(
+            start: CMTime(value: Int64(prerollStartMS), timescale: 1000),
+            duration: .positiveInfinity
+        )
+        do {
+            let ranged = try await decoderOpener(asset, nil, range)
+            do {
+                guard let first = try ranged.nextBuffer(),
+                      let effectiveSeekFrame = Self.validatedResumeSeekFrame(
+                          firstPTSSeconds: ranged.firstPresentationTimeSeconds,
+                          prerollStartMS: prerollStartMS,
+                          requestedStartMS: requestedStartMS
+                      ) else {
+                    ranged.cancel()
+                    lastResumeFellBackToFullDecode = true
+                    return nil
+                }
+                lastResumeUsedTimeRange = true
+                return ResumeDecoderAttempt(
+                    decoder: ranged,
+                    firstBuffer: first,
+                    prefixFramesToSkip: max(0, startFrame - effectiveSeekFrame),
+                    usedTimeRange: true
+                )
+            } catch is CancellationError {
+                ranged.cancel()
+                throw CancellationError()
+            } catch {
+                ranged.cancel()
+                lastResumeFellBackToFullDecode = true
+                return nil
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            lastResumeFellBackToFullDecode = true
+            return nil
+        }
+    }
+
     private func openResumeDecoder(asset: AVURLAsset, requestedStartMS: Int, startFrame: Int) async throws -> ResumeDecoderAttempt {
         lastResumeUsedTimeRange = false
         lastResumeFellBackToFullDecode = false
-        if requestedStartMS >= Self.timeRangeResumeMinStartMS {
-            let prerollStartMS = max(0, requestedStartMS - Self.timeRangeResumePrerollMS)
-            let prerollStartFrame = Int((Double(prerollStartMS) * Double(SpeechPCM.rate) / 1000).rounded())
-            let range = CMTimeRange(
-                start: CMTime(value: Int64(prerollStartMS), timescale: 1000),
-                duration: .positiveInfinity
-            )
-            do {
-                let ranged = try await decoderOpener(asset, nil, range)
-                do {
-                    if let first = try ranged.nextBuffer() {
-                        let effectiveSeekFrame: Int
-                        if let firstPTS = ranged.firstPresentationTimeSeconds, firstPTS.isFinite {
-                            let ptsMS = firstPTS * 1000.0
-                            if ptsMS >= Double(prerollStartMS) - 500.0 && ptsMS <= Double(requestedStartMS) {
-                                effectiveSeekFrame = Int((firstPTS * Double(SpeechPCM.rate)).rounded())
-                            } else {
-                                effectiveSeekFrame = prerollStartFrame
-                            }
-                        } else {
-                            effectiveSeekFrame = prerollStartFrame
-                        }
-                        lastResumeUsedTimeRange = true
-                        return ResumeDecoderAttempt(
-                            decoder: ranged,
-                            firstBuffer: first,
-                            prefixFramesToSkip: max(0, startFrame - effectiveSeekFrame),
-                            usedTimeRange: true
-                        )
-                    } else {
-                        ranged.cancel()
-                        lastResumeFellBackToFullDecode = true
-                    }
-                } catch is CancellationError {
-                    ranged.cancel()
-                    throw CancellationError()
-                } catch {
-                    ranged.cancel()
-                    lastResumeFellBackToFullDecode = true
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastResumeFellBackToFullDecode = true
-            }
+        if let attempt = try await tryOpenRangedResumeDecoder(
+            asset: asset,
+            requestedStartMS: requestedStartMS,
+            startFrame: startFrame
+        ) {
+            return attempt
         }
         let full = try await decoderOpener(asset, nil, nil)
         return ResumeDecoderAttempt(
