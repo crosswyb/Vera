@@ -607,7 +607,19 @@ class ObsidianAndStorageAudit1225Tests(unittest.TestCase):
             json={"query": "离线索引", "explicit": True, "purpose": "ask"},
         )
         self.assertEqual(200, search_res.status_code, search_res.json)
-        self.assertIn((vid, cfg["epoch"]), self.service.indexes.items)
+        pool = self.service.indexes
+
+        def assert_evicted(previous, old_epoch, current_epoch):
+            self.assertGreater(current_epoch, old_epoch)
+            # The monitor can already have rebuilt the new epoch when the API
+            # returns. Only that entry may exist, and the old DB must be closed.
+            with pool.lock:
+                self.assertNotIn((vid, old_epoch), pool.items)
+                self.assertLessEqual(set(pool.items), {(vid, current_epoch)})
+            self.assertIsNone(previous.conn)
+
+        with pool.lock:
+            original = pool.items[(vid, cfg["epoch"])]
 
         # Saving/applying a template bumps epoch and MUST evict old IndexPool entries.
         tpl = self.client.post(
@@ -616,16 +628,19 @@ class ObsidianAndStorageAudit1225Tests(unittest.TestCase):
             json={"expected_epoch": cfg["epoch"], "name": "审计模板"},
         )
         self.assertEqual(200, tpl.status_code, tpl.json)
-        self.assertEqual({}, self.service.indexes.items)
+        new_epoch = tpl.json["vault"]["epoch"]
+        assert_evicted(original, cfg["epoch"], new_epoch)
 
         # Populate index again at new epoch, then bind verified-id -> MUST evict old IndexPool entries too.
-        new_epoch = tpl.json["vault"]["epoch"]
-        self.client.post(
+        refreshed = self.client.post(
             f"/live/v2/vaults/{vid}/search",
             headers=self.h,
             json={"query": "离线索引", "explicit": True, "purpose": "understand"},
         )
-        self.assertIn((vid, new_epoch), self.service.indexes.items)
+        self.assertEqual(200, refreshed.status_code, refreshed.json)
+        with pool.lock:
+            rebuilt = pool.items[(vid, new_epoch)]
+        self.assertIsNot(original, rebuilt)
         pub = self.service.export(
             self.owner,
             self.mid,
@@ -646,7 +661,7 @@ class ObsidianAndStorageAudit1225Tests(unittest.TestCase):
             },
         )
         self.assertEqual(200, bind_res.status_code, bind_res.json)
-        self.assertEqual({}, self.service.indexes.items)
+        assert_evicted(rebuilt, new_epoch, bind_res.json["vault"]["epoch"])
 
         # LocalIndex.refresh capacity overflow must rollback uncommitted FTS rows and stamps.
         (notes / "second.md").write_text("超限触发前的第二篇文档。")
