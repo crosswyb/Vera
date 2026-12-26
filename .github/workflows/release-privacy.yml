@@ -100,25 +100,18 @@ jobs:
 
           python -m unittest tests.test_release_privacy >"$tmp_dir/unittest.log" 2>&1 &
           pid_test=$!
-          python tools/release_privacy.py --source-root . --git-ref "$BASE_SHA" >"$tmp_dir/base.log" 2>&1 &
-          pid_base=$!
-          python tools/release_privacy.py --source-root . --git-ref "$HEAD_SHA" >"$tmp_dir/head.log" 2>&1 &
-          pid_head=$!
+          python tools/release_privacy.py --source-root . --git-ref "$BASE_SHA" --git-ref "$HEAD_SHA" >"$tmp_dir/history.log" 2>&1 &
+          pid_history=$!
 
           rc_test=0
           wait "$pid_test" || rc_test=$?
-          rc_base=0
-          wait "$pid_base" || rc_base=$?
-          rc_head=0
-          wait "$pid_head" || rc_head=$?
+          rc_history=0
+          wait "$pid_history" || rc_history=$?
 
           echo "=== Verify privacy gate regressions (exit=$rc_test) ==="
           cat "$tmp_dir/unittest.log"
-          echo "=== Check base history $BASE_SHA (exit=$rc_base) ==="
-          cat "$tmp_dir/base.log"
-          echo "=== Check head history $HEAD_SHA (exit=$rc_head) ==="
-          cat "$tmp_dir/head.log"
-
-          if (( rc_test != 0 || rc_base != 0 || rc_head != 0 )); then
+          echo "=== Check both histories (exit=$rc_history) ==="
+          cat "$tmp_dir/history.log"
+          if (( rc_test != 0 || rc_history != 0 )); then
             exit 1
           fi
