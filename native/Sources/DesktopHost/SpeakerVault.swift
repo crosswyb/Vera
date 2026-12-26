@@ -404,6 +404,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var vals = URLResourceValues()
         vals.isExcludedFromBackup = true
         try tmpURL.setResourceValues(vals)
+        tmpURL.removeAllCachedResourceValues()
         if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
             throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
         }
@@ -456,6 +457,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var vals = URLResourceValues()
         vals.isExcludedFromBackup = true
         try tmpURL.setResourceValues(vals)
+        tmpURL.removeAllCachedResourceValues()
         if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
             throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
         }
@@ -655,7 +657,8 @@ final class SpeakerVault {
                 var values = URLResourceValues()
                 values.isExcludedFromBackup = true
                 try mutableLocation.setResourceValues(values)
-                try Self.assertExcludedFromBackup(location)
+                mutableLocation.removeAllCachedResourceValues()
+                try Self.assertExcludedFromBackup(fd)
                 if mode == .create {
                     let intent = CreationIntentReceipt(version: 1, scope: scope, inode: identity.inode, keychainPath: target?.path)
                     try Self.putReceipt(intent, ".creating", fd, encoder: receiptEncoder)
@@ -693,7 +696,7 @@ final class SpeakerVault {
                 let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd, decoder: receiptDecoder)
                 guard receipt.scope == scope, receipt.identity.inode == identity.inode else { throw SpeakerVaultError.unsafeDirectory }
                 if mode == .use {
-                    try Self.assertExcludedFromBackup(location)
+                    try Self.assertExcludedFromBackup(fd)
                     let keychainMatches: Bool
                     switch (receipt.keychain, target) {
                     case (nil, nil):
@@ -767,8 +770,18 @@ final class SpeakerVault {
         return sawIntent
     }
 
-    private static func assertExcludedFromBackup(_ url: URL) throws {
-        guard try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+    private static let backupExcludeXattr = "com.apple.metadata:com_apple_backup_excludeItem"
+
+    private static func assertExcludedFromBackup(_ directory: Int32) throws {
+        // Validate the Time Machine marker on the locked inode. A cached URL
+        // property, inherited exclusion or unrelated plist must not grant access.
+        var marker = Data(count: 4096)
+        let size = marker.withUnsafeMutableBytes { raw in
+            fgetxattr(directory, Self.backupExcludeXattr, raw.baseAddress, raw.count, 0, 0)
+        }
+        guard size > 0, size <= marker.count,
+              let value = try? PropertyListSerialization.propertyList(from: marker.prefix(size), format: nil),
+              (value as? String) == "com.apple.backupd" else {
             throw SpeakerVaultError.unsafeDirectory
         }
     }
@@ -1095,7 +1108,7 @@ final class SpeakerVault {
                 }
                 return .notNeeded
             }
-            try Self.assertExcludedFromBackup(location)
+            try Self.assertExcludedFromBackup(fd)
             guard legacyTarget.path == expectedLegacyKeychainPath else {
                 throw SpeakerVaultError.unsafeDirectory
             }

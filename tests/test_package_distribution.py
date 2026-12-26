@@ -113,18 +113,26 @@ exec /usr/bin/hdiutil "$cmd" "$@"
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS packaging tools required")
 class PackageDistributionTests(unittest.TestCase):
-    def test_zsh_syntax_valid(self):
-        result = subprocess.run(
-            ["/bin/zsh", "-n", str(PACKAGE_SCRIPT)],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @classmethod
+    def setUpClass(cls):
+        cls._fixture_tmp = TemporaryDirectory(prefix="vera-pkg-template-")
+        cls._template_root = Path(cls._fixture_tmp.name).resolve()
+        cls.template_repo, cls.signed_app = _create_synthetic_repo(cls._template_root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._fixture_tmp.cleanup()
+
+    def _clone_repo(self, root: Path) -> Path:
+        repo = root / "repo"
+        shutil.copytree(self.template_repo, repo)
+        return repo
 
     def test_parallel_cow_packaging_output_parity_and_signatures(self):
         with TemporaryDirectory(prefix="vera-pkg-parity-") as tmp:
             root = Path(tmp).resolve()
-            repo, app = _create_synthetic_repo(root)
+            repo = self._clone_repo(root)
+            app = self.signed_app
             out_dir = root / "out"
             env = {**os.environ, "ZSJH_BUILD_PYTHON": sys.executable}
             env.pop("VERA_PRIVATE_TERMS_FILE", None)
@@ -212,7 +220,8 @@ class PackageDistributionTests(unittest.TestCase):
     def test_cow_copy_falls_back_to_ditto_when_clone_unsupported(self):
         with TemporaryDirectory(prefix="vera-pkg-fallback-") as tmp:
             root = Path(tmp).resolve()
-            repo, app = _create_synthetic_repo(root)
+            repo = self._clone_repo(root)
+            app = self.signed_app
             out_dir = root / "out"
             shim_dir = root / "shims"
             shim_dir.mkdir()
@@ -259,7 +268,8 @@ exec /usr/bin/ditto "$@"
     def test_stage_privacy_scan_skips_redundant_app_and_still_catches_guide_leaks(self):
         with TemporaryDirectory(prefix="vera-pkg-privacy-") as tmp:
             root = Path(tmp).resolve()
-            repo, app = _create_synthetic_repo(root)
+            repo = self._clone_repo(root)
+            app = self.signed_app
             shim_dir = root / "shims"
             shim_dir.mkdir()
             _install_fast_hdiutil_shim(shim_dir)
@@ -330,7 +340,8 @@ exec "{sys.executable}" "$@"
             with self.subTest(failing_branch=failing_branch):
                 with TemporaryDirectory(prefix=f"vera-pkg-fail-{failing_branch}-") as tmp:
                     root = Path(tmp).resolve()
-                    repo, app = _create_synthetic_repo(root)
+                    repo = self._clone_repo(root)
+                    app = self.signed_app
                     out_dir = root / "out"
                     shim_dir = root / "shims"
                     shim_dir.mkdir()

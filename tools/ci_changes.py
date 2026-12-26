@@ -15,6 +15,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.ci_test_shard import DARWIN_ONLY_MODULES
 
 SCOPES = ("frontend", "python", "native", "darwin_python")
 
@@ -43,35 +47,31 @@ IGNORED_PREFIXES = (
     "docs/",
 )
 
-# Exact 9 Python test modules that require macOS (Core Audio afconvert, Darwin ACLs,
-# DesktopHost swiftc probe, or Darwin case-insensitive path checks).
-DARWIN_PYTHON_TEST_PATHS = frozenset({
-    "tests/test_audio_archive_integration.py",
-    "tests/test_merged_meeting_audio.py",
-    "tests/test_minutes_obsidian_audit_1225.py",
-    "tests/test_private_state_directory.py",
-    "tests/test_speaker_live_match_qa.py",
-    "tests/test_speaker_match_qa.py",
-    "tests/test_speaker_profiles.py",
-    "tests/test_v4_w04_finished_memory.py",
-    "tests/test_workbench_audio_codec.py",
+# Single source of truth derived directly from tools.ci_test_shard.DARWIN_ONLY_MODULES.
+DARWIN_PYTHON_TEST_PATHS = frozenset(
+    f"{module.replace('.', '/')}.py" for module in DARWIN_ONLY_MODULES
+)
+
+# Top-level cross-platform Python entrypoints outside live/ that run on Linux.
+PYTHON_ROOT_FILES = frozenset({
+    "live_api.py",
 })
 
-# Production / tooling files exercised by Darwin-only Python tests.
+# Production / tooling files exercised exclusively or critically by Darwin-only Python tests.
 DARWIN_PYTHON_TRIGGER_EXACT = frozenset({
-    "live_api.py",
     "live/audio_bridge.py",
     "live/local_files.py",
     "live/meeting_archive.py",
     "live/meeting_storage.py",
     "live/minutes_restore.py",
-    "live/obsidian_api.py",
     "live/obsidian_audio.py",
     "live/obsidian_files.py",
+    "live/obsidian_relations.py",
     "live/obsidian_vault.py",
     "live/recording_archive.py",
     "live/workbench_audio_codec.py",
     "live/workbench_cli.py",
+    "tools/release_privacy.py",
 })
 
 DARWIN_PYTHON_TRIGGER_PREFIXES = (
@@ -80,13 +80,19 @@ DARWIN_PYTHON_TRIGGER_PREFIXES = (
 
 NATIVE_COUPLED_TOOLS = frozenset({
     "tools/build_speaker_qa_app.py",
+    "tools/build_fingerprint.py",
+    "tools/build_workbench_backend.sh",
     "tools/speaker_qa_fixture.py",
     "tools/test_build_speaker_qa_app.py",
 })
 
-# DesktopHost.swift is read as text by tests/test_workbench_frontend_contract.py.
+# These files are read or loaded by Linux contract tests outside normal Python imports.
 NATIVE_PYTHON_CONTRACT_FILES = frozenset({
     "native/Sources/DesktopHost/DesktopHost.swift",
+    "native/scripts/sign-distribution.py",
+    "native/scripts/publish-release.py",
+    "native/scripts/probe_desktop_backend.py",
+    "native/DesktopInfo.plist",
 })
 
 
@@ -179,7 +185,8 @@ def classify_paths(paths: Sequence[str], *, force_full: bool = False) -> dict[st
             scopes["darwin_python"] = True
             matched = True
         elif (
-            path.startswith("live/")
+            path in PYTHON_ROOT_FILES
+            or path.startswith("live/")
             or path.startswith("tools/")
             or path.startswith("templates/")
             or path.startswith("third_party/")

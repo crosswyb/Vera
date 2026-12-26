@@ -16,7 +16,7 @@ from contextlib import nullcontext
 from urllib.parse import urlsplit
 
 from live.artifact_writer import digest
-from live.feishu_receipts import expire, finish_detached
+from live.feishu_receipts import RECEIPT, expire, finish_detached
 from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
 from live.store import (
@@ -525,11 +525,34 @@ class FeishuSync:
 
     def __init__(self, store, cli):
         self.store, self.cli = store, cli
+        self.on_work_available = None
         self.next_expiry_check = time.monotonic() + 3600
-        with self.store.transaction() as db:
-            expire(db)
-            db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
-            db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+        with self.store.read_transaction() as db:
+            existing = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('wb_feishu_dispatch','wb_feishu_versions')"
+                )
+            }
+            has_expired = bool(
+                db.execute(
+                    "SELECT 1 FROM records WHERE kind=? AND json_extract(data,'$.expires_at')<=? LIMIT 1",
+                    (RECEIPT, time.time()),
+                ).fetchone()
+            )
+        if len(existing) < 2 or has_expired:
+            with self.store.transaction() as db:
+                if has_expired:
+                    expire(db)
+                if "wb_feishu_dispatch" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
+                if "wb_feishu_versions" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+
+    def _notify(self):
+        callback = self.on_work_available
+        if callback is not None:
+            callback()
 
     def _pin_account(self):
         return self.cli.pin_account() if isinstance(self.cli, FeishuCLI) else nullcontext()
@@ -648,6 +671,8 @@ class FeishuSync:
                      permissions_hash=digest(encode(meeting['permissions'])),
                      mode='auto' if automatic else 'review',
                      state='queued' if automatic else 'awaiting')
+        if automatic and self.on_work_available is not None:
+            self.store.notify_after_commit(db, self._notify)
 
     def enqueue_test(self, principal):
         pid = principal['project_id']
@@ -655,7 +680,9 @@ class FeishuSync:
             self.store._acl(db, principal, pid, {'owner'})
             settings = _settings(db, pid)
             require(_authorized(db, settings, pid), '请先启用并保存飞书同步设置', 409)
-            return self._insert(db, settings, pid, uid('test'), TEST_TITLE, test=True)
+            job = self._insert(db, settings, pid, uid('test'), TEST_TITLE, test=True)
+        self._notify()
+        return job
 
     def recent(self, principal, *, for_display=False, db=None):
         with self.store.read_transaction() if db is None else nullcontext(db) as db:
@@ -816,6 +843,8 @@ class FeishuSync:
                 job.update(state='queued', confirmed_by=principal['id'], confirmation=fingerprint,
                            confirmed_at=when, updated_at=when)
             self.store._put(db, JOB, job_id, job)
+        if not dismiss:
+            self._notify()
 
     def retry(self, principal, job_id, *, confirm_unknown=False):
         with self.store.transaction() as db:
@@ -831,7 +860,8 @@ class FeishuSync:
                                 _approval(job, 'retry', job['stage'], principal['id'], time.time(), job.get('confirmation'))]
             job.update(state='queued', error='', updated_at=time.time())
             self.store._put(db, JOB, job['id'], job)
-            return job
+        self._notify()
+        return job
 
     def _claim(self):
         # The idle poll uses a read connection and cannot wait behind a recording writer.

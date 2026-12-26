@@ -21,6 +21,7 @@ import {
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { MeetingRecord } from '../../lib/types'
 import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
@@ -32,7 +33,7 @@ export interface MeetingsViewProps {
   refreshFailed: boolean
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onRetryRefresh: () => void
   onOpenMeeting: (meetingId: string) => void
   onOpenNewMeeting: () => void
@@ -105,6 +106,7 @@ export const MeetingsView = memo(function MeetingsView({
     }
   }, [meetings])
 
+  const effectiveNowMs = useLiveClockMs(activeCount > 0, nowMs)
   const q = searchQuery.trim().toLowerCase()
 
   const filtered = useMemo(() => {
@@ -146,7 +148,7 @@ export const MeetingsView = memo(function MeetingsView({
 
   return (
     <section
-      ref={sectionRef}
+      ref={virtual.scrollRef}
       id="library-view"
       aria-labelledby="library-title"
       className="h-full min-h-0 overflow-y-auto vera-scroll px-7 py-6 space-y-5 bg-[var(--settings-canvas)]"
@@ -243,7 +245,7 @@ export const MeetingsView = memo(function MeetingsView({
                 {activeMeeting.title}
               </h2>
               <p className="text-[12.5px] text-[var(--body-ink)] mono-num">
-                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, nowMs)}
+                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, effectiveNowMs)}
               </p>
             </div>
           </div>
@@ -326,12 +328,12 @@ export const MeetingsView = memo(function MeetingsView({
             <span>最近更新</span>
             <span className="text-right">{isOwner ? '操作' : ''}</span>
           </div>
-          <div ref={listRef} role="list" data-glass-skip="" className="divide-y divide-[var(--line)]">
+          <div ref={listRef} role="list" className="divide-y divide-[var(--line)]">
             {virtual.paddingTop > 0 && (
-              <div aria-hidden="true" style={{ height: virtual.paddingTop }} />
+              <div aria-hidden="true" className="!border-0" style={{ height: virtual.paddingTop }} />
             )}
             {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => {
-              const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+              const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
               const isLive = m.state === 'active'
               return (
                 <div
@@ -412,7 +414,7 @@ export const MeetingsView = memo(function MeetingsView({
               )
             })}
             {virtual.paddingBottom > 0 && (
-              <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+              <div aria-hidden="true" className="!border-0" style={{ height: virtual.paddingBottom }} />
             )}
           </div>
         </div>

@@ -18,10 +18,39 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 from contextlib import contextmanager
 
 from live.store import LiveError
+
+_F_GETPATH = getattr(fcntl, "F_GETPATH", None) if sys.platform == "darwin" else None
+_F_GETPATH_BUF = b"\x00" * 1024 if _F_GETPATH is not None else None
+_LINUX_PROC_FD = sys.platform.startswith("linux")
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+
+
+def _fd_matches_canonical_path(fd: int, expected_bytes_nul: bytes, expected_str: str) -> bool:
+    """Confirm via kernel vnode/dentry lookup that an open directory FD maps to expected_str."""
+    if _F_GETPATH is not None:
+        if len(expected_bytes_nul) > 1024:
+            return False
+        try:
+            buf = fcntl.fcntl(fd, _F_GETPATH, _F_GETPATH_BUF)
+            return buf[: len(expected_bytes_nul)] == expected_bytes_nul
+        except OSError:
+            return False
+    if _LINUX_PROC_FD:
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}") == expected_str
+        except OSError:
+            return False
+    return False
+
+
+class _FenceThreadLocal(threading.local):
+    def __init__(self):
+        self.active = {}
 
 _TABLE = "local_speaker_authority_v1"
 _TRIGGER_PREFIX = "local_speaker_authority"
@@ -111,7 +140,8 @@ class SpeakerRestoreFence:
         # Copying this DB to another workspace does not borrow its authority.
         self.file_name = sha256(os.fsencode(path)).hexdigest() + ".commit"
         self.initialized = False
-        self._local = threading.local()
+        self._local = _FenceThreadLocal()
+        self._verified_location = None
 
     def _location_is_independent(self):
         return bool(self.authority is not None and self.backup_root is not None
@@ -121,29 +151,118 @@ class SpeakerRestoreFence:
                     and not self.backup_root.is_relative_to(self.authority))
 
     @contextmanager
-    def _directory(self, *, create=False, lock=False):
-        if not self._location_is_independent():
-            raise OSError("speaker authority has no independently controlled location")
-        parent = os.open(self.authority.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    def _open_verified_directory(self, *, create=False, lock=False, label="speaker authority"):
+        authority = self.authority
+        backup_root = self.backup_root
+        db_path = self.db_path
+        proof = None if create else self._verified_location
+        use_fast_path = (
+            proof is not None
+            and authority is not None
+            and backup_root is not None
+            and proof[0] == authority
+            and proof[1] == backup_root
+            and proof[2] == db_path
+        )
+        if not use_fast_path:
+            if not self._location_is_independent():
+                self._verified_location = None
+                raise OSError(f"{label} has no independently controlled location")
+            parent_str = os.fspath(authority.parent)
+            name = authority.name
+        else:
+            parent_str = proof[3]
+            name = proof[4]
+
         try:
-            name = self.authority.name
+            parent = os.open(parent_str, _DIR_OPEN_FLAGS)
+        except OSError:
+            self._verified_location = None
+            raise
+        folder = None
+        try:
+            parent_info = os.fstat(parent)
             if create:
                 try:
                     os.mkdir(name, 0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
-            folder = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=parent)
             try:
-                info = os.fstat(folder)
-                if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                    raise PermissionError("speaker authority directory must be private")
-                if lock:
-                    fcntl.flock(folder, fcntl.LOCK_EX)
-                yield folder
-            finally:
-                os.close(folder)
+                folder = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent)
+            except OSError:
+                self._verified_location = None
+                raise
         finally:
             os.close(parent)
+
+        try:
+            info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                self._verified_location = None
+                raise PermissionError(f"{label} directory must be private")
+
+            if use_fast_path:
+                # Re-verify parent/folder (dev, ino) AND kernel canonical path so replacing
+                # or renaming+symlinking ANY ancestor or leaf directory fails closed.
+                if (
+                    parent_info.st_dev != proof[5]
+                    or parent_info.st_ino != proof[6]
+                    or info.st_dev != proof[7]
+                    or info.st_ino != proof[8]
+                    or not _fd_matches_canonical_path(folder, proof[9], proof[10])
+                ):
+                    self._verified_location = None
+                    if not self._location_is_independent():
+                        raise OSError(f"{label} has no independently controlled location")
+                    auth_str = os.fspath(authority)
+                    auth_bytes_nul = os.fsencode(auth_str) + b"\x00"
+                    if _fd_matches_canonical_path(folder, auth_bytes_nul, auth_str):
+                        self._verified_location = (
+                            authority,
+                            backup_root,
+                            db_path,
+                            os.fspath(authority.parent),
+                            authority.name,
+                            parent_info.st_dev,
+                            parent_info.st_ino,
+                            info.st_dev,
+                            info.st_ino,
+                            auth_bytes_nul,
+                            auth_str,
+                        )
+                    elif _F_GETPATH is not None or _LINUX_PROC_FD:
+                        raise OSError(f"{label} directory changed during verification")
+            else:
+                auth_str = os.fspath(authority)
+                auth_bytes_nul = os.fsencode(auth_str) + b"\x00"
+                if _fd_matches_canonical_path(folder, auth_bytes_nul, auth_str):
+                    self._verified_location = (
+                        authority,
+                        backup_root,
+                        db_path,
+                        parent_str,
+                        name,
+                        parent_info.st_dev,
+                        parent_info.st_ino,
+                        info.st_dev,
+                        info.st_ino,
+                        auth_bytes_nul,
+                        auth_str,
+                    )
+                elif _F_GETPATH is not None or _LINUX_PROC_FD:
+                    self._verified_location = None
+                    raise OSError(f"{label} directory changed during verification")
+
+            if lock:
+                fcntl.flock(folder, fcntl.LOCK_EX)
+            yield folder
+        finally:
+            os.close(folder)
+
+    def _directory(self, *, create=False, lock=False):
+        return self._open_verified_directory(
+            create=create, lock=lock, label="speaker authority"
+        )
 
     def _read(self, directory):
         fd = os.open(self.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,

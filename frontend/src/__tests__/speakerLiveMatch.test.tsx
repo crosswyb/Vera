@@ -1,11 +1,11 @@
-import {cleanup, fireEvent, render, screen} from '@testing-library/react'
+import {act, cleanup, fireEvent, render, screen} from '@testing-library/react'
 import {afterEach, expect, it, vi} from 'vitest'
 import {SpeakerLiveMatch} from '../components/meeting/SpeakerLiveMatch'
 
 import {SpeakerEpoch, SpeakerViewFence} from '../components/meeting/SpeakerViewFence'
 import {SpeakerEnrollment} from '../components/meeting/SpeakerEnrollment'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.useRealTimers() })
 
 it('keeps the panel open across a new recording but drops the old identity and actions', async () => {
   let version = 1
@@ -64,21 +64,29 @@ it('shows distinct non-identifying copy for stale authority and unconsented new 
 })
 
 it('keeps SpeakerLiveMatch open inside SpeakerViewFence(preserveShell) across privacy-status generation bumps', async () => {
-  let stamp = 'a'.repeat(64)
-  const api = vi.fn(async (path: string) => {
-    if (path === '/live/v2/speaker-privacy-status') return {available: true, stamp}
-    if (path.endsWith('/permission')) {
-      return {state: 'live_match', use_version: 1, expires_at: Math.floor(Date.now()/1000) + 60, may_enable: false}
-    }
-    return {state: 'suggested', use_version: 1, display_name: stamp.startsWith('a') ? '合成一' : '合成二',
-      reference: {segment_id: 'qa', revision: 1}, task_id: 'a'.repeat(32), decision_version: 'b'.repeat(64)}
-  })
-  render(<SpeakerViewFence preserveShell api={api as never}><SpeakerLiveMatch api={api as never} meetingId="qa" current={() => true}/></SpeakerViewFence>)
-  fireEvent.click(await screen.findByRole('button', {name: /本场实时核对/}))
-  expect(await screen.findByText(/合成一/)).toBeVisible()
-  stamp = 'b'.repeat(64)
-  expect(await screen.findByText(/合成二/, {}, {timeout: 2000})).toBeVisible()
-  expect(screen.getByRole('button', {name: '收起实时核对'})).toHaveAttribute('aria-expanded', 'true')
+  vi.useFakeTimers()
+  try {
+    let stamp = 'a'.repeat(64)
+    const api = vi.fn(async (path: string) => {
+      if (path === '/live/v2/speaker-privacy-status') return {available: true, stamp}
+      if (path.endsWith('/permission')) {
+        return {state: 'live_match', use_version: 1, expires_at: Math.floor(Date.now()/1000) + 60, may_enable: false}
+      }
+      return {state: 'suggested', use_version: 1, display_name: stamp.startsWith('a') ? '合成一' : '合成二',
+        reference: {segment_id: 'qa', revision: 1}, task_id: 'a'.repeat(32), decision_version: 'b'.repeat(64)}
+    })
+    render(<SpeakerViewFence preserveShell api={api as never}><SpeakerLiveMatch api={api as never} meetingId="qa" current={() => true}/></SpeakerViewFence>)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    fireEvent.click(screen.getByRole('button', {name: /本场实时核对/}))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByText(/合成一/)).toBeVisible()
+    stamp = 'b'.repeat(64)
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    expect(screen.getByText(/合成二/)).toBeVisible()
+    expect(screen.getByRole('button', {name: '收起实时核对'})).toHaveAttribute('aria-expanded', 'true')
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('blocks comparison enrollment unless room environment is explicitly selected', async () => {

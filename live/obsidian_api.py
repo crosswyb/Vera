@@ -131,7 +131,7 @@ def register_obsidian(app, wb, project_minutes):
 
     @api.get("/meetings/<mid>/exports")
     def jobs(mid):
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             service.owner(db, g.member)
             wb._meeting(db, g.member, mid)
             rows = [
@@ -144,7 +144,7 @@ def register_obsidian(app, wb, project_minutes):
 
     @api.get("/meetings/<mid>/exports/<jid>")
     def job(mid, jid):
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             service.owner(db, g.member)
             wb._meeting(db, g.member, mid)
             record = wb.store._get(db, ART, jid)
@@ -373,7 +373,7 @@ def register_obsidian(app, wb, project_minutes):
             "不是有效的会议定位链接",
             400,
         )
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             service.owner(db, g.member)
             all_records = scoped(db, ART, g.member)
             from live.obsidian_relations import accessible
@@ -434,7 +434,7 @@ def register_obsidian(app, wb, project_minutes):
             "文件标识无效",
             400,
         )
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             v = service.grant(db, g.member, vid)
             r = wb.store._get(db, ART, val["artifact_id"])
             require(

@@ -105,6 +105,9 @@ class MinutesFence(SpeakerRestoreFence):
         self.bootstrap_error = False
         self._unsettled_lock = threading.Lock()
         self._unsettled_after = None
+        self._state_lock = threading.Lock()
+        self._active_writes = {}
+        self._read_snapshots = {}
 
     def _try_settle_unsettled(self):
         if self._unsettled_after is None:
@@ -129,38 +132,10 @@ class MinutesFence(SpeakerRestoreFence):
             except OSError as exc:
                 return exc
 
-    @contextmanager
     def _directory(self, *, create=False, lock=False):
-        if not self._location_is_independent():
-            raise OSError("minutes authority has no independently controlled location")
-        parent = os.open(
-            self.authority.parent,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
+        return self._open_verified_directory(
+            create=create, lock=lock, label="minutes authority"
         )
-        folder = None
-        try:
-            name = self.authority.name
-            if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
-            folder = os.open(
-                name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
-                dir_fd=parent,
-            )
-        finally:
-            os.close(parent)
-        try:
-            info = os.fstat(folder)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise PermissionError("minutes authority directory must be private")
-            if lock:
-                fcntl.flock(folder, fcntl.LOCK_EX)
-            yield folder
-        finally:
-            os.close(folder)
 
     def _read_state(self, directory):
         fd = os.open(
@@ -450,10 +425,28 @@ class MinutesFence(SpeakerRestoreFence):
             WHEN OLD.kind IN ('wb_voice_local_profile','wb_speaker_stable_window')
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
+        # V4 additive triggers cover PR #137 local voice undo/live-seg records and
+        # PR #131 wb_local_passage_meta mutations so DB-only rollback cannot resurrect them.
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_insert_v4 AFTER INSERT ON records
+            WHEN NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v4 AFTER UPDATE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+              OR NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_delete_v4 AFTER DELETE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
         existing_tables = {
             row[0]
             for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance')"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance','wb_local_passage_meta')"
             )
         }
         if "wb_local_material" in existing_tables:
@@ -462,32 +455,59 @@ class MinutesFence(SpeakerRestoreFence):
                     f"CREATE TRIGGER IF NOT EXISTS wm_guard_local_material_{ev} AFTER {ev} ON wb_local_material"
                     " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
                 )
+        if "wb_local_passage_meta" in existing_tables:
+            for ev in ("update", "delete"):
+                db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS wm_guard_local_passage_meta_{ev} AFTER {ev} ON wb_local_passage_meta"
+                    " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
+                )
         if "wb_local_material_maintenance" in existing_tables:
-            db.execute(
-                "CREATE TRIGGER IF NOT EXISTS wm_guard_local_material_maint_update AFTER UPDATE ON wb_local_material_maintenance"
+            # Only rotate witness when generation changes (material deletion/invalidation);
+            # offline FTS compaction updates maintained_generation outside LiveStore and
+            # must not self-quarantine the witness. Upgrade existing triggers safely.
+            maint_trigger_sql = (
+                "CREATE TRIGGER wm_guard_local_material_maint_update"
+                " AFTER UPDATE ON wb_local_material_maintenance"
+                " WHEN OLD.generation IS NOT NEW.generation"
                 " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
             )
+            cur_maint = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
+            ).fetchone()
+            if not cur_maint or cur_maint[0] != maint_trigger_sql:
+                db.execute("DROP TRIGGER IF EXISTS wm_guard_local_material_maint_update")
+                db.execute(maint_trigger_sql)
 
     def begin(self, db):
-        active = getattr(self._local, "active", None)
-        if active is None:
-            active = self._local.active = {}
-        active[db] = (self.token(db), self._protected_seq(db))
+        tid = threading.get_ident()
+        tok = self.token(db)
+        seq = self._protected_seq(db)
+        with self._state_lock:
+            self._active_writes[db] = (tid, tok, seq)
+
+    def mark_unfenced_read(self, db):
+        tid = threading.get_ident()
+        with self._state_lock:
+            self._read_snapshots[db] = (tid, "unfenced")
 
     def begin_read(self, db):
         # WAL readers keep one SQLite snapshot even if another normal writer
         # commits immediately afterwards. Capture the independent witness and
         # that exact snapshot together, not a live marker halfway into a read.
-        reads = getattr(self._local, "read_snapshots", None)
-        if reads is None:
-            reads = self._local.read_snapshots = {}
-        reads[db] = "mismatch"
+        # Fail closed at fenced transaction entry so no branch inside a
+        # fenced=True read can silently bypass rollback detection.
+        tid = threading.get_ident()
+        with self._state_lock:
+            self._read_snapshots[db] = (tid, "mismatch")
         if self.bootstrap_error:
-            return
+            raise LiveError(_DENY, 409)
         settle_err = self._try_settle_unsettled()
         if settle_err is not None:
-            reads[db] = "transient" if _is_transient_os_error(settle_err) else "mismatch"
-            return
+            if _is_transient_os_error(settle_err):
+                with self._state_lock:
+                    self._read_snapshots[db] = (tid, "transient")
+                raise LiveError(_BUSY, 503) from settle_err
+            raise LiveError(_DENY, 409) from settle_err
         try:
             with self._directory() as folder:
                 fcntl.flock(folder, fcntl.LOCK_SH)
@@ -496,48 +516,89 @@ class MinutesFence(SpeakerRestoreFence):
                 if expected and (
                     expected == committed or (pending is not None and expected == pending)
                 ):
-                    reads[db] = "ok"
+                    with self._state_lock:
+                        self._read_snapshots[db] = (tid, "ok")
+                    return
         except OSError as exc:
             # Distinguish transient OS resource exhaustion (EMFILE/ENOSPC/EBUSY)
             # from missing/tampered authority files so temporary spikes return 503.
-            reads[db] = "transient" if _is_transient_os_error(exc) else "mismatch"
+            if _is_transient_os_error(exc):
+                with self._state_lock:
+                    self._read_snapshots[db] = (tid, "transient")
+                raise LiveError(_BUSY, 503) from exc
+            raise LiveError(_DENY, 409) from exc
+        raise LiveError(_DENY, 409)
 
     def end_read(self, db):
-        getattr(self._local, "read_snapshots", {}).pop(db, None)
+        with self._state_lock:
+            self._read_snapshots.pop(db, None)
 
     def require_current(self, db):
-        if self.bootstrap_error:
-            raise LiveError(_DENY, 409)
-        settle_err = self._try_settle_unsettled()
-        if settle_err is not None:
-            if _is_transient_os_error(settle_err):
-                raise LiveError(_BUSY, 503) from settle_err
-            raise LiveError(_DENY, 409) from settle_err
-        reads = getattr(self._local, "read_snapshots", {})
-        if db in reads:
-            state = reads[db]
+        tid = threading.get_ident()
+        with self._state_lock:
+            read_entry = self._read_snapshots.get(db)
+            write_entry = self._active_writes.get(db)
+        if read_entry is not None:
+            owner_tid, state = read_entry
+            if owner_tid != tid:
+                raise RuntimeError(
+                    "check_current() cannot be called from a different thread than the transaction owner"
+                )
+            if state == "unfenced":
+                raise RuntimeError(
+                    "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
+                )
+            if self.bootstrap_error:
+                raise LiveError(_DENY, 409)
+            settle_err = self._try_settle_unsettled()
+            if settle_err is not None:
+                if _is_transient_os_error(settle_err):
+                    raise LiveError(_BUSY, 503) from settle_err
+                raise LiveError(_DENY, 409) from settle_err
             if state == "ok":
                 return
             if state == "transient":
                 raise LiveError(_BUSY, 503)
             raise LiveError(_DENY, 409)
-        active = getattr(self._local, "active", {})
-        expected = active[db][0] if db in active else self.token(db)
-        try:
-            with self._directory() as folder:
-                committed, pending = self._read_state(folder)
-                if expected and (
-                    expected == committed or (pending is not None and expected == pending)
-                ):
-                    return
-        except OSError as exc:
-            if _is_transient_os_error(exc):
-                raise LiveError(_BUSY, 503) from exc
-        raise LiveError(_DENY, 409)
+        if write_entry is not None:
+            owner_tid, expected, _seq = write_entry
+            if owner_tid != tid:
+                raise RuntimeError(
+                    "check_current() cannot be called from a different thread than the transaction owner"
+                )
+            if self.bootstrap_error:
+                raise LiveError(_DENY, 409)
+            settle_err = self._try_settle_unsettled()
+            if settle_err is not None:
+                if _is_transient_os_error(settle_err):
+                    raise LiveError(_BUSY, 503) from settle_err
+                raise LiveError(_DENY, 409) from settle_err
+            try:
+                with self._directory() as folder:
+                    fcntl.flock(folder, fcntl.LOCK_SH)
+                    committed, pending = self._read_state(folder)
+                    if expected and (
+                        expected == committed
+                        or (pending is not None and expected == pending)
+                    ):
+                        return
+            except OSError as exc:
+                if _is_transient_os_error(exc):
+                    raise LiveError(_BUSY, 503) from exc
+            raise LiveError(_DENY, 409)
+        raise RuntimeError(
+            "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
+        )
 
     @contextmanager
     def committing(self, db):
-        before, before_seq = getattr(self._local, "active", {}).get(db, (None, None))
+        with self._state_lock:
+            entry = self._active_writes.get(db)
+        if entry is not None and entry[0] != threading.get_ident():
+            raise RuntimeError(
+                "committing() cannot be called from a different thread than the transaction owner"
+            )
+        before, before_seq = (entry[1], entry[2]) if entry is not None else (None, None)
         after = self.token(db)
         after_seq = self._protected_seq(db)
         if before == after and before_seq == after_seq:
@@ -632,7 +693,8 @@ class MinutesFence(SpeakerRestoreFence):
             dir_cm.__exit__(None, None, None)
 
     def end(self, db):
-        getattr(self._local, "active", {}).pop(db, None)
+        with self._state_lock:
+            self._active_writes.pop(db, None)
 
 
 def install(app, wb, init):

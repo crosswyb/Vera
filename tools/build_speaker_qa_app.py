@@ -6,6 +6,8 @@ The target must already include the native QA guard, test backend adapter and re
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -206,27 +208,54 @@ def verify_frontend(src, root):
     return actual
 
 
+@contextmanager
+def _locked_cache_directory(path, lock):
+    """Keep cleanup and SwiftPM writers from replacing a directory in use."""
+    require(path.resolve() == path, "Unexpected link in QA cache path")
+    private_node(path, 0o700, directory=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, lock)
+        require(os.path.samestat(os.fstat(fd), path.lstat()), "QA cache directory changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def qa_cache_root(origin, *, use_cache=True, clean=False):
     """Return a private persistent cache root under gitignored native/.build/qa-app-scratch, or None."""
     if not use_cache or os.environ.get("VERA_NO_QA_CACHE") == "1":
         return None
     origin_resolved = Path(origin).resolve()
-    native_dir = origin_resolved / "native"
-    if not native_dir.is_dir():
-        return None
     cache_root = origin_resolved / QA_CACHE_REL
-    if clean and os.path.lexists(cache_root):
-        if cache_root.is_symlink():
-            cache_root.unlink()
-        else:
-            shutil.rmtree(cache_root)
     try:
-        cache_root.mkdir(parents=True, exist_ok=True)
-        cache_root.chmod(0o700)
-        entry = cache_root.lstat()
-        if entry.st_uid != os.geteuid() or not stat.S_ISDIR(entry.st_mode) or (entry.st_mode & 0o022):
-            return None
-    except OSError:
+        for parent in (origin_resolved / "native", cache_root.parent):
+            if parent == cache_root.parent:
+                parent.mkdir(mode=0o700, exist_ok=True)
+            entry = parent.lstat()
+            if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+                return None
+        cache_root.mkdir(mode=0o700, exist_ok=True)
+        with _locked_cache_directory(cache_root, fcntl.LOCK_EX) as fd:
+            marker = cache_root / ".vera-qa-cache"
+            if not os.path.lexists(marker):
+                # Older caches contain only SwiftPM scratch and content-addressed bins.
+                if set(os.listdir(fd)) - {"bins", "scratch"}:
+                    return None
+                private_write(marker, QA_CACHE_SCHEMA + "\n")
+            private_node(marker, 0o600)
+            if marker.read_bytes() != (QA_CACHE_SCHEMA + "\n").encode():
+                return None
+            if clean:
+                for name in os.listdir(fd):
+                    if name == marker.name:
+                        continue
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+    except (OSError, ValueError):
         return None
     return cache_root
 
@@ -257,13 +286,13 @@ def native_build_fingerprint(src, defines, product_names, swift_version):
 def _load_cached_products(cache_entry, product_names):
     """Return {name: Path} if cache_entry has verified private binaries for all product_names, else None."""
     manifest_path = cache_entry / "manifest.json"
-    if not cache_entry.is_dir() or cache_entry.is_symlink() or not manifest_path.is_file():
-        return None
     try:
+        private_node(cache_entry, 0o700, directory=True)
+        private_node(manifest_path, 0o600)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if manifest.get("schema") != QA_CACHE_SCHEMA:
+    if not isinstance(manifest, dict) or manifest.get("schema") != QA_CACHE_SCHEMA:
         return None
     expected = manifest.get("products")
     if not isinstance(expected, dict):
@@ -272,12 +301,11 @@ def _load_cached_products(cache_entry, product_names):
     for name in product_names:
         expected_sha = expected.get(name)
         binary = cache_entry / name
-        if not isinstance(expected_sha, str) or not binary.is_file() or binary.is_symlink():
-            return None
-        info = binary.lstat()
-        if info.st_uid != os.geteuid() or (info.st_mode & 0o022) or info.st_nlink != 1:
-            return None
-        if sha(binary) != expected_sha:
+        try:
+            private_node(binary, 0o700)
+            if sha(binary) != expected_sha:
+                return None
+        except (OSError, ValueError):
             return None
         resolved[name] = binary
     return resolved
@@ -286,8 +314,9 @@ def _load_cached_products(cache_entry, product_names):
 def _store_cached_products(cache_dir, fingerprint, built_paths):
     """Atomically store compiled binaries into the content-addressed QA binary cache."""
     bins_root = cache_dir / "bins"
-    bins_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_node(bins_root, 0o700, directory=True)
     final_dir = bins_root / fingerprint
+    require(not final_dir.is_symlink(), "Unexpected link in QA cache entry")
     if final_dir.exists():
         if _load_cached_products(final_dir, list(built_paths)) is not None:
             return
@@ -310,34 +339,51 @@ def _store_cached_products(cache_dir, fingerprint, built_paths):
         raise
 
 
-def build_native_products(src, build_root, defines, worker_lab, *, cache_root=None):
-    """Build (or reuse from verified content-addressed cache) DesktopHost and optional SpeakerWorker."""
-    product_names = ["DesktopHost", "SpeakerWorker"] if worker_lab else ["DesktopHost"]
-    fingerprint = None
-    if cache_root is not None:
-        swift_version = run("/usr/bin/swift", "--version", capture=True).stdout.strip()
-        fingerprint = native_build_fingerprint(src, defines, product_names, swift_version)
-        cached = _load_cached_products(cache_root / "bins" / fingerprint, product_names)
-        if cached is not None:
-            return cached, True
-
-    if cache_root is not None:
-        profile_key = hashlib.sha256("\n".join(sorted(defines)).encode("utf-8")).hexdigest()[:16]
-        scratch = cache_root / "scratch" / profile_key
-        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    else:
-        scratch = build_root / "swift-build"
-
+def _compile_native_products(src, scratch, defines, product_names):
     flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release"]
     for define in defines:
         flags += ["-Xswiftc", f"-D{define}"]
     for product in product_names:
         run("/usr/bin/swift", "build", *flags, "--product", product, "--disable-automatic-resolution")
     bin_dir = Path(run("/usr/bin/swift", "build", *flags, "--show-bin-path", capture=True).stdout.strip())
-    built = {product: bin_dir / product for product in product_names}
-    if cache_root is not None and fingerprint is not None:
-        _store_cached_products(cache_root, fingerprint, built)
-    return built, False
+    require(bin_dir.resolve().is_relative_to(scratch.resolve()), "SwiftPM output escaped QA scratch")
+    return {product: bin_dir / product for product in product_names}
+
+
+def build_native_products(src, build_root, defines, worker_lab, *, cache_root=None, pin_for_staging=False):
+    """Build (or reuse from verified content-addressed cache) DesktopHost and optional SpeakerWorker."""
+    product_names = ["DesktopHost", "SpeakerWorker"] if worker_lab else ["DesktopHost"]
+    if cache_root is None:
+        return _compile_native_products(src, build_root / "swift-build", defines, product_names), False
+
+    with _locked_cache_directory(cache_root, fcntl.LOCK_SH):
+        for folder in (cache_root / "bins", cache_root / "scratch"):
+            folder.mkdir(mode=0o700, exist_ok=True)
+            private_node(folder, 0o700, directory=True)
+        swift_version = run("/usr/bin/swift", "--version", capture=True).stdout.strip()
+        fingerprint = native_build_fingerprint(src, defines, product_names, swift_version)
+        entry = cache_root / "bins" / fingerprint
+        profile_key = hashlib.sha256("\n".join(sorted(defines)).encode("utf-8")).hexdigest()[:16]
+        scratch = cache_root / "scratch" / profile_key
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        # A later candidate may reuse this profile as soon as its predecessor
+        # finishes compiling, even while the earlier frontend is still building.
+        with _locked_cache_directory(scratch, fcntl.LOCK_EX):
+            cached = _load_cached_products(entry, product_names)
+            hit = cached is not None
+            if not hit:
+                built = _compile_native_products(src, scratch, defines, product_names)
+                _store_cached_products(cache_root, fingerprint, built)
+                cached = _load_cached_products(entry, product_names)
+                require(cached is not None, "Unable to verify cached QA products")
+            if pin_for_staging:
+                # A concurrent --clean may run while frontend verification finishes.
+                staging = build_root / "pinned-native"
+                staging.mkdir(mode=0o700)
+                for product, binary in cached.items():
+                    copy_file_cow(binary, staging / product, mode=0o700)
+                return {product: staging / product for product in product_names}, hit
+            return cached, hit
 
 
 # These weights are a local, optional laboratory fixture, never a distributable or production model.
@@ -480,7 +526,7 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
     with ThreadPoolExecutor(max_workers=2) as pool:
         frontend_future = pool.submit(verify_frontend, src, build_root)
         native_future = pool.submit(
-            build_native_products, src, build_root, defines, worker_lab, cache_root=cache_root
+            build_native_products, src, build_root, defines, worker_lab, cache_root=cache_root, pin_for_staging=True
         )
         assets = frontend_future.result()
         built_products, _ = native_future.result()

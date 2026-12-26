@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from live.model_budget import ModelBudget
-from live.provider_settings import ModelService
+from live.provider_settings import ModelService, ProviderSettings
 from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, QuestionAction, Utterance
@@ -127,11 +127,20 @@ class ExecutionTest(unittest.TestCase):
         self.assertNotIn("thinking", generic)
         self.assertNotIn("reasoning_effort", generic)
 
-    def test_old_settings_load_without_migration_and_fast_mode_is_public(self):
-        saved = self.model().config.model_dump()
-        saved.pop("detection_mode", None)
-        reopened = ModelService.model_validate(saved)
-        self.assertEqual(reopened.detection_mode, "fast")
+    def test_legacy_settings_without_detection_mode_reopen_fast_without_rewriting(self):
+        path = self.root / "legacy-model.json"
+        saved = {"revision": 7, "model": {"name": "synthetic-legacy", "thinking": "enabled"},
+                 "search": {"enabled": False}}
+        original = json.dumps(saved).encode()
+        path.write_bytes(original)
+        settings = ProviderSettings(path)
+        self.assertEqual(settings.load_error, "")
+        self.assertEqual(settings.current.revision, 7)
+        self.assertEqual(settings.current.model.name, "synthetic-legacy")
+        self.assertEqual(settings.public()["model"]["detection_mode"], "fast")
+        self.assertEqual(settings.current.model.payload("fixture", {}, detection=True)["thinking"]["type"], "disabled")
+        self.assertEqual(settings.current.model.payload("fixture", {})["thinking"]["type"], "enabled")
+        self.assertEqual(path.read_bytes(), original)
 
     def test_backlog_is_drained_in_bounded_batches_without_skipping_or_replay(self):
         for n in range(41):
@@ -197,6 +206,35 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaises((LiveError, ValueError)):
             self.wb.commit_decisions(self.agent, work, Decisions.model_validate({"actions": actions}))
         self.assertEqual(self.wb.snapshot(self.owner, self.mid)["questions"], [])
+
+    def test_frozen_probe_checks_claim_order_even_when_searches_arrive_out_of_order(self):
+        from tools.probe_workbench_execution import verify_research_order
+
+        queries = [f"synthetic request {n}" for n in range(41)] + ["synthetic manual"]
+        questions = [{"id": str(n), "public_query": query} for n, query in enumerate(queries)]
+        running = {"0", "1"}
+        claims = [0, 1, 41, 40, *range(2, 40)]
+        arrivals = [queries[n] for n in (0, 1, 40, 2, 41, *range(3, 40))]
+
+        def check(order, searches):
+            mid = self.wb.create(self.owner, NewMeeting(title="合成领取顺序", data_scope="synthetic"))["id"]
+            with self.wb.store.transaction() as db:
+                meeting = self.wb._meeting(db, self.owner, mid)
+                for n in order:
+                    self.wb._event(db, meeting, "research.started", {"question_id": str(n)})
+                self.wb._save(db, meeting)
+            return verify_research_order(self.wb.store.path, mid, questions, running, searches)
+
+        self.assertEqual(check(claims, arrivals), [queries[n] for n in claims])
+        for index in (2, 3):
+            late = claims.copy()
+            late[index], late[4] = late[4], late[index]
+            with self.subTest(index=index), self.assertRaisesRegex(AssertionError, "claim order"):
+                check(late, [queries[n] for n in claims])
+        with self.assertRaisesRegex(AssertionError, "claimed exactly once"):
+            check([*claims[:-1], claims[-2]], arrivals)
+        with self.assertRaisesRegex(AssertionError, "search exactly once"):
+            check(claims, [*arrivals[:-1], arrivals[-2]])
 
     def test_explicit_request_passes_old_inferred_work_and_full_backlog(self):
         for n in range(21):

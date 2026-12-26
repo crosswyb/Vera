@@ -41,25 +41,43 @@ export const MaterialsView = memo(function MaterialsView({
   const fetchArtifactRef = useRef(fetchArtifact)
   fetchArtifactRef.current = fetchArtifact
   const catalogRef = useRef<HTMLElement | null>(null)
+  const catalogListRef = useRef<HTMLDivElement | null>(null)
   const materialListRef = useRef<HTMLElement | null>(null)
+  const materialItemsRef = useRef<HTMLDivElement | null>(null)
 
   const q = searchQuery.trim().toLowerCase()
+
+  // Home sends meeting metadata once, separately from each document.
+  const { countsByMeeting, catalogMeetings, meetingById } = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of materials) {
+      counts.set(item.meeting_id, (counts.get(item.meeting_id) ?? 0) + 1)
+    }
+    const catalog: MeetingRecord[] = []
+    const byId = new Map<string, MeetingRecord>()
+    for (const meeting of meetings) {
+      byId.set(meeting.id, meeting)
+      if (counts.has(meeting.id)) catalog.push(meeting)
+    }
+    return { countsByMeeting: counts, catalogMeetings: catalog, meetingById: byId }
+  }, [meetings, materials])
 
   const filteredMaterials = useMemo(() => {
     const out: MaterialItem[] = []
     for (let i = 0; i < materials.length; i++) {
       const mat = materials[i]
       if (selectedMeetingId !== 'all' && mat.meeting_id !== selectedMeetingId) continue
-      if (meetingFilter === 'active' && mat.meeting_state !== 'active') continue
-      if (meetingFilter === 'ended' && mat.meeting_state !== 'ended') continue
-      if (meetingFilter === 'import' && mat.meeting_input_kind !== 'audio_file') continue
+      const meeting = meetingById.get(mat.meeting_id)
+      if (meetingFilter === 'active' && (meeting?.state ?? mat.meeting_state) !== 'active') continue
+      if (meetingFilter === 'ended' && (meeting?.state ?? mat.meeting_state) !== 'ended') continue
+      if (meetingFilter === 'import' && (meeting?.input_kind ?? mat.meeting_input_kind) !== 'audio_file') continue
       if (statusFilter === 'saved' && mat.state !== 'saved') continue
-      if (statusFilter === 'stale' && mat.state !== 'stale') continue
-      if (statusFilter === 'trouble' && !['failed', 'error', 'trouble'].includes(mat.state || '')) {
+      if (statusFilter === 'stale' && mat.state !== 'stale' && mat.basis_stale !== true) continue
+      if (statusFilter === 'trouble' && !['failed', 'error', 'trouble', 'save_failed', 'conflict'].includes(mat.state || '')) {
         continue
       }
       if (q) {
-        const hay = `${mat.title} ${mat.meeting_title || ''}`.toLowerCase()
+        const hay = `${mat.title} ${meeting?.title || mat.meeting_title || ''}`.toLowerCase()
         if (!hay.includes(q)) continue
       }
       out.push(mat)
@@ -70,7 +88,7 @@ export const MaterialsView = memo(function MaterialsView({
       return sortOrder === 'new' ? tb - ta : ta - tb
     })
     return out
-  }, [materials, selectedMeetingId, meetingFilter, statusFilter, q, sortOrder])
+  }, [materials, meetingById, selectedMeetingId, meetingFilter, statusFilter, q, sortOrder])
 
   const selectedMaterial = useMemo(
     () => filteredMaterials.find((m) => m.id === selectedMaterialId) ?? filteredMaterials[0] ?? null,
@@ -142,29 +160,12 @@ export const MaterialsView = memo(function MaterialsView({
     }
   }, [selectedMaterial?.id])
 
-  // Meetings that have materials + O(1) title lookup
-  const { countsByMeeting, catalogMeetings, meetingTitleById } = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (let i = 0; i < materials.length; i++) {
-      const mid = materials[i].meeting_id
-      counts.set(mid, (counts.get(mid) ?? 0) + 1)
-    }
-    const catalog: MeetingRecord[] = []
-    const titles = new Map<string, string>()
-    for (let i = 0; i < meetings.length; i++) {
-      const m = meetings[i]
-      titles.set(m.id, m.title)
-      if ((counts.get(m.id) ?? 0) > 0) {
-        catalog.push(m)
-      }
-    }
-    return { countsByMeeting: counts, catalogMeetings: catalog, meetingTitleById: titles }
-  }, [meetings, materials])
-
   const catalogVirtual = useVirtualWindow({
     count: catalogMeetings.length,
-    estimateSize: 38,
+    estimateSize: 36,
+    itemGap: 4,
     scrollRef: catalogRef,
+    listRef: catalogListRef,
     overscan: 10,
     threshold: 80,
     resetKey: catalogMeetings.length,
@@ -172,8 +173,10 @@ export const MaterialsView = memo(function MaterialsView({
 
   const materialVirtual = useVirtualWindow({
     count: filteredMaterials.length,
-    estimateSize: 76,
+    estimateSize: 72,
+    itemGap: 6,
     scrollRef: materialListRef,
+    listRef: materialItemsRef,
     overscan: 10,
     threshold: 80,
     resetKey: `${selectedMeetingId}:${meetingFilter}:${statusFilter}:${sortOrder}:${q}`,
@@ -236,15 +239,14 @@ export const MaterialsView = memo(function MaterialsView({
       <div className="flex-1 min-h-0 grid grid-cols-[220px_300px_minmax(0,1fr)] overflow-hidden">
         {/* Col 1: Meeting Catalog */}
         <nav
-          ref={catalogRef}
+          ref={catalogVirtual.scrollRef}
           aria-label="会议目录"
-          data-glass-skip=""
-          className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] bg-[var(--settings-canvas)] p-3 space-y-1"
+          className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] bg-[var(--settings-canvas)] p-3"
         >
           <button
             type="button"
             onClick={() => setSelectedMeetingId('all')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-colors ${
+            className={`w-full mb-1 flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-colors ${
               selectedMeetingId === 'all'
                 ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                 : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
@@ -253,57 +255,62 @@ export const MaterialsView = memo(function MaterialsView({
             <span>全部会议</span>
             <span className="mono-num text-[11.5px] opacity-80">{materials.length}</span>
           </button>
-          {catalogVirtual.paddingTop > 0 && (
-            <div aria-hidden="true" style={{ height: catalogVirtual.paddingTop, marginTop: 0 }} />
-          )}
-          {catalogMeetings
-            .slice(catalogVirtual.startIndex, catalogVirtual.endIndex)
-            .map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setSelectedMeetingId(m.id)}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] text-left transition-colors ${
-                  selectedMeetingId === m.id
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                    : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
-                }`}
-              >
-                <span className="truncate">{m.title}</span>
-                <span className="mono-num text-[11px] opacity-75 shrink-0">
-                  {countsByMeeting.get(m.id) ?? 0}
-                </span>
-              </button>
-            ))}
-          {catalogVirtual.paddingBottom > 0 && (
-            <div aria-hidden="true" style={{ height: catalogVirtual.paddingBottom }} />
-          )}
+          <div ref={catalogListRef} className="flex flex-col">
+            {catalogVirtual.paddingTop > 0 && (
+              <div aria-hidden="true" className="shrink-0" style={{ height: catalogVirtual.paddingTop }} />
+            )}
+            {catalogMeetings
+              .slice(catalogVirtual.startIndex, catalogVirtual.endIndex)
+              .map((m, offset) => {
+                const idx = catalogVirtual.startIndex + offset
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedMeetingId(m.id)}
+                    className={`${idx < catalogMeetings.length - 1 ? 'mb-1 ' : ''}w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] text-left transition-colors ${
+                      selectedMeetingId === m.id
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                        : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
+                    }`}
+                  >
+                    <span className="truncate">{m.title}</span>
+                    <span className="mono-num text-[11px] opacity-75 shrink-0">
+                      {countsByMeeting.get(m.id) ?? 0}
+                    </span>
+                  </button>
+                )
+              })}
+            {catalogVirtual.paddingBottom > 0 && (
+              <div aria-hidden="true" className="shrink-0" style={{ height: catalogVirtual.paddingBottom }} />
+            )}
+          </div>
         </nav>
 
         {/* Col 2: Material Index */}
         <section
-          ref={materialListRef}
+          ref={materialVirtual.scrollRef}
           aria-label="资料列表"
-          data-glass-skip=""
-          className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] p-3 space-y-1.5"
+          className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] p-3"
         >
           {filteredMaterials.length === 0 ? (
             <p className="py-12 text-center text-[13px] text-[var(--muted)]">暂无匹配的资料。</p>
           ) : (
-            <>
+            <div ref={materialItemsRef} className="flex flex-col">
               {materialVirtual.paddingTop > 0 && (
-                <div aria-hidden="true" style={{ height: materialVirtual.paddingTop, marginTop: 0 }} />
+                <div aria-hidden="true" className="shrink-0" style={{ height: materialVirtual.paddingTop }} />
               )}
               {filteredMaterials
                 .slice(materialVirtual.startIndex, materialVirtual.endIndex)
-                .map((mat) => {
+                .map((mat, offset) => {
+                  const idx = materialVirtual.startIndex + offset
                   const active = selectedMaterial?.id === mat.id
                   return (
                     <button
                       key={mat.id}
                       type="button"
                       onClick={() => setSelectedMaterialId(mat.id)}
-                      className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                      className={`${idx < filteredMaterials.length - 1 ? 'mb-1.5 ' : ''}w-full text-left rounded-xl border p-3 transition-colors ${
                         active
                           ? 'border-[var(--accent)] bg-[var(--accent-soft)]/55'
                           : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)]'
@@ -313,7 +320,7 @@ export const MaterialsView = memo(function MaterialsView({
                         {mat.title}
                       </div>
                       <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
-                        <span className="truncate">{mat.meeting_title || mat.meeting_id}</span>
+                        <span className="truncate">{meetingById.get(mat.meeting_id)?.title || mat.meeting_title || mat.meeting_id}</span>
                         <span className="mono-num shrink-0">
                           {formatTime(mat.updated_at ?? mat.created_at)}
                         </span>
@@ -322,9 +329,9 @@ export const MaterialsView = memo(function MaterialsView({
                   )
                 })}
               {materialVirtual.paddingBottom > 0 && (
-                <div aria-hidden="true" style={{ height: materialVirtual.paddingBottom }} />
+                <div aria-hidden="true" className="shrink-0" style={{ height: materialVirtual.paddingBottom }} />
               )}
-            </>
+            </div>
           )}
         </section>
 
@@ -342,7 +349,7 @@ export const MaterialsView = memo(function MaterialsView({
                     {selectedMaterial.title}
                   </h2>
                   <p className="text-[12px] text-[var(--muted)] truncate">
-                    {selectedMaterial.meeting_title || selectedMaterial.meeting_id} ·{' '}
+                    {meetingById.get(selectedMaterial.meeting_id)?.title || selectedMaterial.meeting_title || selectedMaterial.meeting_id} ·{' '}
                     {formatTime(selectedMaterial.updated_at ?? selectedMaterial.created_at, true)}
                   </p>
                 </div>
@@ -403,7 +410,7 @@ export const MaterialsView = memo(function MaterialsView({
                     literalText={[
                       selectedMaterial.title,
                       selectedMaterial.meeting_title,
-                      meetingTitleById.get(selectedMaterial.meeting_id),
+                      meetingById.get(selectedMaterial.meeting_id)?.title,
                     ]}
                   />
                 )}

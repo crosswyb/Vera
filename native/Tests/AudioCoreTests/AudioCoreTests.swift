@@ -103,6 +103,30 @@ final class PCMConverterTests: XCTestCase {
     }
 }
 
+// AVAudioFile may return a partial block even when the buffer fits the entire CAF.
+func readMonoTestRecording(_ file: AVAudioFile, into output: AVAudioPCMBuffer) throws {
+    let expected = AVAudioFramePosition(output.frameCapacity)
+    guard file.framePosition == 0, file.length == expected,
+          output.format == file.processingFormat, output.format.channelCount == 1,
+          let block = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096),
+          let samples = output.floatChannelData?[0] else {
+        throw CocoaError(.fileReadCorruptFile)
+    }
+    output.frameLength = 0
+    while file.framePosition < expected {
+        let before = file.framePosition
+        let count = AVAudioFrameCount(min(expected - before, AVAudioFramePosition(block.frameCapacity)))
+        try file.read(into: block, frameCount: count)
+        guard block.frameLength > 0, block.frameLength <= count,
+              file.framePosition - before == AVAudioFramePosition(block.frameLength),
+              let source = block.floatChannelData?[0] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        samples.advanced(by: Int(before)).update(from: source, count: Int(block.frameLength))
+        output.frameLength += block.frameLength
+    }
+}
+
 final class CaptureRecordingTests: XCTestCase {
     func testNativeRatePCMIsPreservedAcrossBuffersAndCanBeReopened() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -118,7 +142,7 @@ final class CaptureRecordingTests: XCTestCase {
         XCTAssertEqual(saved.length, 9600)
         XCTAssertEqual(saved.processingFormat.sampleRate, 48000)
         let read = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: saved.processingFormat, frameCapacity: 9600))
-        try saved.read(into: read)
+        try readMonoTestRecording(saved, into: read)
         for i in 0..<9600 { XCTAssertEqual(read.floatChannelData![0][i], buffer.floatChannelData![0][i % 4800], accuracy: 0.000001) }
         XCTAssertThrowsError(try CaptureRecording(directory: directory, epoch: "test-epoch", source: .system))
         let mode = try FileManager.default.attributesOfItem(atPath: recorder.url.path)[.posixPermissions] as? Int
@@ -143,7 +167,7 @@ final class CaptureRecordingTests: XCTestCase {
         let saved = try AVAudioFile(forReading: recorder.url)
         XCTAssertEqual(saved.length, 12480)
         let read = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: saved.processingFormat, frameCapacity: 12480))
-        try saved.read(into: read)
+        try readMonoTestRecording(saved, into: read)
         for i in 0..<12000 { XCTAssertEqual(read.floatChannelData![0][i], 0, accuracy: 0.000001) }
         for i in 12000..<12480 { XCTAssertEqual(read.floatChannelData![0][i], 0.25, accuracy: 0.000001) }
     }

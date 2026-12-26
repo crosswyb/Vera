@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { QuestionsPane, type QueueFilterKind } from '../components/meeting/QuestionsPane'
@@ -120,6 +120,7 @@ vi.mock('../components/liquid-glass/glass-toast', () => ({
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   window.sessionStorage.clear()
   window.localStorage.clear()
@@ -448,56 +449,56 @@ describe('T02.1: pure format.ts classification vs normalized questionPresentatio
       expectedState: 'legacy_weird_state',
       tabs: { all: true, action: false, working: false, done: false },
     },
-  ])('QuestionsPane normalized 4-tab membership: $label', ({ question, ctxOverrides, expectedState, tabs }) => {
+  ])('normalized 4-tab membership: $label', ({ question, ctxOverrides, expectedState, tabs }) => {
     const ctx = makeEvidenceContext(ctxOverrides)
     const presented = questionPresentation(ctx, question)
     expect(presented.state).toBe(expectedState)
     for (const tab of ['all', 'action', 'working', 'done'] as const) {
       expect(matchesQuestionTab(presented.state, tab)).toBe(tabs[tab])
     }
+  })
 
-    const { rerender } = render(
+  it('QuestionsPane reflects normalized 4-tab counts, filters, and hides raw English state enums', () => {
+    const ctx = makeEvidenceContext()
+    const qAction = makeExplicitQuestion({ id: 'q-act', title: '动作组问题', state: 'answered' })
+    const qWorking = makeExplicitQuestion({ id: 'q-wrk', title: '查证组问题', state: 'synthesizing', result: null })
+    const qDone = makeExplicitQuestion({ id: 'q-dn', title: '完成组问题', state: 'completed' })
+    const qLegacy = makeExplicitQuestion({ id: 'q-leg', title: '未知旧态问题', state: 'legacy_weird_state', result: null })
+    const allQuestions = [qAction, qWorking, qDone, qLegacy]
+
+    const renderTab = (filter: QueueFilterKind) => (
       <QuestionsPane
-        questions={[question]}
+        questions={allQuestions}
         meetingId="m-synth"
         evidenceContext={ctx}
         selectedQuestionId={null}
-        filter="all"
+        filter={filter}
         isEnded={false}
         isOwner={true}
         effectiveTheme="light"
         onFilterChange={vi.fn()}
         onSelectQuestion={vi.fn()}
         onAddQuestion={vi.fn()}
-      />,
+      />
     )
-    expect(screen.getByRole('tab', { name: `全部 1` })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: `待办 ${tabs.action ? 1 : 0}` })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: `查证 ${tabs.working ? 1 : 0}` })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: `完成 ${tabs.done ? 1 : 0}` })).toBeInTheDocument()
-    // Zero raw English state enum leak
+
+    const { rerender } = render(renderTab('all'))
+    expect(screen.getByRole('tab', { name: '全部 4' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '待办 1' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '查证 1' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '完成 1' })).toBeInTheDocument()
     expect(document.getElementById('questions-panel')).not.toHaveTextContent(
       /legacy_weird_state|outcome_unknown|needs_review|waiting_dependency/,
     )
 
-    for (const tab of ['action', 'working', 'done'] as const) {
-      rerender(
-        <QuestionsPane
-          questions={[question]}
-          meetingId="m-synth"
-          evidenceContext={ctx}
-          selectedQuestionId={null}
-          filter={tab}
-          isEnded={false}
-          isOwner={true}
-          effectiveTheme="light"
-          onFilterChange={vi.fn()}
-          onSelectQuestion={vi.fn()}
-          onAddQuestion={vi.fn()}
-        />,
-      )
-      expect(Boolean(screen.queryByText(question.title))).toBe(tabs[tab])
-    }
+    rerender(renderTab('action'))
+    expect(screen.getByText('动作组问题')).toBeInTheDocument()
+    expect(screen.queryByText('完成组问题')).toBeNull()
+    expect(screen.queryByText('未知旧态问题')).toBeNull()
+
+    rerender(renderTab('done'))
+    expect(screen.getByText('完成组问题')).toBeInTheDocument()
+    expect(screen.queryByText('动作组问题')).toBeNull()
   })
 })
 
@@ -587,7 +588,11 @@ describe('T02.1: exact 14-term canCollapse negation matrix and 1-click expansion
     const q = makeInferredQuestion(qOverrides)
     const presented = questionPresentation(ctx, q)
     expect(presented.canCollapse).toBe(false)
+  })
 
+  it('QuestionsPane keeps a canCollapse=false card conservatively expanded without a collapsed group', () => {
+    const ctx = makeEvidenceContext()
+    const q = makeInferredQuestion({ basis_stale: true })
     render(
       <QuestionsPane
         questions={[q]}
@@ -596,7 +601,7 @@ describe('T02.1: exact 14-term canCollapse negation matrix and 1-click expansion
         selectedQuestionId={null}
         filter="all"
         isEnded={false}
-        isOwner={ctx.feishuPendingStatus !== undefined}
+        isOwner={true}
         effectiveTheme="light"
         onFilterChange={vi.fn()}
         onSelectQuestion={vi.fn()}
@@ -991,23 +996,21 @@ describe('F09: TranscriptPane, MeetingSearchPane, deep-link anchor_ref, offline,
     expect(screen.queryByText('合成简答')).toBeNull()
   })
 
-  it.each<{
-    label: string
-    props: Partial<React.ComponentProps<typeof QuestionsPane>>
-    expectedText: string
-  }>([
-    { label: 'listening', props: { isListening: true }, expectedText: '正在实时收听' },
-    { label: 'paused', props: { researchPaused: true }, expectedText: '自动查证已暂停' },
-    { label: 'offline', props: { snapshotFailed: true }, expectedText: '同步失败' },
-    { label: 'importing', props: { isAudioFile: true, isImporting: true }, expectedText: '正在转写音频' },
-    { label: 'ended', props: { isEnded: true }, expectedText: '会议已结束' },
-    { label: 'idle live', props: {}, expectedText: '当前未在收听' },
-  ])('displays truthful empty-queue status when zero questions exist ($label)', ({ props, expectedText }) => {
-    render(
+  it('displays truthful empty-queue status across all capture states when zero questions exist', () => {
+    const cases: Array<{ props: Partial<React.ComponentProps<typeof QuestionsPane>>; expectedText: string }> = [
+      { props: { isListening: true }, expectedText: '正在实时收听' },
+      { props: { researchPaused: true }, expectedText: '自动查证已暂停' },
+      { props: { snapshotFailed: true }, expectedText: '同步失败' },
+      { props: { isAudioFile: true, isImporting: true }, expectedText: '正在转写音频' },
+      { props: { isEnded: true }, expectedText: '会议已结束' },
+      { props: {}, expectedText: '当前未在收听' },
+    ]
+    const ctx = makeEvidenceContext({ meetingId: 'm-empty', segments: [] })
+    const makePane = (props: Partial<React.ComponentProps<typeof QuestionsPane>>) => (
       <QuestionsPane
         questions={[]}
         meetingId="m-empty"
-        evidenceContext={makeEvidenceContext({ meetingId: 'm-empty', segments: [] })}
+        evidenceContext={ctx}
         selectedQuestionId={null}
         filter="all"
         isEnded={false}
@@ -1017,9 +1020,14 @@ describe('F09: TranscriptPane, MeetingSearchPane, deep-link anchor_ref, offline,
         onSelectQuestion={vi.fn()}
         onAddQuestion={vi.fn()}
         {...props}
-      />,
+      />
     )
-    expect(screen.getByText(new RegExp(expectedText))).toBeInTheDocument()
+    const { rerender } = render(makePane(cases[0].props))
+    expect(screen.getByText(new RegExp(cases[0].expectedText))).toBeInTheDocument()
+    for (const c of cases.slice(1)) {
+      rerender(makePane(c.props))
+      expect(screen.getByText(new RegExp(c.expectedText))).toBeInTheDocument()
+    }
   })
 
   it('projectMeetingSearch deduplicates to winning (version, generation) and keeps capabilities default-off', () => {
@@ -1192,20 +1200,24 @@ describe('T02.5: Feishu pending projection (owner ok/unknown/pending vs non-owne
         system_cannot_send: false,
       }),
     ).toBeNull()
-    expect(
-      feishuConfirmationNotice(true, {
-        status: 'self_needs_confirmation',
-        self_needs_confirmation: true,
-        system_cannot_send: false,
-      })?.kind,
-    ).toBe('self_needs_confirmation')
-    expect(
-      feishuConfirmationNotice(true, {
-        status: 'system_cannot_send',
-        self_needs_confirmation: false,
-        system_cannot_send: true,
-      })?.kind,
-    ).toBe('system_cannot_send')
+    const selfNotice = feishuConfirmationNotice(true, {
+      status: 'self_needs_confirmation',
+      self_needs_confirmation: true,
+      system_cannot_send: false,
+    })
+    expect(selfNotice?.kind).toBe('self_needs_confirmation')
+    expect(selfNotice?.title).toMatch(/飞书同步待本人确认/)
+    expect(selfNotice?.actionLabel).toMatch(/飞书设置/)
+
+    const blockedNotice = feishuConfirmationNotice(true, {
+      status: 'system_cannot_send',
+      self_needs_confirmation: false,
+      system_cannot_send: true,
+    })
+    expect(blockedNotice?.kind).toBe('system_cannot_send')
+    expect(blockedNotice?.title).toMatch(/飞书自动同步不可发送/)
+    expect(blockedNotice?.actionLabel).toMatch(/飞书设置/)
+
     expect(
       feishuConfirmationNotice(false, {
         status: 'system_cannot_send',
@@ -1223,12 +1235,6 @@ describe('T02.5: Feishu pending projection (owner ok/unknown/pending vs non-owne
     expectedCopy?: RegExp
   }>([
     {
-      label: 'owner status=none shows NO banner',
-      role: 'owner',
-      confirmation: { status: 'none', self_needs_confirmation: false, system_cannot_send: false },
-      expectedKind: null,
-    },
-    {
       label: 'owner self_needs_confirmation distinguishes active other-owner sync',
       role: 'owner',
       confirmation: {
@@ -1238,17 +1244,6 @@ describe('T02.5: Feishu pending projection (owner ok/unknown/pending vs non-owne
       },
       expectedKind: 'self_needs_confirmation',
       expectedCopy: /飞书同步待本人确认/,
-    },
-    {
-      label: 'owner system_cannot_send distinguishes blocked system delivery',
-      role: 'owner',
-      confirmation: {
-        status: 'system_cannot_send',
-        self_needs_confirmation: false,
-        system_cannot_send: true,
-      },
-      expectedKind: 'system_cannot_send',
-      expectedCopy: /飞书自动同步不可发送/,
     },
     {
       label: 'non-owner never sees confirmation banner',
@@ -1501,90 +1496,93 @@ describe('P2 regression: manual collapse of auto-expanded inferred groups in Tra
 
 describe('P1-2 regression: one-shot questionLocateSeq never overrides later tab switches or older-page scroll', () => {
   it('does not yank queueFilter back to 全部 when background polling updates the jumped question state', async () => {
-    window.sessionStorage.setItem('wb_access', 'synthetic-token')
-    window.localStorage.setItem('wb_layout_preference', 'b')
-    window.history.replaceState(null, '', '#meeting/m-synth?question=q-poll')
+    vi.useFakeTimers()
+    try {
+      window.sessionStorage.setItem('wb_access', 'synthetic-token')
+      window.localStorage.setItem('wb_layout_preference', 'b')
+      window.history.replaceState(null, '', '#meeting/m-synth?question=q-poll')
 
-    let snapCalls = 0
-    const homePayload: HomeResponse = {
-      member: { id: 'u-owner', name: '合成主持人', role: 'owner' },
-      meetings: [{ id: 'm-synth', title: '合成轮询不抢页签', state: 'active' }],
-      materials: [],
-      capabilities: { topics_enabled: false, topic_ask_enabled: false },
-    }
-    const baseQuestion = makeExplicitQuestion({
-      id: 'q-poll',
-      title: '合成状态流转问题',
-      state: 'queued',
-      result: null,
-      anchor_ref: { segment_id: 'seg-1', revision: 1 },
-      source_refs: [{ segment_id: 'seg-1', revision: 1 }],
-    })
-    const makeSnap = (q: QuestionRecord): MeetingSnapshot => ({
-      meeting: {
-        id: 'm-synth',
-        title: '合成轮询不抢页签',
-        state: 'active',
-        research_paused: false,
-        permissions: { model: true, search: true, auto_search: true },
-      },
-      segments: SYNTH_SEGMENTS,
-      transcript_page: { revision_epoch: 1 },
-      questions: [q],
-      documents: [],
-      capabilities: homePayload.capabilities,
-      feishu_pending_status: 'ok',
-      feishu_pending_by_question: {},
-    })
+      let snapCalls = 0
+      const homePayload: HomeResponse = {
+        member: { id: 'u-owner', name: '合成主持人', role: 'owner' },
+        meetings: [{ id: 'm-synth', title: '合成轮询不抢页签', state: 'active' }],
+        materials: [],
+        capabilities: { topics_enabled: false, topic_ask_enabled: false },
+      }
+      const baseQuestion = makeExplicitQuestion({
+        id: 'q-poll',
+        title: '合成状态流转问题',
+        state: 'queued',
+        result: null,
+        anchor_ref: { segment_id: 'seg-1', revision: 1 },
+        source_refs: [{ segment_id: 'seg-1', revision: 1 }],
+      })
+      const makeSnap = (q: QuestionRecord): MeetingSnapshot => ({
+        meeting: {
+          id: 'm-synth',
+          title: '合成轮询不抢页签',
+          state: 'active',
+          research_paused: false,
+          permissions: { model: true, search: true, auto_search: true },
+        },
+        segments: SYNTH_SEGMENTS,
+        transcript_page: { revision_epoch: 1 },
+        questions: [q],
+        documents: [],
+        capabilities: homePayload.capabilities,
+        feishu_pending_status: 'ok',
+        feishu_pending_by_question: {},
+      })
 
-    let pollCompleted = false
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input)
-        if (url.endsWith('/live/v2/home')) return Response.json(homePayload)
-        if (url.endsWith('/live/v2/settings')) return Response.json({ revision: 1 })
-        if (url.endsWith('/live/v2/meetings/m-synth/snapshot')) {
-          snapCalls += 1
-          if (pollCompleted) {
-            return Response.json(
-              makeSnap({
-                ...baseQuestion,
-                generation: 2,
-                state: 'completed',
-                result: { answer: '合成完成结论', brief: { short_answer: '已完成简答' } },
-              }),
-            )
+      let pollCompleted = false
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.endsWith('/live/v2/home')) return Response.json(homePayload)
+          if (url.endsWith('/live/v2/settings')) return Response.json({ revision: 1 })
+          if (url.endsWith('/live/v2/meetings/m-synth/snapshot')) {
+            snapCalls += 1
+            if (pollCompleted) {
+              return Response.json(
+                makeSnap({
+                  ...baseQuestion,
+                  generation: 2,
+                  state: 'completed',
+                  result: { answer: '合成完成结论', brief: { short_answer: '已完成简答' } },
+                }),
+              )
+            }
+            return Response.json(makeSnap(baseQuestion))
           }
-          return Response.json(makeSnap(baseQuestion))
-        }
-        return Response.json({})
-      }),
-    )
+          return Response.json({})
+        }),
+      )
 
-    render(<App />)
+      render(<App />)
 
-    // Wait for initial deep-link snapshot & locate consumption
-    expect((await screen.findAllByText('合成状态流转问题')).length).toBeGreaterThanOrEqual(1)
-    await waitFor(() => {
+      // Flush initial deep-link snapshot & locate consumption
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getAllByText('合成状态流转问题').length).toBeGreaterThanOrEqual(1)
       expect(document.querySelector('[data-segment-id="seg-1"]')?.className).toContain('ring-1')
-    })
 
-    // User manually switches filter tab to 待办
-    const actionTab = screen.getByRole('tab', { name: '待办 0' })
-    fireEvent.click(actionTab)
-    expect(actionTab).toHaveAttribute('aria-selected', 'true')
+      // User manually switches filter tab to 待办
+      const actionTab = screen.getByRole('tab', { name: '待办 0' })
+      fireEvent.click(actionTab)
+      expect(actionTab).toHaveAttribute('aria-selected', 'true')
 
-    // Subsequent 320ms hot-pipeline poll transitions q-poll from queued -> completed
-    pollCompleted = true
-    await waitFor(() => {
+      // Subsequent 320ms hot-pipeline poll transitions q-poll from queued -> completed
+      pollCompleted = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(350) })
       expect(screen.getByRole('tab', { name: '完成 1' })).toBeInTheDocument()
       expect(snapCalls).toBeGreaterThanOrEqual(2)
-    }, { timeout: 3000 })
 
-    // User's manual 待办 tab MUST remain selected (never yanked back to 全部!)
-    expect(screen.getByRole('tab', { name: '待办 0' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('tab', { name: '全部 1' })).toHaveAttribute('aria-selected', 'false')
+      // User's manual 待办 tab MUST remain selected (never yanked back to 全部!)
+      expect(screen.getByRole('tab', { name: '待办 0' })).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByRole('tab', { name: '全部 1' })).toHaveAttribute('aria-selected', 'false')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('consumes questionLocateSeq immediately when anchor_ref is off-page so manually loading older segments later never hijacks focus or scroll', async () => {

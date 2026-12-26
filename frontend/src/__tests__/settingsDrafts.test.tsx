@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
 import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
@@ -166,25 +166,32 @@ describe('independent audio settings drafts', () => {
   })
 
   it('does not attach an earlier speech test receipt to changed provider settings', async () => {
-    const api = vi.fn(async (path: string, opts?: RequestOptions) => {
-      if (path.endsWith('/speech/tests') && opts?.method === 'POST') return { test_id: 'fixture-probe' }
-      if (path.endsWith('/speech/tests/fixture-probe')) return { status: 'passed', text: '合成验证结果' }
-      if (path.endsWith('/speech') && opts?.method === 'PUT') throw new Error('请先用当前配置完成新测试')
-      throw new Error('Unexpected fixture request: ' + path)
-    })
-    render(<AudioFixture api={api} />)
-    fireEvent.change(cloudKey(), { target: { value: 'fixture-probe-key' } })
-    fireEvent.click(screen.getByRole('button', { name: '测试实时转写' }))
-    await screen.findByText('合成验证结果')
-    fireEvent.change(cloudModel(), { target: { value: 'fixture-other-model' } })
-    expect(screen.queryByText('合成验证结果')).not.toBeInTheDocument()
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const api = vi.fn(async (path: string, opts?: RequestOptions) => {
+        if (path.endsWith('/speech/tests') && opts?.method === 'POST') return { test_id: 'fixture-probe' }
+        if (path.endsWith('/speech/tests/fixture-probe')) return { status: 'passed', text: '合成验证结果' }
+        if (path.endsWith('/speech') && opts?.method === 'PUT') throw new Error('请先用当前配置完成新测试')
+        throw new Error('Unexpected fixture request: ' + path)
+      })
+      render(<AudioFixture api={api} />)
+      fireEvent.change(cloudKey(), { target: { value: 'fixture-probe-key' } })
+      fireEvent.click(screen.getByRole('button', { name: '测试实时转写' }))
+      await waitFor(() => expect(api).toHaveBeenCalledWith('/live/v2/settings/speech/tests', expect.anything()))
+      await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+      await screen.findByText('合成验证结果')
+      fireEvent.change(cloudModel(), { target: { value: 'fixture-other-model' } })
+      expect(screen.queryByText('合成验证结果')).not.toBeInTheDocument()
 
-    fireEvent.click(saveAll())
-    await screen.findByText('请先用当前配置完成新测试')
-    expect(api).toHaveBeenCalledWith('/live/v2/settings/speech', {
-      method: 'PUT', body: expect.objectContaining({ revision: 7, provider: 'dashscope', test_ids: {} }),
-    })
-    expect(cloudModel()).toHaveValue('fixture-other-model')
+      fireEvent.click(saveAll())
+      await screen.findByText('请先用当前配置完成新测试')
+      expect(api).toHaveBeenCalledWith('/live/v2/settings/speech', {
+        method: 'PUT', body: expect.objectContaining({ revision: 7, provider: 'dashscope', test_ids: {} }),
+      })
+      expect(cloudModel()).toHaveValue('fixture-other-model')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not submit drafts against a newly observed revision', async () => {

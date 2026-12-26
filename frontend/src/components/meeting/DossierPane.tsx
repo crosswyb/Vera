@@ -23,6 +23,7 @@ import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge
 import { MarkdownView } from '../common/MarkdownView'
 import type { DetailTabKey, DocumentRecord, QuestionRecord, SummaryStatusInfo } from '../../lib/types'
 import { isWorkingQuestion, meetingClock, safeURL } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 import { downloadMarkdownFile } from '../../lib/nativeBridge'
 
 export interface DossierPaneProps {
@@ -35,7 +36,7 @@ export interface DossierPaneProps {
   showBackButton: boolean
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onBack: () => void
   onDetailTabChange: (tab: DetailTabKey) => void
   evidenceContext?: EvidenceContext
@@ -77,6 +78,30 @@ export function computeResearchElapsedLabel(
     return meetingClock(Math.max(0, Math.floor(serverNowSec - started)))
   }
   return ''
+}
+
+function ResearchElapsedLabel({
+  question,
+  serverOffsetMs,
+  nowMs,
+  prefix = '',
+  className,
+}: {
+  question: QuestionRecord
+  serverOffsetMs: number
+  nowMs?: number
+  prefix?: string
+  className: string
+}) {
+  const effectiveNowMs = useLiveClockMs(isWorkingQuestion(question.state), nowMs)
+  const label = computeResearchElapsedLabel(question, serverOffsetMs, effectiveNowMs)
+  if (!label) return null
+  return (
+    <span className={className}>
+      {prefix}
+      {label}
+    </span>
+  )
 }
 
 export const DossierPane = memo(function DossierPane({
@@ -189,7 +214,6 @@ export const DossierPane = memo(function DossierPane({
   const showFullAnswerBody = Boolean(answerText && normalizeDisplayText(answerText) !== shortAnswerNorm)
   const failureInfo = question.error_details ?? question.failure ?? null
   const usedMemory = result ? question.memory_used ?? [] : []
-  const elapsedLabel = progress || result ? computeResearchElapsedLabel(question, serverOffsetMs, nowMs) : ''
   const originalHref = safeURL(result?.original_evidence?.url)?.href
   const originalLabel = result?.original_evidence?.label ?? '查看原文'
   const canApprove = ['candidate', 'needs_approval'].includes(question.state)
@@ -278,10 +302,14 @@ export const DossierPane = memo(function DossierPane({
             <div className="flex items-center gap-1.5 flex-wrap">
               <QuestionStateBadge state={state} />
               {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
-              {elapsedLabel && (
-                <span className="text-[11.5px] text-[var(--muted)] mono-num">
-                  耗时 {elapsedLabel}
-                </span>
+              {(progress || result) && (
+                <ResearchElapsedLabel
+                  question={question}
+                  serverOffsetMs={serverOffsetMs}
+                  nowMs={nowMs}
+                  prefix="耗时 "
+                  className="text-[11.5px] text-[var(--muted)] mono-num"
+                />
               )}
             </div>
             {originalHref && !invalid && (
@@ -619,8 +647,13 @@ export const DossierPane = memo(function DossierPane({
                         (working ? '正在查证中…' : '查证过程记录')}
                     </span>
                   </div>
-                  {elapsedLabel && (
-                    <span className="mono-num text-[var(--muted)]">{elapsedLabel}</span>
+                  {(progress || result) && (
+                    <ResearchElapsedLabel
+                      question={question}
+                      serverOffsetMs={serverOffsetMs}
+                      nowMs={nowMs}
+                      className="mono-num text-[var(--muted)]"
+                    />
                   )}
                 </div>
 

@@ -23,7 +23,7 @@ class AudioOutput:
         self.lock = threading.RLock()
 
     def tracks(self, p, mid):
-        with self.s.store.read_transaction() as db:
+        with self.s.store.read_transaction(fenced=True) as db:
             m = self.s.wb._meeting(db, p, mid)
             self.s.owner(db, p)
         return [
@@ -34,7 +34,7 @@ class AudioOutput:
         ]
 
     def snapshot(self, p, mid, vid, tid, auto):
-        with self.s.store.read_transaction() as db:
+        with self.s.store.read_transaction(fenced=True) as db:
             m, v = self.s._scope(db, p, mid, vid, "audio", auto)
         r = next((r for r in m.get("recordings", []) if r.get("id") == tid), None)
         require(
@@ -124,7 +124,7 @@ class AudioOutput:
 
             digest = stream(src)
             series = opaque(vid, mid, "audio", tid)
-            with self.s.store.read_transaction() as db:
+            with self.s.store.read_transaction(fenced=True) as db:
                 rows = sorted(
                     (x for x in scoped(db, ART, p, vid) if x["series"] == series),
                     key=lambda r: r["rev"],

@@ -1,13 +1,24 @@
-"""Opt-in disposable 10k x 10 KB fixture, zero external traffic. See docstring in test."""
+"""Opt-in disposable 10k x 10 KB Obsidian index capacity benchmark, zero external traffic.
+
+Run directly with:
+    VERA_OBSIDIAN_BENCHMARK=1 python tools/benchmark_obsidian_index_capacity.py
+"""
+
+from __future__ import annotations
 
 import json
 import math
 import os
+from pathlib import Path
 import resource
+import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from live.obsidian_files import VaultFS
 from live.obsidian_index import LocalIndex
@@ -77,3 +88,7 @@ class VaultCapacity(unittest.TestCase):
             print(json.dumps(stats))
             self.assertLessEqual(cold, 600)
             self.assertLessEqual(stats["p95_seconds"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

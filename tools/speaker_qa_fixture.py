@@ -344,13 +344,14 @@ def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_m
     review_mid = run("合成 QA · 待复核发言人", finish=False)
     archived_mid = run("合成 QA · 已归档发言人", finish=True)
     match_mid = run("合成 QA · 待授权跨会匹配", finish=False, matching=True) if add_match else None
-    for _ in range(100):
-        wb.publish_due_transcript_readings()
-        response = client.get(f"/live/v2/meetings/{archived_mid}/transcript-reading", headers=owner)
-        if response.status_code == 200 and response.json["state"] == "ready":
-            break
-        time.sleep(0.2)
-    else:
+    with wb.store.transaction() as db:
+        meeting = wb.store._get(db, "wb_meeting", archived_mid)
+        if isinstance(meeting.get("transcript_reading"), dict):
+            meeting["transcript_reading"]["not_before"] = 0
+            wb.store._put(db, "wb_meeting", archived_mid, meeting)
+    wb.publish_due_transcript_readings()
+    response = client.get(f"/live/v2/meetings/{archived_mid}/transcript-reading", headers=owner)
+    if response.status_code != 200 or response.json["state"] != "ready":
         fail("normal archive did not produce synthetic HTML")
     # Pre-seed two neutral cards for the real, offline A38 screen. They are
     # fixture input, not a claim that a model ran or that a person was linked.

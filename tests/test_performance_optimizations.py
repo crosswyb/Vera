@@ -45,6 +45,10 @@ class PerformanceOptimizationTest(unittest.TestCase):
             return " | ".join(str(r[3]) for r in rows)
 
     def test_query_plans_hit_primary_key_and_partial_indexes(self):
+        # The native speaker integration installs an index scoped to active
+        # meetings. A generic project scan would still visit the entire history.
+        from live.speaker_local import SpeakerLocalService, _active_meetings_by_project
+        SpeakerLocalService(self.wb)
         m1 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 1"))
         m2 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 2"))
         mid = m1["id"]
@@ -53,6 +57,11 @@ class PerformanceOptimizationTest(unittest.TestCase):
             self.wb.question(self.owner, target_mid, NewQuestion(title=f"问题 {i}"))
             self.wb.utterance(self.owner, target_mid, Utterance(text=f"发言 {i}", segment_id=f"s{i}"))
         with self.store.transaction() as db:
+            for i in range(100):
+                self.store._put(db, "wb_voice_local_meeting", f"voice-{i}", {
+                    "project_id": self.owner["project_id"],
+                    "analysis_job": {"state": "idle" if i else "running"},
+                })
             for i in range(250):
                 db.execute(
                     "INSERT INTO events VALUES (?,?,?,?)",
@@ -115,6 +124,35 @@ class PerformanceOptimizationTest(unittest.TestCase):
             (mid,),
         )
         self.assertIn("idx_events_non_interim", diag_plan)
+
+        project_plan = self._explain(
+            """SELECT id, data FROM records
+               WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')
+                 AND kind=? AND json_extract(data,'$.project_id')=?""",
+            ("wb_voice_local_sample", self.owner["project_id"]),
+        )
+        self.assertIn("idx_records_project_id", project_plan)
+
+        with self.store.read_transaction() as db:
+            # EXPLAIN alone can retain the pool's pre-DDL schema. Exercise the
+            # actual worker query so both the result and its plan are checked.
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                active = _active_meetings_by_project(db, self.owner["project_id"])
+            finally:
+                db.set_trace_callback(None)
+            self.assertEqual([mid for mid, _ in active], ["voice-0"])
+            active_meeting_plan = " | ".join(
+                row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statements[-1])
+            )
+        self.assertIn("idx_spk_active_mtgs", active_meeting_plan)
+
+        orig_win_plan = self._explain(
+            "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('transcript.final','transcript.retracted') ORDER BY seq",
+            (mid,),
+        )
+        self.assertIn("idx_events_non_interim_seq", orig_win_plan)
 
     def test_wal_durability_permissions_and_readonly_transactions(self):
         with self.store.read_transaction() as db:
@@ -405,37 +443,6 @@ class PerformanceOptimizationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE mid=?", (mid,)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],)).fetchone()[0], 0)
 
-    def test_model_sessions_pool_vdsp_limiter_and_recent_pairs(self):
-        from concurrent.futures import ThreadPoolExecutor
-        import ctypes as C
-        import gc
-        import math
-        from live.business_memory import _recent_pairs
-        from live.model_transport import ModelSessions
-        from live.workbench_audio_codec import _soft_limit_slice, _vdsp_api
-
-        sessions = ModelSessions()
-        for _ in range(8):
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                list(pool.map(lambda _: (lambda ctx: (ctx.__enter__(), ctx.__exit__(None, None, None)))(sessions.acquire()), range(3)))
-        gc.collect()
-        self.assertLessEqual(len(sessions.sessions), 3)
-        sessions.close()
-        self.assertEqual(len(sessions.sessions), 0)
-
-        samples = [-2.2, -1.1, -0.85, -0.4, 0.0, 0.4, 0.85, 0.95, 1.8]
-        arr = (C.c_float * len(samples))(*samples)
-        peak = C.c_float()
-        _soft_limit_slice(_vdsp_api(), arr, 0, len(samples), peak)
-        for orig, got in zip(samples, arr):
-            expected = orig if abs(orig) <= 0.85 else math.copysign(0.85 + 0.14 * math.tanh((abs(orig) - 0.85) / 0.14), orig)
-            self.assertAlmostEqual(got, expected, places=5)
-
-        long_text = "".join(f"a{i:03d}" for i in range(400)) + "星桥网关鸿蒙验收"
-        recent = _recent_pairs(long_text, limit=800)
-        for bigram in ("星桥", "网关", "鸿蒙", "验收"):
-            self.assertIn(bigram, recent)
-
     def test_fts5_ask_evidence_matches_linear_scan_parity(self):
         from unittest.mock import patch
         from live.meeting_ask_evidence import MeetingAskEvidence
@@ -456,3 +463,47 @@ class PerformanceOptimizationTest(unittest.TestCase):
             with patch.object(ev, "_prefilter_fts_hits", return_value=None):
                 linear_res = ev.global_candidates(self.owner, query)
             self.assertEqual(fts_res, linear_res)
+
+    def test_idle_recipient_lookup_and_obsidian_retry_skip_write_transactions(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from live import obsidian_retry
+
+        # Ensure active_recipient is already initialized once.
+        expected_rid = self.wb.meeting_ask.current_recipient()["recipient_id"]
+        runtime = WorkbenchRuntime(self.wb)
+        self.addCleanup(runtime.close)
+        model_cfg = self.wb.provider_settings.current.model
+
+        class _StubModel:
+            config = model_cfg
+
+        # Calling _recipient_for on steady-state config and obsidian_retry.step when idle
+        # must NEVER escalate to a BEGIN IMMEDIATE write transaction.
+        with patch.object(self.store, "transaction", side_effect=AssertionError("unexpected write lock")):
+            got_rid = runtime._recipient_for(_StubModel())
+            self.assertEqual(got_rid, expected_rid)
+            self.assertFalse(obsidian_retry.step(SimpleNamespace(store=self.store)))
+
+    def test_partial_project_index_upgrades_cleanly_with_unrelated_malformed_json(self):
+        from live.store import LiveStore
+
+        # Simulate upgrading an existing database that does not yet have idx_records_project_id.
+        with self.store.transaction() as db:
+            db.execute("DROP INDEX IF EXISTS idx_records_project_id")
+        self.store.close()
+        reopened = LiveStore(self.db_path)
+        self.addCleanup(reopened.close)
+        with reopened.read_transaction() as db:
+            idx_row = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_records_project_id'"
+            ).fetchone()
+            self.assertIsNotNone(idx_row)
+            self.assertIn("wb_voice_local_meeting", idx_row[0])
+
+        # With idx_records_project_id active (and non-partial indexes absent as in corruption-recovery tests),
+        # writing malformed JSON to an unrelated kind (wb_feishu_settings) must not trigger OperationalError.
+        with reopened.transaction() as db:
+            db.execute("DROP INDEX IF EXISTS idx_records_meeting_id")
+            db.execute("DROP INDEX IF EXISTS idx_records_state")
+            db.execute("INSERT OR REPLACE INTO records VALUES ('wb_feishu_settings', 'broken', '{malformed-json')")

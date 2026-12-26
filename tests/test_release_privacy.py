@@ -327,6 +327,157 @@ class ReleasePrivacyTest(unittest.TestCase):
                 audit.scan_bytes(b"\x37\x7f\x06\x82synthetic-wal-frame", f"fixtures/{companion}")
                 self.assertIn("forbidden_file", self.categories(audit.findings))
 
+    def test_since_ref_catches_pr_commit_leaks_and_tracked_tree_and_falls_back_when_not_ancestor(self):
+        self.repository()
+        self.write("README.md", "Vera base")
+        self.commit("Base")
+        base_sha = self.git("rev-parse", "HEAD").decode().strip()
+
+        # 1. Leak introduced in a PR commit then deleted before PR tip is still caught by --since-ref.
+        leak = self.write("pr-temp.txt", self.private_path())
+        self.commit("Introduce PR leak")
+        leak.unlink()
+        self.commit("Delete PR leak")
+        pr_findings = privacy.audit_source(self.root, "HEAD", since_ref=base_sha)
+        self.assertIn("local_home_path", self.categories(pr_findings))
+
+        # 2. Clean PR delta still scans 100% of tracked working tree.
+        clean_base = self.git("rev-parse", "HEAD").decode().strip()
+        self.write("README.md", "Vera clean delta")
+        self.commit("Clean delta")
+        self.assertFalse(privacy.audit_source(self.root, "HEAD", since_ref=clean_base))
+        # Mutate tracked file in working tree -> caught even though commit delta is clean.
+        self.write("README.md", self.private_path())
+        tree_findings = privacy.audit_source(self.root, "HEAD", since_ref=clean_base)
+        self.assertIn("local_home_path", self.categories(tree_findings))
+        self.write("README.md", "Vera clean delta")
+
+        # 3. Non-ancestor since_ref MUST fall back to full-history scan and catch pre-clean_base leak!
+        main_branch = self.git("rev-parse", "--abbrev-ref", "HEAD").decode().strip()
+        self.git("checkout", "--quiet", "--orphan", "unrelated-branch")
+        self.git("rm", "-rf", "--quiet", ".")
+        self.write("unrelated.txt", "unrelated")
+        self.commit("Unrelated root")
+        unrelated_sha = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("checkout", "--quiet", main_branch)
+
+        fallback_findings = privacy.audit_source(self.root, "HEAD", since_ref=unrelated_sha)
+        self.assertIn("local_home_path", self.categories(fallback_findings))
+
+        # 4. CLI --since-ref returns exit 0 on clean delta and exit 1 on non-ancestor fallback.
+        out_ok = io.StringIO()
+        with contextlib.redirect_stdout(out_ok):
+            rc_ok = privacy.main(["--source-root", str(self.root), "--git-ref", "HEAD", "--since-ref", clean_base])
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(json.loads(out_ok.getvalue())["ok"])
+
+        out_fb = io.StringIO()
+        with contextlib.redirect_stdout(out_fb):
+            rc_fb = privacy.main(["--source-root", str(self.root), "--git-ref", "HEAD", "--since-ref", unrelated_sha])
+        self.assertEqual(rc_fb, 1)
+        self.assertIn("local_home_path", self.categories(json.loads(out_fb.getvalue())["findings"]))
+
+    def test_missing_or_ambiguous_git_object_type_fails_closed(self):
+        self.repository()
+        self.write("README.md", "Vera")
+        self.commit("Initial")
+        real_popen = privacy.subprocess.Popen
+
+        class MissingObjectCheckPopen:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO()
+                self.returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, data=b"", timeout=None):
+                lines = data.splitlines()
+                return b"".join(oid + b" missing\n" for oid in lines), b""
+
+        def fake_popen(args, **kwargs):
+            if any("--batch-check" in str(a) for a in args):
+                return MissingObjectCheckPopen()
+            return real_popen(args, **kwargs)
+
+        with patch.object(privacy.subprocess, "Popen", fake_popen):
+            findings = privacy.audit_source(self.root, "HEAD")
+        self.assertIn("git_audit_failed", self.categories(findings))
+
+    def test_fast_pregate_parity_across_all_secret_and_email_patterns(self):
+        cases = [
+            ("sk-" + "Ab9q7x2P" * 3, "credential_pattern"),
+            ("ghp_" + "A1b2C3d4E5" * 3, "credential_pattern"),
+            ("github_pat_" + "A1b2C3d4E5" * 3, "credential_pattern"),
+            ("AKIA" + "0123456789ABCDEF", "credential_pattern"),
+            ("xoxb-" + "1234567890abcdef12", "credential_pattern"),
+            ("AIza" + "SyB1234567890abcdef1234567890abcd", "credential_pattern"),
+            ("-----BEGIN " + "RSA PRIVATE KEY-----\nabc", "credential_pattern"),
+            ("-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nabc", "credential_pattern"),
+            ("eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "credential_pattern"),
+            ("CUSTOM_" + "API_KEY" + ' = ' + repr("non-placeholder-val-123"), "credential_assignment"),
+            ("client-" + "secret" + ': ' + repr("non-placeholder-val-123"), "credential_assignment"),
+            ("prefix_a@b@real-person" + "@" + "private.test", "personal_email"),
+            ("noise" * 200 + self.private_path() + "tail", "local_home_path"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected, sample=payload[:24]):
+                audit = privacy._Audit(source=True)
+                audit.scan_bytes(payload.encode(), "live/sample.py")
+                self.assertIn(expected, self.categories(audit.findings))
+
+    def test_prefilter_preserves_unicode_case_and_whitespace_matches(self):
+        for stem in ("API_KEY\v", "API_KEY\u00a0", "api_Key", "paſſword", "CLıENT_SECRET"):
+            with self.subTest(stem=stem):
+                text = stem + " = " + repr("non-placeholder-val-123")
+                expected = list(privacy.SECRET_ASSIGNMENT.finditer(text))
+                self.assertTrue(expected)
+                actual = list(privacy._iter_secret_assignments(text.encode(), text))
+                self.assertEqual([m.span() for m in actual], [m.span() for m in expected])
+
+    def test_blob_reused_at_a_forbidden_path_even_after_deletion_is_scanned(self):
+        self.repository()
+        self.write("readme.txt", "shared")
+        self.commit("Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.write("providers.json", "shared")
+        self.commit("Temporary settings")
+        (self.root / "providers.json").unlink()
+        self.commit("Remove temporary settings")
+        for refs, since in (("HEAD", None), ([base, "HEAD"], None), ("HEAD", base)):
+            with self.subTest(refs=refs, since=since):
+                findings = privacy.audit_source(self.root, refs, since_ref=since)
+                self.assertIn("forbidden_file", self.categories(findings))
+
+    def test_multiple_git_refs_deduplicate_shared_history_and_catch_both_branches(self):
+        self.repository()
+        self.write("shared.txt", "clean shared base")
+        self.commit("Base")
+        base_sha = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("checkout", "-q", "-b", "branch-a")
+        self.write("a.txt", self.private_path())
+        self.commit("Branch A private")
+        sha_a = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("checkout", "-q", base_sha)
+        self.git("checkout", "-q", "-b", "branch-b")
+        self.write("b.txt", "sk-" + "Ab9q7x2P" * 3)
+        self.commit("Branch B secret")
+        sha_b = self.git("rev-parse", "HEAD").decode().strip()
+        findings = privacy.audit_source(self.root, [sha_a, sha_b])
+        self.assertTrue({"local_home_path", "credential_pattern"} <= self.categories(findings), findings)
+        for boundary in (base_sha, sha_a, "unknown-ref"):
+            with self.subTest(boundary=boundary):
+                combined = privacy.audit_source(self.root, [sha_a, sha_b], since_ref=boundary)
+                self.assertEqual(self.categories(combined), self.categories(findings))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = privacy.main(["--source-root", str(self.root), "--git-ref", sha_a, "--git-ref", sha_b])
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

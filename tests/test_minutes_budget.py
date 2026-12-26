@@ -2,10 +2,12 @@
 
 import json
 import sqlite3
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
+
+from tests.loopback_http import LoopbackThreadingHTTPServer
 
 from live import minutes_budget as fee
 from live.model_budget import ModelBudget
@@ -67,8 +69,8 @@ class MinutesBudget(TestCase):
                 s.end_headers()
                 s.wfile.write(raw)
 
-        http = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
-        t = Thread(target=http.serve_forever, daemon=True)
+        http = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+        t = Thread(target=http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)

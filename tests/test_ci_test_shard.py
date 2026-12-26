@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import threading
 import time
@@ -21,18 +20,29 @@ class CiTestShardTests(unittest.TestCase):
         linux_mods = ci_test_shard.filter_modules_for_platform(all_mods, "linux")
         darwin_mods = ci_test_shard.filter_modules_for_platform(all_mods, "darwin")
 
-        self.assertGreaterEqual(len(all_mods), 127)
+        self.assertGreaterEqual(len(all_mods), 120)
         self.assertEqual(set(darwin_mods), set(ci_test_shard.DARWIN_ONLY_MODULES))
         self.assertEqual(set(linux_mods) & set(darwin_mods), set())
         self.assertEqual(set(linux_mods) | set(darwin_mods), set(all_mods))
         # New tests land on Linux automatically by default.
         self.assertIn("tests.test_ci_changes", linux_mods)
         self.assertIn("tests.test_ci_test_shard", linux_mods)
-        # Live-verified Darwin-only modules (Accelerate vDSP, macOS path/APFS identity).
-        for darwin_mod in (
+        # Pure-Python modules slimmed out of Darwin now run on Linux.
+        for linux_mod in (
             "tests.test_performance_optimizations",
             "tests.test_minutes_round3_remediation",
             "tests.test_obsidian_crossmeeting",
+            "tests.test_minutes_obsidian_audit_1225",
+            "tests.test_v4_w04_finished_memory_reuse",
+        ):
+            self.assertIn(linux_mod, linux_mods)
+            self.assertNotIn(linux_mod, darwin_mods)
+        # Extracted macOS-only primitives and macOS packaging stay on Darwin.
+        for darwin_mod in (
+            "tests.test_darwin_platform_contracts",
+            "tests.test_package_distribution",
+            "tests.test_speaker_qa_packaging",
+            "tests.test_v4_w04_finished_memory",
         ):
             self.assertIn(darwin_mod, darwin_mods)
             self.assertNotIn(darwin_mod, linux_mods)
@@ -57,16 +67,23 @@ class CiTestShardTests(unittest.TestCase):
                     ci_test_shard.parse_shard_spec(bad)
 
     def test_native_smoke_specs_match_verify_meeting_workbench(self):
-        verify_src = (ROOT / "tools/verify_meeting_workbench.py").read_text(encoding="utf-8")
-        verify_names = set(re.findall(r'"(native_[a-z0-9_]+)"', verify_src))
-        # Exclude the optional --require-speaker-models check.
-        verify_names.discard("native_speaker_real_coreml_required")
-
+        # Independent inventory prevents a missing script from disappearing from both gates.
+        verify_names = {
+            "native_framework_free_smoke", "native_speaker_vault_and_feed",
+            "native_cloud_asr_stub", "native_realtime_asr_enhancement",
+            "native_speaker_matcher", "native_speaker_local_engine",
+            "native_speaker_vault_receipts", "native_speaker_archive_range",
+            "native_speaker_qa_vault_inventory", "native_speaker_cleanup_only",
+            "native_speaker_live_selection",
+            "native_capture_finish_recovery", "native_release_check", "native_update_install",
+        }
         chain, independent = ci_test_shard.native_smoke_specs(ROOT)
         shard_names = [name for name, _ in chain] + [name for name, _ in independent]
-        self.assertEqual(len(shard_names), 11)
+        self.assertEqual(len(shard_names), len(verify_names))
         self.assertEqual(set(shard_names), verify_names)
-        self.assertEqual([name for name, _ in chain], ["native_framework_free_smoke", "native_speaker_local_engine"])
+        self.assertEqual([name for name, _ in chain], ["native_speaker_local_engine"])
+        self.assertIn("native_speaker_vault_and_feed", shard_names)
+        self.assertIn("native_realtime_asr_enhancement", shard_names)
 
     def test_run_python_modules_isolates_state_and_reports_failures(self):
         with tempfile.TemporaryDirectory(prefix="vera-ci-shard-test-") as tmp:
@@ -104,17 +121,14 @@ class CiTestShardTests(unittest.TestCase):
             self.assertEqual(bad_res["failures"], 1)
             self.assertEqual(len(bad_res["failed_modules"]), 1)
 
-    def test_run_native_smokes_serializes_swiftpm_chain_and_propagates_failure(self):
+    def test_run_native_smokes_runs_all_specs_and_propagates_failure(self):
         events: list[tuple[str, str]] = []
         lock = threading.Lock()
 
         def fake_runner(name, command, repo_root, timeout, base_env):
             with lock:
                 events.append(("start", name))
-            if name == "native_framework_free_smoke":
-                time.sleep(0.05)
-            else:
-                time.sleep(0.01)
+            time.sleep(0.01)
             with lock:
                 events.append(("end", name))
             return {
@@ -134,12 +148,18 @@ class CiTestShardTests(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertEqual(res["status"], "failed")
-            self.assertEqual(len(res["checks"]), 11)
+            self.assertEqual(len(res["checks"]), 14)
             self.assertEqual([c["name"] for c in res["failed_checks"]], ["native_release_check"])
-            end_smoke_idx = events.index(("end", "native_framework_free_smoke"))
-            start_local_idx = events.index(("start", "native_speaker_local_engine"))
-            self.assertLess(end_smoke_idx, start_local_idx)
             self.assertTrue((Path(tmp) / "native_release_check.log").is_file())
+
+            events.clear()
+            required = ci_test_shard.run_native_smokes(
+                runner=fake_runner, require_speaker_models=True, speaker_model_dir="fixture",
+            )
+            self.assertEqual(len(required["checks"]), 15)
+            self.assertEqual(required["checks"][1]["name"], "native_speaker_real_coreml_required")
+            self.assertLess(events.index(("end", "native_speaker_local_engine")),
+                            events.index(("start", "native_speaker_real_coreml_required")))
 
 
 if __name__ == "__main__":

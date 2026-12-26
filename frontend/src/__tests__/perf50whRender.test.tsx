@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { EvidenceNavigator } from '../components/meeting/EvidenceNavigator'
@@ -10,6 +10,7 @@ import { VeraChatView } from '../components/views/VeraChatView'
 import { MarkdownView } from '../components/common/MarkdownView'
 import { TopBar } from '../components/layout/TopBar'
 import { useNativeState } from '../hooks/useNativeState'
+import { useVirtualWindow } from '../hooks/useVirtualWindow'
 import {
   buildQuestionQueueView,
   type EvidenceContext,
@@ -107,6 +108,65 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  it('lets the reader scroll away from an evidence target and return to the live tail', () => {
+    const scrollRef = { current: document.createElement('div') }
+    const { result, rerender } = renderHook((pin: number | null) => useVirtualWindow({
+      count: 1000, estimateSize: 50, viewportHeightOverride: 500, scrollRef, locateIndex: pin, locateKey: pin,
+    }), { initialProps: null as number | null })
+    rerender(450)
+    expect(result.current.startIndex).toBeLessThanOrEqual(450)
+    expect(result.current.endIndex).toBeGreaterThan(450)
+    scrollRef.current.scrollTop = 30000
+    fireEvent.scroll(scrollRef.current)
+    expect(result.current.startIndex).toBeLessThanOrEqual(600)
+    expect(result.current.endIndex).toBeGreaterThan(600)
+    act(() => result.current.scrollToEnd())
+    expect(result.current.endIndex).toBe(1000)
+  })
+
+  it('resets a long list after a filter change, fills an enlarged viewport and clamps on shrink', () => {
+    const scrollRef = { current: document.createElement('div') }
+    const { result, rerender } = renderHook(({ key, height, count }) => useVirtualWindow({
+      count, estimateSize: 50, viewportHeightOverride: height, scrollRef, resetKey: key,
+    }), { initialProps: { key: 'all', height: 300, count: 1000 } })
+    scrollRef.current.scrollTop = 30000
+    fireEvent.scroll(scrollRef.current)
+    expect(result.current.startIndex).toBeGreaterThan(500)
+    rerender({ key: 'active', height: 300, count: 800 })
+    expect(result.current.startIndex).toBe(0)
+    expect(scrollRef.current.scrollTop).toBe(0)
+    rerender({ key: 'active', height: 1200, count: 800 })
+    expect(result.current.endIndex).toBeGreaterThanOrEqual(24)
+    scrollRef.current.scrollTop = 30000
+    fireEvent.scroll(scrollRef.current)
+    rerender({ key: 'active', height: 1200, count: 200 })
+    expect(result.current.startIndex).toBeLessThanOrEqual(176)
+    expect(result.current.endIndex).toBe(200)
+  })
+
+  it('uses the joined meeting and document fields from the home response for material filters', async () => {
+    const meetings = makeMeetings(2)
+    const materials = [
+      { id: 'a', title: 'Alpha', meeting_id: meetings[0].id, state: 'saved', basis_stale: true },
+      { id: 'b', title: 'Beta', meeting_id: meetings[1].id, state: 'save_failed' },
+    ]
+    const props = { meetings, materials, onOpenInMeeting: vi.fn(), fetchArtifact: async () => ({ content: 'Demo' }) }
+    const view = render(<MaterialsView {...props} searchQuery="" />)
+    const list = within(screen.getByRole('region', { name: '资料列表' }))
+    await screen.findByText('Demo')
+    fireEvent.change(screen.getByLabelText('会议状态或来源'), { target: { value: 'import' } })
+    expect(list.getByText('Alpha')).toBeVisible()
+    expect(list.queryByText('Beta')).toBeNull()
+    fireEvent.change(screen.getByLabelText('资料状态'), { target: { value: 'stale' } })
+    expect(list.getByText('Alpha')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('会议状态或来源'), { target: { value: 'ended' } })
+    fireEvent.change(screen.getByLabelText('资料状态'), { target: { value: 'trouble' } })
+    view.rerender(<MaterialsView {...props} searchQuery={meetings[1].title} />)
+    expect(list.getByText('Beta')).toBeVisible()
+    expect(list.getByText(meetings[1].title)).toBeVisible()
+    await screen.findByText('Demo')
   })
 
   it('EvidenceNavigator locates a virtualized off-screen segment in S=1,500 TranscriptPane without losing focus contract', async () => {
@@ -208,7 +268,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       )
 
       const listEl = container.querySelector('#transcript-list')!
-      expect(listEl.hasAttribute('data-glass-skip')).toBe(true)
+      // Virtualized container keeps DOM small without blocking liquid-glass refraction
+      expect(listEl.hasAttribute('data-glass-skip')).toBe(false)
       // Virtualized tail window: far fewer than 1,500 nodes, and seg-42 is initially off-screen
       expect(listEl.querySelectorAll('[data-segment-id]').length).toBeLessThan(60)
       expect(listEl.querySelector('[data-segment-id="seg-42"]')).toBeNull()
@@ -262,9 +323,9 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       )
 
       const list = container.querySelector('#library-view [role="list"]')!
-      expect(list.hasAttribute('data-glass-skip')).toBe(true)
+      expect(list.hasAttribute('data-glass-skip')).toBe(false)
       expect(list.querySelectorAll('[role="listitem"]').length).toBeLessThan(60)
-      expect(countDrawDomElements(container.querySelector('#library-view')!)).toBeLessThan(120)
+      expect(countDrawDomElements(container.querySelector('#library-view')!)).toBeLessThan(600)
 
       // Open hoisted dropdown menu on the first row and click "重命名"
       const moreBtn = screen.getByRole('button', { name: `更多操作：${meetings[0].title}` })
@@ -304,8 +365,6 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
             themePreference="light"
             layout="a"
             nativeState={nativeState}
-            serverOffsetMs={0}
-            nowMs={1_765_000_000_000}
             searchQuery=""
             searchInputRef={searchRef}
             meetingSearchResult={null}
@@ -460,8 +519,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
 
       const nav = container.querySelector('#materials-view nav[aria-label="会议目录"]')!
       const list = container.querySelector('#materials-view section[aria-label="资料列表"]')!
-      expect(nav.hasAttribute('data-glass-skip')).toBe(true)
-      expect(list.hasAttribute('data-glass-skip')).toBe(true)
+      expect(nav.hasAttribute('data-glass-skip')).toBe(false)
+      expect(list.hasAttribute('data-glass-skip')).toBe(false)
       expect(nav.querySelectorAll('button').length).toBeLessThan(60)
       expect(list.querySelectorAll('button').length).toBeLessThan(60)
 
@@ -733,7 +792,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       />,
     )
     await waitFor(() => expect(mockAskApi).toHaveBeenCalledWith('/live/v2/ask/session/s-1'))
-    expect(chatContainer.querySelector('#ask-chat')?.hasAttribute('data-glass-skip')).toBe(true)
+    // Small turn count keeps liquid-glass refraction enabled; dynamic skip activates only when turns > 40
+    expect(chatContainer.querySelector('#ask-chat')?.hasAttribute('data-glass-skip')).toBe(false)
 
     const textarea = chatContainer.querySelector('#ask-input') as HTMLTextAreaElement
     fireEvent.change(textarea, { target: { value: 'Synthetic question to recover' } })

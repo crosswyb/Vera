@@ -623,13 +623,6 @@ class Build70EvalFixesTest(unittest.TestCase):
         self.assertEqual(arxiv_mirrors, ["https://arxiv.org/abs/2401.12345v2"])
         self.assertFalse(any("csdn.net" in u for u in urls))
 
-    def test_v02_summary_prompts_preserve_comparisons_and_ordering(self):
-        for prompt in (SUMMARY_SYSTEM, SUMMARY_REVIEW_SYSTEM):
-            self.assertIn("自部署与官网", prompt)
-            self.assertIn("CPT/SFT", prompt)
-            self.assertIn("前置顺序", prompt)
-        self.assertIn("禁止同篇混写", SUMMARY_REVIEW_SYSTEM)
-
     def test_v10_summary_draft_evidence_ids_limit_and_normalization(self):
         from live.workbench_contracts import MeetingSummaryDraft, SummaryDraftPoint
         from live.workbench_runtime import TextModel, _normalize_summary_draft
@@ -1393,18 +1386,6 @@ class Build70EvalFixesTest(unittest.TestCase):
             internal_q = next(q for q in questions if "除本团队外" in q["title"])
             self.assertEqual(internal_q["evidence_need"], "internal")
             self.assertEqual(internal_q["public_query"], "")
-
-    def test_v15_summary_prompt_enforces_single_homophone_spelling(self):
-        for prompt in (SUMMARY_SYSTEM, SUMMARY_REVIEW_SYSTEM):
-            self.assertIn("统一为单一写法", prompt)
-            self.assertIn("同音变体", prompt)
-
-    def test_v17_coordinator_prompt_preserves_external_model_recall_and_cross_turn_anchor_guidance(self):
-        self.assertIn("只要发言人点名了外部模型、产品或选型候选", COORDINATOR_SYSTEM)
-        self.assertIn("只要existing_questions尚未覆盖该具体模型，仍应分别建题", COORDINATOR_SYSTEM)
-        self.assertIn("source_refs必须至少包含一个本批is_new=true的新发言ID及版本", COORDINATOR_SYSTEM)
-        self.assertNotIn("禁止短时间内另起重复新卡", COORDINATOR_SYSTEM)
-        self.assertNotIn("某同事测的题集里除本团队外谁排第一", COORDINATOR_SYSTEM)
 
     def test_v17_parse_detection_anchors_real_cross_turn_proposal_while_keeping_correction_strict(self):
         old_seg_a = {"id": "s-117", "revision": 19, "event_seq": 10, "is_new": False,

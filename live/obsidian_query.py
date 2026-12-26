@@ -108,7 +108,7 @@ class VaultQuery:
         self.store = service.store
 
     def _snapshot(self, principal, vid):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             v = self.service.grant(db, principal, vid)
             require(not v["paused"], "库连接已暂停", 409)
             return v
@@ -249,20 +249,21 @@ class VaultQuery:
             403,
         )
         require(type(cursor) is int and 0 <= cursor <= 1_000_000, "分页参数无效", 400)
-        v = self._snapshot(p, vid)
-        require(
-            v["read_folders"] and purpose in v["purposes"],
-            "未授权该目录正文或本次用途",
-            403,
-        )
-        fs = VaultFS(v["root"], v["identity"])
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
+            v = self.service.grant(db, p, vid)
+            require(not v["paused"], "库连接已暂停", 409)
+            require(
+                v["read_folders"] and purpose in v["purposes"],
+                "未授权该目录正文或本次用途",
+                403,
+            )
             records = scoped(db, ART, p, vid)
             from live.obsidian_suppression import load
 
             denied = load(db, p, v, records)
             known = {r["path"]: r for r in records if r["state"] == "written"}
             knownlines = {h for r in records for h in r.get("line_hashes", [])}
+        fs = VaultFS(v["root"], v["identity"])
 
         last_ver = None
         last_ts = 0.0

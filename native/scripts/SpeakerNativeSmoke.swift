@@ -1,5 +1,7 @@
+@testable import AudioCore
 import AVFoundation
 import CryptoKit
+import Darwin
 import Foundation
 
 private enum SmokeError: Error { case failed(String), expectedRefusal }
@@ -134,9 +136,31 @@ private final class SyntheticTrack: CapturedAudioSource {
         var backup = URLResourceValues()
         backup.isExcludedFromBackup = false
         try domainDir.setResourceValues(backup)
+        _ = domainDir.path.withCString { pathPtr in
+            removexattr(pathPtr, "com.apple.metadata:com_apple_backup_excludeItem", XATTR_NOFOLLOW)
+        }
+        domainDir.removeAllCachedResourceValues()
+        try check(
+            domainDir.path.withCString { pathPtr in
+                getxattr(pathPtr, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, XATTR_NOFOLLOW)
+            } < 0,
+            "backup exclusion xattr must be cleared before negative reopen test"
+        )
         try rejects("normal reopen rejects missing backup exclusion") { _ = try open() }
+        let readsBeforeInvalidBackup = keys.readCount
+        let invalidFlag = try PropertyListSerialization.data(fromPropertyList: "unrelated", format: .binary, options: 0)
+        let wroteInvalid = invalidFlag.withUnsafeBytes { raw in
+            setxattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem",
+                     raw.baseAddress, raw.count, 0, XATTR_NOFOLLOW)
+        }
+        try check(wroteInvalid == 0, "install invalid backup exclusion marker")
+        try rejects("normal reopen rejects wrong backup exclusion") { _ = try open() }
+        try check(keys.readCount == readsBeforeInvalidBackup, "backup exclusion checked before key access")
+        _ = removexattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem", XATTR_NOFOLLOW)
+        domainDir.removeAllCachedResourceValues()
         backup.isExcludedFromBackup = true
         try domainDir.setResourceValues(backup)
+        domainDir.removeAllCachedResourceValues()
         keys.locked = true
         try rejects("locked") { _ = try open() }
         try rejects("existing domain cannot recreated when locked") { _ = try open(scope,.create) }

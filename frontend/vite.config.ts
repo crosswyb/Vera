@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   base: '/static/app/',
-  plugins: [react(), tailwindcss()],
+  plugins: process.env.VITEST ? [react()] : [react(), tailwindcss()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -39,6 +39,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    css: false,
     setupFiles: ['./src/__tests__/setup.ts'],
     testTimeout: 15_000,
   },

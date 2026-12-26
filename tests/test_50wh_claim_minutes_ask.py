@@ -743,7 +743,9 @@ class MeetingAskAndEvidence50WHTests(unittest.TestCase):
         base_url = f"http://127.0.0.1:{port}/v1"
         cfg_a = ModelService(provider="openai_compatible", name="ask-a", base_url=base_url, api_key="fixture-ask-pool-a", enabled=True)
         cfg_b = ModelService(provider="openai_compatible", name="ask-b", base_url=base_url, api_key="fixture-ask-pool-b", enabled=True)
-        runtime_model = TextModel(ModelBudget(limit="unlimited"), ModelService(
+        budget = ModelBudget(path=self.root / "pool-usage.sqlite3", limit="unlimited")
+        self.addCleanup(budget.close)
+        runtime_model = TextModel(budget, ModelService(
             provider="openai_compatible", name="rt", base_url=base_url, api_key="fixture-ask-runtime", enabled=True
         ))
         self.addCleanup(runtime_model.close)

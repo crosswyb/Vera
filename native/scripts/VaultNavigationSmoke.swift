@@ -1,3 +1,4 @@
+@testable import AudioCore
 import Foundation
 
 @main enum VaultNavigationSmoke {

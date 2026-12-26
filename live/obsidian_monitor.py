@@ -110,10 +110,11 @@ class Signals:
 
 
 class IndexMonitor:
-    def __init__(self, service, *, period=60, settle=0.4):
+    def __init__(self, service, *, period=60, settle=0.4, poll_interval=0.20):
         self.ref = weakref.ref(service)
         self.period = period
         self.settle = settle
+        self.poll_interval = poll_interval
         self.condition = threading.Condition()
         self.jobs = {}
         self.signals = {}
@@ -131,23 +132,29 @@ class IndexMonitor:
         with self.condition:
             if self.closed:
                 return
-            with s.store.read_transaction() as db:
-                # Determine scope only from local explicit grants. Never scan a home directory.
+            grants = {}
+            try:
+                with s.store.read_transaction(fenced=True) as db:
+                    # Determine scope only from local explicit grants. Never scan a home directory.
+                    for row in db.execute("""SELECT id,json_extract(data,'$.owner'),json_extract(data,'$.project_id'),
+                                                  json_extract(data,'$.epoch') FROM records WHERE kind='wb_obsidian_grant'
+                                                  AND json_extract(data,'$.paused')=0 AND json_array_length(data,'$.read_folders')>0
+                                                  AND json_array_length(data,'$.purposes')>0"""):
+                        vid, owner, project, epoch = row
+                        principal = {"id": owner, "project_id": project}
+                        try:
+                            s.grant(db, principal, vid)
+                        except LiveError as exc:
+                            if exc.status == 503:
+                                # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
+                                return
+                            continue
+                        grants[vid] = (principal, epoch)
+            except LiveError as exc:
+                if exc.status == 503:
+                    # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
+                    return
                 grants = {}
-                for row in db.execute("""SELECT id,json_extract(data,'$.owner'),json_extract(data,'$.project_id'),
-                                              json_extract(data,'$.epoch') FROM records WHERE kind='wb_obsidian_grant'
-                                              AND json_extract(data,'$.paused')=0 AND json_array_length(data,'$.read_folders')>0
-                                              AND json_array_length(data,'$.purposes')>0"""):
-                    vid, owner, project, epoch = row
-                    principal = {"id": owner, "project_id": project}
-                    try:
-                        s.grant(db, principal, vid)
-                    except LiveError as exc:
-                        if exc.status == 503:
-                            # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
-                            return
-                        continue
-                    grants[vid] = (principal, epoch)
             delay = max(0.0, float(initial_delay or 0.0))
             if self.jobs != grants:
                 self.jobs = grants
@@ -183,7 +190,7 @@ class IndexMonitor:
                 )
                 gen = self.generation
             ver = s.store.write_version
-            with s.store.read_transaction() as db:
+            with s.store.read_transaction(fenced=True) as db:
                 now = s.grant(db, p, vid)
                 require(
                     now["epoch"] == epoch
@@ -214,7 +221,7 @@ class IndexMonitor:
         authorize.strict = full_authorize
 
         full_authorize()
-        with s.store.read_transaction() as db:
+        with s.store.read_transaction(fenced=True) as db:
             v = s.grant(db, p, vid)
             records = scoped(db, ART, p, vid)
             denied = load(db, p, v, records)
@@ -304,7 +311,15 @@ class IndexMonitor:
                                     del service
                 with self.condition:
                     if self.generation == generation and not self.closed:
-                        self.condition.wait(timeout=min(0.20, self.period))
+                        wait_for = min(self.poll_interval, self.period)
+                        if self.schedule:
+                            soonest = min(self.schedule.values()) - time.monotonic()
+                            if soonest > 0:
+                                wait_for = min(wait_for, soonest)
+                            else:
+                                wait_for = 0
+                        if wait_for > 0:
+                            self.condition.wait(timeout=wait_for)
         finally:
             for signal in self.signals.values():
                 signal.close()

@@ -22,7 +22,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 
@@ -48,10 +50,30 @@ SECRET_PATTERNS = (
     re.compile(r"-----BEGIN PGP (?:PRIVATE) KEY BLOCK-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
 )
+# Exact ASCII byte pre-gates paired with literal prefixes and whether `\b` precedes them.
+# Checking 1-byte `bytes` (`data`) via C memmem avoids scanning wide UCS-2/UCS-4 strings across
+# multi-MB minified bundles, and anchoring `pattern.match(text, pos)` skips `mask-` / `task-`.
+_SECRET_PATTERN_ANCHORS = (
+    ((b"sk-",), ("sk-",), True),
+    ((b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"), ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"), True),
+    ((b"AKIA", b"ASIA"), ("AKIA", "ASIA"), True),
+    ((b"xox",), ("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"), True),
+    ((b"AIza",), ("AIza",), True),
+    ((b"-----BEGIN ",), ("-----BEGIN ",), False),
+    ((b"-----BEGIN PGP ",), ("-----BEGIN PGP ",), False),
+    ((b"eyJ",), ("eyJ",), True),
+)
 SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(?:[A-Z0-9]+_)*(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|secret)"
     r"[\"']?\s*[:=]\s*[\"']([^\"'\r\n]{8,})[\"']"
 )
+_SECRET_ASSIGNMENT_STEMS_B = (
+    b"api_key", b"api-key", b"apikey",
+    b"access_token", b"access-token", b"accesstoken",
+    b"client_secret", b"client-secret", b"clientsecret",
+    b"password", b"secret",
+)
+_ASSIGNMENT_FOLLOW_BYTES = frozenset(b"\"':=") | {i for i in range(128) if chr(i).isspace()}
 COOKIE_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
@@ -106,10 +128,116 @@ def _public_password_example(match: re.Match[str], location: str, third_party: b
     return hashlib.sha256(match.group(1).encode()).hexdigest() in approved
 
 
+def _iter_emails(text: str):
+    """Yield exact EMAIL matches by anchoring on C-speed `@` lookups."""
+    pos = text.find("@")
+    n = len(text)
+    while pos != -1:
+        left = pos
+        while left > 0:
+            ch = text[left - 1]
+            if ch in ".+-" or ch == "_" or ch.isalnum():
+                left -= 1
+            else:
+                break
+        right = pos + 1
+        while right < n:
+            ch = text[right]
+            if ch in ".-" or ch == "_" or ch.isalnum():
+                right += 1
+            else:
+                break
+        if left < pos < right:
+            match = EMAIL.search(text, left, right)
+            if match is not None:
+                yield match
+        pos = text.find("@", pos + 1)
+
+
+def _iter_secret_patterns(data: bytes, text: str):
+    """Yield exact SECRET_PATTERNS matches by gating on 1-byte ASCII prefixes."""
+    for pattern, (byte_gates, anchors, word_boundary) in zip(SECRET_PATTERNS, _SECRET_PATTERN_ANCHORS, strict=True):
+        if not any(gate in data for gate in byte_gates):
+            continue
+        for anchor in anchors:
+            pos = text.find(anchor)
+            step = len(anchor)
+            while pos != -1:
+                if not word_boundary or pos == 0 or not (text[pos - 1] == "_" or text[pos - 1].isalnum()):
+                    match = pattern.match(text, pos)
+                    if match is not None:
+                        yield match
+                        pos = text.find(anchor, match.end())
+                        continue
+                pos = text.find(anchor, pos + step)
+
+
+def _iter_secret_assignments(data: bytes, text: str):
+    """Yield exact SECRET_ASSIGNMENT matches by locating ASCII stems on 1-byte data."""
+    if (b'"' not in data and b"'" not in data) or (b":" not in data and b"=" not in data):
+        return
+    # Unicode IGNORECASE also accepts these alternatives to ASCII i, s and k.
+    if not text.isascii() and any(ch in text for ch in "İıſK"):
+        yield from SECRET_ASSIGNMENT.finditer(text)
+        return
+    data_lower = data.lower()
+    # Quick coarse check: every stem contains one of these 3-6 byte ASCII cores.
+    if (b"key" not in data_lower and b"token" not in data_lower
+            and b"secret" not in data_lower and b"password" not in data_lower):
+        return
+    n_bytes = len(data_lower)
+    has_candidate = False
+    for stem_b in _SECRET_ASSIGNMENT_STEMS_B:
+        step = len(stem_b)
+        pos = data_lower.find(stem_b)
+        while pos != -1:
+            end = pos + step
+            if end < n_bytes and (data_lower[end] >= 128 or data_lower[end] in _ASSIGNMENT_FOLLOW_BYTES):
+                has_candidate = True
+                break
+            pos = data_lower.find(stem_b, end)
+        if has_candidate:
+            break
+    if not has_candidate:
+        return
+    lower = text.lower()
+    n = len(text)
+    if len(lower) != n:
+        yield from SECRET_ASSIGNMENT.finditer(text)
+        return
+    seen_starts: set[int] = set()
+    for stem_b in _SECRET_ASSIGNMENT_STEMS_B:
+        if stem_b not in data_lower:
+            continue
+        stem = stem_b.decode("ascii")
+        step = len(stem)
+        pos = lower.find(stem)
+        while pos != -1:
+            end = pos + step
+            if end < n and (text[end].isspace() or text[end] in "\"':="):
+                start = pos
+                while start > 0:
+                    ch = text[start - 1]
+                    if ch == "_" or ch.isalnum():
+                        start -= 1
+                    else:
+                        break
+                if start not in seen_starts:
+                    seen_starts.add(start)
+                    match = SECRET_ASSIGNMENT.match(text, start)
+                    if match is not None:
+                        yield match
+            pos = lower.find(stem, end)
+
+
 class _Audit:
     def __init__(self, source: bool = False, private_terms: tuple[str, ...] = ()):
         self.source = source
         self.private_terms = private_terms
+        self._private_term_checks = tuple(
+            (term.casefold(), term.encode("utf-16-le"), term.encode("utf-16-be"))
+            for term in private_terms
+        )
         self.findings: list[dict[str, str]] = []
         self._seen: set[tuple[str, str]] = set()
         # Hosted CI and root accounts are infrastructure identities. Matching
@@ -117,6 +245,10 @@ class _Audit:
         # explicit personal paths and the private dictionary are still scanned.
         home_user = Path.home().name
         self.home_user = "" if home_user in {"runner", "root"} else home_user
+        self._home_user_bytes = (
+            tuple(self.home_user.encode(enc) for enc in ("utf-8", "utf-16-le", "utf-16-be"))
+            if len(self.home_user) > 2 else ()
+        )
 
     def add(self, category: str, location: str) -> None:
         # Archive member names can themselves contain private values.
@@ -138,44 +270,44 @@ class _Audit:
         # Replacement characters keep separate binary runs from being joined
         # into a fictitious email address after invalid UTF-8 bytes are removed.
         text = data.decode("utf-8", errors="replace")
+        has_home_prefix = b"/Users/" in data or b"/home/" in data
         if not third_party:
-            if any(not _placeholder_user(match.group(1)) for match in HOME_PATH.finditer(text)):
+            if has_home_prefix and any(not _placeholder_user(match.group(1)) for match in HOME_PATH.finditer(text)):
                 self.add("local_home_path", location)
-            for match in EMAIL.finditer(text):
-                synthetic_userinfo = (self.source and _synthetic_source(location)
-                                      and match.group().split("@", 1)[0] in {"name", "user", "test"}
-                                      and text[:match.start()].endswith(("https://", "http://")))
-                if not _example_email(match.group()) and not synthetic_userinfo:
-                    self.add("personal_email", location)
-                    break
-        else:
+            if b"@" in data:
+                for match in _iter_emails(text):
+                    synthetic_userinfo = (self.source and _synthetic_source(location)
+                                          and match.group().split("@", 1)[0] in {"name", "user", "test"}
+                                          and text[:match.start()].endswith(("https://", "http://")))
+                    if not _example_email(match.group()) and not synthetic_userinfo:
+                        self.add("personal_email", location)
+                        break
+        elif has_home_prefix:
             # Common upstream build/sample paths are not personal project data.
             for match in HOME_PATH.finditer(text):
                 if not _placeholder_user(match.group(1)) and match.group(1) not in BUILD_USERS:
                     self.add("local_home_path", location)
                     break
-        for term in self.private_terms:
-            if (term.casefold() in text.casefold()
-                    or any(term.encode(encoding) in data for encoding in ("utf-16-le", "utf-16-be"))):
-                self.add("private_term", location)
+        if self._private_term_checks:
+            folded_text = text.casefold()
+            for folded_term, utf16_le, utf16_be in self._private_term_checks:
+                if folded_term in folded_text or utf16_le in data or utf16_be in data:
+                    self.add("private_term", location)
         # Native strings and macOS metadata can use UTF-16 as well as UTF-8.
-        if len(self.home_user) > 2 and not third_party:
-            if any(self.home_user.encode(encoding) in data for encoding in ("utf-8", "utf-16-le", "utf-16-be")):
-                self.add("local_user_identifier", location)
-        elif len(self.home_user) > 2:
-            # A third-party license/build-path exemption never permits our user's bytes.
-            if any(self.home_user.encode(encoding) in data for encoding in ("utf-8", "utf-16-le", "utf-16-be")):
-                self.add("local_user_identifier", location)
+        # A third-party license/build-path exemption never permits our user's bytes.
+        if self._home_user_bytes and any(needle in data for needle in self._home_user_bytes):
+            self.add("local_user_identifier", location)
         synthetic = self.source and _synthetic_source(location)
-        for pattern in SECRET_PATTERNS:
-            for match in pattern.finditer(text):
-                if not (synthetic and _synthetic_value(match.group())):
-                    self.add("credential_pattern", location)
-        for match in SECRET_ASSIGNMENT.finditer(text):
+        for match in _iter_secret_patterns(data, text):
+            if not (synthetic and _synthetic_value(match.group())):
+                self.add("credential_pattern", location)
+                break
+        for match in _iter_secret_assignments(data, text):
             value = match.group(1)
             if (not _placeholder_value(value) and not (synthetic and _synthetic_value(value))
                     and not _public_password_example(match, location, third_party)):
                 self.add("credential_assignment", location)
+                break
 
     def scan_bytes(self, data: bytes, location: str, *, depth: int = 0,
                    third_party: bool = False, frozen: bool = False, base_library: bool = False) -> None:
@@ -396,11 +528,36 @@ def _identity_ok(name: str, email: str) -> bool:
             or bool(re.fullmatch(r"[A-Za-z0-9+_.-]+@users\.noreply\.github\.com", email)))
 
 
-def _history(root: Path, ref: str, audit: _Audit) -> None:
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _history(root: Path, refs: str | Sequence[str], audit: _Audit, *, since_ref: str | None = None) -> None:
     try:
-        # Resolve first so an argument cannot be interpreted as an option.
-        revision = _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
-        records = _git(root, "log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00", revision).split(b"\x00")
+        ref_list = [refs] if isinstance(refs, str) else list(refs)
+        # Resolve every ref first so no argument can be interpreted as a git option.
+        revisions: list[str] = []
+        for ref in ref_list:
+            revision = _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+            if revision not in revisions:
+                revisions.append(revision)
+        if not revisions:
+            return
+        # Limit the scan only when every tip descends from the audited boundary.
+        if since_ref:
+            try:
+                candidate = _git(root, "rev-parse", "--verify", "--end-of-options", f"{since_ref}^{{commit}}").decode().strip()
+            except (OSError, subprocess.SubprocessError):
+                candidate = ""
+            if candidate and all(_is_ancestor(root, candidate, tip) for tip in revisions):
+                revisions.append(f"^{candidate}")
+        records = _git(root, "log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00", *revisions).split(b"\x00")
         reachable = set()
         for offset in range(0, len(records) - 6, 6):
             commit, author, author_email, committer, committer_email, message = [value.decode("utf-8", errors="replace") for value in records[offset:offset + 6]]
@@ -410,42 +567,87 @@ def _history(root: Path, ref: str, audit: _Audit) -> None:
                 if not _identity_ok(name, email):
                     audit.add("git_identity", f"git:{commit[:12]}:{kind}")
             audit.scan_text(message.encode(), f"git:{commit[:12]}:message")
-        revisions = [revision]
+        tag_objects: set[bytes] = set()
         tags = _git(root, "for-each-ref", "--format=%(objecttype)%00%(objectname)%00%(*objectname)%00%(taggername)%00%(taggeremail)", "refs/tags")
         for line in tags.decode("utf-8", errors="replace").splitlines():
             kind, object_id, target, name, email = line.split("\x00", 4)
             if kind == "tag" and target in reachable:
-                revisions.append(object_id)
+                tag_objects.add(object_id.encode("ascii"))
                 if not _identity_ok(name, email.strip("<>")):
                     audit.add("git_identity", f"git:{object_id[:12]}:tagger")
-        objects = _git(root, "-c", "core.quotepath=false", "rev-list", "--objects", *revisions).splitlines()
+        # rev-list --objects emits only one name per blob. A rename or a second
+        # ref can reuse the same bytes at a forbidden path, even in a PR delta.
+        # Walk changed paths, including root commits and first-parent merge
+        # resolutions, while traversing every branch. Read each blob only once.
+        changes = _git(root, "log", "--raw", "--no-abbrev", "--format=", "--root",
+                       "--diff-merges=first-parent", "--no-renames", "-z", *revisions, "--")
+        parts = changes.split(b"\0")
+        if len(parts) % 2 != 1 or parts[-1]:
+            raise ValueError("incomplete history paths")
+        paths_by_oid: dict[bytes, set[bytes]] = {}
+        for offset in range(0, len(parts) - 1, 2):
+            _, mode, _, oid, _ = parts[offset].split()
+            if mode in (b"000000", b"160000"):  # deletion or submodule
+                continue
+            paths_by_oid.setdefault(oid, set()).add(parts[offset + 1])
+        candidates = [*paths_by_oid, *sorted(tag_objects)]
+        if not candidates:
+            return
+        with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch-check=%(objecttype)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as checker:
+            assert checker.stdin is not None and checker.stdout is not None
+            types_out, _ = checker.communicate(b"".join(oid + b"\n" for oid in candidates))
+            if checker.returncode != 0:
+                raise ValueError("git type check failed")
+        type_lines = types_out.splitlines()
+        if len(type_lines) != len(candidates):
+            raise ValueError("unreadable git object types")
+        for oid, kind in zip(candidates, type_lines):
+            if kind != (b"tag" if oid in tag_objects else b"blob"):
+                raise ValueError("unreadable git object type")
         with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             assert process.stdin is not None and process.stdout is not None
-            for entry in objects:
-                object_id, _, raw_path = entry.partition(b" ")
-                process.stdin.write(object_id + b"\n")
-                process.stdin.flush()
+            write_error: list[BaseException] = []
+
+            def _feed_oids() -> None:
+                try:
+                    batch_input = b"".join(oid + b"\n" for oid in candidates)
+                    process.stdin.write(batch_input)
+                    process.stdin.close()
+                except BaseException as exc:  # pragma: no cover - surfaced via join/wait
+                    write_error.append(exc)
+
+            feeder = threading.Thread(target=_feed_oids, daemon=True)
+            feeder.start()
+            for object_id, kind in zip(candidates, type_lines):
                 header = process.stdout.readline().split()
-                if len(header) != 3:
+                if len(header) != 3 or header[0] != object_id or header[1] != kind:
                     raise ValueError("unreadable git object")
-                content = process.stdout.read(int(header[2]))
-                process.stdout.read(1)
+                size = int(header[2])
+                content = process.stdout.read(size)
+                if len(content) != size or process.stdout.read(1) != b"\n":
+                    raise ValueError("truncated git object")
                 if header[1] == b"blob":
-                    location = raw_path.decode("utf-8", errors="replace") or "object"
-                    audit.scan_bytes(content, f"git:{object_id[:12].decode()}:{location}", third_party=_third_party(location))
+                    for raw_path in sorted(paths_by_oid[object_id]):
+                        location = raw_path.decode("utf-8", errors="replace")
+                        audit.scan_bytes(content, f"git:{object_id[:12].decode()}:{location}",
+                                         third_party=_third_party(location))
                 elif header[1] == b"tag":
                     # The tagger identity was checked above; scan its message too.
                     message = content.partition(b"\n\n")[2]
                     audit.scan_text(message, f"git:{object_id[:12].decode()}:tag-message")
-            process.stdin.close()
+            feeder.join(timeout=10)
+            if write_error:
+                raise ValueError("git writer failed") from write_error[0]
             if process.wait() != 0:
                 raise ValueError("git reader failed")
     except (OSError, subprocess.SubprocessError, ValueError, BrokenPipeError):
         audit.add("git_audit_failed", "git:history")
 
 
-def audit_source(root: str | Path, history_ref: str | None = None, *,
+def audit_source(root: str | Path, history_ref: str | Sequence[str] | None = None, *,
+                 since_ref: str | None = None,
                  private_terms: tuple[str, ...] = ()) -> list[dict[str, str]]:
     """Check tracked working-tree files and, when requested, reachable history."""
     root = Path(root)
@@ -465,7 +667,7 @@ def audit_source(root: str | Path, history_ref: str | None = None, *,
             elif path.is_file():
                 audit.scan_bytes(path.read_bytes(), location, third_party=_third_party(location))
         if history_ref is not None:
-            _history(root, history_ref, audit)
+            _history(root, history_ref, audit, since_ref=since_ref)
     except (OSError, subprocess.SubprocessError):
         audit.add("git_audit_failed", "git:source")
     return audit.findings
@@ -520,7 +722,11 @@ def audit_archive(path: str | Path, *, private_terms: tuple[str, ...] = ()) -> l
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path)
-    parser.add_argument("--git-ref", help="Also scan history reachable from this commit or tag (normally HEAD).")
+    parser.add_argument(
+        "--git-ref", action="append", default=[],
+        help="Also scan history reachable from this commit or tag (repeatable; deduplicated in one pass).",
+    )
+    parser.add_argument("--since-ref", help="Optional verified ancestor ref; when valid, scan only commits/objects in <since-ref>..<git-ref> while still scanning 100%% of the tracked working tree. Falls back to full history if not an ancestor.")
     parser.add_argument("--app", type=Path)
     parser.add_argument("--archive", action="append", default=[], type=Path)
     parser.add_argument("--output", type=Path, help="Write the sanitized JSON report to this file as well.")
@@ -530,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide --source-root, --app or --archive")
     if arguments.git_ref and not arguments.source_root:
         parser.error("--git-ref requires --source-root")
+    if arguments.since_ref and not arguments.git_ref:
+        parser.error("--since-ref requires --git-ref")
     default_terms_path = Path.home() / ".config" / "vera" / "release-private-terms.txt"
     terms_path = (arguments.private_terms_file or os.environ.get("VERA_PRIVATE_TERMS_FILE")
                   or (default_terms_path if default_terms_path.is_file() else None))
@@ -541,7 +749,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     findings = []
     if arguments.source_root:
-        findings.extend(audit_source(arguments.source_root, arguments.git_ref, private_terms=private_terms))
+        findings.extend(audit_source(
+            arguments.source_root,
+            arguments.git_ref,
+            since_ref=arguments.since_ref,
+            private_terms=private_terms,
+        ))
     if arguments.app:
         findings.extend(audit_bundle(arguments.app, private_terms=private_terms))
     for archive in arguments.archive:

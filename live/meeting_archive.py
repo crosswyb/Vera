@@ -1330,8 +1330,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if self.capabilities.get("minutes_v2") and (
                     summary.get("minutes_v2_requested") or summary.get("attempt", {}).get("trigger") == "automatic"
                 ):
-                    from live.minutes_service import snapshot
-                    work["segments"], _, work["minutes_input"] = snapshot(self, db, m)
+                    from live.minutes_service import transcript_snapshot
+                    work["segments"], work["minutes_transcript"] = transcript_snapshot(self, db, m)
                     work["minutes_v2_requested"] = True
                     work["minutes_owner"] = summary.get("requested_by") or m.get("permissions", {}).get("actor_id")
                 elif summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
@@ -1372,8 +1372,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     "纪要上下文已变化，已停止后续总结请求", 409)
 
             if work.get("minutes_v2_requested"):
-                from live.minutes_service import snapshot
-                require(snapshot(self, db, m)[2] == work["minutes_input"], "会议原始依据已变更", 409)
+                from live.minutes_service import transcript_snapshot
+                require(transcript_snapshot(self, db, m)[1] == work["minutes_transcript"], "会议原始依据已变更", 409)
             if dispatch != "dispatched":
                 require(self._summary_card_hints_current(db, m, work, segments),
                         "纪要辅助依据已变更，未采用旧结果。请重试生成。", 409, code="summary_reference_changed")
@@ -1614,7 +1614,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
 
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=(kind == "summary")) as db:
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议文件已清理", 409)
             record = m.get("base_files", {}).get(kind)

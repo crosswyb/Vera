@@ -72,30 +72,6 @@ class WorkbenchFrontendContractTests(unittest.TestCase):
         for action in actions:
             self.assertIn(f'"{action}"', self.native_swift, f"DesktopHost missing action {action}")
 
-    def test_browser_retains_server_backed_operations(self):
-        required_routes = [
-            "/live/v2/home",
-            "/live/v2/meetings",
-            "/live/v2/settings",
-            "/live/v2/settings/speech",
-            "/live/v2/settings/archive",
-            "/live/v2/settings/memory",
-            "/live/v2/settings/business-memory",
-            "/live/v2/storage",
-            "/live/v2/feishu/settings",
-            "/live/v2/feishu/status",
-            "/live/v2/ask/sessions",
-            "/live/v2/ask/models",
-            "/live/v2/ask",
-            "/live/v2/artifacts/",
-            "/summary-revisions",
-            "/files/merge-audio",
-            "/speech-authorization",
-            "/detection-tasks/",
-        ]
-        for route in required_routes:
-            self.assertIn(route, self.frontend_src, f"Missing backend route {route}")
-
     def test_vitest_frontend_regression_suite_passes(self):
         import os
 

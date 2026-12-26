@@ -33,6 +33,7 @@ public final class AudioCore {
 
     private let makeSource: (AudioSourceKind, AudioConfig) -> any CapturedAudioSource
     private let makeSocket: ((URLRequest) -> any DashScopeSocket)?
+    private let retryDelay: (@Sendable (Int) -> Duration)?
     private let makeSpeakerFeed: ((String, String, AudioSourceKind) -> SpeakerAudioFeed?)?
     private let requestMicrophoneAccess: () async -> Bool
 
@@ -49,12 +50,14 @@ public final class AudioCore {
 
     init(makeSource: @escaping (AudioSourceKind, AudioConfig) -> any CapturedAudioSource,
          makeSocket: ((URLRequest) -> any DashScopeSocket)? = nil,
+         retryDelay: (@Sendable (Int) -> Duration)? = nil,
          makeSpeakerFeed: ((String, String, AudioSourceKind) -> SpeakerAudioFeed?)? = nil,
          requestMicrophoneAccess: @escaping () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }) {
         self.makeSpeakerFeed = makeSpeakerFeed
         self.requestMicrophoneAccess = requestMicrophoneAccess
         self.makeSource = makeSource
         self.makeSocket = makeSocket
+        self.retryDelay = retryDelay
     }
 
     public func start(_ requested: AudioConfig, speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil) async throws {
@@ -130,7 +133,7 @@ public final class AudioCore {
             }
             reportStatus()
             for stream in streams {
-                stream.startRecognition(speech: speech, lease: lease, makeSocket: makeSocket) { [weak self] status in
+                stream.startRecognition(speech: speech, lease: lease, makeSocket: makeSocket, retryDelay: retryDelay) { [weak self] status in
                     self?.reportModelStatus(locale: requested.locale, status: status)
                 }
             }
@@ -214,6 +217,12 @@ public final class AudioCore {
         }
         speakerSession = SpeakerSession(id: sessionID, starts: starts)
         return starts
+    }
+
+    /// A timestamped fixture can advance faster than the bounded side queue.
+    /// Only inspect the prebuffer before a receiver attaches.
+    func bufferedSpeakerSamplesForTesting(_ source: AudioSourceKind) -> Int? {
+        streams.first { $0.kind == source }?.bufferedSpeakerSamplesForTesting
     }
 
     /// The return value only acknowledges receipt. Report the actual cumulative
@@ -462,21 +471,38 @@ private final class CaptureStream {
 
     func startRecognition(speech: SpeechSessionConfig?, lease: SpeechLease?,
                           makeSocket: ((URLRequest) -> any DashScopeSocket)?,
+                          retryDelay: (@Sendable (Int) -> Duration)? = nil,
                           onModelStatus: @escaping (String) -> Void) {
         guard config.transcribe else { return }
-        recognition = LiveCaptureRecognition(config: config, speech: speech, lease: lease, makeSocket: makeSocket,
-            onModelStatus: onModelStatus,
-            onEvent: { [weak self] type, provider, state, code, detail, interval in
-                guard let self else { return }
-                var event = self.makeEvent(type: type)
-                event.provider = provider
-                event.state = state
-                event.code = code
-                event.detail = detail
-                event.audioStartMS = interval?.lowerBound
-                event.audioEndMS = interval?.upperBound
-                self.onEvent(event)
-            }, onChange: { [weak self] change, provider in self?.emit(change, provider: provider) })
+        if let retryDelay {
+            recognition = LiveCaptureRecognition(config: config, speech: speech, lease: lease, makeSocket: makeSocket,
+                retryDelay: retryDelay, onModelStatus: onModelStatus,
+                onEvent: { [weak self] type, provider, state, code, detail, interval in
+                    guard let self else { return }
+                    var event = self.makeEvent(type: type)
+                    event.provider = provider
+                    event.state = state
+                    event.code = code
+                    event.detail = detail
+                    event.audioStartMS = interval?.lowerBound
+                    event.audioEndMS = interval?.upperBound
+                    self.onEvent(event)
+                }, onChange: { [weak self] change, provider in self?.emit(change, provider: provider) })
+        } else {
+            recognition = LiveCaptureRecognition(config: config, speech: speech, lease: lease, makeSocket: makeSocket,
+                onModelStatus: onModelStatus,
+                onEvent: { [weak self] type, provider, state, code, detail, interval in
+                    guard let self else { return }
+                    var event = self.makeEvent(type: type)
+                    event.provider = provider
+                    event.state = state
+                    event.code = code
+                    event.detail = detail
+                    event.audioStartMS = interval?.lowerBound
+                    event.audioEndMS = interval?.upperBound
+                    self.onEvent(event)
+                }, onChange: { [weak self] change, provider in self?.emit(change, provider: provider) })
+        }
         recognition?.start()
     }
 
@@ -491,6 +517,10 @@ private final class CaptureStream {
 
     func isSpeakerAttached(sessionID: String) -> Bool {
         liveSpeakerRelay.isAttached(sessionID: sessionID)
+    }
+
+    var bufferedSpeakerSamplesForTesting: Int {
+        liveSpeakerRelay.syncBufferedSummaryForTesting().sampleCount
     }
 
     func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget,

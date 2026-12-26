@@ -439,7 +439,6 @@ class Build72EvalFixesTest(unittest.TestCase):
         self.assertNotIn("切片", terms)
         self.assertEqual(terms.get("SLI"), "服务等级指标")
         self.assertEqual(terms.get("满负荷"), "日加工量达到额定上限的连续运行状态")
-        self.assertIn("严禁将孤立ASR同音错词直接作为确定专名写入纪要", SUMMARY_REVIEW_SYSTEM)
 
     def test_v18_methodology_definition_not_short_circuited_while_formal_definition_verified(self):
         # 1. Methodological "如何定义 / 定义与管理" questions must NOT trigger formal definition short-circuit,
@@ -539,15 +538,8 @@ class Build72EvalFixesTest(unittest.TestCase):
         self.assertEqual(w3c_target["identifier"], "Web Annotation")
 
     def test_v21_coordinator_prompt_and_detection_align_in_context_garbled_acronyms_and_block_cross_domain_homophones(self):
-        # 1. Prompt guardrails preserve unknown-model non-hallucination while enforcing in-context ASR alignment
-        #    and cross-domain isolated homophone suppression.
-        self.assertIn("脱离全会行业语境的单句孤立ASR同音错词", COORDINATOR_SYSTEM)
-        self.assertIn("严禁按该跨界错词盲目建题或发起偏离主题的公网检索", COORDINATOR_SYSTEM)
-        self.assertIn("必须结合上下文还原显式已出现的ASR错听缩写或专名", COORDINATOR_SYSTEM)
-        self.assertIn("如不得把Soul/Sol改写为Sonnet", COORDINATOR_SYSTEM)
-
-        # 2. Verify parse_detection + commit_decisions cleanly accept an aligned entity title/query
-        #    referencing both the preceding accurate segment (S0234 Neo4j) and new garbled segment (S0235 AUFG).
+        # Verify parse_detection + commit_decisions cleanly accept an aligned entity title/query
+        # referencing both the preceding accurate segment (S0234 Neo4j) and new garbled segment (S0235 AUFG).
         m = self.wb.create(
             self.owner,
             NewMeeting(

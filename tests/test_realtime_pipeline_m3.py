@@ -65,7 +65,8 @@ class M3DetectionPrecisionTest(unittest.TestCase):
         }
         model.decisions(work)
         listed = seen["existing_questions"]
-        self.assertEqual(len(listed), 70)
+        self.assertEqual([q["id"] for q in listed], [q["id"] for q in questions])
+        self.assertEqual(listed[-1]["public_query"], questions[-1]["public_query"])
         self.assertIn("public_query", listed[0])  # Early semantic hit retained full detail!
         self.assertNotIn("public_query", listed[1])  # Unrelated early question stayed compact!
 

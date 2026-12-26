@@ -18,6 +18,7 @@ class MeetingAskEvidenceTest(unittest.TestCase):
         root = Path(temporary.name)
         app = create_app(root / "state.sqlite3", {"TESTING": True, "WORKBENCH_ROOT": root / "meetings"})
         self.store = app.extensions["live_store"]
+        self.addCleanup(self.store.close)
         self.wb = app.extensions["workbench"]
         self.owner = self.store.seed(fixture=True)["members"][0]
         self.search = MeetingAskEvidence(self.wb)
@@ -245,6 +246,9 @@ class MeetingAskEvidenceTest(unittest.TestCase):
         excerpts = self.search.select(self.owner, self.origin, "本体、知识图谱分别指什么？", minimize=True)
         ids = [row["segment_id"] for row in excerpts]
         self.assertIn("ep1:mic:s20", ids)
+        # sys_dup has strictly later deterministic position (2000.4, 102) vs mic_dup (2000.0, 100);
+        # near-duplicate dedup keeps exactly one of the pair alongside the distinct segment.
+        self.assertEqual(ids, ["ep1:sys:s10", "ep1:mic:s20"])
         self.assertEqual(sum(1 for sid in ids if sid in {"ep1:mic:s10", "ep1:sys:s10"}), 1)
 
     def test_title_whitespace_normalization_and_compact_mmdd_date_targeting(self):

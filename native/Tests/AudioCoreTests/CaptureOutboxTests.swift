@@ -53,7 +53,7 @@ final class CaptureOutboxTests: XCTestCase {
             let audio = try AVAudioFile(forReading: recorder.url)
             XCTAssertEqual(audio.length, 48000)
             let decoded = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 48000))
-            try audio.read(into: decoded)
+            try readMonoTestRecording(audio, into: decoded)
             XCTAssertEqual(decoded.frameLength, 48000)
             var saved = AudioEvent(meetingID: manifest.meetingID, captureEpoch: manifest.epoch,
                                    streamID: source.rawValue, seq: 31, type: "audio.recording", source: source)

@@ -6,6 +6,7 @@ re-enter through a lease, meeting generation and field-version check.
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -131,6 +132,7 @@ class LiveStore:
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
+        self._commit_notifications = {}
         self._auth_cache_version = -1
         self._auth_cache = {}
         self._member_acl_cache = {}
@@ -150,7 +152,7 @@ class LiveStore:
                 db.execute("CREATE TABLE IF NOT EXISTS ops(artifact TEXT,seq INTEGER,op_id TEXT,digest TEXT,data TEXT NOT NULL,PRIMARY KEY(artifact,seq),UNIQUE(artifact,op_id))")
                 existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 expected_indexes = {
-                    "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
+                    "idx_records_meeting_id", "idx_records_project_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_records_seg_disputed",
                     "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
@@ -163,6 +165,9 @@ class LiveStore:
                 if "idx_events_non_interim" in existing_indexes:
                     db.execute("DROP INDEX IF EXISTS idx_events_non_interim")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_records_project_id
+                    ON records(kind, json_extract(data, '$.project_id'))
+                    WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_records_reading_due
@@ -530,6 +535,10 @@ class LiveStore:
         except sqlite3.Error:
             pass
 
+    def notify_after_commit(self, db, callback):
+        """Wake a local worker after its outbox row is visible on a new connection."""
+        self._commit_notifications.setdefault(db, set()).add(callback)
+
     @contextmanager
     def transaction(self):
         db, poolable = self._acquire_conn(write=True)
@@ -564,6 +573,7 @@ class LiveStore:
                 reusable = False
             raise
         finally:
+            notifications = self._commit_notifications.pop(db, ())
             if speaker_fence is not None:
                 speaker_fence.end(db)
             if minutes_fence is not None:
@@ -574,16 +584,26 @@ class LiveStore:
                 except sqlite3.Error:
                     reusable = False
             self._release_conn(db, write=True, reusable=reusable)
+        # Exceptions (including a failed COMMIT) skip this block. A failed
+        # wakeup cannot turn an already committed save into an apparent failure.
+        for notify in notifications:
+            try:
+                notify()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Worker wakeup failed: %s", type(exc).__name__)
 
     @contextmanager
-    def read_transaction(self):
+    def read_transaction(self, *, fenced=False):
         db, poolable = self._acquire_conn(write=False)
         reusable = poolable
         minutes_fence = getattr(self, "_minutes_restore_fence", None)
         try:
             db.execute("BEGIN DEFERRED")
             if minutes_fence is not None:
-                minutes_fence.begin_read(db)
+                if fenced:
+                    minutes_fence.begin_read(db)
+                else:
+                    minutes_fence.mark_unfenced_read(db)
             yield db
         finally:
             if minutes_fence is not None:

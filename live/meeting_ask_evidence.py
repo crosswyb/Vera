@@ -473,8 +473,8 @@ class MeetingAskEvidence:
         self.store = workbench.store
         self.archive = archive
 
-    def _read(self):
-        return self.store.read_transaction()
+    def _read(self, *, fenced=False):
+        return self.store.read_transaction(fenced=fenced)
 
     def check_meeting(self, db, principal, meeting_id):
         meeting = self.workbench._meeting(db, principal, meeting_id)
@@ -949,10 +949,26 @@ class MeetingAskEvidence:
 
     def select(self, principal, meeting_id, question, *, topic="", aliases=(), anchor=None, memory_anchor=None,
                expanded=False, minimize=False):
-        with self._read() as db:
+        anchor_refs = anchor or ()
+        memory_refs = memory_anchor or ()
+        with self._read(fenced=False) as db:
             meeting = self.check_meeting(db, principal, meeting_id)
-            return self._select(db, meeting, question, topic, aliases, anchor or (), memory_anchor or (),
-                                expanded, minimize)
+            overview = (
+                not minimize
+                and not anchor_refs
+                and _is_single_meeting_overview(question, meeting["title"], topic, aliases)
+            )
+            if not (overview and self.workbench.capabilities.get("minutes_v2")):
+                return self._select(
+                    db, meeting, question, topic, aliases, anchor_refs, memory_refs,
+                    expanded, minimize,
+                )
+        with self._read(fenced=True) as db:
+            meeting = self.check_meeting(db, principal, meeting_id)
+            return self._select(
+                db, meeting, question, topic, aliases, anchor_refs, memory_refs,
+                expanded, minimize,
+            )
 
     def _select(self, db, meeting, question, topic, aliases, anchor, memory_anchor, expanded, minimize):
         overview = not minimize and not anchor and _is_single_meeting_overview(question, meeting["title"], topic, aliases)

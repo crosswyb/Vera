@@ -19,6 +19,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import ci_test_shard
+
+_ORIG_DISCOVER = unittest.defaultTestLoader.discover
+_ORIG_RUNNER_RUN = unittest.TextTestRunner.run
+
+def _run_python_suite_parallel(child_env: dict[str, str], jobs: int) -> tuple[bool, int, int, int, int, str]:
+    # Share the CI scheduler and file-based reporting without suppressing local Vitest.
+    modules = ci_test_shard.discover_test_modules(ROOT)
+    scheduled = ci_test_shard.shard_modules_lpt(modules, 1, 1, ROOT)
+    result = ci_test_shard.run_python_modules(
+        scheduled, repo_root=ROOT, workers=jobs, base_env=child_env, ci=False,
+    )
+    log = "\n".join(f"=== {entry['module']} ===\n{entry['log']}" for entry in result["results"])
+    passed = result["status"] == "passed" and result["tests"] > result["skipped"]
+    return passed, result["tests"], result["failures"], result["errors"], result["skipped"], log
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,7 +42,14 @@ def main():
     parser.add_argument("--require-speaker-models", action="store_true")
     parser.add_argument("--speaker-model-dir", default=os.environ.get("VERA_SPEAKER_MODEL_DIR", ""))
     parser.add_argument("--output", type=Path, default=ROOT / ".zsjh/workbench-verification")
+    parser.add_argument(
+        "--jobs", "--workers",
+        type=int,
+        default=max(1, min(6, os.cpu_count() or 1)),
+        help="Parallel worker count for isolated Python test modules and independent native smokes (1 = serial).",
+    )
     args = parser.parse_args()
+    jobs = max(1, args.jobs)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -65,17 +88,31 @@ def main():
             stack.callback(_restore_env)
 
         checks = []
-        stream = io.StringIO()
-        # The repository now contains only workbench tests. Discovery includes new
-        # regressions automatically, rather than silently omitting new test files.
-        suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
         started = time.monotonic()
-        result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
-        (output / "workbench-unittest.log").write_text(stream.getvalue(), encoding="utf-8")
-        suite_passed = result.wasSuccessful() and result.testsRun > len(result.skipped)
+        use_in_process = (
+            jobs == 1
+            or unittest.defaultTestLoader.discover != _ORIG_DISCOVER
+            or unittest.TextTestRunner.run != _ORIG_RUNNER_RUN
+        )
+        if use_in_process:
+            stream = io.StringIO()
+            # The repository now contains only workbench tests. Discovery includes new
+            # regressions automatically, rather than silently omitting new test files.
+            suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
+            result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+            (output / "workbench-unittest.log").write_text(stream.getvalue(), encoding="utf-8")
+            suite_passed = result.wasSuccessful() and result.testsRun > len(result.skipped)
+            tests_run, failures_n, errors_n, skipped_n = (
+                result.testsRun, len(result.failures), len(result.errors), len(result.skipped),
+            )
+        else:
+            suite_passed, tests_run, failures_n, errors_n, skipped_n, merged_log = _run_python_suite_parallel(
+                child_env, jobs,
+            )
+            (output / "workbench-unittest.log").write_text(merged_log, encoding="utf-8")
         checks.append({"name": "workbench_contracts_and_lifecycle", "status": "passed" if suite_passed else "failed",
-                       "tests": result.testsRun, "failures": len(result.failures), "errors": len(result.errors),
-                       "skipped": len(result.skipped),
+                       "tests": tests_run, "failures": failures_n, "errors": errors_n,
+                       "skipped": skipped_n,
                        "seconds": round(time.monotonic() - started, 3), "evidence": "workbench-unittest.log"})
         js_scripts = sorted({
             *(ROOT / "static/app").glob("*.js"),
@@ -89,41 +126,21 @@ def main():
             for script in js_scripts
         ]
         commands.append(("tracked_diff_whitespace", ["git", "diff", "--check"]))
-        if args.native:
-            speaker_engine_cmd = ["/bin/zsh", "native/scripts/test-speaker-local-engine.sh"]
-            if args.speaker_model_dir:
-                speaker_engine_cmd.append(args.speaker_model_dir)
-            commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
-                             ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
-                             ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
-                             ("native_speaker_local_engine", speaker_engine_cmd),
-                             ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",
-                                                                sys.executable, str(ROOT)]),
-                             ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh",
-                                                               sys.executable, str(ROOT)]),
-                             ("native_speaker_qa_vault_inventory", ["/bin/zsh", "native/scripts/test-speaker-qa-vault.sh",
-                                                                     sys.executable, str(ROOT)]),
-                             ("native_speaker_cleanup_only", ["/bin/zsh", "native/scripts/test-speaker-cleanup-only.sh",
-                                                              sys.executable, str(ROOT)]),
-                             ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
-                             ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
-                             ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])
-            if args.require_speaker_models:
-                commands.append(("native_speaker_real_coreml_required", [
-                    "/bin/zsh",
-                    "native/scripts/test-speaker-local-engine.sh",
-                    args.speaker_model_dir or "__MISSING_REQUIRED_MODEL_DIR__",
-                    "--require-models",
-                ]))
         for name, command in commands:
             try:
-                # The first native smoke compiles the Swift package on a cold runner.
-                timeout = 240 if name in {"native_framework_free_smoke", "native_speaker_local_engine", "native_speaker_real_coreml_required", "native_capture_finish_recovery"} else 60
-                value = subprocess.run(command, cwd=ROOT, env=child_env, capture_output=True, text=True, timeout=timeout)
+                value = subprocess.run(command, cwd=ROOT, env=child_env, capture_output=True, text=True, timeout=60)
                 (output / (name + ".log")).write_text(value.stdout + value.stderr, encoding="utf-8")
                 checks.append({"name": name, "status": "passed" if value.returncode == 0 else "failed", "evidence": name + ".log"})
             except (OSError, subprocess.TimeoutExpired) as exc:
                 checks.append({"name": name, "status": "blocked", "reason": type(exc).__name__})
+        if args.native or args.require_speaker_models:
+            native = ci_test_shard.run_native_smokes(
+                repo_root=ROOT, jobs=min(jobs, 4), output_dir=output,
+                speaker_model_dir=args.speaker_model_dir,
+                require_speaker_models=args.require_speaker_models,
+            )
+            for entry in native["checks"]:
+                checks.append({**entry, "evidence": entry["name"] + ".log"})
     not_covered = ["100-case frozen semantic evaluation", "20-question / 40-claim evidence evaluation",
                    "60-minute audio and sleep/device recovery", "human meeting value acceptance",
                    "clean second-machine installation and distribution", "Tencent bidirectional voice",
@@ -136,7 +153,7 @@ def main():
                    "minutes-v2 & Obsidian real desktop app cold/warm deep links, third-party sync and cloud billing (C-layer)",
                    "minutes-v2 & Obsidian 6-meeting real owner usage acceptance (D-layer)",
                    "minutes-v2 & Obsidian signed Developer ID upgrade, Application Support production migration and full Xcode XCTest (E-layer)"]
-    if args.native and not args.speaker_model_dir:
+    if not any(c["name"] == "native_speaker_real_coreml_required" and c["status"] == "passed" for c in checks):
         not_covered.append("real CoreML speaker inference (pass --speaker-model-dir and --require-speaker-models)")
     report = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "python": sys.version.split()[0],
               "engineering_status": "passed" if all(c["status"] == "passed" for c in checks) else "failed",

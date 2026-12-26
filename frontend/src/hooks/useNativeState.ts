@@ -73,10 +73,14 @@ function nativeStatesEqualIgnoringAudioLevels(
   return true
 }
 
+function cloneRecord(rec: Record<string, number> | undefined): Record<string, number> | undefined {
+  return rec ? { ...rec } : undefined
+}
+
 function publishAudioLevels(detail: NativeState | null) {
   if (!detail) return
-  const nextLevels = detail.sourceLevels
-  const nextFrames = detail.sourceFrames
+  const nextLevels = cloneRecord(detail.sourceLevels)
+  const nextFrames = cloneRecord(detail.sourceFrames)
   if (
     latestAudioLevels &&
     shallowRecordEqual(latestAudioLevels.sourceLevels, nextLevels) &&
@@ -144,11 +148,7 @@ export function useNativeState(callbacks?: {
   onMeetingDirty?: (meetingId?: string) => void
   onSpeechSettingsChanged?: () => void
 }) {
-  const [nativeState, setNativeState] = useState<NativeState | null>(() => {
-    const initial = readInitialNativeState()
-    if (initial) publishAudioLevels(initial)
-    return initial
-  })
+  const [nativeState, setNativeState] = useState<NativeState | null>(() => readInitialNativeState())
   const nativeStateRef = useRef<NativeState | null>(nativeState)
   nativeStateRef.current = nativeState
   const nativeAvailable = isNativeAvailable()
@@ -160,6 +160,9 @@ export function useNativeState(callbacks?: {
     if (directAudioWindowBound && typeof window !== 'undefined') {
       directAudioWindowBound = false
       window.removeEventListener('zsjh-native-state', onDirectNativeAudioEvent)
+    }
+    if (nativeStateRef.current) {
+      publishAudioLevels(nativeStateRef.current)
     }
     const onState = (event: Event) => {
       const detail = (event as CustomEvent<NativeState>).detail

@@ -9,11 +9,12 @@ digests using 100% synthetic fixture F10 in isolated temporary directories.
 
 import errno
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import socket
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import tempfile
 import threading
 import time
@@ -134,7 +135,7 @@ class LoopbackFaultServer:
         self.received_requests = []
         self._behaviors = []
         self._default_behavior = {"kind": "ok", "json": {"actions": []}}
-        class QuietServer(ThreadingHTTPServer):
+        class QuietServer(LoopbackThreadingHTTPServer):
             def handle_error(self, _request, _client_address):
                 pass
 

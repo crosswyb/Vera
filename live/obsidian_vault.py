@@ -160,7 +160,7 @@ class VaultService:
         return v
 
     def list(self, principal):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.owner(db, principal)
             return {
                 "vaults": [public(v) for v in scoped(db, GRANT, principal)],
@@ -536,7 +536,7 @@ class VaultService:
             return public(v)
 
     def after_minutes(self, principal, mid):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.owner(db, principal)
             m = self.wb._meeting(db, principal, mid)
             vs = [
@@ -676,7 +676,7 @@ class VaultService:
         return m, v
 
     def _special(self, p, mid, kind, item=None):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             m = self.wb._meeting(db, p, mid)
             self.owner(db, p)
             if kind == "transcript":
@@ -736,7 +736,7 @@ class VaultService:
         )
 
     def after_note(self, p, mid):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.owner(db, p)
             m = self.wb._meeting(db, p, mid)
             vs = [
@@ -802,7 +802,7 @@ class VaultService:
             "请先预览并确认同一组内容",
             409,
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             grant = self.grant(db, p, vid)
             prev = self.store._get(db, PREVIEW, value["receipt"])
             require(
@@ -862,7 +862,7 @@ class VaultService:
             "请选择库及操作",
             400,
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.wb._meeting(db, principal, mid)
             v = self.grant(db, principal, vid)
         kinds = subset(
@@ -897,7 +897,7 @@ class VaultService:
         temporary_anchors = {}
         for kind in [k for k in AUTO_OUTPUTS if k in kinds]:
             try:
-                with self.store.read_transaction() as db:
+                with self.store.read_transaction(fenced=True) as db:
                     self._scope(db, principal, mid, vid, kind, automatic)
             except (LiveError, OSError) as exc:
                 if automatic and mode == "publish":
@@ -1140,7 +1140,9 @@ class VaultService:
         expected_epoch=None,
     ):
         operation = (
-            self.store.transaction if mode == "publish" else self.store.read_transaction
+            self.store.transaction
+            if mode == "publish"
+            else lambda: self.store.read_transaction(fenced=True)
         )
         series = (
             opaque(vid, "knowledge", note["group_id"])

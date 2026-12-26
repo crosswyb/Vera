@@ -1,5 +1,6 @@
 """Native QA coordinator with the real isolated backend, without AppKit."""
 import json
+import os
 from pathlib import Path
 import secrets
 import select
@@ -44,6 +45,7 @@ def main(executable, backend, models=None, *, match=False):
         args = ["--state-dir", str(state), "--output-root", str(workspace / "meetings"),
                 "--env-file", str(state / "workbench.env")]
         env = {"HOME":str(workspace / "home"),"TMPDIR":str(workspace / "tmp"),
+               "VERA_WORKBENCH_STATE_DIR":str(state),"VERA_WORKBENCH_OUTPUT_ROOT":str(workspace / "meetings"),
                "PATH":"/usr/bin:/bin:/usr/sbin:/sbin"}
         for step in ("init","fixture"):
             fixture_args = ["--match-fixture"] if match and step == "fixture" else []
@@ -69,10 +71,11 @@ def main(executable, backend, models=None, *, match=False):
             with opener.open(request,timeout=5) as response:
                 return json.loads(response.read())
         def start():
-            process = subprocess.Popen([executable],env=env,stdin=subprocess.PIPE,text=True)
+            process = subprocess.Popen([executable],env=env,stdin=subprocess.PIPE,text=True,
+                                       stdout=subprocess.DEVNULL if models else subprocess.PIPE)
             children.append(process)
             process.stdin.write(json.dumps({"workspace":str(workspace),"port":ready["port"],
-                                          "agent":ready["agent_token"],"token":token}))
+                                          "agent":ready["agent_token"],"token":token,"pollMs":50}))
             process.stdin.close()
             return process
         def counts():
@@ -84,7 +87,7 @@ def main(executable, backend, models=None, *, match=False):
             while time.monotonic() < until:
                 if counts()[state] == 1:
                     return
-                time.sleep(0.25)
+                time.sleep(0.02)
             raise AssertionError(f"native coordinator did not reach {state}; {counts()}")
         first = start()
         if match:
@@ -109,7 +112,11 @@ def main(executable, backend, models=None, *, match=False):
                 pass_file.unlink()
             start()
         else:
-            time.sleep(5)
+            # Count completed polls of this pending store, including the
+            # retry limit. A crashed or stalled coordinator cannot pass.
+            for _ in range(6):
+                assert select.select([first.stdout], [], [], 5)[0], "no pending-store poll"
+                assert os.read(first.stdout.fileno(), 1) == b"\x01", "coordinator exited"
             assert counts()["waiting_vault"] == 1 and not vault.exists()
         call("/live/v2/speaker-profiles/samples/" + row["sample_id"] + "/remove",
              {"expected_sample_version":row["sample_version"]})
@@ -156,7 +163,7 @@ def test_match(fixture, call, start, first, wait_inventory, vault):
         meeting = call(path + "/snapshot")["meeting"]
         if meeting["state"] == "ended" and any(track.get("archive_state") == "saved" for track in meeting["recordings"]):
             break
-        time.sleep(0.25)
+        time.sleep(0.05)
     else:
         raise AssertionError("ordinary B end did not publish an AAC track")
 
@@ -171,7 +178,7 @@ def test_match(fixture, call, start, first, wait_inventory, vault):
             result = status()
             if result["state"] == state:
                 return result
-            time.sleep(0.25)
+            time.sleep(0.05)
         raise AssertionError((state,status()["state"]))
 
     try:

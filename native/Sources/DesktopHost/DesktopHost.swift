@@ -305,6 +305,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var quitting = false
     private var healthTask: Task<Void, Never>?
     private var stopWatchdog: Task<Void, Never>?
+    var stopWatchdogTimeout: Duration = .seconds(10)
+    var speakerAttachTimeout: Duration = .milliseconds(850)
+    var speakerAttachPollInterval: Duration = .milliseconds(25)
     private struct SelectedAudio {
         let id: String
         let url: URL
@@ -3864,8 +3867,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         sendHelper(["command": "stop"])
         stopWatchdog?.cancel()
+        let watchdogTimeout = stopWatchdogTimeout
         stopWatchdog = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            do { try await Task.sleep(for: watchdogTimeout) } catch { return }
             guard let self, self.activeMeeting != nil else { return }
             if let sid = self.activeSpeakerSessionID, let ep = self.activeEpoch {
                 self.disconnectSpeaker(sessionID: sid, epoch: ep)
@@ -4262,7 +4266,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     revision: item.revision, acousticRevision: item.acousticRevision
                 )
             }
-            self?.liveClassifyDrainTask = nil
+            // Cancellation already detached this task. A new session may now
+            // own the drain while the previous request finishes its await.
+            if !Task.isCancelled { self?.liveClassifyDrainTask = nil }
         }
     }
 
@@ -4377,10 +4383,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 if captureState != "starting" {
                     if captureState != "listening" { return false }
-                    if deadline == nil { deadline = ContinuousClock.now.advanced(by: .milliseconds(850)) }
+                    if deadline == nil { deadline = ContinuousClock.now.advanced(by: speakerAttachTimeout) }
                     if let deadline, ContinuousClock.now >= deadline { break }
                 }
-                do { try await Task.sleep(for: .milliseconds(25)) } catch { return false }
+                do { try await Task.sleep(for: speakerAttachPollInterval) } catch { return false }
             }
             guard !Task.isCancelled, activeEpoch == epoch, activeMeeting == meetingID,
                   activeSpeakerSessionID == sessionID else { return false }

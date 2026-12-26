@@ -77,36 +77,36 @@ jobs:
         with:
           path: ${{ steps.pnpm-store.outputs.store_path }}
           key: ${{ runner.os }}-pnpm-v10-${{ hashFiles('frontend/pnpm-lock.yaml') }}
-      - name: Frontend typecheck, unit tests, bundle parity, and JS syntax
+      - name: Frontend typecheck, bundle parity, JS syntax, and unit tests
         shell: bash
         run: |
           set -euo pipefail
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$tmp_dir"' EXIT
 
+          # Run tsc --noEmit and vite build concurrently first (~6-8s), leaving all CPUs uncontended for Vitest.
           pnpm --dir frontend run typecheck >"$tmp_dir/typecheck.log" 2>&1 &
           pid_tsc=$!
-          pnpm --dir frontend test >"$tmp_dir/vitest.log" 2>&1 &
-          pid_test=$!
+          pnpm --dir frontend exec vite build >"$tmp_dir/vite.log" 2>&1 &
+          pid_build=$!
 
           rc_tsc=0
           wait "$pid_tsc" || rc_tsc=$?
-          rc_test=0
-          wait "$pid_test" || rc_test=$?
+          rc_build=0
+          wait "$pid_build" || rc_build=$?
 
           echo "=== Frontend typecheck (exit=$rc_tsc) ==="
           cat "$tmp_dir/typecheck.log"
-          echo "=== Frontend unit tests (exit=$rc_test) ==="
-          cat "$tmp_dir/vitest.log"
+          echo "=== Frontend Vite bundle build (exit=$rc_build) ==="
+          cat "$tmp_dir/vite.log"
 
-          if (( rc_tsc != 0 || rc_test != 0 )); then
+          if (( rc_tsc != 0 || rc_build != 0 )); then
             exit 1
           fi
 
-          # Typecheck already validated frontend/tsconfig.json; build bundle directly without duplicate tsc pass.
-          pnpm --dir frontend exec vite build
           git diff --exit-code -- static/app
           python3 tools/ci_test_shard.py --js-syntax
+          pnpm --dir frontend test
 
   python-linux:
     needs: changes
@@ -144,11 +144,12 @@ jobs:
           CI: 'true'
           VERA_SKIP_VITEST_SUBPROCESS: '1'
           SHARD_INDEX: ${{ matrix.shard }}
+          FRONTEND_RUN: ${{ needs.changes.outputs.frontend }}
         shell: bash
         run: |
           set -euo pipefail
           extra_args=()
-          if [[ "$SHARD_INDEX" == "1" ]]; then
+          if [[ "$SHARD_INDEX" == "1" && "$FRONTEND_RUN" != "true" ]]; then
             extra_args+=(--js-syntax)
           fi
           python tools/ci_test_shard.py \
@@ -179,14 +180,14 @@ jobs:
             ${{ runner.os }}-py312-pip-
       - name: Restore SwiftPM and smoke caches
         id: swiftpm-cache
-        if: needs.changes.outputs.native == 'true'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             native/.build
             native/build/smoke-cache
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift') }}
+          key: ${{ runner.os }}-swiftpm-v2-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift', 'native/Tests/**/*.swift', 'native/scripts/**/*.swift', 'native/scripts/_smoke_cache.sh', 'native/scripts/test-speaker-local-engine.sh') }}
           restore-keys: |
+            ${{ runner.os }}-swiftpm-v2-
             ${{ runner.os }}-swiftpm-
       - name: Install workbench dependencies
         run: python -m pip install -r requirements-workbench.txt
@@ -201,6 +202,10 @@ jobs:
           set -euo pipefail
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$tmp_dir"' EXIT
+
+          # Prewarm AudioCore dylib and shared support objects ONCE before fanning out so both
+          # darwin-python (DesktopHostEnvProbe) and all native smokes reuse them without duplicate builds.
+          /bin/zsh native/scripts/_smoke_cache.sh --prewarm
 
           pid_darwin=""
           pid_native=""
@@ -239,9 +244,30 @@ jobs:
             cat "$tmp_dir/native-smokes.log"
           fi
 
+          # Prune transient scratch/lock dirs inside smoke-cache before cache save.
+          rm -rf \
+            native/build/smoke-cache/.tmp-* \
+            native/build/smoke-cache/locks \
+            native/build/smoke-cache/bin/.tmp-* \
+            native/build/smoke-cache/obj/.tmp-* \
+            native/build/smoke-cache/.desktop-host-env-probe-*.tmp
+
           if (( rc_darwin != 0 || rc_native != 0 )); then
             exit 1
           fi
+
+      # Run after the smoke jobs so SwiftPM can reuse their debug products without competing for its lock.
+      - name: Run AudioCore XCTest suite with Xcode
+        if: needs.changes.outputs.native == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          export VERA_WORKBENCH_STATE_DIR="$tmp_dir/state"
+          export VERA_WORKBENCH_OUTPUT_ROOT="$tmp_dir/output"
+          mkdir -m 700 "$VERA_WORKBENCH_STATE_DIR" "$VERA_WORKBENCH_OUTPUT_ROOT"
+          swift test --package-path native
       - name: Save pip cache (main only)
         if: github.event_name != 'pull_request' && steps.macos-pip-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -249,13 +275,13 @@ jobs:
           path: ~/Library/Caches/pip
           key: ${{ runner.os }}-py312-pip-${{ hashFiles('requirements-workbench.txt') }}
       - name: Save SwiftPM and smoke caches (main only)
-        if: github.event_name != 'pull_request' && needs.changes.outputs.native == 'true' && steps.swiftpm-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.swiftpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             native/.build
             native/build/smoke-cache
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift') }}
+          key: ${{ runner.os }}-swiftpm-v2-${{ hashFiles('native/Package.swift', 'native/Sources/**/*.swift', 'native/Tests/**/*.swift', 'native/scripts/**/*.swift', 'native/scripts/_smoke_cache.sh', 'native/scripts/test-speaker-local-engine.sh') }}
 
   offline-workbench:
     if: always()

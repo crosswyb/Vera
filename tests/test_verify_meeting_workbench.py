@@ -12,6 +12,28 @@ from tools import verify_meeting_workbench
 
 
 class VerifyMeetingWorkbenchTests(unittest.TestCase):
+    def test_parallel_gate_handles_printing_modules_and_respects_local_vitest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            with patch.object(verify_meeting_workbench, "ROOT", root):
+                run = verify_meeting_workbench._run_python_suite_parallel
+                self.assertFalse(run({}, 2)[0], "Empty parallel discovery must not pass")
+                (tests / "test_noisy.py").write_text(
+                    "import os, unittest\n"
+                    "print('diagnostic on stdout')\n"
+                    "class Noisy(unittest.TestCase):\n"
+                    "    def test_local(self):\n"
+                    "        self.assertNotIn('VERA_SKIP_VITEST_SUBPROCESS', os.environ)\n"
+                    "        self.assertIn('VERA_WORKBENCH_STATE_DIR', os.environ)\n"
+                    "        self.assertIn('VERA_WORKBENCH_OUTPUT_ROOT', os.environ)\n"
+                )
+                result = run({}, 2)
+                self.assertTrue(result[0], result[-1])
+                self.assertEqual(result[1:5], (1, 0, 0, 0))
+
     def test_no_executed_tests_fail_the_gate(self):
         @unittest.skip("synthetic skipped check")
         def skipped():

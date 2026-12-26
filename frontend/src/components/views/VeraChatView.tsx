@@ -110,10 +110,12 @@ export interface VeraChatViewProps {
 
 interface VeraChatComposerHandle {
   getDraft: () => string
-  setDraft: (value: string) => void
+  clearDraft: (sessionId: string) => void
+  restoreDraftIfEmpty: (sessionId: string | null, value: string) => void
 }
 
 interface VeraChatComposerProps {
+  sessionId: string | null
   busy: boolean
   statusMsg: string
   statusIsError: boolean
@@ -133,6 +135,7 @@ interface VeraChatComposerProps {
 const VeraChatComposer = React.memo(
   forwardRef<VeraChatComposerHandle, VeraChatComposerProps>(function VeraChatComposer(
     {
+      sessionId,
       busy,
       statusMsg,
       statusIsError,
@@ -150,23 +153,38 @@ const VeraChatComposer = React.memo(
     },
     ref,
   ) {
-    const [draft, setDraft] = useState('')
+    // Keep unsent text local to this mounted view, including the pre-session draft.
+    const [drafts, setDrafts] = useState(() => new Map<string | null, string>())
+    const draft = drafts.get(sessionId) ?? ''
+    const writeDraft = useCallback((id: string | null, value: string, onlyIfEmpty = false) => {
+      setDrafts((previous) => {
+        const current = previous.get(id) ?? ''
+        if (current === value || (onlyIfEmpty && current.trim())) return previous
+        const next = new Map(previous)
+        if (value) next.set(id, value)
+        else next.delete(id)
+        return next
+      })
+    }, [])
     const [scopeOpen, setScopeOpen] = useState(false)
     const [scopeSearch, setScopeSearch] = useState('')
     const [modelPickerOpen, setModelPickerOpen] = useState(false)
     const draftRef = useRef(draft)
     draftRef.current = draft
+    const submittingRef = useRef<{ sessionId: string | null } | null>(null)
     const scopePopoverRef = useRef<HTMLDivElement | null>(null)
     const modelPopoverRef = useRef<HTMLDivElement | null>(null)
     const scopeListRef = useRef<HTMLDivElement | null>(null)
+    const scopeItemsRef = useRef<HTMLDivElement | null>(null)
 
     useImperativeHandle(
       ref,
       () => ({
         getDraft: () => draftRef.current,
-        setDraft: (value: string) => setDraft(value),
+        clearDraft: (id: string) => writeDraft(id, ''),
+        restoreDraftIfEmpty: (id: string | null, value: string) => writeDraft(id, value, true),
       }),
-      [],
+      [writeDraft],
     )
 
     useEffect(() => {
@@ -203,8 +221,10 @@ const VeraChatComposer = React.memo(
 
     const scopeVirtual = useVirtualWindow({
       count: filteredScopeMeetings.length,
-      estimateSize: 32,
+      estimateSize: 30,
+      itemGap: 2,
       scrollRef: scopeListRef,
+      listRef: scopeItemsRef,
       overscan: 8,
       threshold: 80,
       resetKey: `${scopeOpen ? 1 : 0}:${scopeSearch}`,
@@ -219,10 +239,16 @@ const VeraChatComposer = React.memo(
 
     const handleSubmit = async (e?: React.FormEvent) => {
       e?.preventDefault()
-      const question = draft.trim()
-      if (!question || busy) return
-      setDraft('')
-      await onSubmitQuestion(question)
+      const question = draftRef.current.trim()
+      if (!question || busy || submittingRef.current?.sessionId === sessionId) return
+      const attempt = { sessionId }
+      submittingRef.current = attempt
+      writeDraft(sessionId, '')
+      try {
+        await onSubmitQuestion(question)
+      } finally {
+        if (submittingRef.current === attempt) submittingRef.current = null
+      }
     }
 
     return (
@@ -248,7 +274,7 @@ const VeraChatComposer = React.memo(
             value={draft}
             disabled={busy}
             placeholder="输入问题…（Enter 发送，Shift+Enter 换行）"
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => writeDraft(sessionId, e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
@@ -287,9 +313,8 @@ const VeraChatComposer = React.memo(
                       className="vera-field !py-1.5 text-[12.5px]"
                     />
                     <div
-                      ref={scopeListRef}
-                      data-glass-skip=""
-                      className="max-h-52 overflow-y-auto vera-scroll space-y-0.5"
+                      ref={scopeVirtual.scrollRef}
+                      className="max-h-52 overflow-y-auto vera-scroll"
                     >
                       <button
                         type="button"
@@ -297,7 +322,7 @@ const VeraChatComposer = React.memo(
                           onSelectScope('')
                           setScopeOpen(false)
                         }}
-                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
+                        className={`w-full mb-0.5 text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
                           !scopeMeetingId
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                             : 'hover:bg-[var(--hover)]'
@@ -305,31 +330,36 @@ const VeraChatComposer = React.memo(
                       >
                         全部会议
                       </button>
-                      {scopeVirtual.paddingTop > 0 && (
-                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingTop }} />
-                      )}
-                      {filteredScopeMeetings
-                        .slice(scopeVirtual.startIndex, scopeVirtual.endIndex)
-                        .map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              onSelectScope(m.id)
-                              setScopeOpen(false)
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
-                              scopeMeetingId === m.id
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                                : 'hover:bg-[var(--hover)]'
-                            }`}
-                          >
-                            {m.title}
-                          </button>
-                        ))}
-                      {scopeVirtual.paddingBottom > 0 && (
-                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingBottom }} />
-                      )}
+                      <div ref={scopeItemsRef} className="flex flex-col">
+                        {scopeVirtual.paddingTop > 0 && (
+                          <div aria-hidden="true" className="shrink-0" style={{ height: scopeVirtual.paddingTop }} />
+                        )}
+                        {filteredScopeMeetings
+                          .slice(scopeVirtual.startIndex, scopeVirtual.endIndex)
+                          .map((m, offset) => {
+                            const idx = scopeVirtual.startIndex + offset
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  onSelectScope(m.id)
+                                  setScopeOpen(false)
+                                }}
+                                className={`${idx < filteredScopeMeetings.length - 1 ? 'mb-0.5 ' : ''}w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
+                                  scopeMeetingId === m.id
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                                    : 'hover:bg-[var(--hover)]'
+                                }`}
+                              >
+                                {m.title}
+                              </button>
+                            )
+                          })}
+                        {scopeVirtual.paddingBottom > 0 && (
+                          <div aria-hidden="true" className="shrink-0" style={{ height: scopeVirtual.paddingBottom }} />
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -490,7 +520,7 @@ export function VeraChatView({
   const mountedRef = useRef(true)
   const busyRef = useRef(false)
   const requestSeqRef = useRef(0)
-  const initialLoadDoneRef = useRef(false)
+  const entrySessionRef = useRef(initialSessionId)
   const awaitingDisplayRef = useRef<{ sessionId: string; turnId: string; question?: string } | null>(null)
 
   useEffect(() => {
@@ -565,11 +595,13 @@ export function VeraChatView({
     }
   }
 
-  const loadSessionWithSeq = async (sid: string, seq: number) => {
+  const loadSessionWithSeq = async (sid: string, seq: number, autoOpen = false) => {
     const data = await apiRef.current<AskSessionDetail>(
       `/live/v2/ask/session/${encodeURIComponent(sid)}`,
     )
     if (!mountedRef.current || requestSeqRef.current !== seq) return
+    // A draft started during cold loading belongs to a fresh conversation.
+    if (autoOpen && composerRef.current?.getDraft()) return
     setCurrentSessionId(data.session_id)
     setSessionOriginMeetingId(data.meeting_id ?? null)
     setTurns(data.turns ?? [])
@@ -577,9 +609,9 @@ export function VeraChatView({
     setScopeMeetingId(data.meeting_id || '')
   }
 
-  const openSession = async (sid: string) => {
+  const openSession = async (sid: string, fromRoute = false) => {
     clearPrivate()
-    if (busyRef.current) return
+    if (busyRef.current && !fromRoute) return
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
     setPendingQuestion(null)
@@ -636,13 +668,12 @@ export function VeraChatView({
         if (prev && profiles.some((p) => p.id === prev)) return prev
         return modelRes.default_id || profiles[0]?.id || ''
       })
-      initialLoadDoneRef.current = true
       // Do not hijack requestSeqRef if the user already started an action while initial load was in flight.
       if (requestSeqRef.current !== seq || busyRef.current) return
       if (initialSessionId) {
         await loadSessionWithSeq(initialSessionId, seq)
       } else if (!initialScope && list.length > 0) {
-        await loadSessionWithSeq(list[0].session_id, seq)
+        await loadSessionWithSeq(list[0].session_id, seq, true)
       }
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
@@ -655,9 +686,11 @@ export function VeraChatView({
     void loadSessionsAndModels()
   }, [])
 
-  useEffect(() => {
-    if (!initialLoadDoneRef.current || !initialSessionId || initialSessionId === currentSessionId) return
-    void openSession(initialSessionId)
+  useLayoutEffect(() => {
+    if (entrySessionRef.current === initialSessionId) return
+    entrySessionRef.current = initialSessionId
+    // Route changes supersede the older request even while its controls are disabled.
+    if (initialSessionId) void openSession(initialSessionId, true)
   }, [initialSessionId])
 
   useEffect(() => {
@@ -755,6 +788,7 @@ export function VeraChatView({
         method: 'DELETE',
         body: {},
       })
+      composerRef.current?.clearDraft(currentSessionId)
       if (!mountedRef.current || requestSeqRef.current !== seq) return
       setCurrentSessionId(null)
       setRecoveredAnswer(null)
@@ -795,12 +829,13 @@ export function VeraChatView({
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
       setVaultTurn(n=>n+1)
       setPendingQuestion(opts.questionText)
-      composerRef.current?.setDraft('')
     }
     const scopeEpoch=privacyEpoch.current
+    let draftSessionId = currentSessionId
     try {
       const sid = await ensureSession(seq)
       if (!sid || !mountedRef.current || requestSeqRef.current !== seq) return
+      draftSessionId = sid
       const activeProfile = models.find((m) => m.id === selectedModelId)
       const body: Record<string, unknown> = {
         session_id: sid,
@@ -861,7 +896,7 @@ export function VeraChatView({
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
         if (opts.questionText && scopeEpoch===privacyEpoch.current && !document.hidden) {
-          composerRef.current?.setDraft(opts.questionText)
+          composerRef.current?.restoreDraftIfEmpty(draftSessionId, opts.questionText)
         }
         if (opts.followupTurnId && !extra.cancel) {
           // Backend transitions choose/approve out of interactive state before failing; drop stale card.
@@ -1019,7 +1054,7 @@ export function VeraChatView({
         {/* Conversation stream */}
         <div
           id="ask-chat"
-          data-glass-skip=""
+          data-glass-skip={turns.length > 40 ? '' : undefined}
           role="region"
           aria-label="当前会话"
           className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-5"
@@ -1366,6 +1401,7 @@ export function VeraChatView({
         {/* Isolated Composer */}
         <VeraChatComposer
           ref={composerRef}
+          sessionId={currentSessionId}
           busy={busy}
           statusMsg={statusMsg}
           statusIsError={statusIsError}

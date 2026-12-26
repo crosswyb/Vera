@@ -72,11 +72,22 @@ def _normalize_profile_name(raw: str | None) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", raw or "")).strip().casefold()
 
 
+_PROJECT_INDEXED_KINDS = ("member", MEETING_KIND, PROFILE_KIND, SAMPLE_KIND)
+
+
 def _all_by_project(db, kind: str, project_id: str) -> list[tuple[str, dict]]:
-    rows = db.execute(
-        "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?",
-        (kind, project_id),
-    )
+    if kind in _PROJECT_INDEXED_KINDS:
+        rows = db.execute(
+            """SELECT id, data FROM records
+               WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')
+                 AND kind=? AND json_extract(data,'$.project_id')=?""",
+            (kind, project_id),
+        )
+    else:
+        rows = db.execute(
+            "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?",
+            (kind, project_id),
+        )
     return [(k, json.loads(raw)) for k, raw in rows]
 
 
@@ -858,6 +869,7 @@ class SpeakerLocalService:
         windows: dict[str, list | None] = {}
         rows = db.execute(
             """SELECT data FROM events WHERE meeting=?
+               AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')
                AND json_extract(data, '$.type') IN ('transcript.final', 'transcript.retracted')
                ORDER BY seq""",
             (mid,),
@@ -1222,16 +1234,20 @@ class SpeakerLocalService:
             return state
         return self._empty_meeting_state(meeting, owner_id, settings)
 
-    def _is_job_expired(self, job: dict, now: float) -> tuple[bool, str | None]:
+    def _is_job_expired(
+        self, job: dict, now: float, *, cache_deadlines: list[float] | None = None,
+    ) -> tuple[bool, str | None]:
         st = job.get("state")
-        if st == "queued":
-            q_exp = job.get("queued_expires_at")
-            if isinstance(q_exp, (int, float)) and now >= q_exp:
-                return True, "本机分人引擎未就绪或未响应，请检查模型状态后重试。"
-        elif st == "running":
-            l_exp = job.get("lease_expires_at")
-            if isinstance(l_exp, (int, float)) and now >= l_exp:
+        if st not in {"queued", "running"}:
+            return False, None
+        deadline = job.get("queued_expires_at" if st == "queued" else "lease_expires_at")
+        if isinstance(deadline, (int, float)):
+            if now >= deadline:
+                if st == "queued":
+                    return True, "本机分人引擎未就绪或未响应，请检查模型状态后重试。"
                 return True, "本机发言人分析响应超时，请点击重新分析。"
+            if cache_deadlines is not None:
+                cache_deadlines.append(deadline)
         return False, None
 
     def _sweep_stale_analysis_jobs_in(self, db, project_id: str) -> bool:
@@ -1610,13 +1626,14 @@ class SpeakerLocalService:
         project_id: str,
         owner_id: str,
         *,
-        use_cache: bool = False,
+        cache_version: int | None = None,
     ) -> dict:
         now = self.now()
-        ver = getattr(self.wb.store, "write_version", None) if use_cache else None
-        if use_cache and ver is not None:
+        # The caller captures the generation before establishing the SQLite
+        # snapshot. A concurrent revocation must not label old samples as new.
+        if cache_version is not None and cache_version == self.wb.store.write_version:
             with self._cache_lock:
-                if self._cache_version == ver:
+                if self._cache_version == cache_version:
                     cached = self._sample_cohort_cache.get((project_id, owner_id))
                     if cached is not None and cached["valid_from"] < now < cached["valid_until"]:
                         return cached
@@ -1687,11 +1704,13 @@ class SpeakerLocalService:
             "valid_until": valid_until,
             "digests": {},
         }
-        if use_cache and ver is not None and not any_expired_project:
+        if cache_version is not None and not any_expired_project:
             with self._cache_lock:
-                if self._cache_version != ver:
+                if cache_version != self.wb.store.write_version:
+                    return entry
+                if self._cache_version != cache_version:
                     self._sample_cohort_cache.clear()
-                    self._cache_version = ver
+                    self._cache_version = cache_version
                 if len(self._sample_cohort_cache) >= 32:
                     self._sample_cohort_cache.clear()
                 self._sample_cohort_cache[(project_id, owner_id)] = entry
@@ -1738,7 +1757,7 @@ class SpeakerLocalService:
         return cached_d, samples
 
     def _active_samples_wire(self, db, project_id: str, owner_id: str) -> list[dict]:
-        return list(self._load_active_cohort(db, project_id, owner_id, use_cache=False)["active_samples"])
+        return list(self._load_active_cohort(db, project_id, owner_id)["active_samples"])
 
     def _compute_match_snapshot_digest(
         self,
@@ -1755,7 +1774,7 @@ class SpeakerLocalService:
         if mstate is not None and (not mstate.get("enabled") or not mstate.get("match_enabled", True)):
             return None, []
         if cohort is None:
-            cohort = self._load_active_cohort(db, project_id, owner_id, use_cache=False)
+            cohort = self._load_active_cohort(db, project_id, owner_id)
         digest, samples = self._digest_from_cohort(cohort, settings, include_meeting_gen=True, mstate=mstate)
         return digest, list(samples)
 
@@ -1771,7 +1790,7 @@ class SpeakerLocalService:
         if not settings.get("enabled"):
             return None, []
         if cohort is None:
-            cohort = self._load_active_cohort(db, project_id, owner_id, use_cache=False)
+            cohort = self._load_active_cohort(db, project_id, owner_id)
         digest, samples = self._digest_from_cohort(cohort, settings, include_meeting_gen=False)
         return digest, list(samples)
 
@@ -2302,7 +2321,7 @@ class SpeakerLocalService:
                     "samples": visible_samples,
                 })
             settings = self._settings_in(db)
-            cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], use_cache=False)
+            cohort = self._load_active_cohort(db, owner["project_id"], owner["id"])
             v_digest, v_samples = self._compute_vault_cohort_digest(
                 db, owner["project_id"], owner["id"], settings, cohort=cohort,
             )
@@ -2883,7 +2902,8 @@ class SpeakerLocalService:
         mstate: dict | None = None,
         all_segs: list[dict] | None = None,
         selected_tracks: dict | None = None,
-        use_cache: bool = False,
+        cache_version: int | None = None,
+        cache_deadlines: list[float] | None = None,
         out_ctx: dict | None = None,
     ) -> dict:
         if mstate is None:
@@ -2903,7 +2923,7 @@ class SpeakerLocalService:
         self._reconcile_segment_basis(mstate, segs_by_id)
         enabled = settings["enabled"] and mstate["enabled"]
         now = self.now()
-        cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], use_cache=use_cache)
+        cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=cache_version)
         profiles_by_id = cohort["profiles_by_id"]
         current_digest, active_samples = self._digest_from_cohort(
             cohort, settings, include_meeting_gen=True, mstate=mstate,
@@ -2916,7 +2936,9 @@ class SpeakerLocalService:
 
         # Project expired job state cleanly even in read transactions.
         job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
-        expired, exp_msg = self._is_job_expired(job_view, now)
+        expired, exp_msg = self._is_job_expired(job_view, now, cache_deadlines=cache_deadlines)
+        if cache_deadlines is not None:
+            cache_deadlines.append(cohort["valid_until"])
         if expired:
             job_view = {
                 "job_id": job_view.get("job_id"),
@@ -3397,7 +3419,8 @@ class SpeakerLocalService:
         view["suggestions_stale"] = has_stale_raw_sugg
         return view
 
-    def meeting_view(self, actor: dict, mid: str) -> dict:
+    def meeting_view(self, actor: dict, mid: str, *, cache_deadlines: list[float] | None = None) -> dict:
+        version = self.wb.store.write_version
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -3405,7 +3428,9 @@ class SpeakerLocalService:
             state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
             if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
                 self._verify_import(meeting, self.wb.writer_for(meeting).root)
-            return self._project_meeting_view(db, owner, meeting, settings, mstate=state, use_cache=True)
+            return self._project_meeting_view(
+                db, owner, meeting, settings, mstate=state, cache_version=version, cache_deadlines=cache_deadlines,
+            )
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
         if req.enabled:
@@ -3786,11 +3811,12 @@ class SpeakerLocalService:
         return delta
 
     def named_export(self, actor: dict, mid: str) -> dict:
+        version = self.wb.store.write_version
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
             meeting = self._meeting(db, owner["project_id"], mid)
-            view = self._project_meeting_view(db, owner, meeting, settings, persist_migration=False, use_cache=True)
+            view = self._project_meeting_view(db, owner, meeting, settings, cache_version=version)
             segs = self._meeting_segments(db, meeting)
             offsets = self._epoch_clock_offsets(meeting, segs)
             lines = [
@@ -3837,6 +3863,7 @@ class SpeakerLocalService:
     ) -> dict:
         # Fast read-only path: avoid write-lock contention and skip ended historical meetings
         # whenever no sample expiry/freeze, removal rotation, stale job sweep, or heartbeat write is due.
+        version = self.wb.store.write_version
         with self.wb.store.read_transaction() as db:
             agent = self._agent_member(db, actor)
             owner = self._project_owner(db, agent["project_id"])
@@ -3844,7 +3871,7 @@ class SpeakerLocalService:
             project_id = agent["project_id"]
             now = self.now()
             settings = self._settings_in(db)
-            cohort = self._load_active_cohort(db, project_id, owner["id"], use_cache=True)
+            cohort = self._load_active_cohort(db, project_id, owner["id"], cache_version=version)
             active_meetings = _active_meetings_by_project(db, project_id)
 
             needs_write = bool(cohort["any_expired_project"] or cohort["has_cleanup_pending"])
@@ -3910,12 +3937,15 @@ class SpeakerLocalService:
                         }
 
             if not needs_write:
-                global_digest, _ = self._digest_from_cohort(
-                    cohort, settings, include_meeting_gen=True, mstate=None,
-                )
-                v_digest, v_samples = self._digest_from_cohort(
-                    cohort, settings, include_meeting_gen=False,
-                )
+                if cohort["active_samples"]:
+                    global_digest, _ = self._digest_from_cohort(
+                        cohort, settings, include_meeting_gen=True, mstate=None,
+                    )
+                    v_digest, v_samples = self._digest_from_cohort(
+                        cohort, settings, include_meeting_gen=False,
+                    )
+                else:
+                    global_digest, v_digest, v_samples = None, None, []
                 cached_health = self._vault_health.get((project_id, owner["id"])) or {}
                 cached_v_digest = cached_health.get("vault_cohort_digest")
                 cached_status = cached_health.get("status")
@@ -3986,7 +4016,7 @@ class SpeakerLocalService:
                     "model_generation": s.get("model_generation"),
                 })
 
-            cohort = self._load_active_cohort(db, project_id, owner["id"], use_cache=False)
+            cohort = self._load_active_cohort(db, project_id, owner["id"])
             analyses = []
             active_analysis_job_id = None
             active_claim_token = None
@@ -4225,7 +4255,7 @@ class SpeakerLocalService:
 
             now = self.now()
             claim_token = secrets.token_hex(16)
-            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"], use_cache=False)
+            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"])
             match_digest, active_samples = self._digest_from_cohort(
                 cohort, settings, include_meeting_gen=True, mstate=target_state,
             )
@@ -4491,7 +4521,7 @@ class SpeakerLocalService:
             target_state["group_labels"] = new_labels
 
             # Graceful suggestion degradation on digest mismatch: ALWAYS commit anonymous segments (G4)!
-            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"], use_cache=False)
+            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"])
             current_digest, active_samples = self._digest_from_cohort(
                 cohort, settings, include_meeting_gen=True, mstate=target_state,
             )
@@ -4733,7 +4763,7 @@ class SpeakerLocalService:
             session_id = active["session_id"]
             live_gen = active["live_gen"]
 
-            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"], use_cache=False)
+            cohort = self._load_active_cohort(db, agent["project_id"], owner["id"])
             match_digest, active_samples = self._digest_from_cohort(
                 cohort, settings, include_meeting_gen=True, mstate=mstate,
             )
@@ -5136,9 +5166,38 @@ def register_speaker_local(app, wb, body):
         )
         return reply(service.remove_sample(owner(), pid, sid))
 
+    etag_lock = threading.Lock()
+    etag_cache = {}
+
     @app.get("/live/v2/meetings/<mid>/speaker-local")
     def speaker_local_meeting_view(mid):
-        return reply(service.meeting_view(owner(), mid))
+        actor = owner()
+        version = wb._home_version
+        key = (version, actor["project_id"], actor["id"], mid)
+        now = service.now()
+        validator = request.headers.get("If-None-Match")
+        if validator:
+            with etag_lock:
+                cached = etag_cache.get(key)
+            if cached and cached[0] == validator and cached[1] <= now < cached[2]:
+                return "", 304, {"ETag": validator, "Cache-Control": "no-store"}
+
+        # Sample and job expiry can change the projection without a DB write.
+        # Capture their deadlines in the very same snapshot as the response.
+        deadlines = []
+        data = service.meeting_view(actor, mid, cache_deadlines=deadlines)
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "no-store"
+        if version == wb._home_version:
+            ttl = 10.0 if data["analysis"]["state"] in {"queued", "running"} else 60.0
+            digest = hashlib.sha256(response.get_data()).hexdigest()[:24]
+            etag = f'"sl:{wb.boot_id}:{version}:{actor["id"]}:{mid}:{digest}"'
+            response.headers["ETag"] = etag
+            with etag_lock:
+                if len(etag_cache) >= 64:
+                    etag_cache.clear()
+                etag_cache[key] = (etag, now, min([now + ttl, *deadlines]))
+        return response
 
     @app.post("/live/v2/meetings/<mid>/speaker-local/consent")
     def speaker_local_meeting_consent(mid):

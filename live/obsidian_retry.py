@@ -61,7 +61,7 @@ def schedule(svc, p, mid, vid, kind, item, epoch, exc, *, now=None):
 
 
 def pending(svc, p, mid, vid, kind, item, epoch):
-    with svc.store.read_transaction() as db:
+    with svc.store.read_transaction(fenced=True) as db:
         return (
             db.execute(
                 "SELECT 1 FROM records WHERE kind=? AND id=?",
@@ -81,6 +81,15 @@ def clear(svc, p, mid, vid, kind, item, epoch):
 
 def step(svc, *, now=None):
     when = time.time() if now is None else now
+    # Fast read-only check avoids acquiring a BEGIN IMMEDIATE write lock every 2s while idle.
+    with svc.store.read_transaction(fenced=True) as db:
+        has_due = db.execute(
+            """SELECT 1 FROM records WHERE kind=? AND json_extract(data,'$.state')='waiting'
+                AND json_extract(data,'$.due')<=? LIMIT 1""",
+            (KIND, when),
+        ).fetchone()
+    if not has_due:
+        return False
     with svc.store.transaction() as db:
         row = db.execute(
             """SELECT data FROM records WHERE kind=? AND json_extract(data,'$.state')='waiting'
@@ -105,7 +114,11 @@ def step(svc, *, now=None):
             _, v = svc._scope(db, p, mid, vid, kind, True)
             if v["epoch"] != r["epoch"]:
                 raise LiveError("scope changed", 403)
-        except LiveError:
+        except LiveError as exc:
+            if exc.status == 503:
+                # A busy authority check says nothing about revocation. Keep
+                # the job untouched until scope can be checked again.
+                raise
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (KIND, rid))
             return True
         r["attempts"] += 1
@@ -136,6 +149,8 @@ def step(svc, *, now=None):
                 expected_epoch=r["epoch"],
             )
     except (LiveError, OSError) as err:
+        if isinstance(err, LiveError) and err.status == 503:
+            return True  # The bounded retry schedule was already committed.
         if not transient(err):
             with svc.store.transaction() as db:
                 if db.execute(

@@ -7,9 +7,10 @@ if [[ $# != 1 ]]; then
 fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-selected.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
-swiftc -parse-as-library -swift-version 5 -DVERA_SPEAKER_VAULT_LAB -target arm64-apple-macos26.0 \
-  "$root/Sources/AudioCore/SpeakerPinnedModelLab.swift" \
-  "$root/Sources/DesktopHost/SpeakerVault.swift" "$root/Sources/DesktopHost/SpeakerVaultLabBridge.swift" \
-  "$root/Sources/DesktopHost/SpeakerSealedTrackAudio.swift" "$root/Sources/DesktopHost/SpeakerSelectedEmbeddingLab.swift" "$root/scripts/SpeakerSelectedSampleSmoke.swift" \
-  -o "$tmp/probe"
-"$tmp/probe" "$tmp" "$1"
+source "$root/scripts/_smoke_cache.sh"
+vera_ensure_vault_lab_objs "$root" "-DVERA_SPEAKER_VAULT_LAB"
+vera_build_cached_bin "SpeakerSelectedSampleSmoke" 0 "-DVERA_SPEAKER_VAULT_LAB" "" \
+  --objs "${VERA_VAULT_LAB_OBJS[@]}" \
+  --compile "$root/scripts/SpeakerSelectedSampleSmoke.swift" \
+  --peers "${VERA_VAULT_LAB_PEERS[@]}"
+"$VERA_CACHED_BIN" "$tmp" "$1"

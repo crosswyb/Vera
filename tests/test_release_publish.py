@@ -108,6 +108,49 @@ class ReleasePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksums do not match"):
             publisher.release_assets(self.directory)
 
+    def test_changed_archive_during_parallel_hashing_is_not_accepted(self):
+        hash_files = publisher._hash_files_parallel
+
+        def hash_then_replace(paths):
+            digests = hash_files(paths)
+            self.archives[1].write_bytes(b"another ZIP passed to the next phase")
+            return digests
+
+        with patch.object(publisher, "_hash_files_parallel", side_effect=hash_then_replace):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                publisher.release_assets(self.directory)
+
+    def test_zip_alias_is_rejected_before_reading_or_extracting(self):
+        archive = self.archives[1]
+        target = archive.rename(self.root / "other-file")
+        archive.symlink_to(target)
+        with patch.object(publisher, "_hash_files_parallel", side_effect=AssertionError("read a linked release asset")):
+            with self.assertRaisesRegex(ValueError, "regular files"):
+                publisher.release_assets(self.directory)
+        with self.assertRaisesRegex(ValueError, "regular files"):
+            publisher.verify_archived_app(archive, self.receipt)
+
+    def test_zip_extraction_requires_successful_privacy_scan_of_unchanged_input(self):
+        archive = self.archives[1]
+        for reject in (True, False):
+            with self.subTest(reject=reject):
+                commands = []
+
+                def fake_run(arguments):
+                    commands.append(arguments[0])
+                    self.assertEqual(arguments[0], sys.executable, "ditto must not run before the ZIP gate")
+                    self.assertEqual(arguments[arguments.index("--archive") + 1], archive)
+                    if reject:
+                        raise RuntimeError("ZIP privacy failed")
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(archive.read_bytes())
+                    replacement.replace(archive)
+
+                with patch.object(publisher, "run", side_effect=fake_run):
+                    with self.assertRaisesRegex(RuntimeError, "ZIP privacy failed" if reject else "changed"):
+                        publisher.verify_archived_app(archive, self.receipt)
+                self.assertEqual(commands, [sys.executable])
+
     def test_invalid_or_unverified_receipts_are_rejected(self):
         cases = [
             ("product", "Other"),
@@ -146,6 +189,8 @@ class ReleasePublishTests(unittest.TestCase):
         def fake_subprocess(arguments, **kwargs):
             command = [str(argument) for argument in arguments]
             commands.append(command)
+            if command[0] == sys.executable:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             if command[0] == "ditto":
                 info = Path(command[-1]) / "真实交互.app/Contents/Info.plist"
                 info.parent.mkdir(parents=True)
@@ -165,7 +210,7 @@ class ReleasePublishTests(unittest.TestCase):
         with patch.object(publisher.subprocess, "run", side_effect=fake_subprocess):
             with self.assertRaisesRegex(RuntimeError, "Verification command codesign failed"):
                 publisher.verify_archived_app(self.archives[1], self.receipt)
-        self.assertEqual([command[0] for command in commands], ["ditto", "codesign"])
+        self.assertEqual([command[0] for command in commands], [sys.executable, "ditto", "codesign"])
 
     def test_chinese_app_bundle_matches_english_release_brand(self):
         commands = []
@@ -188,8 +233,11 @@ class ReleasePublishTests(unittest.TestCase):
 
         with patch.object(publisher, "run", side_effect=fake_run):
             publisher.verify_archived_app(self.archives[1], self.receipt)
-        self.assertEqual([command[0] for command in commands], ["ditto", "codesign", "xcrun", "spctl"])
-        self.assertTrue(all(command[-1].endswith("/真实交互.app") for command in commands[1:]))
+        self.assertEqual([command[0] for command in commands], [sys.executable, "ditto", "codesign", "xcrun", "spctl"])
+        scan, extract = commands[:2]
+        self.assertEqual(scan[scan.index("--archive") + 1], extract[-2])
+        self.assertEqual(Path(scan[-1]), self.directory / "privacy-before-publish-zip.json")
+        self.assertTrue(all(command[-1].endswith("/真实交互.app") for command in commands[2:]))
         self.assertTrue(all(artifact.name.startswith("Vera-") for artifact in self.archives))
 
     def test_incorrect_bundle_or_visible_name_is_rejected_before_signature_checks(self):
@@ -204,6 +252,8 @@ class ReleasePublishTests(unittest.TestCase):
                 def fake_run(arguments):
                     command = [str(argument) for argument in arguments]
                     commands.append(command)
+                    if command[0] == sys.executable:
+                        return ""
                     self.assertEqual(command[0], "ditto", "Wrong names must fail before signature commands")
                     info = Path(command[-1]) / bundle_name / "Contents/Info.plist"
                     info.parent.mkdir(parents=True)
@@ -222,7 +272,7 @@ class ReleasePublishTests(unittest.TestCase):
                 with patch.object(publisher, "run", side_effect=fake_run):
                     with self.assertRaises(ValueError):
                         publisher.verify_archived_app(self.archives[1], self.receipt)
-                self.assertEqual(len(commands), 1)
+                self.assertEqual([command[0] for command in commands], [sys.executable, "ditto"])
 
 
 if __name__ == "__main__":

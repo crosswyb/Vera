@@ -5,15 +5,20 @@ if [[ $# != 2 && $# != 3 ]]; then
   print -u2 "Pass Vera Python, the isolated backend checkout with archive receipts, and optionally approved Community-1 models."
   exit 64
 fi
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-a32.XXXXXXXX")"
-trap 'rm -rf -- "$tmp"' EXIT
-sources=(
-  "$root/Sources/AudioCore/SpeakerPinnedModelLab.swift"
-  "$root/Sources/DesktopHost/SpeakerVault.swift" "$root/Sources/DesktopHost/SpeakerVaultLabBridge.swift"
-  "$root/Sources/DesktopHost/SpeakerSealedTrackAudio.swift" "$root/Sources/DesktopHost/SpeakerSelectedEmbeddingLab.swift"
-)
-flags=(-parse-as-library -swift-version 5 -DVERA_SPEAKER_VAULT_LAB -target arm64-apple-macos26.0)
-swiftc "${flags[@]}" "${sources[@]}" "$root/scripts/SpeakerA32ArchiveSmoke.swift" -o "$tmp/exercise"
-swiftc "${flags[@]}" "${sources[@]}" "$root/scripts/SpeakerVaultWireSmoke.swift" -o "$tmp/native-vault"
+source "$root/scripts/_smoke_cache.sh"
+vera_ensure_vault_lab_objs "$root" "-DVERA_SPEAKER_VAULT_LAB"
+
+vera_build_cached_bin "SpeakerA32ArchiveSmoke" 0 "-DVERA_SPEAKER_VAULT_LAB" "" \
+  --objs "${VERA_VAULT_LAB_OBJS[@]}" \
+  --compile "$root/scripts/SpeakerA32ArchiveSmoke.swift" \
+  --peers "${VERA_VAULT_LAB_PEERS[@]}"
+exercise_bin="$VERA_CACHED_BIN"
+
+vera_build_cached_bin "SpeakerVaultWireSmoke" 0 "-DVERA_SPEAKER_VAULT_LAB" "" \
+  --objs "${VERA_VAULT_LAB_OBJS[@]}" \
+  --compile "$root/scripts/SpeakerVaultWireSmoke.swift" \
+  --peers "${VERA_VAULT_LAB_PEERS[@]}"
+vault_bin="$VERA_CACHED_BIN"
+
 cd "$2"
-PYTHONPATH="$2" "$1" "$root/scripts/SpeakerA32ArchiveSmoke.py" "$tmp/exercise" "$tmp/native-vault" "${@:3}"
+PYTHONPATH="$2" "$1" "$root/scripts/SpeakerA32ArchiveSmoke.py" "$exercise_bin" "$vault_bin" "${@:3}"

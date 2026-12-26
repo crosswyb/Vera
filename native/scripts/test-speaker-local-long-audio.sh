@@ -12,7 +12,7 @@ set -euo pipefail
 
 root="${0:A:h:h}"
 model_src="${1:-${VERA_SPEAKER_MODEL_DIR:-}}"
-if [[ -z "$model_src" || ! -d "$model_src/ls_eend_dih3_step.mlmodelc" ]]; then
+if [[ -z "$model_src" || ! -d "$model_src/ls_eend_dih3_step.mlmodelc" || ! -d "$model_src/FBank.mlmodelc" || ! -d "$model_src/Embedding.mlmodelc" ]]; then
   echo "FAIL: missing verified CoreML SpeakerModels-v1 directory (pass as \$1 or VERA_SPEAKER_MODEL_DIR)" >&2
   exit 1
 fi
@@ -20,87 +20,296 @@ fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-long-audio.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 
-# Copy models read-only into isolated temp dir
+# The production verifier requires real directories, including the bundle
+# itself. APFS clones keep the graphs isolated without copying the weights.
+model_src_abs="${model_src:A}"
 models_dir="$tmp/models"
 mkdir -p "$models_dir"
-cp -R "$model_src/ls_eend_dih3_step.mlmodelc" "$models_dir/"
-cp -R "$model_src/FBank.mlmodelc" "$models_dir/"
-cp -R "$model_src/Embedding.mlmodelc" "$models_dir/"
-chmod -R go-w "$models_dir"
+for graph in ls_eend_dih3_step.mlmodelc FBank.mlmodelc Embedding.mlmodelc; do
+  if ! cp -cR "$model_src_abs/$graph" "$models_dir/$graph"; then
+    rm -rf -- "$models_dir/$graph"
+    cp -R "$model_src_abs/$graph" "$models_dir/$graph"
+  fi
+done
 
 echo "[1/5] Building SpeakerWorker (-c release)..."
 swift build -c release --package-path "$root" --product SpeakerWorker >/dev/null
 worker="$root/.build/release/SpeakerWorker"
 
-echo "[2/5] Synthesizing 3 distinct speaker clips (Tingting, Eddy, Daniel)..."
-say -v "Tingting (中文（中国大陆）)" "今天重点复盘第一季度核心交付进度和风险清单。" -o "$tmp/s1.aiff"
-say -v "Eddy (中文（中国大陆）)" "收到，客户端长录音压测内存与延迟都达标。" -o "$tmp/s2.aiff"
-say -v "Daniel (英语（英国）)" "Understood, I will verify the release checklist and rollback plan before Wednesday." -o "$tmp/s3.aiff"
+fixture_cache_root="${VERA_LONG_AUDIO_FIXTURE_CACHE_DIR:-${VERA_SMOKE_CACHE_DIR:-$root/build/smoke-cache}/long-audio-fixtures}"
+fixtures_dir_file="$tmp/fixtures_dir.txt"
 
-for k in s1 s2 s3; do
-  afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/$k.aiff" "$tmp/$k.wav"
-done
+echo "[2/5] Preparing deterministic synthetic speaker clips and multi-speaker AAC M4A fixtures..."
+python3 - "$tmp" "$fixture_cache_root" "$fixtures_dir_file" "${VERA_NO_FIXTURE_CACHE:-0}" <<'PY'
+import hashlib, json, os, random, shutil, struct, subprocess, sys, tempfile, wave
 
-echo "[3/5] Generating 62-minute (600-seg) and 120-minute (900-seg) multi-speaker AAC M4A fixtures..."
-python3 - "$tmp" <<'PY'
-import json, os, subprocess, sys, wave
+tmp, cache_root, out_dir_file, no_cache_flag = sys.argv[1:5]
+no_cache = no_cache_flag == "1"
 
-tmp = sys.argv[1]
-clips = []
-for name in ("s1.wav", "s2.wav", "s3.wav"):
-    with wave.open(os.path.join(tmp, name), "rb") as wf:
-        raw = wf.readframes(wf.getnframes())
-        dur_ms = int(round(wf.getnframes() * 1000.0 / wf.getframerate()))
-        clips.append((raw, dur_ms))
+macos_build = subprocess.run(
+    ["sw_vers", "-buildVersion"], capture_output=True, text=True, check=True
+).stdout.strip()
 
-silence_350 = b"\x00\x00" * 5600  # 350ms @ 16kHz mono PCM16
+SPEC = {
+    "schema_version": 1,
+    "macos_build": macos_build,
+    "base_clips": [
+        ("s1", "Tingting (中文（中国大陆）)", "今天重点复盘第一季度核心交付进度和风险清单。"),
+        ("s2", "Eddy (中文（中国大陆）)", "收到，客户端长录音压测内存与延迟都达标。"),
+        ("s3", "Daniel (英语（英国）)", "Understood, I will verify the release checklist and rollback plan before Wednesday."),
+    ],
+    "long_fixtures": [
+        {"prefix": "m62", "target_minutes": 62, "target_segs": 600, "silence_ms": 350, "lead_in_ms": 500, "aac_rate": 48000, "aac_bitrate": 64000},
+        {"prefix": "m120", "target_minutes": 120, "target_segs": 900, "silence_ms": 350, "lead_in_ms": 500, "aac_rate": 48000, "aac_bitrate": 64000},
+    ],
+    "perturbed_fixture": {
+        "seed": 20261222,
+        "noise_sigma": 220.0,
+        "silence_ms": 400,
+        "lead_in_ms": 500,
+        "aac_rate": 48000,
+        "aac_bitrate": 64000,
+        "voices": [
+            ("Tingting (中文（中国大陆）)", [
+                ("今天重点复盘第一季度核心交付进度和风险清单，请各位逐条确认。", 165, 1.00),
+                ("我们把离线声纹聚类的准确率指标再核对一遍，确保真实会议室稳定。", 195, 0.72),
+                ("下午三点前把发布检查清单同步到项目空间，大家各自复核签字。", 220, 0.48),
+                ("如果出现多人同时插话，系统应当保持匿名提示而不要误写成实名。", 180, 0.85),
+                ("另外关于历史归档合轨音频的回退读取，今天也要补齐自动化用例。", 205, 0.60),
+                ("好的，那就按这个节奏推进，明天上午十点再过一次最终验收结果。", 175, 0.92),
+            ]),
+            ("Eddy (中文（中国大陆）)", [
+                ("收到，客户端长录音流式压测的内存峰值和延迟指标都已经全部达标。", 170, 0.95),
+                ("单句柄顺序读取加上百毫秒预滚寻址后，跨边界切片余弦相似度达到一。", 200, 0.65),
+                ("平均链层次聚类在真实远近麦距波动下不会雪崩合并，也不会裂出碎片。", 220, 0.42),
+                ("我这边已经把顶部筛选条的折叠上限和内联命名建档入口一起补齐了。", 185, 0.80),
+                ("跨页筛选空状态现在会直接提示加载更早发言，不会再误报没有发言记录。", 210, 0.55),
+                ("所有单元与集成门禁跑完之后，我会把实测数据和构建版本号一并汇报。", 175, 0.90),
+            ]),
+            ("Daniel (英语（英国）)", [
+                ("We should verify the release checklist, privacy scan, and rollback plan before Wednesday.", 160, 0.95),
+                ("Make sure no real meeting titles or private transcript excerpts appear in any test fixture.", 190, 0.68),
+                ("Single-sample ciphertext erasure and keychain isolation must remain fully compatible after upgrade.", 215, 0.45),
+                ("Named markdown export should wait for the native save panel receipt before displaying success.", 180, 0.82),
+                ("When original raw tracks were archived away, a single-epoch aligned merged recording can be used.", 200, 0.58),
+                ("Sounds good, let us review the final light and dark desktop screenshots once everyone finishes.", 170, 0.88),
+            ]),
+        ],
+    },
+}
 
-def build_fixture(target_minutes: int, target_segs: int, prefix: str):
-    wav_path = os.path.join(tmp, f"{prefix}.wav")
-    m4a_path = os.path.join(tmp, f"{prefix}.m4a")
-    target_ms = target_minutes * 60 * 1000
-    segs = []
+REQUIRED_FILES = (
+    ".ready",
+    "s1.wav",
+    "s2.wav",
+    "s3.wav",
+    "m62.m4a",
+    "m62_meta.json",
+    "m120.m4a",
+    "m120_meta.json",
+    "perturbed.m4a",
+    "perturbed_meta.json",
+)
+
+def is_complete(directory: str) -> bool:
+    try:
+        if os.path.islink(directory):
+            return False
+        for name in REQUIRED_FILES:
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or not os.path.isfile(path) or not os.path.getsize(path):
+                return False
+        with open(os.path.join(directory, ".ready")) as marker:
+            if marker.read().strip() != spec_hash:
+                return False
+        for prefix in ("m62", "m120", "perturbed"):
+            with open(os.path.join(directory, f"{prefix}_meta.json")) as meta_file:
+                meta = json.load(meta_file)
+            if not isinstance(meta, dict) or meta.get("m4a_file") != f"{prefix}.m4a" or not meta.get("segments"):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+spec_hash = hashlib.sha256(
+    json.dumps(SPEC, sort_keys=True, ensure_ascii=False).encode("utf-8")
+).hexdigest()[:24]
+
+if no_cache:
+    target_dir = os.path.join(tmp, "fixtures")
+    staging_dir = target_dir
+else:
+    os.makedirs(cache_root, exist_ok=True)
+    target_dir = os.path.join(cache_root, spec_hash)
+    if is_complete(target_dir):
+        print(f"[3/5] Reusing cached synthetic M4A fixtures ({spec_hash})...")
+        with open(out_dir_file, "w") as f:
+            f.write(target_dir)
+        sys.exit(0)
+    if os.path.lexists(target_dir):
+        # A torn cache restore must not block testing or remove a concurrent
+        # runner's files. Rebuild privately if the named slot is unusable.
+        no_cache = True
+        target_dir = staging_dir = os.path.join(tmp, "fixtures")
+    else:
+        staging_dir = tempfile.mkdtemp(prefix=f".tmp-{spec_hash}-", dir=cache_root)
+
+os.makedirs(staging_dir, exist_ok=True)
+
+try:
+    print("  synthesizing 3 distinct speaker clips (Tingting, Eddy, Daniel)...")
+    clips = []
+    for key, voice_name, text in SPEC["base_clips"]:
+        aiff_path = os.path.join(staging_dir, f"{key}.aiff")
+        wav_path = os.path.join(staging_dir, f"{key}.wav")
+        subprocess.run(["say", "-v", voice_name, text, "-o", aiff_path], check=True)
+        subprocess.run(
+            ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff_path, wav_path],
+            check=True,
+        )
+        os.remove(aiff_path)
+        with wave.open(wav_path, "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+            dur_ms = int(round(wf.getnframes() * 1000.0 / wf.getframerate()))
+            clips.append((raw, dur_ms))
+
+    print("[3/5] Generating 62-minute (600-seg), 120-minute (900-seg), and 4C room-perturbed AAC M4A fixtures...")
+    silence_350 = b"\x00\x00" * 5600  # 350ms @ 16kHz mono PCM16
+
+    for cfg in SPEC["long_fixtures"]:
+        prefix = cfg["prefix"]
+        target_minutes = cfg["target_minutes"]
+        target_segs = cfg["target_segs"]
+        wav_path = os.path.join(staging_dir, f"{prefix}.wav")
+        m4a_path = os.path.join(staging_dir, f"{prefix}.m4a")
+        target_ms = target_minutes * 60 * 1000
+        segs = []
+        cursor_ms = 500
+        with wave.open(wav_path, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(b"\x00\x00" * 8000)  # 500ms lead-in
+            idx = 0
+            while cursor_ms < target_ms or len(segs) < target_segs:
+                raw, dur_ms = clips[idx % 3]
+                out.writeframes(raw)
+                out.writeframes(silence_350)
+                if len(segs) < target_segs:
+                    segs.append({
+                        "segment_id": f"ep-{prefix}:mic-{prefix}:s{idx+1}",
+                        "start_ms": cursor_ms,
+                        "end_ms": cursor_ms + dur_ms,
+                        "speaker_idx": idx % 3,
+                    })
+                cursor_ms += dur_ms + 350
+                idx += 1
+        subprocess.run(
+            ["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", wav_path, m4a_path],
+            check=True,
+        )
+        os.remove(wav_path)
+        meta = {"m4a_file": f"{prefix}.m4a", "duration_ms": cursor_ms, "segments": segs}
+        with open(os.path.join(staging_dir, f"{prefix}_meta.json"), "w") as f:
+            json.dump(meta, f)
+        print(f"  built {prefix}.m4a: duration={cursor_ms/60000:.2f}m, segments={len(segs)}, bytes={os.path.getsize(m4a_path)}")
+
+    # Build deterministic 4C room-perturbed multi-speaker M4A fixture once alongside long fixtures.
+    pert_cfg = SPEC["perturbed_fixture"]
+    rng = random.Random(pert_cfg["seed"])
+    pert_wav = os.path.join(staging_dir, "perturbed.wav")
+    pert_m4a = os.path.join(staging_dir, "perturbed.m4a")
+    pert_segs = []
+    clip_pcm = []
+    for v_idx, (voice_name, utts) in enumerate(pert_cfg["voices"]):
+        for u_idx, (text, rate, gain) in enumerate(utts):
+            aiff_p = os.path.join(staging_dir, f"p_{v_idx}_{u_idx}.aiff")
+            wav_p = os.path.join(staging_dir, f"p_{v_idx}_{u_idx}.wav")
+            subprocess.run(["say", "-v", voice_name, "-r", str(rate), text, "-o", aiff_p], check=True)
+            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff_p, wav_p], check=True)
+            with wave.open(wav_p, "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+            os.remove(aiff_p)
+            os.remove(wav_p)
+            samples = struct.unpack(f"<{len(raw)//2}h", raw)
+            # Apply mic-distance gain attenuation + mild room noise floor (~-38 dB)
+            perturbed = []
+            for s in samples:
+                noise = rng.gauss(0.0, pert_cfg["noise_sigma"])
+                val = int(max(-32767, min(32767, s * gain + noise)))
+                perturbed.append(val)
+            pcm_bytes = struct.pack(f"<{len(perturbed)}h", *perturbed)
+            dur = int(round(len(perturbed) * 1000.0 / 16000.0))
+            clip_pcm.append((v_idx, pcm_bytes, dur))
+
+    # Interleave across speakers + add 2 simulated mixed-speaker turn segments (50% spk0 + 50% spk1)
+    ordered_clips = []
+    for u_idx in range(6):
+        for v_idx in range(3):
+            ordered_clips.append(clip_pcm[v_idx * 6 + u_idx])
+
+    def half_bytes(b, first=True):
+        half = (len(b) // 4) * 2
+        return b[:half] if first else b[half:]
+
+    mix1 = half_bytes(clip_pcm[0][1], True) + half_bytes(clip_pcm[6][1], False)
+    mix2 = half_bytes(clip_pcm[7][1], True) + half_bytes(clip_pcm[12][1], False)
+    ordered_clips.append((-1, mix1, int(round((len(mix1) // 2) * 1000.0 / 16000.0))))
+    ordered_clips.append((-1, mix2, int(round((len(mix2) // 2) * 1000.0 / 16000.0))))
+
     cursor_ms = 500
-    with wave.open(wav_path, "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(16000)
-        out.writeframes(b"\x00\x00" * 8000)  # 500ms lead-in
-        idx = 0
-        while cursor_ms < target_ms or len(segs) < target_segs:
-            raw, dur_ms = clips[idx % 3]
-            out.writeframes(raw)
-            out.writeframes(silence_350)
-            if len(segs) < target_segs:
-                segs.append({
-                    "segment_id": f"ep-{prefix}:mic-{prefix}:s{idx+1}",
-                    "start_ms": cursor_ms,
-                    "end_ms": cursor_ms + dur_ms,
-                    "speaker_idx": idx % 3,
-                })
-            cursor_ms += dur_ms + 350
-            idx += 1
-    subprocess.run(
-        ["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", wav_path, m4a_path],
-        check=True,
-    )
-    os.remove(wav_path)
-    meta = {"m4a": m4a_path, "duration_ms": cursor_ms, "segments": segs}
-    with open(os.path.join(tmp, f"{prefix}_meta.json"), "w") as f:
-        json.dump(meta, f)
-    print(f"  built {prefix}.m4a: duration={cursor_ms/60000:.2f}m, segments={len(segs)}, bytes={os.path.getsize(m4a_path)}")
+    sil_400 = b"\x00\x00" * 6400
+    with wave.open(pert_wav, "wb") as out_w:
+        out_w.setnchannels(1)
+        out_w.setsampwidth(2)
+        out_w.setframerate(16000)
+        out_w.writeframes(b"\x00\x00" * 8000)
+        for idx, (truth_spk, pcm_b, dur_ms) in enumerate(ordered_clips):
+            out_w.writeframes(pcm_b)
+            out_w.writeframes(sil_400)
+            pert_segs.append({
+                "segment_id": f"pert:s{idx+1}",
+                "start_ms": cursor_ms,
+                "end_ms": cursor_ms + dur_ms,
+                "truth_spk": truth_spk,
+            })
+            cursor_ms += dur_ms + 400
 
-build_fixture(62, 600, "m62")
-build_fixture(120, 900, "m120")
+    subprocess.run(["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", pert_wav, pert_m4a], check=True)
+    os.remove(pert_wav)
+    with open(os.path.join(staging_dir, "perturbed_meta.json"), "w") as f:
+        json.dump({"m4a_file": "perturbed.m4a", "segments": pert_segs}, f)
+    print(f"  built perturbed.m4a: segments={len(pert_segs)}, bytes={os.path.getsize(pert_m4a)}")
+
+    with open(os.path.join(staging_dir, ".ready"), "w") as f:
+        f.write(spec_hash + "\n")
+
+    if not no_cache:
+        try:
+            os.rename(staging_dir, target_dir)
+        except OSError:
+            if is_complete(target_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            else:
+                raise
+except BaseException:
+    if not no_cache:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    raise
+
+with open(out_dir_file, "w") as f:
+    f.write(target_dir)
 PY
 
+fixtures_dir="$(<"$fixtures_dir_file")"
+
 echo "[4/5] Running numerical parity + windowed embed_cut + live watermark/gap tests..."
-python3 - "$tmp" "$worker" "$models_dir" <<'PY'
+python3 - "$tmp" "$fixtures_dir" "$worker" "$models_dir" <<'PY'
 import json, math, os, socket, struct, subprocess, sys, threading, time, wave
 
-tmp, worker, models_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-meta62 = json.load(open(os.path.join(tmp, "m62_meta.json")))
-m62 = meta62["m4a"]
+tmp, fixtures_dir, worker, models_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+meta62 = json.load(open(os.path.join(fixtures_dir, "m62_meta.json")))
+m62 = os.path.join(fixtures_dir, meta62["m4a_file"])
 segs62 = meta62["segments"]
 
 def cos(a, b):
@@ -150,7 +359,7 @@ print(f"  embed_cut[cross_speaker_midpoint @ {mix_start/1000:.2f}s..{mix_end/100
 
 # 4B. LiveAudioState 200ms socket-lag watermark wait (speech) & 35% dropped-frame gap (unresolved)
 sock_path = os.path.join(tmp, "live.sock")
-with wave.open(os.path.join(tmp, "s1.wav"), "rb") as wf:
+with wave.open(os.path.join(fixtures_dir, "s1.wav"), "rb") as wf:
     pcm16 = wf.readframes(wf.getnframes())
 floats = [x / 32768.0 for x in struct.unpack(f"<{len(pcm16)//2}h", pcm16)]
 dur_ms = len(floats) * 1000 // 16000
@@ -227,91 +436,9 @@ proc.wait(timeout=10)
 #     gain/distance attenuation, mild additive room noise, plus 2 simulated mixed-turn utterances).
 #     Verifies OfflineSpeakerClusterer neither over-fragments into singletons nor collapses speakers.
 print("  running 4C realistic room-perturbed multi-speaker clustering gate...")
-import random
-rng = random.Random(20261222)
-voices = [
-    ("Tingting (中文（中国大陆）)", [
-        ("今天重点复盘第一季度核心交付进度和风险清单，请各位逐条确认。", 165, 1.00),
-        ("我们把离线声纹聚类的准确率指标再核对一遍，确保真实会议室稳定。", 195, 0.72),
-        ("下午三点前把发布检查清单同步到项目空间，大家各自复核签字。", 220, 0.48),
-        ("如果出现多人同时插话，系统应当保持匿名提示而不要误写成实名。", 180, 0.85),
-        ("另外关于历史归档合轨音频的回退读取，今天也要补齐自动化用例。", 205, 0.60),
-        ("好的，那就按这个节奏推进，明天上午十点再过一次最终验收结果。", 175, 0.92),
-    ]),
-    ("Eddy (中文（中国大陆）)", [
-        ("收到，客户端长录音流式压测的内存峰值和延迟指标都已经全部达标。", 170, 0.95),
-        ("单句柄顺序读取加上百毫秒预滚寻址后，跨边界切片余弦相似度达到一。", 200, 0.65),
-        ("平均链层次聚类在真实远近麦距波动下不会雪崩合并，也不会裂出碎片。", 220, 0.42),
-        ("我这边已经把顶部筛选条的折叠上限和内联命名建档入口一起补齐了。", 185, 0.80),
-        ("跨页筛选空状态现在会直接提示加载更早发言，不会再误报没有发言记录。", 210, 0.55),
-        ("所有单元与集成门禁跑完之后，我会把实测数据和构建版本号一并汇报。", 175, 0.90),
-    ]),
-    ("Daniel (英语（英国）)", [
-        ("We should verify the release checklist, privacy scan, and rollback plan before Wednesday.", 160, 0.95),
-        ("Make sure no real meeting titles or private transcript excerpts appear in any test fixture.", 190, 0.68),
-        ("Single-sample ciphertext erasure and keychain isolation must remain fully compatible after upgrade.", 215, 0.45),
-        ("Named markdown export should wait for the native save panel receipt before displaying success.", 180, 0.82),
-        ("When original raw tracks were archived away, a single-epoch aligned merged recording can be used.", 200, 0.58),
-        ("Sounds good, let us review the final light and dark desktop screenshots once everyone finishes.", 170, 0.88),
-    ]),
-]
-
-pert_wav = os.path.join(tmp, "perturbed.wav")
-pert_m4a = os.path.join(tmp, "perturbed.m4a")
-pert_segs = []
-clip_pcm = []
-for v_idx, (voice_name, utts) in enumerate(voices):
-    for u_idx, (text, rate, gain) in enumerate(utts):
-        aiff_p = os.path.join(tmp, f"p_{v_idx}_{u_idx}.aiff")
-        wav_p = os.path.join(tmp, f"p_{v_idx}_{u_idx}.wav")
-        subprocess.run(["say", "-v", voice_name, "-r", str(rate), text, "-o", aiff_p], check=True)
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff_p, wav_p], check=True)
-        with wave.open(wav_p, "rb") as wf:
-            raw = wf.readframes(wf.getnframes())
-        samples = struct.unpack(f"<{len(raw)//2}h", raw)
-        # Apply mic-distance gain attenuation + mild room noise floor (~-38 dB)
-        perturbed = []
-        for s in samples:
-            noise = rng.gauss(0.0, 220.0)
-            val = int(max(-32767, min(32767, s * gain + noise)))
-            perturbed.append(val)
-        pcm_bytes = struct.pack(f"<{len(perturbed)}h", *perturbed)
-        dur = int(round(len(perturbed) * 1000.0 / 16000.0))
-        clip_pcm.append((v_idx, pcm_bytes, dur))
-
-# Interleave across speakers + add 2 simulated mixed-speaker turn segments (50% spk0 + 50% spk1)
-ordered_clips = []
-for u_idx in range(6):
-    for v_idx in range(3):
-        ordered_clips.append(clip_pcm[v_idx * 6 + u_idx])
-# Create 2 mixed-turn segments (concatenating half of spk0 + half of spk1, and spk1 + spk2)
-def half_bytes(b, first=True):
-    half = (len(b) // 4) * 2
-    return b[:half] if first else b[half:]
-mix1 = half_bytes(clip_pcm[0][1], True) + half_bytes(clip_pcm[6][1], False)
-mix2 = half_bytes(clip_pcm[7][1], True) + half_bytes(clip_pcm[12][1], False)
-ordered_clips.append((-1, mix1, int(round((len(mix1) // 2) * 1000.0 / 16000.0))))
-ordered_clips.append((-1, mix2, int(round((len(mix2) // 2) * 1000.0 / 16000.0))))
-
-cursor_ms = 500
-sil_400 = b"\x00\x00" * 6400
-with wave.open(pert_wav, "wb") as out_w:
-    out_w.setnchannels(1)
-    out_w.setsampwidth(2)
-    out_w.setframerate(16000)
-    out_w.writeframes(b"\x00\x00" * 8000)
-    for idx, (truth_spk, pcm_b, dur_ms) in enumerate(ordered_clips):
-        out_w.writeframes(pcm_b)
-        out_w.writeframes(sil_400)
-        pert_segs.append({
-            "segment_id": f"pert:s{idx+1}",
-            "start_ms": cursor_ms,
-            "end_ms": cursor_ms + dur_ms,
-            "truth_spk": truth_spk,
-        })
-        cursor_ms += dur_ms + 400
-
-subprocess.run(["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", pert_wav, pert_m4a], check=True)
+pert_meta = json.load(open(os.path.join(fixtures_dir, "perturbed_meta.json")))
+pert_m4a = os.path.join(fixtures_dir, pert_meta["m4a_file"])
+pert_segs = pert_meta["segments"]
 pert_req = {
     "mode": "analyze_file",
     "model_dir": models_dir,
@@ -348,17 +475,17 @@ print(f"  4C room-perturbed clustering: PASS -> groups={len(all_groups)}, purity
 PY
 
 echo "[5/5] Benchmarking 62-minute (600-seg) and 120-minute (900-seg) real-CoreML Release analysis..."
-python3 - "$tmp" "$worker" "$models_dir" <<'PY'
+python3 - "$tmp" "$fixtures_dir" "$worker" "$models_dir" <<'PY'
 import json, os, re, subprocess, sys, time
 
-tmp, worker, models_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+tmp, fixtures_dir, worker, models_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def run_bench(prefix: str, max_seconds: float, max_rss_mb: float):
-    meta = json.load(open(os.path.join(tmp, f"{prefix}_meta.json")))
+    meta = json.load(open(os.path.join(fixtures_dir, f"{prefix}_meta.json")))
     req = {
         "mode": "analyze_file",
         "model_dir": models_dir,
-        "audio_path": meta["m4a"],
+        "audio_path": os.path.join(fixtures_dir, meta["m4a_file"]),
         "segments": [{"segment_id": s["segment_id"], "start_ms": s["start_ms"], "end_ms": s["end_ms"]} for s in meta["segments"]],
     }
     req_path = os.path.join(tmp, f"{prefix}_req.json")

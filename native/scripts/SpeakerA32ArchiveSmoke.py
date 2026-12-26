@@ -5,13 +5,14 @@ synthetic recording registration, archive workers, and vault claim metadata.
 """
 from pathlib import Path
 import json
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import uuid
 
-from werkzeug.serving import WSGIRequestHandler, make_server
+from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 from live.speaker_profiles import SourceWithdrawal
 from tests.test_speaker_profiles import SpeakerProfilesTest
 
@@ -89,8 +90,15 @@ def main(executable, vault_executable, models=None):
                 def log_request(self, *args, **kwargs):
                     pass
 
-            server = make_server("127.0.0.1", 0, qa.app, threaded=True, request_handler=QuietRequests)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            class LoopbackThreadedWSGIServer(ThreadedWSGIServer):
+                def server_bind(self):
+                    # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
+                    socketserver.TCPServer.server_bind(self)
+                    self.server_name = "127.0.0.1"
+                    self.server_port = self.server_address[1]
+
+            server = LoopbackThreadedWSGIServer("127.0.0.1", 0, qa.app, QuietRequests)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
                 with tempfile.TemporaryDirectory(prefix="vera-a32-api-vault-") as vault:

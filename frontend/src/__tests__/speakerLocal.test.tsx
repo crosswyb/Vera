@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../lib/api'
 import { saveMarkdownFileWithReceipt } from '../lib/nativeBridge'
@@ -17,6 +17,7 @@ import type {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   delete window.webkit
 })
 
@@ -1073,147 +1074,27 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     rerender(<SpeakerLocalBar {...baseProps} view={view} />)
     fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
     fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
-    fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
-    await waitFor(() => expect(onNamedExport).toHaveBeenCalledTimes(1))
+    // jsdom cannot follow downloads. Check the actual browser fallback before navigation.
+    const downloads: Array<{ filename: string; href: string }> = []
+    const captureDownload = (event: MouseEvent) => {
+      if (event.target instanceof HTMLAnchorElement && event.target.download) {
+        event.preventDefault()
+        downloads.push({ filename: event.target.download, href: event.target.href })
+      }
+    }
+    document.addEventListener('click', captureDownload)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
+      await waitFor(() => expect(downloads).toEqual([{ filename: 'real.md', href: expect.stringMatching(/^blob:/) }]))
+      expect(onNamedExport).toHaveBeenCalledTimes(1)
+    } finally {
+      document.removeEventListener('click', captureDownload)
+    }
     expect(onApplyLabel).not.toHaveBeenCalled()
     expect(screen.queryByRole('group', { name: '实名阅读稿导出范围确认' })).toBeNull()
   })
 
-  it('distills live bar into a single quiet row with neutral unselected follow chips and floating segment popover', () => {
-    const view: SpeakerLocalMeetingView = {
-      schema_version: 3,
-      feature_enabled: true,
-      enabled: true,
-      match_enabled: true,
-      version: 5,
-      can_analyze: true,
-      tentative_state_token: 'tok-distill-01',
-      analysis: { state: 'idle' },
-      groups: [
-        {
-          group_id: 'L1_s_g1',
-          group_number: 1,
-          label_display: '合成张工',
-          has_group_label: true,
-          confirmed: false,
-          segment_count: 6,
-          confirmed_count: 2,
-          tentative_count: 4,
-          group_state_token: 'tok-g1',
-        },
-      ],
-      segments: {
-        s1: {
-          quality: 'speech',
-          group: 'L1_s_g1',
-          group_number: 1,
-          state: 'tentative_group',
-          tentative_display_name: '合成张工',
-          voiced_ms: 3500,
-          can_enroll: true,
-          segment_state_token: 'tok-s1',
-          group_state_token: 'tok-g1',
-        },
-      },
-      can_undo: false,
-      active_profile_count: 0,
-    }
-    const segs = [
-      {
-        segment_id: 's1',
-        revision: 1,
-        meeting_id: 'm-distill',
-        type: 'transcript.final',
-        source: 'system',
-        text: '合成张工：单行顶栏与锚定浮层不推挤转写流。',
-      },
-    ]
-
-    render(
-      <>
-        <SpeakerLocalBar
-          meetingId="m-distill"
-          view={view}
-          segments={segs}
-          loading={false}
-          modelsInstalled
-          isListening={false}
-          liveFollowMode
-          isImporting={false}
-          selectedFilter="all"
-          onFilterChange={() => {}}
-          onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
-          onAnalyze={vi.fn().mockResolvedValue(undefined)}
-          onUndo={vi.fn().mockResolvedValue(undefined)}
-          onApplyLabel={vi.fn().mockResolvedValue(undefined)}
-          onOpenSpeakerSettings={() => {}}
-          onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
-        />
-        <TranscriptPane
-          meeting={{ id: 'm-distill', title: '合成会议', state: 'active' }}
-          effectiveTheme="light"
-          segments={segs}
-          questions={[]}
-          hasMoreOlder={false}
-          showingOlderPage={false}
-          loadingOlder={false}
-          followLatest={false}
-          focusedSegmentId={null}
-          selectedQuestionId={null}
-          isListening={false}
-          onFollowLatestChange={() => {}}
-          onLoadOlder={() => {}}
-          onReturnToLatest={() => {}}
-          onInspectSegment={() => {}}
-          onSelectQuestion={() => {}}
-          onAddUtterance={vi.fn().mockResolvedValue(undefined)}
-          onOpenQuestionFromComposer={() => {}}
-          speakerLocalView={view}
-          speakerModelsInstalled
-          speakerLiveFollowMode
-          onApplySpeakerLabel={vi.fn().mockResolvedValue(undefined)}
-          onEnrollVoiceprint={vi.fn().mockResolvedValue(undefined)}
-        />
-      </>,
-    )
-
-    // No loud primary analyze button directly on the live bar; tucked inside 操作 menu.
-    expect(screen.queryByRole('button', { name: '重新分析发言人' })).toBeNull()
-    const chipsContainer = screen.getByTestId('speaker-filter-chips')
-    expect(chipsContainer.className).toContain('flex-nowrap')
-    expect(chipsContainer.className).toContain('overflow-x-auto')
-    expect(chipsContainer.className).toContain('overflow-y-hidden')
-    expect(chipsContainer.parentElement?.className).toContain('flex-nowrap')
-    expect(chipsContainer.parentElement?.className).not.toContain('flex-wrap')
-
-    const zhangChip = screen.getByRole('button', { name: /合成张工\s*6/ })
-    expect(zhangChip.className).toContain('bg-[var(--raised)]')
-    expect(zhangChip.className).not.toContain('bg-[var(--accent-soft)]')
-
-    // Export scope guard anchors directly below the primary bar row (top-full, never hardcoded top-[40px]).
-    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
-    fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
-    const exportGuard = screen.getByRole('group', { name: '实名阅读稿导出范围确认' })
-    expect(exportGuard.className).toContain('top-full')
-    expect(exportGuard.className).not.toContain('top-[40px]')
-    fireEvent.click(screen.getByRole('button', { name: '取消' }))
-
-    // Clicking the transcript badge opens a portal-anchored floating dialog without injecting into the row.
-    const row = document.querySelector('[data-segment-id="s1"]')!
-    const badge = row.querySelector('[data-speaker-badge-seg="s1"]')!
-    fireEvent.click(badge)
-    const dialog = screen.getByRole('dialog', { name: '发言人标注与声纹登记' })
-    expect(dialog).toHaveAttribute('data-anchored', 'true')
-    expect(row.contains(dialog)).toBe(false)
-    expect(screen.queryByText(/原话 ·/)).toBeNull()
-    expect(screen.getByRole('radio', { name: '仅此句' })).toBeChecked()
-
-    // Pressing Escape dismisses the floating popover cleanly.
-    fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.queryByRole('dialog', { name: '发言人标注与声纹登记' })).toBeNull()
-  })
-
-  it('scrolls off-screen badge into view and clamps floating popover top within viewport bounds', () => {
+  it('clamps floating popover top within viewport bounds when badge is above the viewport', () => {
     const view: SpeakerLocalMeetingView = {
       schema_version: 3,
       feature_enabled: true,
@@ -1262,108 +1143,55 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
         revision: 1,
       },
     ]
-    const scrollSpy = vi.fn()
-    const origScrollIntoView = HTMLElement.prototype.scrollIntoView
-    const origGetRect = HTMLElement.prototype.getBoundingClientRect
-    HTMLElement.prototype.scrollIntoView = scrollSpy
-    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
-      if (this.getAttribute('data-speaker-badge-seg') === 's1') {
-        return { x: 180, y: -400, top: -400, bottom: -376, left: 180, right: 260, width: 80, height: 24, toJSON: () => ({}) } as DOMRect
-      }
-      if (this.getAttribute('data-transcript-scroller') === 'true') {
-        return { x: 0, y: 200, top: 200, bottom: 700, left: 0, right: 800, width: 800, height: 500, toJSON: () => ({}) } as DOMRect
-      }
-      return origGetRect.call(this)
-    }
-    try {
-      render(
-        <TranscriptPane
-          meeting={{ id: 'm-clamp', title: '合成会议', state: 'active' }}
-          effectiveTheme="light"
-          segments={segs}
-          questions={[]}
-          hasMoreOlder={false}
-          showingOlderPage={false}
-          loadingOlder={false}
-          followLatest
-          focusedSegmentId={null}
-          selectedQuestionId={null}
-          isListening={false}
-          onFollowLatestChange={() => {}}
-          onLoadOlder={() => {}}
-          onReturnToLatest={() => {}}
-          onInspectSegment={() => {}}
-          onSelectQuestion={() => {}}
-          onAddUtterance={vi.fn().mockResolvedValue(undefined)}
-          onOpenQuestionFromComposer={() => {}}
-          speakerLocalView={view}
-          speakerModelsInstalled
-          speakerLiveFollowMode
-          onApplySpeakerLabel={vi.fn().mockResolvedValue(undefined)}
-          onEnrollVoiceprint={vi.fn().mockResolvedValue(undefined)}
-        />,
-      )
-      fireEvent.click(document.querySelector('[data-speaker-badge-seg="s1"]')!)
-      expect(scrollSpy).toHaveBeenCalledWith({ block: 'center' })
-      const dialog = screen.getByRole('dialog', { name: '发言人标注与声纹登记' })
-      expect(parseFloat(dialog.style.top)).toBeGreaterThanOrEqual(16)
-    } finally {
-      HTMLElement.prototype.scrollIntoView = origScrollIntoView
-      HTMLElement.prototype.getBoundingClientRect = origGetRect
-    }
-  })
-
-  it('inline group rename strip omits duplicate 组内原话 box when group has not changed', () => {
-    const view: SpeakerLocalMeetingView = {
-      schema_version: 3,
-      feature_enabled: true,
-      enabled: true,
-      match_enabled: true,
-      version: 6,
-      can_analyze: false,
-      analysis: { state: 'idle' },
-      groups: [
-        {
-          group_id: 'L1_s_g1',
-          group_number: 1,
-          label_display: '合成张工',
-          has_group_label: true,
-          confirmed: true,
-          segment_count: 3,
-          confirmed_count: 3,
-          tentative_count: 0,
-          group_state_token: 'tok-g1',
-        },
-      ],
-      segments: {
-        s1: { quality: 'speech', group: 'L1_s_g1', group_number: 1, state: 'confirmed', display_name: '合成张工', voiced_ms: 3000, can_enroll: true },
-      },
-      can_undo: false,
-      active_profile_count: 0,
-    }
     render(
-      <SpeakerLocalBar
-        meetingId="m-inline-rename"
-        view={view}
-        segments={[{ segment_id: 's1', source: 'system', text: '合成原话不应重复出现' }]}
-        loading={false}
-        modelsInstalled
+      <TranscriptPane
+        meeting={{ id: 'm-clamp', title: '合成会议', state: 'active' }}
+        effectiveTheme="light"
+        segments={segs}
+        questions={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest
+        focusedSegmentId={null}
+        selectedQuestionId={null}
         isListening={false}
-        liveFollowMode
-        isImporting={false}
-        selectedFilter="group:L1_s_g1"
-        onFilterChange={() => {}}
-        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
-        onAnalyze={vi.fn().mockResolvedValue(undefined)}
-        onUndo={vi.fn().mockResolvedValue(undefined)}
-        onApplyLabel={vi.fn().mockResolvedValue(undefined)}
-        onOpenSpeakerSettings={() => {}}
-        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+        onFollowLatestChange={() => {}}
+        onLoadOlder={() => {}}
+        onReturnToLatest={() => {}}
+        onInspectSegment={() => {}}
+        onSelectQuestion={() => {}}
+        onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+        onOpenQuestionFromComposer={() => {}}
+        speakerLocalView={view}
+        speakerModelsInstalled
+        speakerLiveFollowMode
+        onApplySpeakerLabel={vi.fn().mockResolvedValue(undefined)}
+        onEnrollVoiceprint={vi.fn().mockResolvedValue(undefined)}
       />,
     )
-    fireEvent.click(screen.getByRole('button', { name: '修改名称' }))
-    expect(screen.queryByText(/组内原话/)).toBeNull()
-    expect(screen.getByLabelText('输入发言人称呼')).toHaveValue('合成张工')
+    const badge = document.querySelector<HTMLElement>('[data-speaker-badge-seg="s1"]')!
+    const rectSpy = vi.spyOn(badge, 'getBoundingClientRect').mockReturnValue({
+      x: 180,
+      y: -400,
+      top: -400,
+      bottom: -376,
+      left: 180,
+      right: 260,
+      width: 80,
+      height: 24,
+      toJSON: () => ({}),
+    } as DOMRect)
+    try {
+      fireEvent.click(badge)
+      const dialog = screen.getByRole('dialog', { name: '发言人标注与声纹登记' })
+      expect(dialog).toHaveAttribute('data-anchored', 'true')
+      expect(parseFloat(dialog.style.top)).toBeGreaterThanOrEqual(16)
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByRole('dialog', { name: '发言人标注与声纹登记' })).toBeNull()
+    } finally {
+      rectSpy.mockRestore()
+    }
   })
 
   it('enforces mutual exclusion, outside mousedown dismissal, and Escape dismissal across history, enroll, export, and ops floating popovers', () => {
@@ -1680,99 +1508,113 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       }
       throw new Error(`unexpected ${path}`)
     })
-    render(
-      <SpeakerLocalSettingsTab
-        api={settingsApi as never}
-        effectiveTheme="dark"
-        nativeAvailable
-        nativeState={{ ready: true, speakerModels: { status: 'installed', supportedArchitecture: true, downloadedBytes: 59_872_965, totalBytes: 59_872_965 } }}
-        onOpenTranscriptSource={vi.fn()}
-      />,
-    )
-    expect(await screen.findByTestId('settings-speaker-vault-warning')).toHaveTextContent('部分已存声纹加密样本缺失或校验未通过')
-    expect(profilesCalls).toBe(1)
+    vi.useFakeTimers()
+    try {
+      render(
+        <SpeakerLocalSettingsTab
+          api={settingsApi as never}
+          effectiveTheme="dark"
+          nativeAvailable
+          nativeState={{ ready: true, speakerModels: { status: 'installed', supportedArchitecture: true, downloadedBytes: 59_872_965, totalBytes: 59_872_965 } }}
+          onOpenTranscriptSource={vi.fn()}
+        />,
+      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByTestId('settings-speaker-vault-warning')).toHaveTextContent('部分已存声纹加密样本缺失或校验未通过')
+      expect(profilesCalls).toBe(1)
 
-    // Non-wildcard live ASR dirty notification MUST be ignored!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-live-asr' } }))
-    await new Promise((r) => setTimeout(r, 380))
-    expect(profilesCalls).toBe(1)
+      // Non-wildcard live ASR dirty notification MUST be ignored!
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-live-asr' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(380) })
+      expect(profilesCalls).toBe(1)
 
-    // Global wildcard "" notification triggers debounced reload and clears warning!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
-    await waitFor(() => expect(profilesCalls).toBe(2), { timeout: 1500 })
-    await waitFor(() => expect(screen.queryByTestId('settings-speaker-vault-warning')).toBeNull())
+      // Global wildcard "" notification triggers debounced reload and clears warning!
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(350) })
+      expect(profilesCalls).toBe(2)
+      expect(screen.queryByTestId('settings-speaker-vault-warning')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('useSpeakerLocalMeeting refreshes profiles only on global wildcard dirty events, not per-meeting ASR events', async () => {
-    let hookProfileCalls = 0
-    const hookApi = vi.fn(async (path: string) => {
-      if (path.endsWith('/speaker-local')) {
-        return {
-          schema_version: 2,
-          feature_enabled: true,
-          enabled: true,
-          match_enabled: true,
-          version: 1 + hookProfileCalls,
-          can_analyze: true,
-          suggestions_stale: false,
-          analysis: { state: 'idle' as const },
-          groups: [],
-          segments: {},
-          can_undo: false,
-          active_profile_count: hookProfileCalls,
-          vault_warning: null,
+    vi.useFakeTimers()
+    try {
+      let hookProfileCalls = 0
+      const hookApi = vi.fn(async (path: string) => {
+        if (path.endsWith('/speaker-local')) {
+          return {
+            schema_version: 2,
+            feature_enabled: true,
+            enabled: true,
+            match_enabled: true,
+            version: 1 + hookProfileCalls,
+            can_analyze: true,
+            suggestions_stale: false,
+            analysis: { state: 'idle' as const },
+            groups: [],
+            segments: {},
+            can_undo: false,
+            active_profile_count: hookProfileCalls,
+            vault_warning: null,
+          }
         }
-      }
-      if (path === '/live/v2/speaker-local/profiles') {
-        hookProfileCalls += 1
-        return {
-          profiles: [
-            {
-              profile_id: 'a'.repeat(32),
-              display_name: '合成林工',
-              state: 'active' as const,
-              active_samples: hookProfileCalls >= 2 ? 1 : 0,
-              pending_samples: hookProfileCalls >= 2 ? 0 : 1,
-              cleanup_pending_samples: 0,
-              failed_samples: 0,
-              source_meeting_count: 1,
-              next_expiry: null,
-              samples: [],
-            },
-          ],
-          vault_warning: null,
+        if (path === '/live/v2/speaker-local/profiles') {
+          hookProfileCalls += 1
+          return {
+            profiles: [
+              {
+                profile_id: 'a'.repeat(32),
+                display_name: '合成林工',
+                state: 'active' as const,
+                active_samples: hookProfileCalls >= 2 ? 1 : 0,
+                pending_samples: hookProfileCalls >= 2 ? 0 : 1,
+                cleanup_pending_samples: 0,
+                failed_samples: 0,
+                source_meeting_count: 1,
+                next_expiry: null,
+                samples: [],
+              },
+            ],
+            vault_warning: null,
+          }
         }
-      }
-      throw new Error(`unexpected ${path}`)
-    })
-
-    function HookProbe() {
-      const state = useSpeakerLocalMeeting({
-        api: hookApi as never,
-        meetingId: 'm-dirty-probe',
-        enabledByContext: true,
-        featureEnabledHint: true,
-        meetingState: 'ended',
-        isListening: false,
-        isImporting: false,
-        lastFinalSegmentKey: '',
+        throw new Error(`unexpected ${path}`)
       })
-      const p = state.profiles[0]
-      return <div data-testid="probe-samples">{p ? `${p.active_samples}/${p.pending_samples}` : 'none'}</div>
+
+      function HookProbe() {
+        const state = useSpeakerLocalMeeting({
+          api: hookApi as never,
+          meetingId: 'm-dirty-probe',
+          enabledByContext: true,
+          featureEnabledHint: true,
+          meetingState: 'ended',
+          isListening: false,
+          isImporting: false,
+          lastFinalSegmentKey: '',
+        })
+        const p = state.profiles[0]
+        return <div data-testid="probe-samples">{p ? `${p.active_samples}/${p.pending_samples}` : 'none'}</div>
+      }
+
+      render(<HookProbe />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByTestId('probe-samples')).toHaveTextContent('0/1')
+      expect(hookProfileCalls).toBe(1)
+
+      // Per-meeting live ASR dirty notification refreshes meeting view ONLY (zero extra /profiles requests).
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty-probe' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(280) })
+      expect(hookProfileCalls).toBe(1)
+
+      // Global wildcard "" dirty notification (enrollment activation / sample failure) refreshes profiles live!
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(280) })
+      expect(hookProfileCalls).toBe(2)
+      expect(screen.getByTestId('probe-samples')).toHaveTextContent('1/0')
+    } finally {
+      vi.useRealTimers()
     }
-
-    render(<HookProbe />)
-    await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('0/1'))
-    expect(hookProfileCalls).toBe(1)
-
-    // Per-meeting live ASR dirty notification refreshes meeting view ONLY (zero extra /profiles requests).
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty-probe' } }))
-    await new Promise((r) => setTimeout(r, 280))
-    expect(hookProfileCalls).toBe(1)
-
-    // Global wildcard "" dirty notification (enrollment activation / sample failure) refreshes profiles live!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
-    await waitFor(() => expect(hookProfileCalls).toBe(2), { timeout: 1200 })
-    await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('1/0'))
   })
 })

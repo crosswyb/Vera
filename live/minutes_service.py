@@ -119,7 +119,7 @@ def select_meeting(wb, db, principal, mid, owner=False):
     identity = wb.store._get(db, "member", principal["id"])
     require(identity["project_id"] == raw["project_id"], "会议不存在", 404)
     m = wb._meeting(db, principal, mid, owner)
-    if wb.capabilities.get("minutes_v2"):
+    if wb.capabilities.get("minutes_v2") or getattr(wb.store, "_minutes_restore_fence", None) is not None:
         check_current(wb.store, db)
     if owner:
         wb.store._acl(db, principal, m["project_id"], {"owner"})
@@ -257,10 +257,7 @@ def verified_cards(wb, db, m, segments):
     return sorted(rows, key=lambda x: x["id"])
 
 
-def snapshot(wb, db, m):
-    check_current(wb.store, db)
-    source = final_segments(wb, db, m, include_disputed=True)
-
+def _basis_digest(source, cards):
     def identity(s):
         return [
             s.get(k)
@@ -276,8 +273,22 @@ def snapshot(wb, db, m):
             )
         ]
 
+    return stable([[identity(s) for s in source], cards])
+
+
+def transcript_snapshot(wb, db, m):
+    """Only original segments enter the V2 model, including disputed spans."""
+    check_current(wb.store, db)
+    source = final_segments(wb, db, m, include_disputed=True)
+    return source, _basis_digest(source, [])
+
+
+def snapshot(wb, db, m):
+    """The saved projection also depends on the locally joined verification cards."""
+    check_current(wb.store, db)
+    source = final_segments(wb, db, m, include_disputed=True)
     cards = verified_cards(wb, db, m, source)
-    return source, cards, stable([[identity(s) for s in source], cards])
+    return source, cards, _basis_digest(source, cards)
 
 
 def _source_signature(ref):
@@ -303,12 +314,16 @@ def carry_compatible(db, m, old_run, new_run, facts):
     from collections import defaultdict
 
     def key(f):
+        refs = sorted(stable(_source_signature(r)) for r in f["source_refs"])
+        if f["kind"] == "verification":
+            # One utterance can ground several different public questions.
+            return stable([f["kind"], f["id"], f.get("question_version"), refs])
         return stable(
             [
                 f["kind"],
                 f.get("fields", {}).get("scope"),
                 f.get("fields", {}).get("deliverable"),
-                sorted(stable(_source_signature(r)) for r in f["source_refs"]),
+                refs,
             ]
         )
 
@@ -349,7 +364,9 @@ def carry_compatible(db, m, old_run, new_run, facts):
                 taken.add(old["id"])
                 f["id"] = old["id"]
         for f in items:
-            if f["id"] in by_old:
+            # Card IDs come from the original question. A moved or reissued
+            # card must not inherit another question's ID, edits or aliases.
+            if f["id"] in by_old or f["kind"] == "verification":
                 continue
             candidates = {r["id"] for r in prior}
             if f["id"] in by_id:
@@ -472,7 +489,7 @@ def carry_compatible(db, m, old_run, new_run, facts):
         )
 
 
-def write_run(db, m, work, result):
+def write_run(db, m, work, result, *, input_digest):
     from live.minutes_pipeline import catalog
 
     data = result["coverage"]
@@ -492,7 +509,7 @@ def write_run(db, m, work, result):
         carry_compatible(db, m, old[0], run, result["facts"])
     db.execute(
         "INSERT INTO wb_minutes_run VALUES(?,?,?,?,?,?)",
-        (*keys, work["minutes_input"], encode(data), time.time()),
+        (*keys, input_digest, encode(data), time.time()),
     )
     db.executemany(
         "INSERT INTO wb_minutes_fact VALUES(?,?,?,?,?,?)",
@@ -1221,7 +1238,7 @@ def register_minutes(app, wb):
 
     def project(principal, mid, *, include_local_speakers=True):
         gate()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, principal, mid, True)
             return make_projection(
                 wb,
@@ -1244,7 +1261,7 @@ def register_minutes(app, wb):
             with (
                 wb.store.transaction()
                 if request.method == "PUT"
-                else wb.store.read_transaction()
+                else wb.store.read_transaction(fenced=True)
             ) as db:
                 m = select_meeting(wb, db, g.member, mid, True)
                 require(
@@ -1264,7 +1281,9 @@ def register_minutes(app, wb):
     @app.get("/live/v2/meetings/<mid>/minutes")
     def minutes_section(mid):
         local_only()
-        with wb.store.read_transaction() as db:
+        # Read before the snapshot. A concurrent commit must never label old rows as current.
+        ver_before = getattr(wb, "_home_version", wb.store.write_version)
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             if not wb.capabilities.get("minutes_v2") and not head(db, m):
                 return jsonify(enabled=False)
@@ -1285,7 +1304,6 @@ def register_minutes(app, wb):
             check_current(wb.store, db)
             desired = request.args.get("run") or ""
             cursor = request.args.get("cursor") or ""
-            ver_before = getattr(wb, "_home_version", wb.store.write_version)
             speaker_fence_ok = 1
             if getattr(wb.store, "_speaker_restore_fence", None) is not None:
                 from live.speaker_restore_fence import speaker_state_current
@@ -1313,7 +1331,10 @@ def register_minutes(app, wb):
                 )[:32]
                 + '"'
             )
-            if request.headers.get("If-None-Match") == etag_before:
+            if (
+                request.headers.get("If-None-Match") == etag_before
+                and getattr(wb, "_home_version", wb.store.write_version) == ver_before
+            ):
                 return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
                 wb,
@@ -1403,7 +1424,7 @@ def register_minutes(app, wb):
         term = request.args.get("q", "").strip()
         require(1 <= len(term) <= 200, "请输入1到200字查询", 400)
         norm = lambda x: unicodedata.normalize("NFKC", x).casefold()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             require(
                 wb.capabilities.get("minutes_v2") or head(db, m), "新版纪要未启用", 404
@@ -1484,7 +1505,7 @@ def register_minutes(app, wb):
             "生成选项无效",
             400,
         )
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid, True)
             if m.get("summary", {}).get("state") == "outcome_unknown":
                 require(
@@ -1700,7 +1721,7 @@ def register_minutes(app, wb):
     def personal_notes(mid):
         local_only()
         gate()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid, True)
             rows = db.execute(
                 "SELECT id,rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND NOT COALESCE(json_extract(data,'$.deleted'),0) ORDER BY id",
@@ -1799,7 +1820,7 @@ def page_callbacks(wb, actor, work):
     scope = stable(
         [
             PROMPT_VERSION,
-            work["minutes_input"],
+            work["minutes_transcript"],
             m.get("permissions"),
             m.get("title"),
             wb.capabilities.get("settings_revision"),
@@ -1817,14 +1838,14 @@ def page_callbacks(wb, actor, work):
             and now["state"] == "ended"
             and summary.get("lease_id") == work["lease_id"]
             and summary.get("state") == "running"
-            and snapshot(wb, db, now)[2] == work["minutes_input"],
+            and transcript_snapshot(wb, db, now)[1] == work["minutes_transcript"],
             "纪要输入或授权已变更",
             409,
         )
         return (p, mid, scope, phase, ix)
 
     def load(phase, ix):
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             row = db.execute(
                 "SELECT data FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? AND pass=? AND ix=?",
                 operation(db, phase, ix),
@@ -1855,20 +1876,21 @@ def finish(wb, actor, work, result):
             and summary.get("lease_id") == work["lease_id"]
             and m["state"] == "ended"
             and wb.capabilities.get("minutes_v2")
-            and wb._grant_current(db, m, work["meeting"])
-            and snapshot(wb, db, m)[2] == work["minutes_input"],
+            and wb._grant_current(db, m, work["meeting"]),
             "会议或授权已变化，忽略旧结果",
             409,
         )
+        source, cards, input_digest = snapshot(wb, db, m)
+        transcript_digest = _basis_digest(source, []) if cards else input_digest
+        require(transcript_digest == work["minutes_transcript"], "会议原始依据已变更", 409)
         require(result.get("minutes_v2") is True, "不能将旧版结果写为新版事实", 409)
         owner_id = work.get("minutes_owner")
         if owner_id:
             owner = wb.store._acl(db, {"id": owner_id}, m["project_id"], {"owner"})
-        result = {
-            **result,
-            "facts": [*result["facts"], *verified_cards(wb, db, m, work["segments"])],
-        }
-        rev = write_run(db, m, work, result)
+        # A public answer may finish or be withdrawn during the model passes.
+        # Persist only the cards and matching digest from this same transaction.
+        result = {**result, "facts": [*result["facts"], *cards]}
+        rev = write_run(db, m, work, result, input_digest=input_digest)
         obj = make_projection(wb, db, m, owner_id, include_local_speakers=False)
         current = wb._archive_file(
             db, m, "minutes_v2", render(obj), "03-会议纪要-阅读版"
