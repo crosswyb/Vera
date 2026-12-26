@@ -37,7 +37,7 @@ class LocalReferenceIndexStartupTests(unittest.TestCase):
         self.lock = FileLock(str(self.path) + ".workbench-runtime.lock", timeout=0)
 
     def pending(self):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             return self.store.local_material_maintenance_pending(db)
 
     def test_offline_cleanup_before_app_upgrade_preserves_minutes_witness(self):
@@ -104,7 +104,7 @@ class LocalReferenceIndexStartupTests(unittest.TestCase):
             finally:
                 runtime.close()
         self.assertFalse(self.pending())
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute(
                 "SELECT doc_id FROM wb_local_passage WHERE text MATCH ?", ('"Retained"',)).fetchone()[0], "doc")
 

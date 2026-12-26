@@ -29,7 +29,28 @@ SCHEMA_USER_VERSION = 2
 SQLITE_CACHE_SIZE_KIB = -8192
 SQLITE_WRITE_POOL_LIMIT = 1
 SQLITE_READ_POOL_LIMIT = 4
+SQLITE_FENCED_READ_POOL_LIMIT = 2
 SQLITE_CACHED_STATEMENTS = 512
+_UNFENCED_PROTECTED_TABLE_PREFIXES = (
+    "wb_minutes_",
+    "wb_local_material",
+    "wb_local_passage",
+    "wb_obsidian_",
+)
+_UNFENCED_READONLY_PRAGMAS = frozenset({
+    "data_version",
+    "query_only",
+    "cache_size",
+    "mmap_size",
+    "temp_store",
+    "user_version",
+})
+_UNFENCED_BUSY_TIMEOUT_RE = re.compile(r"\d+\Z")
+_UNFENCED_SIGNED_INT_RE = re.compile(r"-?\d+\Z")
+_UNFENCED_OBSIDIAN_PREFIX = "wb_obsidian_"
+_UNFENCED_OBSIDIAN_PREFIX_BYTES = b"wb_obsidian_"
+_UNFENCED_OBSIDIAN_DENY_MSG = "unfenced read denied for wb_obsidian_*"
+_UNSET = object()
 GHOST_REFERENCE_TABLES = (
     "wb_reference_fts",
     "wb_reference_fts_config",
@@ -189,6 +210,162 @@ def require(condition, message="没有此操作的权限", status=403, **details
         raise LiveError(message, status, **details)
 
 
+def _unfenced_read_authorizer(action, arg1, arg2, _dbname, _source):
+    """Default-deny SQLite C-engine authorizer permanently pinned on unfenced read connections."""
+    if action == sqlite3.SQLITE_READ:
+        if not arg1 or arg1.lower().startswith(_UNFENCED_PROTECTED_TABLE_PREFIXES):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        if not arg1:
+            return sqlite3.SQLITE_DENY
+        pragma = arg1.lower()
+        if arg2 is None and pragma in _UNFENCED_READONLY_PRAGMAS:
+            return sqlite3.SQLITE_OK
+        if pragma == "busy_timeout" and (
+            arg2 is None or (isinstance(arg2, str) and _UNFENCED_BUSY_TIMEOUT_RE.fullmatch(arg2) is not None)
+        ):
+            return sqlite3.SQLITE_OK
+        if pragma == "cache_size" and isinstance(arg2, str) and _UNFENCED_SIGNED_INT_RE.fullmatch(arg2) is not None:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
+
+
+def _is_forbidden_obsidian_kind(value):
+    if type(value) is str:
+        if len(value) < 12:
+            return False
+        c0 = value[0]
+        if c0 == "w" or c0 == "W":
+            return value[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX
+        if c0 == "%" or c0 == "*":
+            stripped = value.lstrip("%*")
+            return len(stripped) >= 12 and (stripped[0] == "w" or stripped[0] == "W") and stripped[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX
+        return False
+    if isinstance(value, str):
+        stripped = value.lstrip("%*")
+        return len(stripped) >= 12 and stripped[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value[:64]).lstrip(b"%*")
+        return len(raw) >= 12 and raw[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX_BYTES
+    return False
+
+
+def _check_unfenced_params(parameters):
+    t = type(parameters)
+    if t is tuple or t is list:
+        for value in parameters:
+            if type(value) is str:
+                if len(value) >= 12:
+                    c0 = value[0]
+                    if c0 == "w" or c0 == "W":
+                        if value[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX:
+                            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+                    elif c0 == "%" or c0 == "*":
+                        stripped = value.lstrip("%*")
+                        if len(stripped) >= 12 and stripped[:12].lower() == _UNFENCED_OBSIDIAN_PREFIX:
+                            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+            elif value is not None and type(value) is not int and type(value) is not float:
+                if _is_forbidden_obsidian_kind(value):
+                    raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+        return parameters
+    if t is dict or isinstance(parameters, dict):
+        for value in parameters.values():
+            if _is_forbidden_obsidian_kind(value):
+                raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+        return parameters
+    if hasattr(parameters, "values"):
+        for value in parameters.values():
+            if _is_forbidden_obsidian_kind(value):
+                raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+        return parameters
+    materialized = tuple(parameters)
+    for value in materialized:
+        if _is_forbidden_obsidian_kind(value):
+            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+    return materialized
+
+
+class _UnfencedReadCursor(sqlite3.Cursor):
+    def execute(self, sql, parameters=_UNSET):
+        conn = self.connection
+        if sql not in conn._safe_sql:
+            conn._check_sql(sql)
+        if parameters is _UNSET:
+            return super().execute(sql)
+        return super().execute(sql, _check_unfenced_params(parameters))
+
+    def executemany(self, sql, seq_of_parameters):
+        conn = self.connection
+        if sql not in conn._safe_sql:
+            conn._check_sql(sql)
+        checked_seq = [_check_unfenced_params(params) for params in seq_of_parameters]
+        return super().executemany(sql, checked_seq)
+
+    def executescript(self, sql_script):
+        if isinstance(sql_script, str) and _UNFENCED_OBSIDIAN_PREFIX in sql_script.lower():
+            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+        return super().executescript(sql_script)
+
+
+class _UnfencedReadConnection(sqlite3.Connection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._safe_sql = set()
+        self._authorizer_locked = False
+
+    def _install_unfenced_authorizer(self):
+        super().set_authorizer(_unfenced_read_authorizer)
+        self._authorizer_locked = True
+
+    def set_authorizer(self, authorizer_callback):
+        if self._authorizer_locked:
+            raise sqlite3.DatabaseError("cannot modify authorizer on unfenced read connection")
+        return super().set_authorizer(authorizer_callback)
+
+    def _check_sql(self, sql):
+        if isinstance(sql, str):
+            if _UNFENCED_OBSIDIAN_PREFIX in sql.lower():
+                raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+            if len(self._safe_sql) >= SQLITE_CACHED_STATEMENTS:
+                self._safe_sql.clear()
+            self._safe_sql.add(sql)
+
+    def cursor(self, factory=None):
+        if factory is None:
+            return super().cursor(_UnfencedReadCursor)
+        if isinstance(factory, type) and issubclass(factory, _UnfencedReadCursor):
+            return super().cursor(factory)
+        raise sqlite3.DatabaseError("custom cursor factory not allowed on unfenced read connection")
+
+    def execute(self, sql, parameters=_UNSET):
+        if sql not in self._safe_sql:
+            self._check_sql(sql)
+        if parameters is _UNSET:
+            return super().execute(sql)
+        return super().execute(sql, _check_unfenced_params(parameters))
+
+    def executemany(self, sql, seq_of_parameters):
+        if sql not in self._safe_sql:
+            self._check_sql(sql)
+        checked_seq = [_check_unfenced_params(params) for params in seq_of_parameters]
+        return super().executemany(sql, checked_seq)
+
+    def executescript(self, sql_script):
+        if isinstance(sql_script, str) and _UNFENCED_OBSIDIAN_PREFIX in sql_script.lower():
+            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
+        return super().executescript(sql_script)
+
+    def backup(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("backup is not allowed on unfenced read connection")
+
+    def iterdump(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("iterdump is not allowed on unfenced read connection")
+
+
 class LiveStore:
     _instances = weakref.WeakSet()
     _instances_lock = threading.Lock()
@@ -222,7 +399,9 @@ class LiveStore:
         self.external_version = 0
         self._pool_lock = threading.Lock()
         self._write_pool = []
-        self._read_pool = []
+        self._unfenced_read_pool = []
+        self._fenced_read_pool = []
+        self._read_pool = self._unfenced_read_pool
         self._commit_notifications = {}
         self._read_conn_dv = {}
         self._auth_cache_version = -1
@@ -871,9 +1050,10 @@ class LiveStore:
             except sqlite3.Error:
                 pass
         with self._pool_lock:
-            conns = [*self._write_pool, *self._read_pool]
+            conns = [*self._write_pool, *self._unfenced_read_pool, *self._fenced_read_pool]
             self._write_pool.clear()
-            self._read_pool.clear()
+            self._unfenced_read_pool.clear()
+            self._fenced_read_pool.clear()
             self._read_conn_dv.clear()
         for db in conns:
             try:
@@ -887,15 +1067,29 @@ class LiveStore:
         except Exception:
             pass
 
-    def _acquire_conn(self, write):
+    def _acquire_conn(self, write, *, fenced=False):
         patched_connect = sqlite3.connect is not _ORIG_SQLITE_CONNECT
         if not patched_connect:
             with self._pool_lock:
-                pool = self._write_pool if write else self._read_pool
+                if write:
+                    pool = self._write_pool
+                elif fenced:
+                    pool = self._fenced_read_pool
+                else:
+                    pool = self._unfenced_read_pool
                 if pool:
                     return pool.pop(), True
         if patched_connect:
             db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+        elif not write and not fenced:
+            db = sqlite3.connect(
+                self.path,
+                timeout=10,
+                isolation_level=None,
+                check_same_thread=False,
+                cached_statements=SQLITE_CACHED_STATEMENTS,
+                factory=_UnfencedReadConnection,
+            )
         else:
             db = sqlite3.connect(
                 self.path,
@@ -914,22 +1108,44 @@ class LiveStore:
                 db.execute("PRAGMA synchronous=FULL")
             else:
                 db.execute("PRAGMA query_only=ON")
+                if not fenced:
+                    if isinstance(db, _UnfencedReadConnection):
+                        db._install_unfenced_authorizer()
+                    else:
+                        db.set_authorizer(_unfenced_read_authorizer)
         except BaseException:
             db.close()
             raise
         return db, not patched_connect
 
-    def _release_conn(self, db, write, reusable=True):
-        limit = SQLITE_WRITE_POOL_LIMIT if write else SQLITE_READ_POOL_LIMIT
+    def _release_conn(self, db, write, reusable=True, *, fenced=False):
+        if write:
+            limit = SQLITE_WRITE_POOL_LIMIT
+        elif fenced:
+            limit = SQLITE_FENCED_READ_POOL_LIMIT
+        else:
+            limit = SQLITE_READ_POOL_LIMIT
         if write and reusable:
             try:
                 if db.execute("PRAGMA secure_delete").fetchone()[0]:
                     db.execute("PRAGMA secure_delete=OFF")
             except sqlite3.Error:
                 reusable = False
+        elif not write and reusable:
+            if fenced:
+                if isinstance(db, _UnfencedReadConnection):
+                    reusable = False
+            else:
+                if not (isinstance(db, _UnfencedReadConnection) and db._authorizer_locked):
+                    reusable = False
         if reusable and sqlite3.connect is _ORIG_SQLITE_CONNECT:
             with self._pool_lock:
-                pool = self._write_pool if write else self._read_pool
+                if write:
+                    pool = self._write_pool
+                elif fenced:
+                    pool = self._fenced_read_pool
+                else:
+                    pool = self._unfenced_read_pool
                 if len(pool) < limit:
                     pool.append(db)
                     return
@@ -1045,7 +1261,7 @@ class LiveStore:
 
     @contextmanager
     def read_transaction(self, *, fenced=False):
-        db, poolable = self._acquire_conn(write=False)
+        db, poolable = self._acquire_conn(write=False, fenced=fenced)
         reusable = poolable
         minutes_fence = getattr(self, "_minutes_restore_fence", None)
         active_txs = getattr(self._tx_local, "active", None)
@@ -1074,10 +1290,18 @@ class LiveStore:
                     db.execute("END")
             except sqlite3.Error:
                 reusable = False
-            self._release_conn(db, write=False, reusable=reusable)
+            self._release_conn(db, write=False, reusable=reusable, fenced=fenced)
+
+    @staticmethod
+    def _guard_unfenced_kind(db, kind):
+        if type(kind) is str and len(kind) < 12:
+            return
+        if isinstance(db, (_UnfencedReadConnection, _UnfencedReadCursor)) and _is_forbidden_obsidian_kind(kind):
+            raise sqlite3.DatabaseError(_UNFENCED_OBSIDIAN_DENY_MSG)
 
     @staticmethod
     def _get(db, kind, key):
+        LiveStore._guard_unfenced_kind(db, kind)
         r = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
         require(r is not None, "对象不存在", 404)
         return json.loads(r[0])
@@ -1088,10 +1312,12 @@ class LiveStore:
 
     @staticmethod
     def _all(db, kind):
+        LiveStore._guard_unfenced_kind(db, kind)
         return [json.loads(r[0]) for r in db.execute("SELECT data FROM records WHERE kind=?", (kind,))]
 
     @staticmethod
     def _all_by_meeting(db, kind, mid):
+        LiveStore._guard_unfenced_kind(db, kind)
         if kind == "wb_segment":
             return [json.loads(r[0]) for r in db.execute(
                 "SELECT data FROM records WHERE kind='wb_segment' AND id>=? AND id<?",

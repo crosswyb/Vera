@@ -412,7 +412,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
 
         # Upgrade: new MeetingReferences initializes & auto-backfills wb_local_passage_meta
         refs = MeetingReferences(wb)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage_meta").fetchone()[0], 4)
 
         # Re-open idempotency: second init must not bump write_version
@@ -430,7 +430,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
         self.assertEqual(len(fts_hits), 1)
 
         # Verify query plans use indexed wb_local_passage_meta (zero FTS full table scan!)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             loc_plan = " | ".join(
                 str(r[3]) for r in db.execute(
                     "EXPLAIN QUERY PLAN SELECT ordinal FROM wb_local_passage_meta WHERE meeting_id=? AND doc_id=? AND chunk_id=?",
@@ -466,7 +466,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
 
         # Delete removes cleanly from BOTH wb_local_passage and wb_local_passage_meta
         refs3.delete(owner, m1["id"], "local-legacy-1")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage WHERE meeting_id=?", (m1["id"],)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage_meta WHERE meeting_id=?", (m1["id"],)).fetchone()[0], 0)
             # m2 data untouched
@@ -477,7 +477,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
         with store.transaction() as db:
             db.execute("INSERT INTO wb_local_passage(wb_local_passage) VALUES('rebuild')")
         refs3.delete(owner, m2["id"], "local-legacy-2")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage WHERE doc_id='local-legacy-2'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage_meta WHERE doc_id='local-legacy-2'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_local_passage WHERE doc_id='local-rb-1'").fetchone()[0], 1)
@@ -515,7 +515,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
                 rows,
             )
         # Simulate constrained device with tiny 512 KB cache
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             db.execute("PRAGMA cache_size=-512")
 
         t0 = time.perf_counter()

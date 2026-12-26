@@ -315,13 +315,13 @@ class SyntheticVaultServiceTests(unittest.TestCase):
         self.configure(enabled=True, outputs=["minutes", "personal"], ack_local_visibility=True)
         written = self.publish()
         self.simulate_remount(legacy=True)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             before = [scoped(db, kind, self.owner) for kind in (GRANT, ART)]
         token = self.select_again().json["reconnect"]
         for item in written:
             (self.vault / item["path"]).write_text("unrelated note")
         self.assertEqual(self.select_again(reconnect=token).status_code, 409)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual([scoped(db, kind, self.owner) for kind in (GRANT, ART)], before)
 
     def test_default_off_and_file_immutability_task_anchors_and_quotes(self):

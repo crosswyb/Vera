@@ -300,7 +300,7 @@ class MinutesRestoreRemediationTests(unittest.TestCase):
         self.assertEqual(200, r_next.status_code, r_next.data)
 
         # Simulate a hard crash leaving a valid two-slot witness file (before, current)
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             cur_tok = fence.token(db)
         with fence._directory(lock=True) as folder:
             fence._write_state(folder, "a" * 64, cur_tok)
@@ -1257,7 +1257,7 @@ class Round36ReviewClosureTests(unittest.TestCase):
             fence = wb.store._minutes_restore_fence
 
             def cur_tok():
-                with wb.store.read_transaction() as db:
+                with wb.store.read_transaction(fenced=True) as db:
                     return fence.token(db)
 
             seg_key = f"{mid}:seg-v3"
@@ -1407,7 +1407,7 @@ class Round36ReviewClosureTests(unittest.TestCase):
                 },
             )
             self.assertEqual(200, exp.status_code, exp.data)
-            with wb.store.read_transaction() as db:
+            with wb.store.read_transaction(fenced=True) as db:
                 arts = [a for a in wb.store._all(db, "wb_obsidian_artifact") if a["meeting_id"] == mid]
             self.assertEqual(1, len(arts))
             aid, rel_path = arts[0]["id"], arts[0]["path"]
@@ -1427,7 +1427,7 @@ class Round36ReviewClosureTests(unittest.TestCase):
                 os.replace(tmp_f, target)
                 self.assertNotEqual(target.stat().st_ino, orig_ino)
 
-                with wb.store.read_transaction() as db:
+                with wb.store.read_transaction(fenced=True) as db:
                     v = wb.store._get(db, "wb_obsidian_grant", vid)
                     rec = wb.store._get(db, "wb_obsidian_artifact", aid)
                 with self.assertRaises(LiveError) as ctx_s:
@@ -1623,7 +1623,7 @@ class Round36ReviewClosureTests(unittest.TestCase):
                 }
             ]
             # 1) Active Source 1 projects confirmed speaker "源一赵丁"
-            with wb.store.read_transaction() as db:
+            with wb.store.read_transaction(fenced=True) as db:
                 m = wb.store._get(db, "wb_meeting", mid)
                 res = apply_events(db, m, "run1", deepcopy(facts), owner["id"], wb=wb, include_local_speakers=True)
             self.assertEqual("源一赵丁", res[0]["source_refs"][0].get("confirmed_speaker"))
@@ -1664,7 +1664,7 @@ class Round36ReviewClosureTests(unittest.TestCase):
                 200,
                 c.post(route + "permissions", json={"expected_version": 1, "enabled": False}, headers=h_owner).status_code,
             )
-            with wb.store.read_transaction() as db:
+            with wb.store.read_transaction(fenced=True) as db:
                 m = wb.store._get(db, "wb_meeting", mid)
                 res_revoked = apply_events(db, m, "run1", deepcopy(facts), owner["id"], wb=wb, include_local_speakers=True)
             self.assertIsNone(res_revoked[0]["source_refs"][0].get("confirmed_speaker"))

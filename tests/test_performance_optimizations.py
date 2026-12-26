@@ -155,10 +155,14 @@ class PerformanceOptimizationTest(unittest.TestCase):
         self.assertIn("idx_events_non_interim_seq", orig_win_plan)
 
     def test_wal_durability_permissions_and_readonly_transactions(self):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
             self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
             with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO records VALUES ('k','id','{}')")
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.DatabaseError):
                 db.execute("INSERT INTO records VALUES ('k','id','{}')")
         with self.store.transaction() as db:
             self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)  # FULL

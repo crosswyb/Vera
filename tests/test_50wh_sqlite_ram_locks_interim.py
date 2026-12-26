@@ -73,7 +73,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
         self.client = self.app.test_client()
 
     def _explain(self, sql, params=()):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=sql.lstrip().upper().startswith("DELETE")) as db:
             return " | ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params))
 
     def _checkpoint_copy(self, dest_path):
@@ -162,7 +162,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
                 revision=1, seq=1, text="初版识别", audio_start_ms=0, audio_end_ms=400,
             ),
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             tok_after_first_interim = fence.token(db)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts_state WHERE dirty=1").fetchone()[0], 0)
 
@@ -176,7 +176,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
                     revision=rev, seq=rev, text=f"实时流式修订 {rev}", audio_start_ms=0, audio_end_ms=400 + rev * 50,
                 ),
             )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual(fence.token(db), tok_after_first_interim, "Pure interim->interim must not rotate witness")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts_state WHERE dirty=1").fetchone()[0], 0)
 
@@ -190,7 +190,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
                 revision=22, seq=22, text="最终定稿内容", audio_start_ms=0, audio_end_ms=1500,
             ),
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             tok_after_final = fence.token(db)
             self.assertNotEqual(tok_after_final, tok_after_first_interim, "interim->final MUST rotate witness")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts_state WHERE dirty=1").fetchone()[0], 1)
@@ -199,23 +199,23 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
         # Security invariant 2: final -> edited final (text / acoustic_revision / original_source) MUST rotate witness!
         seg_key = f"{mid}:ep1:mic-1:seg-1"
         for field, val in [("text", "人工修正终稿"), ("acoustic_revision", 9), ("original_source", "system")]:
-            with self.store.read_transaction() as db:
+            with self.store.read_transaction(fenced=True) as db:
                 before_tok = fence.token(db)
             with self.store.transaction() as db:
                 s = self.store._get(db, "wb_segment", seg_key)
                 s[field] = val
                 self.store._put(db, "wb_segment", seg_key, s)
-            with self.store.read_transaction() as db:
+            with self.store.read_transaction(fenced=True) as db:
                 self.assertNotEqual(fence.token(db), before_tok, f"final update of {field} MUST rotate witness")
 
         # Security invariant 3: final -> interim downgrade MUST rotate witness!
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             before_downgrade = fence.token(db)
         with self.store.transaction() as db:
             s = self.store._get(db, "wb_segment", seg_key)
             s["type"] = "transcript.interim"
             self.store._put(db, "wb_segment", seg_key, s)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertNotEqual(fence.token(db), before_downgrade, "final->interim downgrade MUST rotate witness")
             # FTS entry for downgraded segment must be purged immediately!
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE seg_key=?", (seg_key,)).fetchone()[0], 0)
@@ -238,7 +238,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
         snap_before_retract = self.root / "snap-before-retract.sqlite3"
         self._checkpoint_copy(snap_before_retract)
 
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             before_retract = fence.token(db)
         self.wb.audio(
             self.agent,
@@ -249,7 +249,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
                 revision=31, seq=31, text="", audio_start_ms=0, audio_end_ms=1500,
             ),
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertNotEqual(fence.token(db), before_retract, "final->retracted MUST rotate witness")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE seg_key=?", (seg_key,)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts_state WHERE id=?", (seg_key,)).fetchone()[0], 0)
@@ -1021,7 +1021,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
                 revision=1, seq=1, text="并发起步", audio_start_ms=0, audio_end_ms=200,
             ),
         )
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             tok_start = self.store._minutes_restore_fence.token(db)
         stop = threading.Event()
         errors = []
@@ -1053,7 +1053,7 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
             rt.join(timeout=10)
         self.assertEqual(errors, [])
         self.assertGreater(reads_done[0], 0)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual(self.store._minutes_restore_fence.token(db), tok_start)
 
         # (d) Mid-flight transaction rollback leaves auth version & witness intact,
