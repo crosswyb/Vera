@@ -278,7 +278,6 @@ export const DossierPane = memo(function DossierPane({
           )}
         </div>
         <GlassTabs
-          key={`detail-tabs-${effectiveTheme}`}
           aria-label="问题资料"
           size="sm"
           value={detailTab}

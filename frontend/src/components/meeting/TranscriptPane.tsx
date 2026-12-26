@@ -150,7 +150,6 @@ const TranscriptComposer = React.memo(function TranscriptComposer({
       >
         <div className="flex-1 min-w-0">
           <GlassInput
-            key={`transcript-composer-${effectiveTheme}`}
             size="md"
             tint={effectiveTheme === 'dark' ? 0.56 : 0.76}
             blur={6}

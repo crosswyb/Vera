@@ -1,10 +1,54 @@
 import {VaultModelConsent,type VaultSnippet} from './VaultModelConsent'
-import {useEffect,useRef,useState} from 'react'
+import {memo,useCallback,useEffect,useRef,useState} from 'react'
+import {useVirtualWindow} from '../../hooks/useVirtualWindow'
 import {btn,input,message,purposeNames,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
 
 type Purpose='ask'|'verify'|'understand'|'organize'
 type Hit=VaultSnippet
 interface Result {source:string;results:Hit[];next_cursor:number|null;ignored?:number;total?:number}
+
+const LookupResultsList = memo(function LookupResultsList({ results }: { results: Hit[] }) {
+  const getItemKey = useCallback(
+    (idx: number) => `${results[idx].path}:${results[idx].line}:${idx}`,
+    [results],
+  )
+  const virtual = useVirtualWindow({
+    count: results.length,
+    estimateSize: 64,
+    itemGap: 8,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+  const visible = virtual.isVirtualized
+    ? results.slice(virtual.startIndex, virtual.endIndex)
+    : results
+  const rows = visible.map((r, offset) => {
+    const idx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+    const key = `${r.path}:${r.line}:${idx}`
+    return (
+      <blockquote
+        key={key}
+        ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
+        className="my-2 pl-2 border-l-2 border-[var(--line)]"
+      >
+        <small>{r.source} · {r.path} · 第 {r.line} 行</small>
+        <p className="whitespace-pre-wrap">{r.text}</p>
+      </blockquote>
+    )
+  })
+  if (virtual.isVirtualized) {
+    return (
+      <div ref={virtual.scrollRef} className="max-h-56 overflow-y-auto vera-scroll pr-1">
+        <div style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}>
+          {rows}
+        </div>
+      </div>
+    )
+  }
+  return <>{rows}</>
+})
 /** A user-initiated, purpose-bound read. No result is fed to a model or persisted by the UI. */
 export function LocalVaultLookup({api,purpose,meetingId,initialQuery,getInitialQuery,fixedVault}:{api:VaultApi;purpose:Purpose;meetingId?:string;initialQuery?:string;getInitialQuery?:()=>string;fixedVault?:string}){
   const [open,setOpen]=useState(false),[vaults,setVaults]=useState<Vault[]>([]),[vid,setVid]=useState('')
@@ -57,7 +101,7 @@ export function LocalVaultLookup({api,purpose,meetingId,initialQuery,getInitialQ
       {!!vaults.length&&<><label>笔记库 <select className={input} value={vid} onChange={e=>{invalidate();setVid(e.target.value)}}>{vaults.map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>{' '}
       <label>笔记关键词 <input className={input} maxLength={128} value={q} onChange={e=>{invalidate();setQ(e.target.value)}}/></label>{' '}
       <button className={btn} disabled={busy||!q.trim()} onClick={()=>void search()}>仅本次检索</button></>}
-      {result&&<div><p>{result.source} · {typeof result.total==='number'?'去重后匹配 '+result.total+' 项':'已取得 '+result.results.length+' 个匹配片段'}{result.ignored?' · 跳过 '+result.ignored+' 份无法读取的资料':''}</p>{result.results.map((r,i)=><blockquote key={i} className="my-2 pl-2 border-l-2 border-[var(--line)]"><small>{r.source} · {r.path} · 第 {r.line} 行</small><p className="whitespace-pre-wrap">{r.text}</p></blockquote>)}
+      {result&&<div><p>{result.source} · {typeof result.total==='number'?'去重后匹配 '+result.total+' 项':'已取得 '+result.results.length+' 个匹配片段'}{result.ignored?' · 跳过 '+result.ignored+' 份无法读取的资料':''}</p><LookupResultsList results={result.results}/>
       {result.next_cursor!=null&&<button className={btn} disabled={busy} onClick={()=>void search(true)}>继续查看匹配</button>}{meetingId&&<VaultModelConsent key={vid+':'+q+':'+result.results.length} api={api} mid={meetingId} vid={vid} purpose={purpose} rows={result.results} lookup={q}/>}</div>}{msg&&<p role="status">{msg}</p>}
     </div>}</section>
 }

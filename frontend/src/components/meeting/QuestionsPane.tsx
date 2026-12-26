@@ -533,7 +533,6 @@ export const QuestionsPane = memo(function QuestionsPane({
       {vaultApi&&<LocalVaultLookup key={meetingScopeKey} api={vaultApi} purpose="verify" meetingId={meetingId} initialQuery={questions.find(q=>q.id===selectedQuestionId)?.title}/>}
       <div className="px-3 py-2 border-b border-[var(--line)] shrink-0">
         <GlassTabs
-          key={`queue-filter-${effectiveTheme}`}
           aria-label="按查证状态筛选"
           size="sm"
           value={filter}

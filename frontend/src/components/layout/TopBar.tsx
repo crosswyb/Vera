@@ -249,7 +249,6 @@ export const TopBar = React.memo(function TopBar({
       {/* Center: 40px GlassInput search matching EVERY other 40px control in this row */}
       <div ref={searchBoxRef} className="relative w-full max-w-[360px] shrink-0">
         <GlassInput
-          key={`topbar-search-${effectiveTheme}`}
           ref={searchInputRef}
           id="library-search"
           type="search"
@@ -383,7 +382,6 @@ export const TopBar = React.memo(function TopBar({
             className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--accent-ink)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <GlassLayer
-              key={`topbar-update-${effectiveTheme}`}
               material="clear"
               tint={controlTint}
               blur={6}
@@ -413,7 +411,6 @@ export const TopBar = React.memo(function TopBar({
               className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <GlassLayer
-                key={`topbar-audio-${effectiveTheme}`}
                 material="clear"
                 tint={controlTint}
                 blur={6}
@@ -514,7 +511,6 @@ export const TopBar = React.memo(function TopBar({
         {/* Contextual View Mode: ONLY shown inside a Meeting Workspace (macOS HIG contextual toolbar) */}
         {route === 'meeting' && (
           <GlassTabs
-            key={`layout-tabs-${effectiveTheme}`}
             aria-label="界面布局"
             size="md"
             value={layout}
@@ -538,7 +534,6 @@ export const TopBar = React.memo(function TopBar({
           className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
         >
           <GlassLayer
-            key={`topbar-theme-${effectiveTheme}`}
             material="clear"
             tint={controlTint}
             blur={6}

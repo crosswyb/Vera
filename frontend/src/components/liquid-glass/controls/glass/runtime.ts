@@ -514,7 +514,18 @@ async function createRuntime() {
     subtree: true,
   })
   // class="dark" is only watched on <html> (a subtree class watch would fire on every re-render).
-  new MutationObserver(themeChanged).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  // Ignore pure transient `vera-theme-switching` toggles so next-frame cleanup does not repaint twice.
+  const stripSwitching = (cls: string) =>
+    cls.includes('vera-theme-switching')
+      ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
+      : cls
+  let lastHtmlClass = stripSwitching(document.documentElement.className)
+  new MutationObserver(() => {
+    const nextClass = stripSwitching(document.documentElement.className)
+    if (nextClass === lastHtmlClass) return
+    lastHtmlClass = nextClass
+    themeChanged()
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
 
   function resizeLayers(v: View, spec: GlassViewSpec) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2)

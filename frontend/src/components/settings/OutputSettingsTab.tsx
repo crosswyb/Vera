@@ -1,6 +1,190 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Trash2, X } from 'lucide-react'
 import type { MemoryPreferenceRule, MemoryPreferencesResponse } from '../../lib/types'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+
+type MemoryPreferenceCandidate = MemoryPreferencesResponse['candidates'][number]
+
+const EMPTY_RULES: MemoryPreferenceRule[] = []
+const EMPTY_CANDIDATES: MemoryPreferenceCandidate[] = []
+
+const OutputRulesList = React.memo(function OutputRulesList({
+  rules,
+  isOwner,
+  busy,
+  onEdit,
+  onDelete,
+}: {
+  rules: MemoryPreferenceRule[]
+  isOwner: boolean
+  busy: boolean
+  onEdit: (rule: MemoryPreferenceRule) => void
+  onDelete: (ruleId: string) => void
+}) {
+  const getItemKey = useCallback((idx: number) => rules[idx].id, [rules])
+  const virtual = useVirtualWindow({
+    count: rules.length,
+    estimateSize: 48,
+    itemGap: 8,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (rules.length === 0) {
+    return (
+      <div className="space-y-2">
+        <p className="text-[13px] text-[var(--muted)]">暂无已保存偏好。</p>
+      </div>
+    )
+  }
+
+  const visible = virtual.isVirtualized
+    ? rules.slice(virtual.startIndex, virtual.endIndex)
+    : rules
+
+  const rows = visible.map((rule) => (
+    <div
+      key={rule.id}
+      ref={virtual.isVirtualized ? virtual.getItemRef(rule.id) : undefined}
+      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 px-3.5 py-2.5 text-[13px]"
+    >
+      <div className="min-w-0">
+        <span className="text-[11.5px] text-[var(--muted)] mr-2">
+          {rule.kind === 'style' ? '写法' : rule.kind === 'alias' ? '项目别名' : '固定用词'}
+        </span>
+        <span className="font-medium text-[var(--text)]">
+          {rule.label || [rule.key, rule.value].filter(Boolean).join(' → ')}
+        </span>
+      </div>
+      {isOwner && (
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onEdit(rule)}
+            className="text-[12px] text-[var(--accent-ink)] hover:underline"
+          >
+            编辑
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onDelete(rule.id)}
+            className="text-[var(--muted)] hover:text-[var(--danger)]"
+            aria-label="删除偏好"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  ))
+
+  if (virtual.isVirtualized) {
+    return (
+      <div
+        ref={virtual.scrollRef}
+        className="max-h-[360px] overflow-y-auto vera-scroll pr-1"
+      >
+        <div
+          className="space-y-2"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="space-y-2">{rows}</div>
+})
+
+const OutputCandidatesList = React.memo(function OutputCandidatesList({
+  candidates,
+  isOwner,
+  busy,
+  onAction,
+}: {
+  candidates: MemoryPreferenceCandidate[]
+  isOwner: boolean
+  busy: boolean
+  onAction: (candidateId: string, action: 'confirm' | 'ignore') => void
+}) {
+  const getItemKey = useCallback((idx: number) => candidates[idx].id, [candidates])
+  const virtual = useVirtualWindow({
+    count: candidates.length,
+    estimateSize: 60,
+    itemGap: 8,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (candidates.length === 0) {
+    return <p className="text-[13px] text-[var(--muted)]">暂无待确认偏好。</p>
+  }
+
+  const visible = virtual.isVirtualized
+    ? candidates.slice(virtual.startIndex, virtual.endIndex)
+    : candidates
+
+  const rows = visible.map((cand) => (
+    <div
+      key={cand.id}
+      ref={virtual.isVirtualized ? virtual.getItemRef(cand.id) : undefined}
+      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 px-3.5 py-2.5 text-[13px]"
+    >
+      <div>
+        <div className="font-medium text-[var(--text)]">
+          {cand.label || [cand.key, cand.value].filter(Boolean).join(' → ')}
+        </div>
+        {cand.reason && <div className="text-[12px] text-[var(--muted)]">{cand.reason}</div>}
+      </div>
+      {isOwner && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onAction(cand.id, 'confirm')}
+            className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+          >
+            <Check className="w-3.5 h-3.5" />
+            确认
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onAction(cand.id, 'ignore')}
+            className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+          >
+            <X className="w-3.5 h-3.5" />
+            忽略
+          </button>
+        </div>
+      )}
+    </div>
+  ))
+
+  if (virtual.isVirtualized) {
+    return (
+      <div
+        ref={virtual.scrollRef}
+        className="max-h-[360px] overflow-y-auto vera-scroll pr-1"
+      >
+        <div
+          className="space-y-2"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="space-y-2">{rows}</div>
+})
 
 export function OutputSettingsTab({
   api,
@@ -17,21 +201,27 @@ export function OutputSettingsTab({
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('')
+  const apiRef = useRef(api)
+  apiRef.current = api
 
-  const flattenedStyles = (data?.styles ?? []).flatMap((group) =>
-    group.options && group.options.length > 0
-      ? group.options.map((opt) => ({
-          key: group.key,
-          value: opt.value,
-          label: `${group.label} · ${opt.label}`,
-        }))
-      : [
-          {
-            key: group.key || group.id || 'style',
-            value: group.value || group.key,
-            label: group.label,
-          },
-        ],
+  const flattenedStyles = useMemo(
+    () =>
+      (data?.styles ?? []).flatMap((group) =>
+        group.options && group.options.length > 0
+          ? group.options.map((opt) => ({
+              key: group.key,
+              value: opt.value,
+              label: `${group.label} · ${opt.label}`,
+            }))
+          : [
+              {
+                key: group.key || group.id || 'style',
+                value: group.value || group.key,
+                label: group.label,
+              },
+            ],
+      ),
+    [data?.styles],
   )
 
   const load = async () => {
@@ -92,10 +282,10 @@ export function OutputSettingsTab({
     }
   }
 
-  const handleDeleteRule = async (ruleId: string) => {
+  const handleDeleteRule = useCallback(async (ruleId: string) => {
     setBusy(true)
     try {
-      const res = await api<MemoryPreferencesResponse>(
+      const res = await apiRef.current<MemoryPreferencesResponse>(
         `/live/v2/settings/memory/${encodeURIComponent(ruleId)}`,
         { method: 'DELETE', body: {} },
       )
@@ -105,12 +295,12 @@ export function OutputSettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [])
 
-  const handleCandidate = async (candidateId: string, action: 'confirm' | 'ignore') => {
+  const handleCandidate = useCallback(async (candidateId: string, action: 'confirm' | 'ignore') => {
     setBusy(true)
     try {
-      const res = await api<MemoryPreferencesResponse>(
+      const res = await apiRef.current<MemoryPreferencesResponse>(
         `/live/v2/settings/memory/candidates/${encodeURIComponent(candidateId)}`,
         { method: 'POST', body: { action } },
       )
@@ -120,9 +310,9 @@ export function OutputSettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [])
 
-  const startEdit = (rule: MemoryPreferenceRule) => {
+  const startEdit = useCallback((rule: MemoryPreferenceRule) => {
     setEditingRuleId(rule.id)
     setKind((rule.kind as 'style' | 'alias' | 'term') || 'style')
     if (rule.kind === 'style') {
@@ -131,7 +321,7 @@ export function OutputSettingsTab({
       setKeyVal(rule.key || '')
       setValueVal(rule.value || '')
     }
-  }
+  }, [])
 
   return (
     <div className="space-y-5">
@@ -144,47 +334,13 @@ export function OutputSettingsTab({
       <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-4">
         <h2 className="text-[15px] font-semibold text-[var(--text)]">已保存的输出偏好</h2>
 
-        <div className="space-y-2">
-          {(data?.rules ?? []).length === 0 ? (
-            <p className="text-[13px] text-[var(--muted)]">暂无已保存偏好。</p>
-          ) : (
-            data!.rules.map((rule) => (
-              <div
-                key={rule.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 px-3.5 py-2.5 text-[13px]"
-              >
-                <div className="min-w-0">
-                  <span className="text-[11.5px] text-[var(--muted)] mr-2">
-                    {rule.kind === 'style' ? '写法' : rule.kind === 'alias' ? '项目别名' : '固定用词'}
-                  </span>
-                  <span className="font-medium text-[var(--text)]">
-                    {rule.label || [rule.key, rule.value].filter(Boolean).join(' → ')}
-                  </span>
-                </div>
-                {isOwner && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => startEdit(rule)}
-                      className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDeleteRule(rule.id)}
-                      className="text-[var(--muted)] hover:text-[var(--danger)]"
-                      aria-label="删除偏好"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))
-          )}
-        </div>
+        <OutputRulesList
+          rules={data?.rules ?? EMPTY_RULES}
+          isOwner={isOwner}
+          busy={busy}
+          onEdit={startEdit}
+          onDelete={handleDeleteRule}
+        />
 
         {isOwner && (
           <form id="memory-rule-form" onSubmit={handleSubmit} className="pt-3.5 border-t border-[var(--line)] space-y-3">
@@ -294,47 +450,12 @@ export function OutputSettingsTab({
             同一种写法在多场会议收到反馈后会出现在这里，确认后才会生效。
           </p>
         </div>
-        {(data?.candidates ?? []).length === 0 ? (
-          <p className="text-[13px] text-[var(--muted)]">暂无待确认偏好。</p>
-        ) : (
-          <div className="space-y-2">
-            {data!.candidates.map((cand) => (
-              <div
-                key={cand.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 px-3.5 py-2.5 text-[13px]"
-              >
-                <div>
-                  <div className="font-medium text-[var(--text)]">
-                    {cand.label || [cand.key, cand.value].filter(Boolean).join(' → ')}
-                  </div>
-                  {cand.reason && <div className="text-[12px] text-[var(--muted)]">{cand.reason}</div>}
-                </div>
-                {isOwner && (
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleCandidate(cand.id, 'confirm')}
-                      className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      确认
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleCandidate(cand.id, 'ignore')}
-                      className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      忽略
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+        <OutputCandidatesList
+          candidates={data?.candidates ?? EMPTY_CANDIDATES}
+          isOwner={isOwner}
+          busy={busy}
+          onAction={handleCandidate}
+        />
       </section>
     </div>
   )

@@ -310,7 +310,6 @@ export const MeetingsView = memo(function MeetingsView({
       {/* Filters & sort */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <GlassTabs
-          key={`meetings-filter-${effectiveTheme}`}
           aria-label="按会议筛选"
           size="sm"
           value={filter}

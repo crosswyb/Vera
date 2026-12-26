@@ -61,6 +61,8 @@ function placeOf(position: string, freeX: number, freeY: number): [number, numbe
 // ── Sources: loading, and keeping the canvas readable ────────────────────────
 
 const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>()
+let probeCanvas: HTMLCanvasElement | undefined
+let probeCtx: CanvasRenderingContext2D | null | undefined
 
 /**
  * Is this source safe to draw? One image without CORS (or an SVG, in some browsers)
@@ -72,16 +74,22 @@ function isClean(source: Drawable, key = '') {
   if (known && known.key === key) return known.ok
   let ok = false
   try {
-    const probe = document.createElement('canvas')
-    probe.width = probe.height = 1
-    const ctx = probe.getContext('2d', { willReadFrequently: true })
-    if (ctx) {
-      ctx.drawImage(source, 0, 0, 1, 1)
-      ctx.getImageData(0, 0, 1, 1)
+    if (!probeCanvas) {
+      probeCanvas = document.createElement('canvas')
+      probeCanvas.width = probeCanvas.height = 1
+      probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true })
+    }
+    if (probeCtx) {
+      probeCtx.clearRect(0, 0, 1, 1)
+      probeCtx.drawImage(source, 0, 0, 1, 1)
+      probeCtx.getImageData(0, 0, 1, 1)
       ok = true
     }
   } catch {
     // SecurityError: another origin without CORS. InvalidStateError: a broken image.
+    // A tainted probe canvas cannot be read again, so drop it for the next clean probe.
+    probeCanvas = undefined
+    probeCtx = undefined
   }
   verdicts.set(source, { key, ok })
   return ok
@@ -158,24 +166,36 @@ function drawFitted(ctx: CanvasRenderingContext2D, source: Drawable, sw: number,
   if (clips) ctx.restore()
 }
 
-const svgCache = new WeakMap<Element, { key: string; image: HTMLImageElement }>()
-/** Set when this browser treats an SVG image as unreadable: icons are then left out. */
-let svgTaints = false
+type SvgCacheEntry = { image: HTMLImageElement; hasExternalImage: boolean }
+const svgCache = new WeakMap<Element, Map<string, SvgCacheEntry>>()
+const svgDataImages = new Map<string, HTMLImageElement>()
+const MAX_SVG_DATA_IMAGES = 256
+const MAX_SVG_KEYS_PER_EL = 4
+/** Browser-level taint verdict for inline pure-vector data-URI SVGs: probed at most once. */
+let svgTaintState: 'unknown' | 'clean' | 'taints' = 'unknown'
+
+const stripSwitchingClass = (cls: string) =>
+  cls.includes('vera-theme-switching')
+    ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
+    : cls
 
 /**
  * Draws an inline SVG as an image. Colours that come from classes are inlined first.
- * Built once per element and rebuilt when the colour, the cache key or the size
- * changes, so an animated SVG keeps its first frame instead of rebuilding every call.
+ * Built once per element and cached across recent colour/theme keys so toggling Light/Dark
+ * reuses already-decoded images without rebuilding or repeating sync GPU taint probes.
  */
 function drawSvg(ctx: CanvasRenderingContext2D, svg: SVGSVGElement, color: string, box: Box, onStale: (() => void) | undefined, cacheKey: string) {
-  if (svgTaints) return
+  if (svgTaintState === 'taints') return
   const key = `${color}|${cacheKey}|${Math.round(box.w)}x${Math.round(box.h)}`
-  let entry = svgCache.get(svg)
-  if (!entry || entry.key !== key) {
+  let byKey = svgCache.get(svg)
+  let entry = byKey?.get(key)
+  if (!entry) {
     const clone = svg.cloneNode(true) as SVGSVGElement
     const originals = [svg, ...svg.querySelectorAll('*')]
     const clones = [clone, ...clone.querySelectorAll('*')]
+    let hasExternalImage = false
     originals.forEach((original, i) => {
+      if (original.tagName.toLowerCase() === 'image') hasExternalImage = true
       const style = getComputedStyle(original)
       const target = clones[i] as SVGElement
       target.removeAttribute('class')
@@ -187,14 +207,31 @@ function drawSvg(ctx: CanvasRenderingContext2D, svg: SVGSVGElement, color: strin
     clone.setAttribute('width', String(box.w))
     clone.setAttribute('height', String(box.h))
     clone.style.color = color
-    const image = new Image()
-    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`
-    entry = { key, image }
-    svgCache.set(svg, entry)
+    const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`
+    let image = svgDataImages.get(dataUrl)
+    if (!image) {
+      if (svgDataImages.size >= MAX_SVG_DATA_IMAGES) svgDataImages.clear()
+      image = new Image()
+      image.src = dataUrl
+      svgDataImages.set(dataUrl, image)
+    }
+    entry = { image, hasExternalImage }
+    if (!byKey) svgCache.set(svg, (byKey = new Map()))
+    if (byKey.size >= MAX_SVG_KEYS_PER_EL) {
+      const oldest = byKey.keys().next().value
+      if (oldest !== undefined) byKey.delete(oldest)
+    }
+    byKey.set(key, entry)
   }
   if (!isLoaded(entry.image, onStale)) return
-  if (isClean(entry.image)) ctx.drawImage(entry.image, box.x, box.y, box.w, box.h)
-  else svgTaints = true
+  if (entry.hasExternalImage) {
+    if (isClean(entry.image)) ctx.drawImage(entry.image, box.x, box.y, box.w, box.h)
+    return
+  }
+  if (svgTaintState === 'unknown') {
+    svgTaintState = isClean(entry.image) ? 'clean' : 'taints'
+  }
+  if (svgTaintState === 'clean') ctx.drawImage(entry.image, box.x, box.y, box.w, box.h)
 }
 
 // ── Backgrounds: gradients and images ────────────────────────────────────────
@@ -550,6 +587,9 @@ function blurBackdrop(ctx: CanvasRenderingContext2D, box: Box, radius: number, b
   const scale = matrix.a
   // (A context may be scaled a hair differently each way: the engine fits a small picture to its canvas.)
   const scaleY = matrix.d
+  // Skip software Canvas2D Gaussian blur on already-downsampled frosted/reflection canvases
+  // (backSkip >= 1 or AROUND_SCALE = 0.5) where the WebGL frost shader already blurs the texture.
+  if (Math.min(Math.abs(scale), Math.abs(scaleY)) <= 0.55 || blurPx * Math.abs(scale) < 0.75) return
   const left = Math.max(0, Math.floor(box.x * scale + matrix.e))
   const top = Math.max(0, Math.floor(box.y * scaleY + matrix.f))
   const w = Math.min(ctx.canvas.width, Math.ceil((box.x + box.w) * scale + matrix.e)) - left
@@ -675,7 +715,8 @@ function localeOf(lang: string) {
 }
 
 export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: DomSnapshotOptions) {
-  const { origin, region, pinnedIn, skip, onStale, cacheKey = document.documentElement.className, found } = options
+  const { origin, region, pinnedIn, skip, onStale, found } = options
+  const cacheKey = stripSwitchingClass(options.cacheKey ?? document.documentElement.className)
   const originX = origin.left
   const originY = origin.top
   type RectLike = { left: number; top: number; right: number; bottom: number }

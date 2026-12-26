@@ -1888,10 +1888,14 @@ function createEngine(): GlassEngine | null {
   const resolved = new Map<string, Rgba>()
   const themedResolved = new Map<string, Rgba>()
   let themedEpoch = ''
+  const stripSwitchingClass = (cls: string) =>
+    cls.includes('vera-theme-switching')
+      ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
+      : cls
   const currentThemeEpoch = () => {
     const html = document.documentElement
     const body = document.body
-    return `${html.className}|${html.getAttribute('data-theme') ?? ''}|${html.getAttribute('style') ?? ''}|${body?.className ?? ''}|${body?.getAttribute('data-theme') ?? ''}|${body?.getAttribute('style') ?? ''}`
+    return `${stripSwitchingClass(html.className)}|${html.getAttribute('data-theme') ?? ''}|${html.getAttribute('style') ?? ''}|${body?.className ?? ''}|${body?.getAttribute('data-theme') ?? ''}|${body?.getAttribute('style') ?? ''}`
   }
   const parseFastRgba = (css: string): Rgba | null => {
     const s = css.trim().toLowerCase()
@@ -2971,6 +2975,10 @@ function createEngine(): GlassEngine | null {
   const invalidateAll = () => {
     themedResolved.clear()
     themedEpoch = ''
+    for (const a of mirrored.values()) {
+      a.due = true
+      a.at = 0
+    }
     for (const v of views) v.dirty = true
     if (views.size > 0) wake()
   }
@@ -3205,7 +3213,15 @@ function createEngine(): GlassEngine | null {
     true,
   )
   // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
-  new MutationObserver(invalidateAll).observe(document.documentElement, {
+  // Ignore pure transient `vera-theme-switching` class additions/removals so
+  // removing the transition-suppression class on the next frame never causes a second full repaint.
+  let lastRootThemeEpoch = currentThemeEpoch()
+  new MutationObserver(() => {
+    const nextEpoch = currentThemeEpoch()
+    if (nextEpoch === lastRootThemeEpoch) return
+    lastRootThemeEpoch = nextEpoch
+    invalidateAll()
+  }).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class', 'data-theme', 'style'],
   })

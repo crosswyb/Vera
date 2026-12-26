@@ -585,6 +585,11 @@ export function GlassLayer({
     let pressed = false
     let hovered = false
     let ready = false
+    const readThemeSig = () => {
+      const html = document.documentElement
+      return `${html.getAttribute('data-theme') ?? ''}|${html.classList.contains('dark') ? '1' : '0'}`
+    }
+    let lastThemeSig = readThemeSig()
     const page = {
       canvas: document.createElement('canvas'),
       ctx: null as CanvasRenderingContext2D | null,
@@ -745,6 +750,11 @@ export function GlassLayer({
       },
       lens: (refresh) => {
         if (refresh) {
+          const nextThemeSig = readThemeSig()
+          if (nextThemeSig !== lastThemeSig) {
+            lastThemeSig = nextThemeSig
+            page.stale = true
+          }
           w = host.offsetWidth
           h = host.offsetHeight
           // The glass takes the host's corners (`rounded-lg`); round enough is a pill.
@@ -1058,7 +1068,7 @@ export function GlassLayer({
                   // when the colour of the page itself has changed: a theme.)
                   const aged = now - page.at > (live ? 12 : 120)
                   const carried = rides && byScroll
-                  const again = !!page.ctx && (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)))
+                  const again = !!page.ctx && (page.stale || recoloured || (!holds && ((moved && !rides) || (aged && !carried))))
                   clearTimeout(page.timer)
                   page.timer = 0
                   if (page.ctx && again) {

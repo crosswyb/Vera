@@ -3938,9 +3938,11 @@ export function App() {
       )}
 
       {/* Positioned bottom-right with gather={false} so it never covers GlassSearch or ripples the calm workspace */}
-      <GlassToaster side="bottom" align="end" gather={false} />
+      <GlassToaster side="bottom" align="end" gather={false} optics={TOASTER_GLASS_OPTICS} />
     </div>
   )
 }
+
+const TOASTER_GLASS_OPTICS = { frostMix: 1 } as const
 
 export default App

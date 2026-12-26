@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import { postNative } from '../../lib/nativeBridge'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type {
   NativeState,
   SpeakerLocalProfile,
@@ -60,6 +61,400 @@ function formatClipRange(startMS: number, endMS: number): string {
   return `${fmt(startMS)}–${fmt(endMS)}`
 }
 
+function SpeakerRenameInlineForm({
+  initialName,
+  isBusy,
+  onSubmit,
+  onCancel,
+}: {
+  initialName: string
+  isBusy: boolean
+  onSubmit: (draft: string) => void
+  onCancel: () => void
+}) {
+  const [draft, setDraft] = useState(initialName)
+  return (
+    <div className="flex items-center gap-2 flex-wrap">
+      <input
+        type="text"
+        aria-label="修改发言人称呼"
+        value={draft}
+        maxLength={40}
+        autoFocus
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') onSubmit(draft)
+          if (e.key === 'Escape') onCancel()
+        }}
+        className="mac-field !h-[30px] max-w-[220px] text-[13px]"
+      />
+      <button
+        type="button"
+        disabled={isBusy || !draft.trim()}
+        onClick={() => onSubmit(draft)}
+        className="mac-btn-primary !h-[30px] !px-2.5 text-[12px]"
+      >
+        <Check className="w-3.5 h-3.5" />
+        <span>保存</span>
+      </button>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
+      >
+        取消
+      </button>
+    </div>
+  )
+}
+
+const SpeakerProfileRow = React.memo(function SpeakerProfileRow({
+  profile,
+  isExpanded,
+  isRenaming,
+  isForgetting,
+  isBusy,
+  itemRef,
+  onToggleExpand,
+  onStartRename,
+  onCancelRename,
+  onSubmitRename,
+  onTogglePause,
+  onToggleForgetting,
+  onCancelForgetting,
+  onForgetProfile,
+  onOpenTranscriptSource,
+  onRemoveSample,
+}: {
+  profile: SpeakerLocalProfile
+  isExpanded: boolean
+  isRenaming: boolean
+  isForgetting: boolean
+  isBusy: boolean
+  itemRef?: (el: HTMLElement | null) => void
+  onToggleExpand: (profileId: string) => void
+  onStartRename: (profileId: string) => void
+  onCancelRename: () => void
+  onSubmitRename: (profile: SpeakerLocalProfile, draft: string) => void
+  onTogglePause: (profile: SpeakerLocalProfile) => void
+  onToggleForgetting: (profileId: string) => void
+  onCancelForgetting: () => void
+  onForgetProfile: (profile: SpeakerLocalProfile) => void
+  onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
+  onRemoveSample: (profileId: string, sampleId: string) => void
+}) {
+  const isPaused = profile.state === 'paused'
+
+  return (
+    <div ref={itemRef} className="px-5 py-3.5 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          {isRenaming ? (
+            <SpeakerRenameInlineForm
+              initialName={profile.display_name}
+              isBusy={isBusy}
+              onSubmit={(draft) => onSubmitRename(profile, draft)}
+              onCancel={onCancelRename}
+            />
+          ) : (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[14px] font-semibold text-[var(--text)]">
+                {profile.display_name}
+              </span>
+              <span
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                  isPaused
+                    ? 'border-[var(--line)] bg-[var(--panel)] text-[var(--muted)]'
+                    : profile.active_samples > 0
+                      ? 'border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)]'
+                      : profile.pending_samples > 0
+                        ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                        : 'border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
+                }`}
+              >
+                {isPaused
+                  ? '已暂停匹配'
+                  : profile.active_samples > 0
+                    ? '已保管 · 可匹配'
+                    : profile.pending_samples > 0
+                      ? '本机提取中…'
+                      : '暂无有效样本'}
+              </span>
+            </div>
+          )}
+
+          <div className="text-[12px] text-[var(--muted)] mono-num tabular-nums flex items-center gap-2 flex-wrap">
+            <span>有效样本 {profile.active_samples} 条</span>
+            {profile.pending_samples > 0 && (
+              <span className="text-[var(--accent-ink)]">
+                提取中 {profile.pending_samples} 条
+              </span>
+            )}
+            {profile.failed_samples > 0 && (
+              <span className="text-[var(--danger)]">
+                失败 {profile.failed_samples} 条
+              </span>
+            )}
+            <span>·</span>
+            <span>来源 {profile.source_meeting_count} 场会议</span>
+            {profile.next_expiry ? (
+              <>
+                <span>·</span>
+                <span>到期 {formatExpiryDate(profile.next_expiry)}</span>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+          <button
+            type="button"
+            onClick={() => onToggleExpand(profile.profile_id)}
+            className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
+          >
+            {isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" />
+            )}
+            <span>来源样本 ({profile.samples.length})</span>
+          </button>
+
+          {!isRenaming && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onStartRename(profile.profile_id)}
+              className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>改名</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onTogglePause(profile)}
+            className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
+          >
+            {isPaused ? (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                <span>恢复</span>
+              </>
+            ) : (
+              <>
+                <Pause className="w-3.5 h-3.5" />
+                <span>暂停</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onToggleForgetting(profile.profile_id)}
+            className="mac-btn-ghost !h-[30px] !px-2.5 text-[12px] hover:!text-[var(--danger)]"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>忘记声纹</span>
+          </button>
+        </div>
+      </div>
+
+      {isForgetting && (
+        <div className="rounded-[10px] border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+          <span className="text-[var(--danger)] font-medium">
+            确认忘记「{profile.display_name}」？此操作会立即停止后续声纹建议并清除本机加密样本（不修改已确认的历史原话）。
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onForgetProfile(profile)}
+              className="mac-btn-danger !h-[28px] !px-2.5 text-[12px]"
+            >
+              确认忘记
+            </button>
+            <button
+              type="button"
+              onClick={onCancelForgetting}
+              className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isExpanded && (
+        <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)]/65 divide-y divide-[var(--line)]">
+          {profile.samples.length === 0 ? (
+            <div className="px-3.5 py-2.5 text-[12px] text-[var(--muted)]">
+              当前没有保留中的声纹来源片段。
+            </div>
+          ) : (
+            profile.samples.map((s) => (
+              <div
+                key={s.sample_id}
+                className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-3 text-[12px]"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-medium text-[var(--text)]">
+                      {s.meeting_title}
+                    </span>
+                    <span className="mono-num tabular-nums text-[var(--muted)]">
+                      {formatClipRange(s.start_ms, s.end_ms)}
+                    </span>
+                    <span
+                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        s.state === 'active'
+                          ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                          : s.state === 'waiting_vault'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                            : s.state === 'failed'
+                              ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
+                              : 'bg-[var(--panel)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {s.state === 'active'
+                        ? '已保管'
+                        : s.state === 'waiting_vault'
+                          ? '提取中'
+                          : s.state === 'failed'
+                            ? '提取失败'
+                            : '清理中'}
+                    </span>
+                  </div>
+                  {s.segment_text_preview && (
+                    <p className="text-[var(--body-ink)] line-clamp-2">
+                      “{s.segment_text_preview}”
+                    </p>
+                  )}
+                  {s.error && (
+                    <p className="text-[var(--danger)]">原因：{s.error}</p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {s.meeting_id && s.segment_id && s.state !== 'cleanup_pending' && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTranscriptSource(s.meeting_id, s.segment_id)}
+                      className="mac-btn-secondary !h-[26px] !px-2 text-[11.5px]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>原话</span>
+                    </button>
+                  )}
+                  {s.state !== 'cleanup_pending' && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => onRemoveSample(profile.profile_id, s.sample_id)}
+                      className="mac-btn-ghost !h-[26px] !px-2 text-[11.5px] hover:!text-[var(--danger)]"
+                    >
+                      移除样本
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  )
+})
+
+const SpeakerProfilesList = React.memo(function SpeakerProfilesList({
+  profiles,
+  expandedProfileIds,
+  renamingId,
+  forgettingId,
+  busyProfileId,
+  onToggleExpand,
+  onStartRename,
+  onCancelRename,
+  onSubmitRename,
+  onTogglePause,
+  onToggleForgetting,
+  onCancelForgetting,
+  onForgetProfile,
+  onOpenTranscriptSource,
+  onRemoveSample,
+}: {
+  profiles: SpeakerLocalProfile[]
+  expandedProfileIds: Set<string>
+  renamingId: string | null
+  forgettingId: string | null
+  busyProfileId: string | null
+  onToggleExpand: (profileId: string) => void
+  onStartRename: (profileId: string) => void
+  onCancelRename: () => void
+  onSubmitRename: (profile: SpeakerLocalProfile, draft: string) => void
+  onTogglePause: (profile: SpeakerLocalProfile) => void
+  onToggleForgetting: (profileId: string) => void
+  onCancelForgetting: () => void
+  onForgetProfile: (profile: SpeakerLocalProfile) => void
+  onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
+  onRemoveSample: (profileId: string, sampleId: string) => void
+}) {
+  const getItemKey = useCallback((idx: number) => profiles[idx].profile_id, [profiles])
+  const virtual = useVirtualWindow({
+    count: profiles.length,
+    estimateSize: 78,
+    itemGap: 0,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  const visible = virtual.isVirtualized
+    ? profiles.slice(virtual.startIndex, virtual.endIndex)
+    : profiles
+
+  const rows = visible.map((profile) => (
+    <SpeakerProfileRow
+      key={profile.profile_id}
+      profile={profile}
+      isExpanded={expandedProfileIds.has(profile.profile_id)}
+      isRenaming={renamingId === profile.profile_id}
+      isForgetting={forgettingId === profile.profile_id}
+      isBusy={busyProfileId === profile.profile_id}
+      itemRef={virtual.isVirtualized ? virtual.getItemRef(profile.profile_id) : undefined}
+      onToggleExpand={onToggleExpand}
+      onStartRename={onStartRename}
+      onCancelRename={onCancelRename}
+      onSubmitRename={onSubmitRename}
+      onTogglePause={onTogglePause}
+      onToggleForgetting={onToggleForgetting}
+      onCancelForgetting={onCancelForgetting}
+      onForgetProfile={onForgetProfile}
+      onOpenTranscriptSource={onOpenTranscriptSource}
+      onRemoveSample={onRemoveSample}
+    />
+  ))
+
+  if (virtual.isVirtualized) {
+    return (
+      <div ref={virtual.scrollRef} className="max-h-[60vh] overflow-y-auto vera-scroll">
+        <div
+          className="divide-y divide-[var(--line)]"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="divide-y divide-[var(--line)]">{rows}</div>
+})
+
 export function SpeakerLocalSettingsTab({
   api,
   effectiveTheme,
@@ -77,9 +472,10 @@ export function SpeakerLocalSettingsTab({
   const [feedback, setFeedback] = useState('')
   const [expandedProfileIds, setExpandedProfileIds] = useState<Set<string>>(() => new Set())
   const [renamingId, setRenamingId] = useState<string | null>(null)
-  const [renameDraft, setRenameDraft] = useState('')
   const [forgettingId, setForgettingId] = useState<string | null>(null)
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null)
+  const busyProfileIdRef = useRef<string | null>(null)
+  busyProfileIdRef.current = busyProfileId
 
   const aliveRef = useRef(true)
   useEffect(() => {
@@ -195,18 +591,35 @@ export function SpeakerLocalSettingsTab({
     }
   }
 
-  const toggleExpand = (pid: string) => {
+  const toggleExpand = useCallback((pid: string) => {
     setExpandedProfileIds((prev) => {
       const next = new Set(prev)
       if (next.has(pid)) next.delete(pid)
       else next.add(pid)
       return next
     })
-  }
+  }, [])
 
-  const handleRenameSubmit = async (profile: SpeakerLocalProfile) => {
-    const clean = renameDraft.trim()
-    if (!clean || busyProfileId) return
+  const startRename = useCallback((profileId: string) => {
+    setRenamingId(profileId)
+    setForgettingId(null)
+  }, [])
+
+  const cancelRename = useCallback(() => {
+    setRenamingId(null)
+  }, [])
+
+  const toggleForgetting = useCallback((profileId: string) => {
+    setForgettingId((prev) => (prev === profileId ? null : profileId))
+  }, [])
+
+  const cancelForgetting = useCallback(() => {
+    setForgettingId(null)
+  }, [])
+
+  const handleRenameSubmit = useCallback(async (profile: SpeakerLocalProfile, draft: string) => {
+    const clean = draft.trim()
+    if (!clean || busyProfileIdRef.current) return
     setBusyProfileId(profile.profile_id)
     setError('')
     setFeedback('')
@@ -217,7 +630,6 @@ export function SpeakerLocalSettingsTab({
       })
       if (!aliveRef.current) return
       setRenamingId(null)
-      setRenameDraft('')
       if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
       setFeedback(`已将声纹称呼更新为「${clean}」`)
       await loadAll(true)
@@ -226,10 +638,10 @@ export function SpeakerLocalSettingsTab({
     } finally {
       if (aliveRef.current) setBusyProfileId(null)
     }
-  }
+  }, [api, loadAll, nativeAvailable])
 
-  const handleTogglePause = async (profile: SpeakerLocalProfile) => {
-    if (busyProfileId) return
+  const handleTogglePause = useCallback(async (profile: SpeakerLocalProfile) => {
+    if (busyProfileIdRef.current) return
     setBusyProfileId(profile.profile_id)
     setError('')
     setFeedback('')
@@ -252,10 +664,10 @@ export function SpeakerLocalSettingsTab({
     } finally {
       if (aliveRef.current) setBusyProfileId(null)
     }
-  }
+  }, [api, loadAll, nativeAvailable])
 
-  const handleForgetProfile = async (profile: SpeakerLocalProfile) => {
-    if (busyProfileId) return
+  const handleForgetProfile = useCallback(async (profile: SpeakerLocalProfile) => {
+    if (busyProfileIdRef.current) return
     setBusyProfileId(profile.profile_id)
     setError('')
     setFeedback('')
@@ -274,10 +686,10 @@ export function SpeakerLocalSettingsTab({
     } finally {
       if (aliveRef.current) setBusyProfileId(null)
     }
-  }
+  }, [api, loadAll, nativeAvailable])
 
-  const handleRemoveSample = async (profileId: string, sampleId: string) => {
-    if (busyProfileId) return
+  const handleRemoveSample = useCallback(async (profileId: string, sampleId: string) => {
+    if (busyProfileIdRef.current) return
     setBusyProfileId(profileId)
     setError('')
     setFeedback('')
@@ -295,7 +707,7 @@ export function SpeakerLocalSettingsTab({
     } finally {
       if (aliveRef.current) setBusyProfileId(null)
     }
-  }
+  }, [api, loadAll, nativeAvailable])
 
   // Model status snapshot from DesktopHost
   const models = nativeState?.speakerModels ?? null
@@ -636,279 +1048,23 @@ export function SpeakerLocalSettingsTab({
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-[var(--line)]">
-            {profiles.map((profile) => {
-              const isExpanded = expandedProfileIds.has(profile.profile_id)
-              const isRenaming = renamingId === profile.profile_id
-              const isForgetting = forgettingId === profile.profile_id
-              const isBusy = busyProfileId === profile.profile_id
-              const isPaused = profile.state === 'paused'
-
-              return (
-                <div key={profile.profile_id} className="px-5 py-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      {isRenaming ? (
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <input
-                            type="text"
-                            aria-label="修改发言人称呼"
-                            value={renameDraft}
-                            maxLength={40}
-                            autoFocus
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') void handleRenameSubmit(profile)
-                              if (e.key === 'Escape') {
-                                setRenamingId(null)
-                                setRenameDraft('')
-                              }
-                            }}
-                            className="mac-field !h-[30px] max-w-[220px] text-[13px]"
-                          />
-                          <button
-                            type="button"
-                            disabled={isBusy || !renameDraft.trim()}
-                            onClick={() => void handleRenameSubmit(profile)}
-                            className="mac-btn-primary !h-[30px] !px-2.5 text-[12px]"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>保存</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingId(null)
-                              setRenameDraft('')
-                            }}
-                            className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[14px] font-semibold text-[var(--text)]">
-                            {profile.display_name}
-                          </span>
-                          <span
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                              isPaused
-                                ? 'border-[var(--line)] bg-[var(--panel)] text-[var(--muted)]'
-                                : profile.active_samples > 0
-                                  ? 'border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)]'
-                                  : profile.pending_samples > 0
-                                    ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                    : 'border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
-                            }`}
-                          >
-                            {isPaused
-                              ? '已暂停匹配'
-                              : profile.active_samples > 0
-                                ? '已保管 · 可匹配'
-                                : profile.pending_samples > 0
-                                  ? '本机提取中…'
-                                  : '暂无有效样本'}
-                          </span>
-                        </div>
-                      )}
-
-                      <div className="text-[12px] text-[var(--muted)] mono-num tabular-nums flex items-center gap-2 flex-wrap">
-                        <span>有效样本 {profile.active_samples} 条</span>
-                        {profile.pending_samples > 0 && (
-                          <span className="text-[var(--accent-ink)]">
-                            提取中 {profile.pending_samples} 条
-                          </span>
-                        )}
-                        {profile.failed_samples > 0 && (
-                          <span className="text-[var(--danger)]">
-                            失败 {profile.failed_samples} 条
-                          </span>
-                        )}
-                        <span>·</span>
-                        <span>来源 {profile.source_meeting_count} 场会议</span>
-                        {profile.next_expiry ? (
-                          <>
-                            <span>·</span>
-                            <span>到期 {formatExpiryDate(profile.next_expiry)}</span>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => toggleExpand(profile.profile_id)}
-                        className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                        <span>来源样本 ({profile.samples.length})</span>
-                      </button>
-
-                      {!isRenaming && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => {
-                            setRenamingId(profile.profile_id)
-                            setRenameDraft(profile.display_name)
-                            setForgettingId(null)
-                          }}
-                          className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>改名</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleTogglePause(profile)}
-                        className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
-                      >
-                        {isPaused ? (
-                          <>
-                            <Play className="w-3.5 h-3.5" />
-                            <span>恢复</span>
-                          </>
-                        ) : (
-                          <>
-                            <Pause className="w-3.5 h-3.5" />
-                            <span>暂停</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() =>
-                          setForgettingId(isForgetting ? null : profile.profile_id)
-                        }
-                        className="mac-btn-ghost !h-[30px] !px-2.5 text-[12px] hover:!text-[var(--danger)]"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>忘记声纹</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {isForgetting && (
-                    <div className="rounded-[10px] border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                      <span className="text-[var(--danger)] font-medium">
-                        确认忘记「{profile.display_name}」？此操作会立即停止后续声纹建议并清除本机加密样本（不修改已确认的历史原话）。
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleForgetProfile(profile)}
-                          className="mac-btn-danger !h-[28px] !px-2.5 text-[12px]"
-                        >
-                          确认忘记
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setForgettingId(null)}
-                          className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {isExpanded && (
-                    <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)]/65 divide-y divide-[var(--line)]">
-                      {profile.samples.length === 0 ? (
-                        <div className="px-3.5 py-2.5 text-[12px] text-[var(--muted)]">
-                          当前没有保留中的声纹来源片段。
-                        </div>
-                      ) : (
-                        profile.samples.map((s) => (
-                          <div
-                            key={s.sample_id}
-                            className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-3 text-[12px]"
-                          >
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="font-medium text-[var(--text)]">
-                                  {s.meeting_title}
-                                </span>
-                                <span className="mono-num tabular-nums text-[var(--muted)]">
-                                  {formatClipRange(s.start_ms, s.end_ms)}
-                                </span>
-                                <span
-                                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                                    s.state === 'active'
-                                      ? 'bg-[var(--success-bg)] text-[var(--success)]'
-                                      : s.state === 'waiting_vault'
-                                        ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                        : s.state === 'failed'
-                                          ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
-                                          : 'bg-[var(--panel)] text-[var(--muted)]'
-                                  }`}
-                                >
-                                  {s.state === 'active'
-                                    ? '已保管'
-                                    : s.state === 'waiting_vault'
-                                      ? '提取中'
-                                      : s.state === 'failed'
-                                        ? '提取失败'
-                                        : '清理中'}
-                                </span>
-                              </div>
-                              {s.segment_text_preview && (
-                                <p className="text-[var(--body-ink)] line-clamp-2">
-                                  “{s.segment_text_preview}”
-                                </p>
-                              )}
-                              {s.error && (
-                                <p className="text-[var(--danger)]">原因：{s.error}</p>
-                              )}
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {s.meeting_id && s.segment_id && s.state !== 'cleanup_pending' && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenTranscriptSource(s.meeting_id, s.segment_id)
-                                  }
-                                  className="mac-btn-secondary !h-[26px] !px-2 text-[11.5px]"
-                                >
-                                  <ExternalLink className="w-3 h-3" />
-                                  <span>原话</span>
-                                </button>
-                              )}
-                              {s.state !== 'cleanup_pending' && (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    void handleRemoveSample(profile.profile_id, s.sample_id)
-                                  }
-                                  className="mac-btn-ghost !h-[26px] !px-2 text-[11.5px] hover:!text-[var(--danger)]"
-                                >
-                                  移除样本
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
+          <SpeakerProfilesList
+            profiles={profiles}
+            expandedProfileIds={expandedProfileIds}
+            renamingId={renamingId}
+            forgettingId={forgettingId}
+            busyProfileId={busyProfileId}
+            onToggleExpand={toggleExpand}
+            onStartRename={startRename}
+            onCancelRename={cancelRename}
+            onSubmitRename={handleRenameSubmit}
+            onTogglePause={handleTogglePause}
+            onToggleForgetting={toggleForgetting}
+            onCancelForgetting={cancelForgetting}
+            onForgetProfile={handleForgetProfile}
+            onOpenTranscriptSource={onOpenTranscriptSource}
+            onRemoveSample={handleRemoveSample}
+          />
         )}
       </section>
     </div>

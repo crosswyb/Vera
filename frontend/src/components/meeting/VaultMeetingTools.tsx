@@ -1,13 +1,79 @@
 import {VaultRelocation} from './VaultRelocation'
 import {LocalVaultLookup} from './LocalVaultLookup'
-import {useEffect,useRef,useState} from 'react'
+import {memo,useCallback,useEffect,useRef,useState} from 'react'
 import {ArtifactNavigation,VaultKnowledge} from './VaultKnowledge'
 import {VaultRelations} from './VaultRelations'
+import {useVirtualWindow} from '../../hooks/useVirtualWindow'
 import {postNative} from '../../lib/nativeBridge'
 import {btn,input,message,outputNames,toggle,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
 
 interface Artifact {track?:string;duration_ms?:number;sha256?:string;blocks?:string[];vault_id?:string;id?:string;kind:string;path?:string;state:string;rev?:number;bytes?:number;content?:string;message?:string;edited?:boolean}
 const states:Record<string,string>={blocked:'已阻止，没有写入',empty:'本场无内容',preview:'预览 · 尚未写入',written:'已写入本机库',unchanged:'本版已有，无需重复写入',partial:'部分完成',failed:'未完成',paused:'已暂停'}
+
+const VaultExportHistoryList = memo(function VaultExportHistoryList({
+  history,
+  api,
+  vault,
+  meetingId,
+  onChanged,
+}: {
+  history: Artifact[]
+  api: VaultApi
+  vault: Vault
+  meetingId: string
+  onChanged: () => void
+}) {
+  const getItemKey = useCallback((idx: number) => String(history[idx].id ?? idx), [history])
+  const virtual = useVirtualWindow({
+    count: history.length,
+    estimateSize: 56,
+    itemGap: 4,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (!history.length) {
+    return <div>此库还没有本场的写入记录。</div>
+  }
+
+  const visible = virtual.isVirtualized
+    ? history.slice(virtual.startIndex, virtual.endIndex)
+    : history
+
+  const rows = visible.map((x, offset) => {
+    const idx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+    const key = String(x.id ?? idx)
+    return (
+      <div
+        key={key}
+        ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
+        className="py-1 break-all"
+      >
+        {x.path} · 第 {x.rev} 版 · {states[x.state] ?? '待核对'}
+        {x.kind !== 'audio' && x.id && x.state === 'written' && (
+          <>
+            <ArtifactNavigation api={api} v={vault} artifact={x} />
+            <VaultRelocation api={api} v={vault} mid={meetingId} aid={x.id} onChanged={onChanged} />
+          </>
+        )}
+      </div>
+    )
+  })
+
+  if (virtual.isVirtualized) {
+    return (
+      <div ref={virtual.scrollRef} className="max-h-[320px] overflow-y-auto vera-scroll pr-1">
+        <div style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}>
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div>{rows}</div>
+})
 export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string}){
   const [vaults,setVaults]=useState<Vault[]>([]),[vid,setVid]=useState(''),[receipt,setReceipt]=useState(''),[items,setItems]=useState<Artifact[]|null>(null),[kinds,setKinds]=useState<string[]>([])
   const [msg,setMsg]=useState(''),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0)
@@ -46,6 +112,11 @@ export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string
     }catch(e){if(key===seq.current)setMsg(message(e))}
     finally{if(key===seq.current)setBusy(false)}
   }
+  const additionalRef = useRef(additional)
+  additionalRef.current = additional
+  const refreshHistory = useCallback(() => {
+    void additionalRef.current('history')
+  }, [])
   const prepared=!!receipt&&items?.some(i=>i.state==='preview')
   return <section aria-label="同步本场会议" className="space-y-3 text-sm"><p>只同步所选类别。这里确认的是本机文件，不代表第三方已同步。</p>
     {!vaults.some(v=>!v.paused)?<p>尚无可用的笔记库。请先到「设置 → 输出样式 → Obsidian 笔记库」连接并授权。</p>:<>
@@ -57,8 +128,7 @@ export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string
       <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void additional('history')}>查看本场同步记录</button>
         <button className={btn} disabled={busy||excluded===true} onClick={()=>void additional('exclude')}>排除本场同步</button>
         <button className={btn} disabled={busy||excluded===false} onClick={()=>void additional('include')}>解除本场排除</button></div>
-      {history&&<div>{!history.length?'此库还没有本场的写入记录。':history.map(x=><div key={x.id} className="py-1 break-all">{x.path} · 第 {x.rev} 版 · {states[x.state]??'待核对'}
-        {x.kind!=='audio'&&x.id&&x.state==='written'&&<><ArtifactNavigation api={api} v={vault} artifact={x}/><VaultRelocation api={api} v={vault} mid={meetingId} aid={x.id} onChanged={()=>void additional('history')}/></>}</div>)}</div>}</>}
+      {history&&<VaultExportHistoryList history={history} api={api} vault={vault} meetingId={meetingId} onChanged={refreshHistory}/>}</>}
     {msg&&<p role="alert">{msg}</p>}{items?.map((i,n)=><div key={i.id??n} className="space-y-1 border-l-2 border-[var(--line)] pl-3">
       <strong>{outputNames[i.kind]??'文件'}</strong> · {states[i.state]??'待核对'} {i.rev&&'· 第 '+i.rev+' 版'}
       {i.path&&<p className="break-all">{i.path}</p>}{i.message&&<p>{i.message}</p>}{i.bytes!==undefined&&<small>{i.bytes.toLocaleString()} 字节</small>}

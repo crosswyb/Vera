@@ -2461,6 +2461,125 @@ function PersonalBrief({
   )
 }
 
+interface PreparedNote {
+  note: Note
+  summary: string
+}
+
+const PersonalNotesList = memo(function PersonalNotesList({
+  entries,
+  hasDraft,
+  busy,
+  removeId,
+  onEdit,
+  onRequestRemove,
+  onCancelRemove,
+  onConfirmRemove,
+}: {
+  entries: PreparedNote[]
+  hasDraft: boolean
+  busy: boolean
+  removeId: string
+  onEdit: (note: Note) => void
+  onRequestRemove: (noteId: string) => void
+  onCancelRemove: () => void
+  onConfirmRemove: (note: Note) => void
+}) {
+  const getItemKey = useCallback((idx: number) => entries[idx].note.id, [entries])
+  const virtual = useVirtualWindow({
+    count: entries.length,
+    estimateSize: 44,
+    itemGap: 10,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (entries.length === 0) return null
+
+  const visible = virtual.isVirtualized
+    ? entries.slice(virtual.startIndex, virtual.endIndex)
+    : entries
+
+  const rows = visible.map(({ note: n, summary }) => (
+    <div
+      key={n.id}
+      ref={virtual.isVirtualized ? virtual.getItemRef(n.id) : undefined}
+    >
+      <LazyDetails
+        className="rounded-lg border border-[var(--line)] bg-[var(--raised)] px-3 py-2"
+        summaryClassName="cursor-pointer font-medium text-[var(--text)]"
+        summary={summary}
+      >
+        {() => (
+          <>
+            <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{n.text}</p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                disabled={hasDraft}
+                onClick={() => onEdit(n)}
+              >
+                编辑这条手记
+              </button>
+              <button
+                type="button"
+                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                disabled={hasDraft || busy}
+                onClick={() => onRequestRemove(n.id)}
+              >
+                删除这条手记…
+              </button>
+            </div>
+            {removeId === n.id && (
+              <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
+                <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
+                    disabled={busy}
+                    onClick={() => onConfirmRemove(n)}
+                  >
+                    确认删除本机手记
+                  </button>
+                  <button
+                    type="button"
+                    className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                    onClick={onCancelRemove}
+                  >
+                    保留
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </LazyDetails>
+    </div>
+  ))
+
+  if (virtual.isVirtualized) {
+    return (
+      <div
+        ref={virtual.scrollRef}
+        className="max-h-[360px] overflow-y-auto vera-scroll pr-1"
+      >
+        <div
+          className="space-y-2.5"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="space-y-2.5">{rows}</div>
+})
+
 export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
   const [removeId, setRemoveId] = useState('')
   const [offset, setOffset] = useState('')
@@ -2470,6 +2589,10 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const removeIdRef = useRef(removeId)
+  removeIdRef.current = removeId
 
   useEffect(() => {
     let live = true
@@ -2484,6 +2607,19 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
       live = false
     }
   }, [api, base, refresh])
+
+  const preparedNotes = useMemo<PreparedNote[]>(
+    () =>
+      notes.map((n) => {
+        const nl = n.text.indexOf('\n')
+        const firstLine = nl === -1 ? n.text : n.text.slice(0, nl)
+        return {
+          note: n,
+          summary: `${n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}${firstLine}`,
+        }
+      }),
+    [notes],
+  )
 
   async function save() {
     if (!draft.trim() || busy) return
@@ -2518,8 +2654,8 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
     }
   }
 
-  async function remove(n: Note) {
-    if (busy || removeId !== n.id) return
+  const remove = useCallback(async (n: Note) => {
+    if (busyRef.current || removeIdRef.current !== n.id) return
     setBusy(true)
     setMessage('')
     try {
@@ -2539,72 +2675,40 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
     } finally {
       setBusy(false)
     }
-  }
+  }, [api, base])
+
+  const handleEditNote = useCallback((n: Note) => {
+    setSelected(n)
+    setDraft(n.text)
+    setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
+    setMessage('')
+  }, [])
+
+  const handleRequestRemove = useCallback((id: string) => {
+    setRemoveId(id)
+  }, [])
+
+  const handleCancelRemove = useCallback(() => {
+    setRemoveId('')
+  }, [])
+
+  const hasDraft = Boolean(draft)
 
   return (
     <div className="space-y-2.5 text-[13px]">
       <p className="text-[12px] text-[var(--muted)]">
         这是你写的手记，默认不导出，也不计入会议原话。
       </p>
-      {notes.map((n) => (
-        <LazyDetails
-          key={n.id}
-          className="rounded-lg border border-[var(--line)] bg-[var(--raised)] px-3 py-2"
-          summaryClassName="cursor-pointer font-medium text-[var(--text)]"
-          summary={`${n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}${n.text.split('\n')[0]}`}
-        >
-          {() => (
-            <>
-              <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{n.text}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                  disabled={!!draft}
-                  onClick={() => {
-                    setSelected(n)
-                    setDraft(n.text)
-                    setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
-                    setMessage('')
-                  }}
-                >
-                  编辑这条手记
-                </button>
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                  disabled={!!draft || busy}
-                  onClick={() => setRemoveId(n.id)}
-                >
-                  删除这条手记…
-                </button>
-              </div>
-              {removeId === n.id && (
-                <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
-                  <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
-                      disabled={busy}
-                      onClick={() => void remove(n)}
-                    >
-                      确认删除本机手记
-                    </button>
-                    <button
-                      type="button"
-                      className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                      onClick={() => setRemoveId('')}
-                    >
-                      保留
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </LazyDetails>
-      ))}
+      <PersonalNotesList
+        entries={preparedNotes}
+        hasDraft={hasDraft}
+        busy={busy}
+        removeId={removeId}
+        onEdit={handleEditNote}
+        onRequestRemove={handleRequestRemove}
+        onCancelRemove={handleCancelRemove}
+        onConfirmRemove={remove}
+      />
       <label className="block space-y-1">
         <span className="text-[12.5px] font-medium text-[var(--body-ink)]">
           {selected ? '编辑手记' : '新手记'}
