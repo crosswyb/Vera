@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from live.business_memory import extract_percentage_tokens, extract_percentages
+from live.failure_diagnostics import RequestOutcomeUnknown
 from live.meeting_archive import distinct_utterances
 from live.output_validation import OutputValidationError, issues_for
 from live.source_reader import relevance_terms
@@ -22,6 +26,8 @@ WINDOW_TRIGGER_CHARS = 11_000
 WINDOW_TARGET_CHARS = 10_500
 WINDOW_OVERLAP_CHARS = 1_500
 MAX_WINDOWS = 4
+DISCOVERY_MAX_WORKERS = MAX_WINDOWS
+_SQLITE_IN_CHUNK = 500
 PER_WINDOW_ITEM_LIMIT = 10
 STAGE3_MAX_CANDIDATES = 60
 FINAL_HARD_ITEM_CAP = 22
@@ -735,6 +741,10 @@ def check_number_warnings(title: str, source_texts: list[str]) -> list[dict[str,
     return warnings
 
 
+class _DiscoveryCancelled(Exception):
+    """Internal signal to stop queued/waiting discovery workers after an error."""
+
+
 # --- Full Track 2 Pipeline Execution ---
 
 def run_claim_audit_pipeline(
@@ -745,6 +755,7 @@ def run_claim_audit_pipeline(
     before_request: Callable[[], None] | None = None,
     before_dispatch: Callable[[], None] | None = None,
     on_response: Callable[[], None] | None = None,
+    discovery_max_workers: int = DISCOVERY_MAX_WORKERS,
 ) -> dict[str, Any]:
     """Run V7.1-FAST Map-Reduce claim audit over deduplicated final segments."""
     windows, s_to_seg, timeline, truncated_scope_note = build_audit_windows(segments)
@@ -761,22 +772,49 @@ def run_claim_audit_pipeline(
         "每条仅填真实存在的全局段号 s 与 related_s，不得手抄原话，不得遗漏 title/impact/needed_evidence。"
     )
 
+    tasks: list[tuple[int, dict[str, Any], set[str], str, str, str]] = []
     for win_idx, win_rows in enumerate(windows, 1):
         win_payload = {
             "window": f"{win_idx}/{len(windows)}",
             "segments": [{"s": row["sid"], "text": row["text"]} for row in win_rows],
         }
         win_valid_sids = {row["sid"] for row in win_rows}
-
-        def require_window_anchors(output: AuditDiscoveryOutput) -> AuditDiscoveryOutput:
-            if any(item.s not in win_valid_sids for item in output.items):
-                raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
-            return output
-
         for origin_key, system_prompt, stage_name in (
             ("open_claims", AUDIT_OPEN_SYSTEM, "audit_open"),
             ("adversarial_gaps", AUDIT_GAP_SYSTEM, "audit_gap"),
         ):
+            tasks.append((win_idx, win_payload, win_valid_sids, origin_key, system_prompt, stage_name))
+
+    def _extract_candidates(
+        parsed: AuditDiscoveryOutput, origin_key: str, win_idx: int
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in parsed.items[:PER_WINDOW_ITEM_LIMIT]:
+            out.append(
+                {
+                    "s": item.s,
+                    "related_s": [rs for rs in item.related_s if rs in valid_sids and rs != item.s],
+                    "severity": item.severity,
+                    "object": item.object.strip()[:120],
+                    "title": item.title.strip()[:160],
+                    "impact": item.impact.strip()[:80],
+                    "route": item.route,
+                    "needed_evidence": item.needed_evidence.strip()[:120],
+                    "origin": origin_key,
+                    "win_idx": win_idx,
+                }
+            )
+        return out
+
+    if not multi_window or discovery_max_workers <= 1:
+        for win_idx, win_payload, win_valid_sids, origin_key, system_prompt, stage_name in tasks:
+            def require_window_anchors(
+                output: AuditDiscoveryOutput, allowed: set[str] = win_valid_sids
+            ) -> AuditDiscoveryOutput:
+                if any(item.s not in allowed for item in output.items):
+                    raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
+                return output
+
             parsed: AuditDiscoveryOutput = model_service._structured(
                 system_prompt,
                 win_payload,
@@ -790,21 +828,90 @@ def run_claim_audit_pipeline(
                 on_response=on_response,
                 usage_stage=stage_name,
             )
-            for item in parsed.items[:PER_WINDOW_ITEM_LIMIT]:
-                raw_candidates.append(
-                    {
-                        "s": item.s,
-                        "related_s": [rs for rs in item.related_s if rs in valid_sids and rs != item.s],
-                        "severity": item.severity,
-                        "object": item.object.strip()[:120],
-                        "title": item.title.strip()[:160],
-                        "impact": item.impact.strip()[:80],
-                        "route": item.route,
-                        "needed_evidence": item.needed_evidence.strip()[:120],
-                        "origin": origin_key,
-                        "win_idx": win_idx,
-                    }
+            raw_candidates.extend(_extract_candidates(parsed, origin_key, win_idx))
+    else:
+        cancel_event = threading.Event()
+
+        def _run_discovery_task(
+            task: tuple[int, dict[str, Any], set[str], str, str, str],
+        ) -> list[dict[str, Any]]:
+            if cancel_event.is_set():
+                raise _DiscoveryCancelled()
+            win_idx, win_payload, win_valid_sids, origin_key, system_prompt, stage_name = task
+
+            def require_window_anchors(output: AuditDiscoveryOutput) -> AuditDiscoveryOutput:
+                if any(item.s not in win_valid_sids for item in output.items):
+                    raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
+                return output
+
+            def guarded_check(check: Callable[[], None] | None) -> None:
+                if cancel_event.is_set():
+                    raise _DiscoveryCancelled()
+                if check is not None:
+                    check()
+                # The settings or SQLite lock may have blocked authorization
+                # while a sibling failed. Stop before handing off this request.
+                if cancel_event.is_set():
+                    raise _DiscoveryCancelled()
+
+            try:
+                parsed: AuditDiscoveryOutput = model_service._structured(
+                    system_prompt,
+                    win_payload,
+                    AuditDiscoveryOutput,
+                    validate=require_window_anchors,
+                    conversation_id=meeting_id,
+                    audit=True,
+                    correction_instruction=discovery_correction,
+                    before_request=lambda: guarded_check(before_request),
+                    before_dispatch=(lambda: guarded_check(before_dispatch)) if before_dispatch is not None else None,
+                    on_response=on_response,
+                    usage_stage=stage_name,
                 )
+                return _extract_candidates(parsed, origin_key, win_idx)
+            except _DiscoveryCancelled:
+                raise
+            except BaseException:
+                cancel_event.set()
+                raise
+
+        max_workers = min(discovery_max_workers, len(tasks))
+        task_results: dict[int, list[dict[str, Any]]] = {}
+        task_errors: dict[int, BaseException] = {}
+        executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="claim-audit")
+        future_to_idx: dict[Any, int] = {}
+        try:
+            for idx, task in enumerate(tasks):
+                ctx = contextvars.copy_context()
+                fut = executor.submit(ctx.run, _run_discovery_task, task)
+                future_to_idx[fut] = idx
+            for fut in as_completed(future_to_idx):
+                idx = future_to_idx[fut]
+                if fut.cancelled():
+                    continue
+                try:
+                    task_results[idx] = fut.result()
+                except _DiscoveryCancelled:
+                    continue
+                except BaseException as exc:
+                    cancel_event.set()
+                    task_errors[idx] = exc
+                    for pending_fut in future_to_idx:
+                        if not pending_fut.done():
+                            pending_fut.cancel()
+        finally:
+            cancel_event.set()
+            executor.shutdown(wait=True, cancel_futures=True)
+        if task_errors:
+            unknown_indices = [
+                idx for idx, err in task_errors.items()
+                if isinstance(err, RequestOutcomeUnknown)
+            ]
+            if unknown_indices:
+                raise task_errors[min(unknown_indices)]
+            raise task_errors[min(task_errors)]
+        for idx in range(len(tasks)):
+            raw_candidates.extend(task_results[idx])
 
     consolidated = consolidate_candidates(raw_candidates, valid_sids, max_candidates=STAGE3_MAX_CANDIDATES)
     if not consolidated:
@@ -1084,12 +1191,26 @@ def hydrate_claim_audit_document(
 
     mid = meeting["id"]
     seg_cache: dict[str, dict[str, Any] | None] = {}
-
-    def load_seg(sid: str) -> dict[str, Any] | None:
-        if sid not in seg_cache:
-            row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid,)).fetchone()
-            seg_cache[sid] = json.loads(row[0]) if row else None
-        return seg_cache[sid]
+    unique_sids = list(dict.fromkeys(
+        sid
+        for item in (doc.get("items") or ())
+        for ref in (item.get("source_refs") or ())
+        if (sid := ref.get("segment_id", ""))
+    ))
+    if unique_sids:
+        prefix = mid + ":"
+        for sid in unique_sids:
+            seg_cache[sid] = None
+        db_ids = [prefix + sid for sid in unique_sids]
+        for offset in range(0, len(db_ids), _SQLITE_IN_CHUNK):
+            chunk = db_ids[offset:offset + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row_id, raw in rows:
+                seg_cache[row_id[len(prefix):]] = json.loads(raw)
 
     hydrated_items: list[dict[str, Any]] = []
     for item in doc.get("items") or []:
@@ -1097,7 +1218,7 @@ def hydrate_claim_audit_document(
         for ref in item.get("source_refs") or []:
             sid = ref.get("segment_id", "")
             rev = ref.get("revision")
-            seg = load_seg(sid) if sid else None
+            seg = seg_cache.get(sid) if sid else None
             valid_seg = bool(
                 seg
                 and seg.get("type") == "transcript.final"

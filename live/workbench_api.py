@@ -986,6 +986,16 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/files/<kind>")
     def workbench_meeting_file(mid, kind):
+        if kind == "summary":
+            payload, etag, not_modified = wb.meeting_file_summary_with_etag(
+                g.member, mid, if_none_match=request.headers.get("If-None-Match")
+            )
+            if not_modified:
+                return "", 304, {"ETag": etag, "Cache-Control": "no-store"}
+            response = jsonify(payload)
+            if etag:
+                response.headers["ETag"] = etag
+            return response
         return jsonify(wb.meeting_file(g.member, mid, kind))
 
     @app.post("/live/v2/meetings/<mid>/files/retry")
@@ -1070,7 +1080,16 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/claim-audit")
     def workbench_get_claim_audit(mid):
-        return jsonify(wb.get_claim_audit(g.member, mid)), 200, {"Cache-Control": "no-store"}
+        payload, etag, not_modified = wb.get_claim_audit_with_etag(
+            g.member, mid, if_none_match=request.headers.get("If-None-Match")
+        )
+        if not_modified:
+            return "", 304, {"ETag": etag, "Cache-Control": "no-store"}
+        response = jsonify(payload)
+        if etag:
+            response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/speaker-binding", methods=["GET", "POST"])
     def workbench_claim_audit_speaker_binding(mid, item_id):

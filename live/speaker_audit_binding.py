@@ -72,6 +72,24 @@ def audit_binding_for(db, meeting, doc, item_id):
         meeting["project_id"], doc.get("generation")) else None
 
 
+def audit_bindings_for_meeting(db, meeting, doc):
+    """Range-scan all current-generation speaker bindings for one meeting in a single SQL query."""
+    mid = meeting["id"]
+    project = meeting["project_id"]
+    generation = doc.get("generation")
+    prefix = mid + ":"
+    rows = db.execute(
+        "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+        (BINDING, prefix, mid + ";"),
+    ).fetchall()
+    bindings = {}
+    for key, raw in rows:
+        row = json.loads(raw)
+        if (row.get("project_id"), row.get("doc_generation")) == (project, generation):
+            bindings[key[len(prefix):]] = row
+    return bindings
+
+
 def audit_binding_action_guard(db, actor, meeting, doc, item, action, *, expected=None, service=None):
     binding = audit_binding_for(db, meeting, doc, item["id"])
     if not binding:
@@ -86,13 +104,24 @@ def audit_binding_action_guard(db, actor, meeting, doc, item, action, *, expecte
 def neutral_audit_projection(db, actor, meeting, doc, hydrated, *, service=None):
     if not doc:
         return hydrated
+    bindings = audit_bindings_for_meeting(db, meeting, doc)
+    if not bindings:
+        return hydrated
     source = {item["id"]: item for item in doc.get("items", ())}
+    checked = {}
+    if service is not None:
+        pairs = [
+            (item["id"], source[item["id"]], bindings[item["id"]])
+            for item in hydrated["items"]
+            if item["id"] in bindings and item["id"] in source
+        ]
+        if pairs:
+            checked = service._check_batch(db, actor, meeting, doc, pairs)
     items = []
     for item in hydrated["items"]:
-        row = audit_binding_for(db, meeting, doc, item["id"])
+        row = bindings.get(item["id"])
         if row:
-            state = ("bound_locally" if service and
-                     service._check(db, actor, meeting, doc, source[item["id"]], row) else "needs_review")
+            state = "bound_locally" if item["id"] in checked else "needs_review"
             item = {**item, "local_speaker_evidence": {"state": state, "binding_version": row["binding_version"]}}
         items.append(item)
     return {**hydrated, "items": items}
@@ -192,6 +221,58 @@ class SpeakerAuditBinding:
             return None
         return None
 
+    def _check_batch(self, db, actor, meeting, doc, item_binding_pairs):
+        """Batch-verify multiple bindings for one meeting with a single owner-grant & chunked _rows scan."""
+        doc_gen = doc.get("generation")
+        eligible = []
+        for item_id, item, binding in item_binding_pairs:
+            if (binding.get("retired") or binding["owner_id"] != actor["id"]
+                    or binding["project_id"] != meeting["project_id"]):
+                continue
+            if doc_gen != binding["doc_generation"] or _basis(item) != binding["item_basis"]:
+                continue
+            eligible.append((item_id, item, binding))
+        if not eligible:
+            return {}
+        try:
+            bound_meeting, grant = self.speaker._owner_grant(db, actor, meeting["id"])
+            self.wb._validate_claim_audit_doc_generation(doc, meeting.get("claim_audit") or {}, doc_gen)
+        except LiveError:
+            return {}
+        by_ref_candidates = []
+        unique_refs = {}
+        for item_id, item, binding in eligible:
+            try:
+                ref = AttributionReference.model_validate(binding["reference"])
+            except Exception:
+                continue
+            if grant["version"] != binding["authorization_version"] or not _contains_source(item, ref):
+                continue
+            ref_key = (ref.segment_id, ref.revision)
+            unique_refs.setdefault(ref_key, ref)
+            by_ref_candidates.append((item_id, binding, ref_key))
+        if not by_ref_candidates:
+            return {}
+        ref_list = list(unique_refs.values())
+        rows_by_ref = {}
+        row_counts = {}
+        try:
+            for offset in range(0, len(ref_list), 400):
+                chunk = ref_list[offset:offset + 400]
+                for row in self.evidence._rows(db, actor, bound_meeting, grant, refs=chunk):
+                    rkey = (row["reference"]["segment_id"], row["reference"]["revision"])
+                    row_counts[rkey] = row_counts.get(rkey, 0) + 1
+                    rows_by_ref[rkey] = row
+        except LiveError:
+            return {}
+        verified = {}
+        for item_id, binding, ref_key in by_ref_candidates:
+            if row_counts.get(ref_key) == 1:
+                row = rows_by_ref[ref_key]
+                if (row["person_id"], row["link_version"]) == (binding["person_id"], binding["link_version"]):
+                    verified[item_id] = row
+        return verified
+
     def overlay(self, db, actor, meeting, doc, hydrated):
         """Use only for the current owner's local view, never on provider input."""
         if not doc:
@@ -200,15 +281,25 @@ class SpeakerAuditBinding:
             self.speaker._meeting(db, actor, meeting["id"], "owner")
         except LiveError:
             return hydrated
+        bindings = audit_bindings_for_meeting(db, meeting, doc)
+        if not bindings:
+            return hydrated
         raw_by_id = {item["id"]: item for item in doc.get("items", ())}
+        pairs = []
+        for item in hydrated.get("items", ()):
+            item_id = item["id"]
+            row = bindings.get(item_id)
+            if row and row["owner_id"] == actor["id"] and row["project_id"] == meeting["project_id"] and item_id in raw_by_id:
+                pairs.append((item_id, raw_by_id[item_id], row))
+        checked = self._check_batch(db, actor, meeting, doc, pairs) if pairs else {}
         items = []
         for item in hydrated.get("items", ()):
             item_id = item["id"]
-            row = audit_binding_for(db, meeting, doc, item_id)
+            row = bindings.get(item_id)
             if not row or row["owner_id"] != actor["id"] or row["project_id"] != meeting["project_id"]:
                 items.append(item)
                 continue
-            confirmed = self._check(db, actor, meeting, doc, raw_by_id[item_id], row)
+            confirmed = checked.get(item_id)
             # Never add preceding names, person IDs, copied business claims, or
             # a role relation (asker, commitment, owner) to the public card.
             annotation = {"state": "needs_review", "binding_version": row["binding_version"]}

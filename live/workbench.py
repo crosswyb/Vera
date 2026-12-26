@@ -59,7 +59,9 @@ from live.store import (
     WB_SEG_REORDERED_MID_EXPR,
     _FTS_ASCII_WORD_RE,
     _FTS_CJK_RUN_RE,
+    database_files_signature,
     encode,
+    match_if_none_match,
     require,
     uid,
 )
@@ -6401,6 +6403,66 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             hydrated = hydrate_claim_audit_document(self, db, m, doc)
             return neutral_audit_projection(db, principal, m, doc, hydrated,
                                             service=getattr(self, "speaker_audit_binding", None))
+
+    def get_claim_audit_with_etag(self, principal, mid, *, if_none_match=None):
+        """HTTP GET /claim-audit handler with strong ETag + 304 and full owner/ACL checks first."""
+        ver_before = self.store.sync_external_version()
+        with self.store.read_transaction() as db:
+            m = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            db_path = self.store._resolved_path
+            files_sig = database_files_signature(db_path)
+            service = getattr(self, "speaker_audit_binding", None)
+            has_binding_service = int(service is not None)
+            speaker_fence = getattr(self.store, "_speaker_restore_fence", None)
+            if speaker_fence is not None:
+                from live.speaker_restore_fence import speaker_state_current
+                speaker_fence_ok = int(bool(speaker_state_current(self.store, db)))
+            else:
+                speaker_fence_ok = 1
+
+            def still_current():
+                if self.store.sync_external_version() != ver_before:
+                    return False
+                if database_files_signature(db_path) != files_sig:
+                    return False
+                if int(getattr(self, "speaker_audit_binding", None) is not None) != has_binding_service:
+                    return False
+                if speaker_fence is not None:
+                    from live.speaker_restore_fence import speaker_state_current
+                    if int(bool(speaker_state_current(self.store, db))) != speaker_fence_ok:
+                        return False
+                return True
+
+            etag_before = (
+                '"ca:'
+                + digest(
+                    encode([
+                        self.boot_id,
+                        ver_before,
+                        files_sig,
+                        m["project_id"],
+                        mid,
+                        principal["id"],
+                        principal["role"],
+                        has_binding_service,
+                        speaker_fence_ok,
+                    ])
+                )[:32]
+                + '"'
+            )
+            if if_none_match:
+                matched = match_if_none_match(if_none_match, etag_before)
+                if matched and still_current():
+                    return None, matched, True
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            doc = json.loads(row[0]) if row else None
+            from live.speaker_audit_binding import neutral_audit_projection
+
+            hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            payload = neutral_audit_projection(db, principal, m, doc, hydrated, service=service)
+            return payload, (etag_before if still_current() else None), False
 
     def run_claim_audit(self, principal, mid, *, confirm_replace=False):
         with self.store.transaction() as db:
