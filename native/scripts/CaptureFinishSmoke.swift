@@ -923,6 +923,238 @@ extension DesktopController {
 
         print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, startup DOM race fences hold, sleep save status copy is truthful, and parallel startup teardown/early model_status contracts hold.")
     }
+
+    @MainActor static func verifyParallelStartupFailureRecovery() async throws {
+        func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+            if try condition() == false { throw DesktopError(message: message) }
+        }
+        func writeExecutableScript(_ url: URL, body: String) throws {
+            try Data(body.utf8).write(to: url)
+            _ = Darwin.chmod(url.path, 0o700)
+        }
+        func readPIDs(from url: URL) throws -> [pid_t] {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            return text.split(whereSeparator: \.isNewline).compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+        }
+        func isProcessAlive(_ pid: pid_t) -> Bool {
+            guard pid > 0 else { return false }
+            if Darwin.kill(pid, 0) == 0 { return true }
+            return errno == EPERM
+        }
+        func makeStubHost(backend: URL, helper: URL) -> DesktopController {
+            let host = DesktopController()
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FixtureStartupStubProtocol.self]
+            host.session = URLSession(configuration: config)
+            host.resumeSession = host.session
+            host.backendExecutableOverride = backend
+            host.helperExecutableOverride = helper
+            return host
+        }
+        func shutdownHost(_ host: DesktopController) async {
+            host.closing = true
+            let b = host.backend
+            let h = host.helper
+            host.backend = nil
+            host.helper = nil
+            try? host.helperInput?.close()
+            host.helperInput = nil
+            if b?.isRunning == true { b?.terminate() }
+            if h?.isRunning == true { h?.terminate() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while (b?.isRunning == true || h?.isRunning == true) && .now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("vera-parallel-startup-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: dir) }
+
+        // Case 1: Parallel AudioHelper crashes WHILE bootBackend() is awaiting ready, and bootBackend()
+        // subsequently succeeds. Initial startup catch must terminate BOTH backend & helper (0 orphans),
+        // clear bridgeFailed so canReconnectBackend == true, and retryStartup() -> reconnectHost() must succeed.
+        let backend1 = dir.appendingPathComponent("backend1.sh")
+        let helper1 = dir.appendingPathComponent("helper1.sh")
+        let backend1PIDs = dir.appendingPathComponent("backend1.pids")
+        let helper1PIDs = dir.appendingPathComponent("helper1.pids")
+        let helper1Crashed = dir.appendingPathComponent("helper1.crashed")
+        let backend1FirstDone = dir.appendingPathComponent("backend1.first_done")
+        try writeExecutableScript(backend1, body: """
+        #!/bin/sh
+        if [ "$1" = "init" ]; then
+          exit 0
+        fi
+        echo "$$" >> "\(backend1PIDs.path)"
+        if [ ! -f "\(backend1FirstDone.path)" ]; then
+          i=0
+          while [ ! -f "\(helper1Crashed.path)" ] && [ "$i" -lt 300 ]; do
+            sleep 0.01
+            i=$((i + 1))
+          done
+          sleep 0.05
+          touch "\(backend1FirstDone.path)"
+        fi
+        printf '{"type":"ready","port":18765,"owner_token":"fixture-owner","agent_token":"fixture-agent","speech_token":"fixture-speech"}\\n'
+        exec /bin/sleep 30
+        """)
+        try writeExecutableScript(helper1, body: """
+        #!/bin/sh
+        echo "$$" >> "\(helper1PIDs.path)"
+        if [ ! -f "\(helper1Crashed.path)" ]; then
+          sleep 0.02
+          touch "\(helper1Crashed.path)"
+          exit 42
+        fi
+        exec /bin/cat
+        """)
+
+        let host1 = makeStubHost(backend: backend1, helper: helper1)
+        let bootStart = ContinuousClock.now
+        await host1.performInitialStartup()
+        let bootElapsed = bootStart.duration(to: .now)
+        try require(bootElapsed < .seconds(2),
+                    "parallel AudioHelper did not launch concurrently during bootBackend() (elapsed: \(bootElapsed))")
+        try require(host1.backend == nil && host1.port == 0 && host1.ownerToken.isEmpty &&
+                    host1.agentToken.isEmpty && host1.speechToken.isEmpty,
+                    "failed initial startup left backend reference, port, or tokens populated")
+        try require(host1.helper == nil && host1.helperInput == nil,
+                    "failed initial startup left helper or helperInput populated")
+        try require(!host1.bridgeFailed && host1.captureState == "idle" &&
+                    host1.startupFailed && !host1.hostReady && host1.canReconnectBackend,
+                    "failed initial startup left bridgeFailed=true or bricked canReconnectBackend")
+        let b1PIDsInitial = try readPIDs(from: backend1PIDs)
+        let h1PIDsInitial = try readPIDs(from: helper1PIDs)
+        try require(b1PIDsInitial.count == 1 && h1PIDsInitial.count == 1,
+                    "expected 1 backend and 1 helper launch during initial startup")
+        try require(!isProcessAlive(b1PIDsInitial[0]),
+                    "failed initial startup left orphan backend process PID \(b1PIDsInitial[0]) running")
+        try require(!isProcessAlive(h1PIDsInitial[0]),
+                    "failed initial startup left orphan helper process PID \(h1PIDsInitial[0]) running")
+
+        host1.retryStartup()
+        try require(host1.recoveryInProgress, "retryStartup() did not invoke reconnectHost()")
+        let retry1Deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while host1.recoveryInProgress && .now < retry1Deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(!host1.recoveryInProgress, "retryStartup() timed out")
+        try require(!host1.startupFailed && !host1.bridgeFailed && host1.hostReady && host1.port == 18765,
+                    "retryStartup() did not recover host cleanly (startupFailed=\(host1.startupFailed), bridgeFailed=\(host1.bridgeFailed), hostReady=\(host1.hostReady), port=\(host1.port))")
+        try require(host1.backend?.isRunning == true && host1.helper?.isRunning == true,
+                    "retryStartup() did not leave both replacement backend and helper running")
+        let replacementHelperPID = host1.helper?.processIdentifier ?? 0
+        try require(replacementHelperPID > 0 && replacementHelperPID != h1PIDsInitial[0] && isProcessAlive(replacementHelperPID),
+                    "retryStartup() did not spawn a fresh helper PID")
+        let b1PIDsAfter = try readPIDs(from: backend1PIDs)
+        var h1PIDsAfter = try readPIDs(from: helper1PIDs)
+        let helperLogDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while h1PIDsAfter.count < 2 && .now < helperLogDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+            h1PIDsAfter = (try? readPIDs(from: helper1PIDs)) ?? h1PIDsAfter
+        }
+        try require(b1PIDsAfter.count == 2 && b1PIDsAfter[1] != b1PIDsAfter[0] && isProcessAlive(b1PIDsAfter[1]),
+                    "retryStartup() did not start a fresh backend process")
+        try require(h1PIDsAfter.count == 2 && h1PIDsAfter[1] == replacementHelperPID && isProcessAlive(h1PIDsAfter[1]),
+                    "retryStartup() did not start a fresh helper process")
+        await shutdownHost(host1)
+
+        // Case 2: Parallel AudioHelper crashes AND bootBackend() also fails.
+        // Catch must clear bridgeFailed so retryStartup() -> reconnectHost() still recovers cleanly.
+        let backend2 = dir.appendingPathComponent("backend2.sh")
+        let helper2 = dir.appendingPathComponent("helper2.sh")
+        let backend2PIDs = dir.appendingPathComponent("backend2.pids")
+        let helper2PIDs = dir.appendingPathComponent("helper2.pids")
+        let helper2Crashed = dir.appendingPathComponent("helper2.crashed")
+        let backend2FailedOnce = dir.appendingPathComponent("backend2.failed_once")
+        try writeExecutableScript(backend2, body: """
+        #!/bin/sh
+        if [ "$1" = "init" ]; then
+          exit 0
+        fi
+        echo "$$" >> "\(backend2PIDs.path)"
+        if [ ! -f "\(backend2FailedOnce.path)" ]; then
+          i=0
+          while [ ! -f "\(helper2Crashed.path)" ] && [ "$i" -lt 300 ]; do
+            sleep 0.01
+            i=$((i + 1))
+          done
+          sleep 0.05
+          touch "\(backend2FailedOnce.path)"
+          exit 1
+        fi
+        printf '{"type":"ready","port":18766,"owner_token":"fixture-owner","agent_token":"fixture-agent","speech_token":"fixture-speech"}\\n'
+        exec /bin/sleep 30
+        """)
+        try writeExecutableScript(helper2, body: """
+        #!/bin/sh
+        echo "$$" >> "\(helper2PIDs.path)"
+        if [ ! -f "\(helper2Crashed.path)" ]; then
+          sleep 0.02
+          touch "\(helper2Crashed.path)"
+          exit 43
+        fi
+        exec /bin/cat
+        """)
+
+        let host2 = makeStubHost(backend: backend2, helper: helper2)
+        await host2.performInitialStartup()
+        try require(host2.backend == nil && host2.helper == nil && host2.port == 0,
+                    "dual startup failure did not clear backend/helper state")
+        try require(!host2.bridgeFailed && host2.startupFailed && !host2.hostReady && host2.canReconnectBackend,
+                    "dual startup failure left bridgeFailed=true or blocked retry")
+        let b2PIDsInitial = try readPIDs(from: backend2PIDs)
+        let h2PIDsInitial = try readPIDs(from: helper2PIDs)
+        try require(b2PIDsInitial.count == 1 && !isProcessAlive(b2PIDsInitial[0]) &&
+                    h2PIDsInitial.count == 1 && !isProcessAlive(h2PIDsInitial[0]),
+                    "dual startup failure left orphan processes running")
+        host2.retryStartup()
+        try require(host2.recoveryInProgress, "retryStartup() after dual failure did not start reconnectHost()")
+        let retry2Deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while host2.recoveryInProgress && .now < retry2Deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(!host2.recoveryInProgress && !host2.startupFailed && !host2.bridgeFailed &&
+                    host2.hostReady && host2.port == 18766,
+                    "retryStartup() after dual failure did not recover cleanly")
+        await shutdownHost(host2)
+
+        // Case 3: bootBackend() succeeds while concurrent launchHelper() throws synchronously
+        // (helperLaunchedConcurrently == false). Catch must still tear down the running backend.
+        let backend3 = dir.appendingPathComponent("backend3.sh")
+        let backend3PIDs = dir.appendingPathComponent("backend3.pids")
+        let missingHelper = dir.appendingPathComponent("nonexistent-helper")
+        try writeExecutableScript(backend3, body: """
+        #!/bin/sh
+        if [ "$1" = "init" ]; then
+          exit 0
+        fi
+        echo "$$" >> "\(backend3PIDs.path)"
+        printf '{"type":"ready","port":18767,"owner_token":"fixture-owner","agent_token":"fixture-agent","speech_token":"fixture-speech"}\\n'
+        exec /bin/sleep 30
+        """)
+        let host3 = makeStubHost(backend: backend3, helper: missingHelper)
+        await host3.performInitialStartup()
+        let b3PIDsInitial = try readPIDs(from: backend3PIDs)
+        try require(b3PIDsInitial.count == 1 && !isProcessAlive(b3PIDsInitial[0]),
+                    "synchronous helper launch failure orphaned backend PID \(b3PIDsInitial)")
+        try require(host3.backend == nil && host3.port == 0 && !host3.bridgeFailed && host3.canReconnectBackend,
+                    "synchronous helper launch failure left backend/bridge state dirty")
+        host3.helperExecutableOverride = helper1
+        host3.retryStartup()
+        let retry3Deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while host3.recoveryInProgress && .now < retry3Deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(!host3.recoveryInProgress && !host3.startupFailed && !host3.bridgeFailed &&
+                    host3.hostReady && host3.port == 18767,
+                    "retryStartup() after synchronous helper launch failure did not recover cleanly")
+        await shutdownHost(host3)
+
+        print("Parallel startup failure recovery passed: helper crash during bootBackend (backend ok/fail) and sync helper launch error terminate both backend & helper (0 orphans), clear bridgeFailed, preserve canReconnectBackend, and retryStartup() recovers cleanly.")
+    }
 }
 
 /// Exercise the actual verified Unix socket and decode only synthetic fixture PCM.
@@ -1896,9 +2128,23 @@ private func verifyAuthorizedFirstSecond() async throws {
     print("First authorized second passed, 50 timestamped packets, 16,000 samples, uncertain 640-frame gap preserved.")
 }
 
+private final class FixtureStartupStubProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 @main
 struct CaptureFinishSmokeMain {
     @MainActor static func main() async throws {
+        signal(SIGPIPE, SIG_IGN)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
@@ -1916,5 +2162,6 @@ struct CaptureFinishSmokeMain {
         try await DesktopController.verifyConfigRecovery()
         if CommandLine.arguments.contains("--headless-quit-only") { return }
         try await DesktopController.verifyCaptureFinishWatchdog()
+        try await DesktopController.verifyParallelStartupFailureRecovery()
     }
 }

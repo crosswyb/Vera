@@ -135,9 +135,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let startupRetry = NSButton(title: "重试连接", target: nil, action: nil)
     private let startupCopyDiagnostics = NSButton(title: "复制诊断信息", target: nil, action: nil)
     private var startupFailed = false
+    private var initialStartupInProgress = false
     private var workbenchConnected = false
     private var workbenchConnectionTimeout: Task<Void, Never>?
-    private var initialStartupInProgress = false
     private var recoveryInProgress = false
     private var recoveryMessage: String?
     private var recoveryFragment: String?
@@ -171,6 +171,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var backend: Process?
     private var helper: Process?
     private var helperInput: FileHandle?
+    private var backendExecutableOverride: URL?
+    private var helperExecutableOverride: URL?
     private var readyWaiter: CheckedContinuation<Void, Error>?
     private var port = 0
     private var ownerToken = ""
@@ -611,13 +613,69 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    private func teardownStartupHelper() {
-        guard let process = helper else { return }
+    @discardableResult
+    private func teardownStartupHelper() -> Process? {
+        guard let process = helper else { return nil }
         helper = nil
         try? helperInput?.close()
         helperInput = nil
         if process.isRunning {
             process.terminate()
+        }
+        return process
+    }
+
+    @discardableResult
+    private func teardownStartupBackend() -> Process? {
+        teardownSpeakerLocalCoordinator()
+        let process = backend
+        backend = nil
+        completeReady(DesktopError(message: "本机服务已停止。"))
+        port = 0
+        ownerToken = ""
+        agentToken = ""
+        speechToken = ""
+        speakerLocalToken = ""
+        supportsSpeakerLocalWake = false
+        speechTestID = nil
+        #if VERA_SPEAKER_QA
+        speakerCleanupTask?.cancel(); speakerCleanupTask = nil
+        speakerCleanupToken = nil
+        #endif
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+        speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
+        speakerQAVaultToken = nil
+        #endif
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        speakerQALiveMatch?.cancel(); speakerQALiveMatch = nil
+        speakerQALiveToken = nil; speakerQALiveVault = nil
+        if let capture = speakerQALiveCapture {
+            capture.revoke()
+            speakerQALiveCapture = nil
+            Task { await capture.stop() }
+        }
+        #endif
+        if let process, process.isRunning {
+            process.terminate()
+        }
+        return process
+    }
+
+    private func waitForStartupProcessesToExit(backend backendProcess: Process?, helper helperProcess: Process?) async {
+        let processes = [backendProcess, helperProcess].compactMap { $0 }
+        guard processes.contains(where: { $0.isRunning }) else { return }
+        for _ in 0..<200 {
+            guard !closing else { return }
+            if processes.allSatisfy({ !$0.isRunning }) { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        for process in processes where process.isRunning && process.processIdentifier > 0 {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+        for _ in 0..<50 {
+            guard !closing else { return }
+            if processes.allSatisfy({ !$0.isRunning }) { return }
+            try? await Task.sleep(for: .milliseconds(10))
         }
     }
 
@@ -633,6 +691,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 guard !closing, let speakerQA else { return }
                 try await restrictQAWebKit(in:speakerQA)
                 guard !closing else { return }
+                initialStartupInProgress = false
                 showStartupProgress("正在加载隔离验收应用…")
                 status = speakerQA.cleanupOnly ? "隔离数据清理 · 已关闭处理" : "隔离验收 · 仅合成资料"
                 loadWorkbench()
@@ -642,6 +701,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             // on childEnvironment and local storage (never backend port/token). Start
             // them as soon as backend prechecks pass and backend boot begins awaiting.
             try await bootBackend {
+                guard !self.closing else { return }
                 do {
                     try self.launchHelper()
                     helperLaunchedConcurrently = true
@@ -666,6 +726,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard !bridgeFailed, helper?.isRunning == true else {
                 throw DesktopError(message: recoveryMessage ?? "音频组件已退出，收听已停止。")
             }
+            initialStartupInProgress = false
             showStartupProgress("正在加载应用…")
             replaySavedCaptures()
             loadWorkbench()
@@ -674,9 +735,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             }
             Task { try? await self.refreshSpeechConfiguration() }
         } catch {
-            if helperLaunchedConcurrently {
-                teardownStartupHelper()
+            let tornDownBackend = teardownStartupBackend()
+            let tornDownHelper = teardownStartupHelper()
+            if activeOutbox == nil {
+                bridgeFailed = false
+                if captureState == "error" {
+                    captureState = "idle"
+                }
             }
+            await waitForStartupProcessesToExit(backend: tornDownBackend, helper: tornDownHelper)
+            initialStartupInProgress = false
             status = error.localizedDescription
             showStartupFailure(error.localizedDescription)
         }
@@ -1206,9 +1274,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func reconnectHost() {
         guard canReconnectBackend else { return }
-        if let url = webView.url, isWorkbench(url) {
+        if let url = webView?.url, isWorkbench(url) {
             recoveryFragment = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedFragment
         }
+        let hadActiveOutboxAtStart = activeOutbox != nil
         let preserveHelper = activeOutbox != nil && captureInputsStopped && !bridgeFailed && helper?.isRunning == true
         let previousBackend = backend
         let previousHelper = preserveHelper ? nil : helper
@@ -1233,6 +1302,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             self.outboxTask?.cancel()
             await self.outboxTask?.value
             await self.replayTask?.value
+            var startedReconnectBoot = false
             do {
                 for _ in 0..<20 {
                     if previousBackend?.isRunning != true, previousHelper?.isRunning != true { break }
@@ -1244,6 +1314,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     if !preserveHelper { self.helper = previousHelper }
                     throw DesktopError(message: "本机组件仍在退出，请重试连接。")
                 }
+                startedReconnectBoot = true
                 self.bridgeFailed = false
                 self.backendFailureKind = ""
                 self.port = 0
@@ -1268,6 +1339,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     if self.speakerModelSnapshot == nil { self.checkSpeakerModels() }
                 }
             } catch {
+                if startedReconnectBoot, self.activeOutbox == nil {
+                    let tornDownBackend = self.teardownStartupBackend()
+                    let tornDownHelper = preserveHelper ? nil : self.teardownStartupHelper()
+                    self.bridgeFailed = false
+                    if !hadActiveOutboxAtStart, self.captureState == "error" {
+                        self.captureState = "idle"
+                    }
+                    await self.waitForStartupProcessesToExit(backend: tornDownBackend, helper: tornDownHelper)
+                }
                 self.status = error.localizedDescription
                 self.showStartupFailure(error.localizedDescription)
             }
@@ -1342,8 +1422,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             FileHandle.standardError.write(Data((Self.invalidFinishedMemoryAskOptOutMessage + "\n").utf8))
             throw error
         }
-        guard let resources = Bundle.main.resourceURL else { throw DesktopError(message: "请从已打包的真实交互 App 启动。") }
-        let executable = resources.appendingPathComponent("backend/zsjh-workbench-backend")
+        let executable: URL
+        if let override = backendExecutableOverride {
+            executable = override
+        } else {
+            guard let resources = Bundle.main.resourceURL else { throw DesktopError(message: "请从已打包的真实交互 App 启动。") }
+            executable = resources.appendingPathComponent("backend/zsjh-workbench-backend")
+        }
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DesktopError(message: "应用包缺少本机服务，请重新构建。") }
         var notifiedAsyncWait = false
         let notifyAsyncWaitOnce = {
@@ -1654,6 +1739,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func loadWorkbench(fragment: String? = nil) {
+        guard let webView else { return }
         if speakerQA == nil, relistenTimer == nil {
             relistenTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.claimRelistenIfIdle() }
@@ -2855,9 +2941,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func launchHelper() throws {
-        guard let resource = Bundle.main.resourceURL else { throw DesktopError(message: "缺少音频组件。") }
+        let executable: URL
+        if let override = helperExecutableOverride {
+            executable = override
+        } else {
+            guard let resource = Bundle.main.resourceURL else { throw DesktopError(message: "缺少音频组件。") }
+            executable = resource.appendingPathComponent("ZSJHAudioHelper.app/Contents/MacOS/AudioHelper")
+        }
         let process = Process(), input = Pipe(), output = Pipe()
-        process.executableURL = resource.appendingPathComponent("ZSJHAudioHelper.app/Contents/MacOS/AudioHelper")
+        process.executableURL = executable
         process.environment = childEnvironment
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
         process.terminationHandler = { [weak self] process in Task { @MainActor in
