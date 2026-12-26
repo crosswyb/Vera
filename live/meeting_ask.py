@@ -626,57 +626,57 @@ class MeetingAsk:
         db.execute("DELETE FROM records WHERE kind=? AND id>? AND id<?",
                    (TURN_KIND, sid + ":", sid + ";"))
 
+    @staticmethod
+    def _other_turn_candidates(project, mid):
+        # A single cached ID can disagree with the original evidence. Keep
+        # the exact index lookup separate and recheck the other rows just
+        # like legacy turns. A text hit alone never authorizes a purge.
+        needle = safe_json_instr_needle(mid)
+        candidate = JSON_IDENTIFIER_CANDIDATE if needle is not None else ""
+        args = (needle,) if needle is not None else ()
+        return (
+            (f"{WB_ASK_TURN_MULTI_OR_LEGACY_WHERE} AND json_extract(data,'$.project')=?{candidate}",
+             (project, *args)),
+            (f"{WB_ASK_TURN_SINGLE_MID_WHERE} AND json_extract(data,'$.project')=?"
+             f" AND json_extract(data,'$.source_meeting_ids[0]') IS NOT ?{candidate}",
+             (project, mid, *args)),
+        )
+
     def _purge_source_turns_batch(self, db, mid, project, pairs):
         target_pairs = {(sid, rev) for sid, rev in pairs}
         if not target_pairs:
             return
-        mid_needle = safe_json_instr_needle(mid)
         seg_needle = (
             safe_json_instr_needle(next(iter(target_pairs))[0])
             if len(target_pairs) == 1
             else None
         )
-        single_sql = (
-            f"SELECT id, data FROM records WHERE {WB_ASK_TURN_SINGLE_MID_WHERE}"
-            " AND json_extract(data,'$.project')=?"
-            " AND json_extract(data,'$.source_meeting_ids[0]')=?"
+        evidence_filter = (
             " AND json_type(data,'$.provenance')='array'"
             " AND json_array_length(data,'$.provenance')>0"
         )
-        single_params = [project, mid]
+        seg_args = ()
         if seg_needle is not None:
-            single_sql += JSON_IDENTIFIER_CANDIDATE
-            single_params.append(seg_needle)
-
-        multi_sql = (
-            f"SELECT id, data FROM records WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}"
-            " AND json_extract(data,'$.project')=?"
-            " AND json_type(data,'$.provenance')='array'"
-            " AND json_array_length(data,'$.provenance')>0"
+            evidence_filter = JSON_IDENTIFIER_CANDIDATE + evidence_filter
+            seg_args = (seg_needle,)
+        lookups = (
+            (f"{WB_ASK_TURN_SINGLE_MID_WHERE} AND json_extract(data,'$.project')=?"
+             " AND json_extract(data,'$.source_meeting_ids[0]')=?", (project, mid)),
+            *self._other_turn_candidates(project, mid),
         )
-        multi_params = [project]
-        if mid_needle is not None:
-            multi_sql += JSON_IDENTIFIER_CANDIDATE
-            multi_params.append(mid_needle)
-        if seg_needle is not None:
-            multi_sql += JSON_IDENTIFIER_CANDIDATE
-            multi_params.append(seg_needle)
-
-        rows = db.execute(single_sql, single_params).fetchall()
-        rows.extend(db.execute(multi_sql, multi_params).fetchall())
-        if not rows:
-            return
         matched = []
-        for row_id, raw in rows:
-            rec = json.loads(raw)
-            prov = rec.get("provenance")
-            if isinstance(prov, list) and any(
-                isinstance(ref, dict)
-                and ref.get("meeting_id") == mid
-                and (ref.get("segment_id"), ref.get("revision")) in target_pairs
-                for ref in prov
-            ):
-                matched.append((row_id, rec))
+        for predicate, params in lookups:
+            sql = f"SELECT id, data FROM records WHERE {predicate}{evidence_filter}"
+            for row_id, raw in db.execute(sql, (*params, *seg_args)):
+                rec = json.loads(raw)
+                prov = rec.get("provenance")
+                if isinstance(prov, list) and any(
+                    isinstance(ref, dict)
+                    and ref.get("meeting_id") == mid
+                    and (ref.get("segment_id"), ref.get("revision")) in target_pairs
+                    for ref in prov
+                ):
+                    matched.append((row_id, rec))
         if not matched:
             return
         db.execute("PRAGMA secure_delete=ON")
@@ -738,15 +738,13 @@ class MeetingAsk:
             "'$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','',"
             "'$.source_meeting_ids',json('[]'),'$.artifact_receipt',NULL,'$.artifact_ids',json('[]'))"
         )
-        mid_needle = safe_json_instr_needle(mid)
-        multi_instr = JSON_IDENTIFIER_CANDIDATE if mid_needle is not None else ""
-        multi_params = [project, *([mid_needle] if mid_needle is not None else []), mid, mid, mid, mid, mid, mid, mid]
-        # Run multi/legacy branch before single-source so wiped single-source rows
-        # (source_meeting_ids -> []) are not re-visited in the same purge.
-        affected_turn_rows = db.execute(
-            f"""{wipe_set}
-               WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}
-                 AND json_extract(data,'$.project')=?{multi_instr}
+        # Wiping clears source_meeting_ids. Process multi/legacy rows first
+        # so they cannot pick up a single-source row wiped in this transaction.
+        affected_turn_rows = []
+        for predicate, params in self._other_turn_candidates(project, mid):
+            affected_turn_rows.extend(db.execute(
+                f"""{wipe_set}
+               WHERE {predicate}
                  AND (json_extract(data,'$.meeting_id')=?
                       OR json_extract(data,'$.source')=?
                       OR EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
@@ -762,8 +760,8 @@ class MeetingAsk:
                           AND EXISTS(SELECT 1 FROM json_each(data,'$.source_meeting_ids') AS sm
                                      WHERE sm.value=?)))
                RETURNING id""",
-            multi_params,
-        ).fetchall()
+                (*params, mid, mid, mid, mid, mid, mid, mid),
+            ).fetchall())
         affected_turn_rows.extend(
             db.execute(
                 f"""{wipe_set}

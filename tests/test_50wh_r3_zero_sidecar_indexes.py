@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from live.obsidian_files import VaultFS
 from live.obsidian_relations import bindings as obsidian_bindings, projected as obsidian_projected
@@ -438,6 +439,62 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
                 with self.subTest(deleted=name):
                     self.assertEqual(self.store._get(db, "wb_ask_turn", name + ":1")["question"], "")
 
+    def test_purge_rechecks_stale_single_source_without_deleting_unrelated_turns(self):
+        ask = self.wb.meeting_ask
+        mid, other = "m-target", "m-other"
+        ref = {"meeting_id": mid, "segment_id": "clip/1", "revision": 3}
+        affected = {
+            "segment": {"provenance": [ref]},
+            "revision": {"provenance": [{**ref, "revision": 4}]},
+            "scope": {"meeting_id": mid},
+            "source": {"source": mid},
+            "citation": {"citations": [ref]},
+            "coverage": {"coverage": [{"meeting_id": mid}]},
+            "authorization": {"authorized_sources": {mid: {"version": 1}}},
+            "null-id": {"source_meeting_ids": [None], "provenance": [ref]},
+        }
+        unaffected = {
+            "survivor": {"provenance": [{**ref, "meeting_id": other}]},
+            "substring": {"meeting_id": mid + "-long", "source": mid + "-long"},
+            "other-project": {"project": self.pid + "-other", "provenance": [ref]},
+        }
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_ask_session", "same", {
+                "session_id": "same", "project": self.pid, "owner": self.uid, "title": "旧问题",
+            })
+            records = {}
+            for sequence, (name, fields) in enumerate({**affected, **unaffected}.items(), 1):
+                key = ("different:" if name == "other-project" else "same:") + name
+                turn = {"turn_id": name, "sequence": sequence, "status": "answered",
+                        "project": self.pid, "question": f"{name} {mid}", "answer": "保留或擦除",
+                        "source_meeting_ids": [other], **fields}
+                records[name] = key, turn
+                raw = json.dumps(turn).replace(mid, r"m\u002dtarget").replace("clip/1", r"clip\/1")
+                db.execute("INSERT INTO records VALUES ('wb_ask_turn',?,?)", (key, raw))
+
+            ask.purge_segments(db, mid, self.pid, {"clip/1": 3, "clip/2": 4})
+            for name, (key, original) in records.items():
+                with self.subTest(segment=name):
+                    current = self.store._get(db, "wb_ask_turn", key)
+                    if name in {"segment", "null-id"}:
+                        self.assertEqual(current["status"], "forgotten")
+                        self.assertIn(mid, current["source_meeting_ids"])
+                        self.assertEqual(current["question"], original["question"])
+                        self.assertEqual(current["answer"], "")
+                    else:
+                        self.assertEqual(current, original)
+
+            ask.purge_meeting(db, mid, self.pid)
+            for name, (key, original) in records.items():
+                with self.subTest(meeting=name):
+                    current = self.store._get(db, "wb_ask_turn", key)
+                    if name in affected:
+                        self.assertEqual(current["status"], "forgotten")
+                        self.assertEqual((current["question"], current["answer"]), ("", ""))
+                    else:
+                        self.assertEqual(current, original)
+            self.assertEqual(self.store._get(db, "wb_ask_session", "same")["title"], f"survivor {mid}")
+
     def test_02_ask_purge_batch_forgotten_and_legacy_equivalence(self):
         ask = self.wb.meeting_ask
         mid_a, mid_b, mid_u = "m-ask-a", "m-ask-b", "会议-非ASCII-甲"
@@ -835,6 +892,29 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 5. SpeakerProfiles _all literal SQL, O(1) N+1 elimination & ConfirmedEvidence
     # ------------------------------------------------------------------
+    def test_missing_profile_on_removed_sample_does_not_hide_other_profiles(self):
+        authority = tempfile.TemporaryDirectory()
+        self.addCleanup(authority.cleanup)
+        install_speaker_restore_fence(self.store, authority_root=Path(authority.name) / "authority",
+                                      backup_root=self.root)
+        profiles = SpeakerProfiles(SimpleNamespace(wb=self.wb, experimental=True))
+        pid = "ab" * 16
+        with self.store.transaction() as db:
+            self.store._put(db, PROFILE, pid, {"project_id": self.pid, "owner_id": self.uid,
+                                              "state": "available", "version": 1})
+            removed = {"project_id": self.pid, "owner_id": self.uid, "state": "removed",
+                       "version": 2, "meeting_id": "old", "physical_cleanup": "verified_removed"}
+            self.store._put(db, SAMPLE, "incomplete", removed)
+            self.store._put(db, SAMPLE, "related", {**removed, "profile_id": pid})
+            self.store._put(db, SAMPLE, "other-owner", {**removed, "profile_id": pid, "owner_id": "other"})
+        with self.subTest(view="details"):
+            self.assertEqual(profiles.details(self.owner, pid)["samples"]["removed"], 1)
+        with self.subTest(view="list"):
+            items = profiles.list_profiles(self.owner)["profiles"]
+            self.assertEqual([(item["profile_id"], item["samples"]["removed"]) for item in items], [(pid, 1)])
+        with self.store.read_transaction() as db:
+            self.assertEqual(self.store._get(db, SAMPLE, "incomplete"), removed)
+
     def test_05_speaker_profiles_n_plus_1_eliminated_and_confirmed_evidence_indexes(self):
         auth_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(auth_tmp.cleanup)

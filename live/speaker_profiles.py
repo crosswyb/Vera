@@ -406,7 +406,7 @@ class SpeakerProfiles:
             samples = [
                 (sid, sample)
                 for sid, sample in _owner_samples(db, profile["project_id"], profile["owner_id"])
-                if sample["profile_id"] == pid
+                if sample.get("profile_id") == pid
             ]
         else:
             samples = [
@@ -432,7 +432,9 @@ class SpeakerProfiles:
             rows = _all(db, PROFILE, "project_id", owner["project_id"])
             by_profile = {}
             for sid, sample in _owner_samples(db, owner["project_id"], owner["id"]):
-                by_profile.setdefault(sample["profile_id"], []).append((sid, sample))
+                # Unbound tombstones did not match the former per-profile lookup.
+                if isinstance(profile_id := sample.get("profile_id"), str):
+                    by_profile.setdefault(profile_id, []).append((sid, sample))
             return {
                 "profiles": [
                     self._summary(db, key, profile, owner=owner, samples=by_profile.get(key, ()))
