@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import time
 import unicodedata
+import weakref
 
 from live.obsidian_files import (
     VaultFS,
@@ -127,6 +128,8 @@ class VaultService:
     def __init__(self, wb, project_minutes):
         self.wb, self.store, self.minutes = wb, wb.store, project_minutes
         from live.obsidian_index import IndexPool
+        from live.obsidian_knowledge import _KnowledgeActiveCache
+        from live.obsidian_query import EntityIndexPool
         from live.obsidian_share import Shares
 
         self.shares = Shares(self)
@@ -134,6 +137,16 @@ class VaultService:
 
         self.audio = AudioOutput(self)
         self.indexes = IndexPool()
+        self.entity_indexes = EntityIndexPool()
+        self._knowledge_active_cache = _KnowledgeActiveCache()
+        cache_ref = weakref.ref(self._knowledge_active_cache)
+
+        def _clear_knowledge_cache(_external):
+            cache = cache_ref()
+            if cache is not None:
+                cache.clear()
+
+        self.store.add_invalidation_listener(_clear_knowledge_cache)
         from live.obsidian_monitor import IndexMonitor
 
         self.index_monitor = IndexMonitor(self)
@@ -142,6 +155,8 @@ class VaultService:
         self.shares.close()
         self.index_monitor.close()
         self.indexes.close()
+        self.entity_indexes.close()
+        self._knowledge_active_cache.clear()
 
     def owner(self, db, principal):
         from live.minutes_restore import check_current
@@ -172,6 +187,8 @@ class VaultService:
         result = self._select(principal, root, reconnect)
         if reconnect is not None:
             self.indexes.drop(result["id"])
+            self.entity_indexes.drop(result["id"])
+            self._knowledge_active_cache.clear()
             self.shares.forget(result["id"])
             self.index_monitor.refresh_registrations()
         return result
@@ -374,6 +391,8 @@ class VaultService:
     def configure(self, principal, vid, value, *, disconnect=False):
         result = self._configure(principal, vid, value, disconnect=disconnect)
         self.indexes.drop(vid)
+        self.entity_indexes.drop(vid)
+        self._knowledge_active_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return result
@@ -645,6 +664,8 @@ class VaultService:
                 },
             )
         self.indexes.drop(vid)
+        self.entity_indexes.drop(vid)
+        self._knowledge_active_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return {"excluded": value}

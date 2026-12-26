@@ -275,6 +275,16 @@ class IndexMonitor:
                                 self.schedule.get(vid, now), now + self.settle
                             )
                             self.stats["events"] += 1
+                            service = self.ref()
+                            if service is not None:
+                                try:
+                                    entity_indexes = getattr(
+                                        service, "entity_indexes", None
+                                    )
+                                    if entity_indexes is not None:
+                                        entity_indexes.mark_dirty(vid)
+                                finally:
+                                    del service
                         if self.schedule.get(vid, 0) <= now:
                             service = self.ref()
                             if service is None:
@@ -305,6 +315,11 @@ class IndexMonitor:
                                     self.refresh_registrations()
                                     if self.jobs.get(vid) != (principal, epoch):
                                         service.indexes.discard(vid, epoch)
+                                        entity_indexes = getattr(
+                                            service, "entity_indexes", None
+                                        )
+                                        if entity_indexes is not None:
+                                            entity_indexes.discard(vid, epoch)
                                 except (OSError, sqlite3.Error, LiveError):
                                     pass
                                 finally:

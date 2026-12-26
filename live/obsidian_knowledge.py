@@ -1,13 +1,15 @@
 """Derive bounded, evidenced knowledge candidates; never promote a note to independent fact."""
 
 from urllib.parse import urlsplit
+import collections
 import json
+import threading
 import time
 import unicodedata
 
 from live.obsidian_render import opaque
-from live.obsidian_vault import KNOW, scoped, tags
-from live.store import require, LiveError
+from live.obsidian_vault import KNOW, VaultService, scoped, tags
+from live.store import LiveError, database_files_signature, require
 
 
 TYPES = {
@@ -175,17 +177,178 @@ def group_id(vid, it, scope):
     )
 
 
+def _clone_json(value):
+    t = type(value)
+    if t is dict:
+        return {k: _clone_json(v) for k, v in value.items()}
+    if t is list:
+        return [_clone_json(v) for v in value]
+    return value
+
+
+def _clone_active(items):
+    return [(_clone_json(r), _clone_json(f), title) for r, f, title in items]
+
+
+class _KnowledgeActiveCache:
+    """Bounded, thread-safe LRU cache storing deep-isolated Knowledge.active() snapshots."""
+
+    def __init__(self, *, maxsize=64, max_bytes=16 * 1024 * 1024):
+        self._lock = threading.Lock()
+        self._items = collections.OrderedDict()
+        self._sizes = {}
+        self._total_bytes = 0
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    def get(self, key):
+        with self._lock:
+            payload = self._items.get(key)
+            if payload is None:
+                return None
+            self._items.move_to_end(key)
+            return payload
+
+    def put(self, key, items, size_estimate):
+        if size_estimate > self._max_bytes:
+            return
+        snapshot = tuple(_clone_active(items))
+        with self._lock:
+            old_size = self._sizes.pop(key, None)
+            if old_size is not None:
+                self._items.pop(key, None)
+                self._total_bytes -= old_size
+            self._items[key] = snapshot
+            self._sizes[key] = size_estimate
+            self._total_bytes += size_estimate
+            while (
+                len(self._items) > self._maxsize
+                or self._total_bytes > self._max_bytes
+            ) and self._items:
+                old_k, _ = self._items.popitem(last=False)
+                self._total_bytes -= self._sizes.pop(old_k, 0)
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
+
+
+def _is_cacheable_projection(service):
+    if (
+        type(service)._project_minutes is not VaultService._project_minutes
+        or "_project_minutes" in service.__dict__
+    ):
+        return False
+    fn = getattr(service, "minutes", None)
+    if fn is None:
+        return False
+    if getattr(fn, "_vera_db_backed_projection", False):
+        return True
+    return (
+        getattr(fn, "__module__", None) == "live.minutes_service"
+        and getattr(fn, "__name__", None) == "project"
+    )
+
+
+def _active_witness_token(store, db):
+    fence = getattr(store, "_minutes_restore_fence", None)
+    return fence.token(db) if fence is not None else None
+
+
+def _active_speaker_fence_sig(store, db):
+    if getattr(store, "_speaker_restore_fence", None) is not None:
+        from live.speaker_restore_fence import speaker_state_current
+
+        return int(bool(speaker_state_current(store, db)))
+    return 1
+
+
+def _active_cache_probe(service, db, p, v):
+    cache = getattr(service, "_knowledge_active_cache", None)
+    if cache is None:
+        return None
+    store = service.store
+    from live.minutes_restore import check_current
+
+    # Always enforce the restore fence before touching or returning any cached snapshot.
+    check_current(store, db)
+    tx_ctx = getattr(store, "tx_cache_context", None)
+    info = tx_ctx(db) if tx_ctx else None
+    if info is None:
+        return None
+    clean, entry_wv, entry_files = info
+    if not clean:
+        return None
+    cur_wv = store.sync_external_version()
+    if cur_wv != entry_wv or store.write_version != entry_wv:
+        return None
+    db_path = store._resolved_path
+    files = database_files_signature(db_path)
+    if files[0] is None or (entry_files is not None and entry_files != files):
+        return None
+    data_version = db.execute("PRAGMA data_version").fetchone()[0]
+    witness = _active_witness_token(store, db)
+    disk_sig = (files, witness)
+    speaker_fence_sig = _active_speaker_fence_sig(store, db)
+    caps = getattr(service.wb, "capabilities", None) or {}
+    key = (
+        db_path,
+        data_version,
+        entry_wv,
+        disk_sig,
+        speaker_fence_sig,
+        bool(caps.get("minutes_v2")),
+        caps.get("model_request_limit"),
+        p["project_id"],
+        p["id"],
+        p.get("role"),
+        v["id"],
+        v["epoch"],
+        bool(v.get("shared")),
+        tuple(sorted((v.get("knowledge_modes") or {}).items())),
+        tuple(v.get("outputs") or ()),
+    )
+    return cache, key, db_path, entry_wv, disk_sig
+
+
+def _active_cache_still_valid(store, db, db_path, write_version, disk_sig):
+    info = store.tx_cache_context(db)
+    if info is None or store.sync_external_version() != write_version:
+        return False
+    clean, entry_wv, _ = info
+    if not clean or entry_wv != write_version or store.write_version != write_version:
+        return False
+    return (
+        database_files_signature(db_path),
+        _active_witness_token(store, db),
+    ) == disk_sig
+
+
 class Knowledge:
     def __init__(self, service):
         self.service = service
         self.store = service.store
 
-    def active(self, db, p, v, existing=None):
+    def active(
+        self, db, p, v, existing=None, *, _existing_from_db=False, _readonly=False
+    ):
         from live.obsidian_relations import accessible
         from live.store import LiveError
 
         if v["paused"] or not v["enabled"] or "knowledge" not in v["outputs"]:
             return []
+        probe = None
+        if (existing is None or _existing_from_db) and _is_cacheable_projection(
+            self.service
+        ):
+            probe = _active_cache_probe(self.service, db, p, v)
+            if probe is not None:
+                cache, key, _, _, _ = probe
+                hit = cache.get(key)
+                if hit is not None:
+                    return list(hit) if _readonly else _clone_active(hit)
         out = []
         snapshots = {}
         for r in existing if existing is not None else scoped(db, KNOW, p, v["id"]):
@@ -206,6 +369,16 @@ class Knowledge:
             except LiveError:
                 continue
             out.append((r, f, meeting["title"]))
+        if probe is not None:
+            cache, key, db_path, write_version, disk_sig = probe
+            if _active_cache_still_valid(
+                self.store, db, db_path, write_version, disk_sig
+            ):
+                size_estimate = sum(
+                    len(r.get("body", "")) + len(f.get("body", "")) + len(title) + 512
+                    for r, f, title in out
+                ) + 64
+                cache.put(key, out, size_estimate)
         return out
 
     def groups(self, vid, active):
@@ -386,7 +559,9 @@ class Knowledge:
             require(not v["paused"], "连接已暂停", 409)
             current = self.service._project_minutes(p, mid, v)
             existing = scoped(db, KNOW, p, vid)
-            active = self.active(db, p, v, existing)
+            active = self.active(
+                db, p, v, existing, _existing_from_db=True, _readonly=True
+            )
             derived = derive(current)
             compare_index = _build_compare_index(existing, active) if derived else None
             return {
@@ -406,7 +581,7 @@ class Knowledge:
     def _projection(self, db, p, mid, v, rid, group):
         srcs = [
             (r, f, t)
-            for r, f, t in self.active(db, p, v)
+            for r, f, t in self.active(db, p, v, _readonly=True)
             if group_id(v["id"], f, r["scope"]) == group
         ]
         active = next(
@@ -430,12 +605,12 @@ class Knowledge:
                     distinct.add(key)
                     refs.append({**ref, "source_mid": src_mid, "source_title": title})
             for link in f["external_sources"]:
-                urls[(link["url"], link["accessed_at"])] = link
+                urls[(link["url"], link["accessed_at"])] = dict(link)
         signature = opaque(
             group, [(row["id"], f["source_hash"], row["scope"]) for row, f, _ in srcs]
         )
         return {
-            **base,
+            **_clone_json(base),
             "scope": r["scope"],
             "source_refs": refs,
             "external_sources": list(urls.values()),
@@ -490,7 +665,9 @@ class Knowledge:
             f = derive(current).get(kid)
             require(f, "候选不存在", 404)
             existing = scoped(db, KNOW, p, vid)
-            old = self.active(db, p, v, existing)
+            old = self.active(
+                db, p, v, existing, _existing_from_db=True, _readonly=True
+            )
             item = self.compare(p, v, mid, f, existing, old)
             require(item["mode"] != "off", "这类知识已关闭", 403)
             rid = opaque(vid, mid, kid, f["source_hash"])
