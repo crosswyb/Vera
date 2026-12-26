@@ -430,6 +430,16 @@ private extension SpeakerLocalCoordinator {
         let cancelledTargets = await attachTask.value
         precondition(cancelledTargets.isEmpty && liveWorkers.isEmpty && startingWorkers.isEmpty,
                      "Cancelled attachLiveSession must return [] and leave zero live/starting workers")
+        // The fixture process exits immediately after this exercise. Keep it
+        // alive until the loopback server has read both asynchronous close POSTs.
+        let deadline = ContinuousClock.now + .seconds(3)
+        for sessionID in [parallelSID, cancelSID] {
+            let receipt = root.appendingPathComponent("closed-\(sessionID)")
+            while !FileManager.default.fileExists(atPath: receipt.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(FileManager.default.fileExists(atPath: receipt.path), "Missing close for \(sessionID)")
+        }
         shutdown()
         print("R4 parallel attachLiveSession (\(elapsed)) + mid-flight cancel zero-orphan PASS")
     }

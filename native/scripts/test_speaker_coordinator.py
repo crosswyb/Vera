@@ -238,6 +238,11 @@ class Fixture(BaseHTTPRequestHandler):
                     reply["live_session_id"] = "provisional" if "invalid" in url.query else "ls_5_0123456789ab"
         elif url.path.endswith("/live-boundary"):
             state["closed"].append(data["live_session_id"])
+            if state.get("mode") == "parallel_attach":
+                assert (data["capture_epoch"], data["live_session_id"]) in {
+                    ("e_par", "ls_41_0123456789ab"), ("e_cancel", "ls_42_0123456789ab")
+                }
+                (state["root"] / ("closed-" + data["live_session_id"])).touch()
             reply = dict(accepted=True)
         elif url.path.endswith("/pending"):
             state["polls"].append(time.monotonic())
@@ -819,7 +824,7 @@ def check_r4_parallel_attach_and_utility_worker(folder):
     root_par.mkdir()
     seed_isolated_speaker_models(root_par)
     with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
-        service.state = dict(root=root_par, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
+        service.state = dict(root=root_par, mode="parallel_attach", calls=[], http_ok=False, config_started=False, closed=[], identity=[])
         threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root_par), VERA_WORKBENCH_STATE_DIR=str(root_par),
                    LIVE_READY_DELAY="0.35", SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
@@ -828,6 +833,7 @@ def check_r4_parallel_attach_and_utility_worker(folder):
                                 env=env, start_new_session=True)
         try:
             assert proc.wait(timeout=15) == 0
+            assert sorted(service.state["closed"]) == ["ls_41_0123456789ab", "ls_42_0123456789ab"]
             pids = [int(x) for x in (root_par / "live_pids.log").read_text().splitlines() if x.strip()]
             assert len(pids) == 4, f"Expected 4 spawned live worker PIDs (2 parallel + 2 cancelled), got {pids}"
             def all_dead():
