@@ -34,6 +34,16 @@ public final class AnalyticalFBank: @unchecked Sendable {
     public static let lowFreqHz: Double = 20.0
     public static let highFreqHz: Double = 8_000.0
 
+    // vDSP can select different floating-point paths for differently aligned
+    // split FFT buffers. Keep the same alignment on every worker and obtain
+    // the pointers inside the mutable borrow, after any copy-on-write.
+    private static let fftAlignment = 128
+    private static let fftStorageCount = halfFFTSize + fftAlignment / MemoryLayout<Float>.stride - 1
+
+    private static func fftStart(_ base: UnsafeMutablePointer<Float>) -> UnsafeMutablePointer<Float> {
+        UnsafeMutableRawPointer(base).alignedUp(toMultipleOf: fftAlignment).assumingMemoryBound(to: Float.self)
+    }
+
     public struct Scratch {
         fileprivate var audioTiled: [Float]
         fileprivate var frameDC: [Float]
@@ -46,8 +56,8 @@ public final class AnalyticalFBank: @unchecked Sendable {
             self.audioTiled = [Float](repeating: 0, count: AnalyticalFBank.windowSamples)
             self.frameDC = [Float](repeating: 0, count: AnalyticalFBank.frameLength)
             self.framePre = [Float](repeating: 0, count: AnalyticalFBank.frameLength)
-            self.fftReal = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize)
-            self.fftImag = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize)
+            self.fftReal = [Float](repeating: 0, count: AnalyticalFBank.fftStorageCount)
+            self.fftImag = [Float](repeating: 0, count: AnalyticalFBank.fftStorageCount)
             self.powerMat = [Float](repeating: 0, count: AnalyticalFBank.frameCount * AnalyticalFBank.spectrumBins)
         }
     }
@@ -156,11 +166,13 @@ public final class AnalyticalFBank: @unchecked Sendable {
                                     guard let audioPtr = audioBuf.baseAddress,
                                           let dcPtr = dcBuf.baseAddress,
                                           let prePtr = preBuf.baseAddress,
-                                          let rPtr = rBuf.baseAddress,
-                                          let iPtr = iBuf.baseAddress,
+                                          let realBase = rBuf.baseAddress,
+                                          let imagBase = iBuf.baseAddress,
                                           let powerPtr = pBuf.baseAddress,
                                           let winPtr = wBuf.baseAddress else { return }
 
+                                    let rPtr = Self.fftStart(realBase)
+                                    let iPtr = Self.fftStart(imagBase)
                                     var split = DSPSplitComplex(realp: rPtr, imagp: iPtr)
                                     let frameLen = vDSP_Length(Self.frameLength)
                                     let preTailLen = vDSP_Length(Self.frameLength - 1)
