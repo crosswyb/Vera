@@ -513,7 +513,21 @@ struct SpeakerMatcher {
         var query = [Float](repeating: 0, count: dim)
         let invAvgNorm = 1.0 / avgNorm
         for d in 0..<dim { query[d] = Float(avg[d] * invAvgNorm) }
+        return matchLocalEmbedding(normalizedQuery: query, templatesByProfile: templatesByProfile,
+                                   rejectedProfileIDs: rejectedProfileIDs)
+    }
 
+    /// Worker queries already passed the inlier gate and final normalization.
+    /// Validate the unit vector without rounding it again near a score boundary.
+    static func matchLocalEmbedding(
+        normalizedQuery query: [Float],
+        templatesByProfile: [String: [[Float]]],
+        rejectedProfileIDs: Set<String> = []
+    ) -> LocalSuggestionMatch? {
+        let dim = 256
+        guard query.count == dim, !templatesByProfile.isEmpty else { return nil }
+        let normSquared = query.reduce(0.0) { $0 + Double($1) * Double($1) }
+        guard normSquared.isFinite, abs(normSquared - 1) < 1e-6 else { return nil }
         var ranked: [(profileID: String, score: Double)] = []
         ranked.reserveCapacity(templatesByProfile.count)
         var scratch = [Float](repeating: 0, count: dim)

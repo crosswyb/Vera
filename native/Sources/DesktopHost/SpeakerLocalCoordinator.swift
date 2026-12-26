@@ -1629,6 +1629,7 @@ actor SpeakerLocalCoordinator {
 
             var allSegmentResults: [[String: Any]] = []
             var embeddingsByGroup: [String: [[Float]]] = [:]
+            var normalizedQueries: [String: [Float]] = [:]
             var segmentIDsByGroup: [String: [String]] = [:]
             var nextGroupOffset = 0
 
@@ -1698,7 +1699,7 @@ actor SpeakerLocalCoordinator {
                 if let workerGroupQueries {
                     for (rawGroup, globalGroup) in localGroupMap {
                         if let nums = workerGroupQueries[rawGroup], nums.count == 256 {
-                            embeddingsByGroup[globalGroup] = [nums.map(\.floatValue)]
+                            normalizedQueries[globalGroup] = nums.map(\.floatValue)
                         }
                     }
                 }
@@ -1712,14 +1713,27 @@ actor SpeakerLocalCoordinator {
             stage = "match"
             var groupSuggestions: [String: [String: Any]] = [:]
             if matchEnabled && templatesComplete && !templates.isEmpty {
-                for (gid, vecs) in embeddingsByGroup {
+                for (gid, segmentIDs) in segmentIDsByGroup {
                     var rejected = Set<String>()
-                    for sid in segmentIDsByGroup[gid] ?? [] {
+                    for sid in segmentIDs {
                         if let pids = rejectedBySegment[sid] {
                             rejected.formUnion(pids)
                         }
                     }
-                    if let match = SpeakerMatcher.matchLocalEmbedding(queries: vecs, templatesByProfile: templates, rejectedProfileIDs: rejected) {
+                    let match: SpeakerMatcher.LocalSuggestionMatch?
+                    if let query = normalizedQueries[gid] {
+                        match = SpeakerMatcher.matchLocalEmbedding(
+                            normalizedQuery: query, templatesByProfile: templates, rejectedProfileIDs: rejected
+                        )
+                    } else if let vecs = embeddingsByGroup[gid] {
+                        // Older workers return one raw embedding per eligible segment.
+                        match = SpeakerMatcher.matchLocalEmbedding(
+                            queries: vecs, templatesByProfile: templates, rejectedProfileIDs: rejected
+                        )
+                    } else {
+                        continue
+                    }
+                    if let match {
                         groupSuggestions[gid] = [
                             "profile_id": match.profileID,
                             "confidence_band": match.confidenceBand,

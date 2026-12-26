@@ -85,6 +85,10 @@ public enum SpeakerGroupMedoid {
 
         let activeIndices: [Int]
         if validCount >= 4 {
+            // Match the host's vDSP reduction order. A different GEMM can
+            // change a near-tie and flip the 75% abstention decision.
+            var transposed = [Float](repeating: 0, count: validCount * dimension)
+            vDSP_mtrans(queryMat, 1, &transposed, 1, vDSP_Length(dimension), vDSP_Length(validCount))
             let tileRows = min(validCount, 1024)
             var gramBuf = [Float](repeating: 0, count: tileRows * validCount)
             var bestMedoidIdx = 0
@@ -95,21 +99,10 @@ public enum SpeakerGroupMedoid {
                 queryMat.withUnsafeBufferPointer { mat in
                     gramBuf.withUnsafeMutableBufferPointer { out in
                         guard let a = mat.baseAddress, let c = out.baseAddress else { return }
-                        cblas_sgemm(
-                            CblasRowMajor,
-                            CblasNoTrans,
-                            CblasTrans,
-                            Int32(count),
-                            Int32(validCount),
-                            Int32(dimension),
-                            1.0,
-                            a.advanced(by: rowStart * dimension),
-                            Int32(dimension),
-                            a,
-                            Int32(dimension),
-                            0.0,
-                            c,
-                            Int32(validCount)
+                        vDSP_mmul(
+                            a.advanced(by: rowStart * dimension), 1,
+                            transposed, 1, c, 1,
+                            vDSP_Length(count), vDSP_Length(validCount), vDSP_Length(dimension)
                         )
                     }
                 }
