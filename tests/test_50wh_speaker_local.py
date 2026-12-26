@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from live.recording_archive import identity as file_identity
 from live.speaker_attribution import _get as raw_get
@@ -409,6 +410,26 @@ class Test50WHSpeakerLocal(unittest.TestCase):
         with self.store.read_transaction() as db:
             self.assertTrue(self.sl.has_pending_work(db, self.proj_id))
             self.assertTrue(_has_cleanup_pending_sample(db, self.proj_id))
+
+    def test_poll_snapshot_cannot_reinsert_revoked_sample_in_new_generation(self):
+        _, sid = self._seed_profile_and_sample("SynthAlpha")
+        load = self.sl._load_active_cohort
+
+        def revoke_before_load(*args, **kwargs):
+            # pending_jobs has already established its WAL read snapshot.
+            # A second connection commits the revocation before the cache fill.
+            with self.store.transaction() as writer:
+                sample = self.store._get(writer, SAMPLE_KIND, sid)
+                sample["state"] = "cleanup_pending"
+                self.store._put(writer, SAMPLE_KIND, sid, sample)
+            return load(*args, **kwargs)
+
+        with patch.object(self.sl, "_load_active_cohort", side_effect=revoke_before_load):
+            self.sl.pending_jobs(self.agent)
+        latest = self.sl.pending_jobs(self.agent)
+        self.assertIsNone(latest["match_snapshot_digest"])
+        self.assertNotIn("active_samples", latest)
+        self.assertEqual([row["sample_id"] for row in latest["removals"]], [sid])
 
     # MARK: - Target 4: Incremental apply_label Parity & Compact Undo Delta
 

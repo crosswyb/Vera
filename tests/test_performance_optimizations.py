@@ -45,6 +45,10 @@ class PerformanceOptimizationTest(unittest.TestCase):
             return " | ".join(str(r[3]) for r in rows)
 
     def test_query_plans_hit_primary_key_and_partial_indexes(self):
+        # The native speaker integration installs an index scoped to active
+        # meetings. A generic project scan would still visit the entire history.
+        from live.speaker_local import SpeakerLocalService, _active_meetings_by_project
+        SpeakerLocalService(self.wb)
         m1 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 1"))
         m2 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 2"))
         mid = m1["id"]
@@ -53,6 +57,11 @@ class PerformanceOptimizationTest(unittest.TestCase):
             self.wb.question(self.owner, target_mid, NewQuestion(title=f"问题 {i}"))
             self.wb.utterance(self.owner, target_mid, Utterance(text=f"发言 {i}", segment_id=f"s{i}"))
         with self.store.transaction() as db:
+            for i in range(100):
+                self.store._put(db, "wb_voice_local_meeting", f"voice-{i}", {
+                    "project_id": self.owner["project_id"],
+                    "analysis_job": {"state": "idle" if i else "running"},
+                })
             for i in range(250):
                 db.execute(
                     "INSERT INTO events VALUES (?,?,?,?)",
@@ -124,20 +133,19 @@ class PerformanceOptimizationTest(unittest.TestCase):
         )
         self.assertIn("idx_records_project_id", project_plan)
 
-        # The native speaker integration installs an index scoped to active
-        # meetings. A generic project scan would still visit the entire history.
-        from live.speaker_local import SpeakerLocalService
-        SpeakerLocalService(self.wb)
-        active_meeting_plan = self._explain(
-            """SELECT id, data FROM records
-               WHERE kind='wb_voice_local_meeting'
-                 AND json_extract(data, '$.project_id')=?
-                 AND (
-                     json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
-                     OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
-                 )""",
-            (self.owner["project_id"],),
-        )
+        with self.store.read_transaction() as db:
+            # EXPLAIN alone can retain the pool's pre-DDL schema. Exercise the
+            # actual worker query so both the result and its plan are checked.
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                active = _active_meetings_by_project(db, self.owner["project_id"])
+            finally:
+                db.set_trace_callback(None)
+            self.assertEqual([mid for mid, _ in active], ["voice-0"])
+            active_meeting_plan = " | ".join(
+                row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statements[-1])
+            )
         self.assertIn("idx_spk_active_mtgs", active_meeting_plan)
 
         orig_win_plan = self._explain(
