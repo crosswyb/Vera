@@ -1,12 +1,15 @@
 """Local workbench HTTP boundary; the retired replay/RTC routes are archived."""
 
+import copy
 import gzip
 import os
 from pathlib import Path
+import threading
 
 from flask import Flask, g, jsonify, render_template, request
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
+from werkzeug.routing import Map
 
 from live.store import LiveError, LiveStore, require
 
@@ -39,8 +42,84 @@ def _accepts_gzip(header_value):
     return False
 
 
+_URL_MAP_CACHE: dict[tuple, Map] = {}
+_URL_MAP_CACHE_LOCK = threading.Lock()
+
+
+class _COWMap(Map):
+    """Compile Flask's resolved rules once per topology, detach before adding a route."""
+
+    def __init__(self, *args, **kwargs):
+        self._deferred = []
+        self._shared = False
+        super().__init__(*args, **kwargs)
+
+    def add(self, rulefactory):
+        # Let Flask resolve the endpoint, view methods and automatic OPTIONS
+        # before we cache anything. Only defer Werkzeug's expensive binding.
+        if self._deferred is not None:
+            self._deferred.extend(rulefactory.get_rules(self))
+            return
+        if self._shared:
+            rules = list(self.iter_rules())
+            super().__init__(
+                default_subdomain=self.default_subdomain,
+                strict_slashes=self.strict_slashes,
+                merge_slashes=self.merge_slashes,
+                redirect_defaults=self.redirect_defaults,
+                converters=self.converters,
+                sort_parameters=self.sort_parameters,
+                sort_key=self.sort_key,
+                host_matching=self.host_matching,
+            )
+            for rule in rules:
+                # Rule.empty() omits Flask's automatic OPTIONS marker as well
+                # as Werkzeug merge_slashes and websocket in some versions.
+                clone = rule.empty()
+                clone.merge_slashes = rule.merge_slashes
+                clone.websocket = rule.websocket
+                clone.provide_automatic_options = rule.provide_automatic_options
+                super().add(clone)
+            self._shared = False
+        super().add(rulefactory)
+
+    def compiled(self):
+        rules, self._deferred = self._deferred, None
+        signature = (
+            self.host_matching, self.strict_slashes, self.merge_slashes,
+            tuple((
+                rule.rule, rule.endpoint, frozenset(rule.methods or ()),
+                rule.provide_automatic_options, rule.strict_slashes, rule.merge_slashes,
+                rule.subdomain, rule.host, rule.websocket, rule.build_only,
+                rule.redirect_to, rule.alias, tuple(sorted((rule.defaults or {}).items())),
+            ) for rule in rules),
+        )
+        try:
+            with _URL_MAP_CACHE_LOCK:
+                cached = _URL_MAP_CACHE.get(signature)
+        except TypeError:
+            # Unhashable defaults must retain their per-app semantics.
+            for rule in rules:
+                super().add(rule)
+            return self
+        if cached is None:
+            for rule in rules:
+                super().add(rule)
+            self.update()
+            with _URL_MAP_CACHE_LOCK:
+                cached = _URL_MAP_CACHE.setdefault(signature, self)
+        shared = copy.copy(cached)
+        shared.converters = cached.converters.copy()
+        shared._shared = True
+        return shared
+
+
+class _CachingFlask(Flask):
+    url_map_class = _COWMap
+
+
 def create_app(database=None, config=None):
-    app = Flask(__name__)
+    app = _CachingFlask(__name__)
     app.json.ensure_ascii = False
     app.json.sort_keys = False
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024,
@@ -166,6 +245,7 @@ def create_app(database=None, config=None):
 
     from live.workbench_api import register_workbench
     register_workbench(app, store)
+    app.url_map = app.url_map.compiled()
     return app
 
 

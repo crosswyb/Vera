@@ -10,10 +10,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import ctypes as C
+import errno
 import gc
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +24,7 @@ from unittest.mock import patch
 from flask import Flask, g
 
 from live.business_memory import _recent_pairs
+from live.local_files import StateDirectoryError, require_private_state_directory
 from live.minutes_pipeline import ScanPage, generate
 from live.minutes_restore import default_authority_roots, install
 from live.minutes_service import init
@@ -71,6 +74,67 @@ def _sample_v2_model(quote_text: str):
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS-only platform contracts")
 class DarwinPlatformContractTests(unittest.TestCase):
+    def test_darwin_native_acl_enforces_real_chmod_rules_and_non_enoent_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            try:
+                # Clean directory passes via native ctypes without spawning /bin/ls.
+                with patch("live.local_files.subprocess.run", side_effect=AssertionError("unexpected /bin/ls spawn")):
+                    require_private_state_directory(state)
+
+                # Deny ACL + read-only allow ACL with inheritance flags pass.
+                subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(root)], check=True, capture_output=True)
+                subprocess.run(
+                    [
+                        "/bin/chmod",
+                        "+a",
+                        "everyone allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit",
+                        str(root),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                require_private_state_directory(state)
+
+                # Any write-like allow grant fails closed.
+                for grant in ("add_subdirectory", "add_file", "delete", "writeattr"):
+                    with self.subTest(grant=grant):
+                        subprocess.run(["/bin/chmod", "-N", str(root)], check=True, capture_output=True)
+                        subprocess.run(
+                            ["/bin/chmod", "+a", f"everyone allow {grant}", str(root)],
+                            check=True,
+                            capture_output=True,
+                        )
+                        with self.assertRaises(StateDirectoryError):
+                            require_private_state_directory(state)
+
+                subprocess.run(["/bin/chmod", "-N", str(root)], check=True, capture_output=True)
+
+                # Execute-only (0100) ancestor directory still passes (matches /bin/ls -dleq).
+                exec_parent = root / "exec_only"
+                exec_parent.mkdir(mode=0o700)
+                nested = exec_parent / "state"
+                nested.mkdir(mode=0o700)
+                exec_parent.chmod(0o100)
+                try:
+                    require_private_state_directory(nested)
+                finally:
+                    exec_parent.chmod(0o700)
+
+                # Non-ENOENT errno from acl_get_file must fail closed.
+                class _FakeACLAPI:
+                    def acl_get_file(self, _path, _kind):
+                        C.set_errno(errno.EACCES)
+                        return None
+
+                with patch("live.local_files._darwin_acl_api", return_value=_FakeACLAPI()):
+                    with self.assertRaises(StateDirectoryError):
+                        require_private_state_directory(state)
+            finally:
+                subprocess.run(["/bin/chmod", "-N", str(root)], check=False, capture_output=True)
+
     def _make_prod_like_app(self, state_dir: Path, *, minutes_v2=True, extra=None):
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         out_dir = state_dir.parent / "outputs"
