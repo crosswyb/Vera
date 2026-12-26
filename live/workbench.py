@@ -1021,6 +1021,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if permissions.model or permissions.search or permissions.auto_search:
                 self.store._acl(db, principal, project["id"], {"owner"})
             self._validate_permissions(permissions)
+            if value.audio_digest:
+                require(value.input_kind == "audio_file", "仅导入音频时可指定录音标识", 400)
+                self._check_audio_import(db, project["id"], value.audio_digest)
             m = {"id": uid("wb"), "project_id": project["id"], "title": value.title.strip(),
                  "data_scope": value.data_scope, "mode": "live", "input_kind": value.input_kind,
                  "state": "active", "research_paused": False,
@@ -2138,15 +2141,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._legacy_failure_cache[cache_key] = (dict(details), err_msg)
             q.update(error_details=details, error=err_msg)
 
+    def _check_audio_import(self, db, project_id, audio_digest, *, target=None):
+        # A preflight neither reserves the digest nor grants consent. Registration
+        # always repeats this check with the file supplied by the desktop host.
+        if target is not None:
+            require(target.get("input_kind") == "audio_file" and target["state"] == "active",
+                    "请先创建音频导入会议", 409)
+            require(not target.get("audio_import"), "本会议已有导入记录，请新建一次导入，避免重复转写", 409)
+        if audio_digest:
+            require(not self._audio_source(db, project_id, audio_digest, skip=target["id"] if target else None),
+                    "同一份录音已有会议，请在原会议重新转写", 409)
+
     def begin_import(self, principal, mid, value):
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
-            require(m.get("input_kind") == "audio_file" and m["state"] == "active", "请先创建音频导入会议", 409)
-            require(not m.get("audio_import"), "本会议已有导入记录，请新建一次导入，避免重复转写", 409)
-            if value.audio_digest:
-                require(not self._audio_source(db, m["project_id"], value.audio_digest, skip=mid),
-                        "同一份录音已有会议，请在原会议重新转写", 409)
+            self._check_audio_import(db, m["project_id"], value.audio_digest, target=m)
             require(value.file_name.strip() and not any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in value.file_name), "音频名称无效", 400)
             speech = self._configured_speech(m, value.provider, 'file', ['file'], value.settings_revision) if value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS else {'provider': value.provider}
             if value.provider not in LOCAL_SPEECH_PROVIDERS:
@@ -2380,7 +2390,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # reconfirmed the same meeting after changing the provider
             # settings, which gives the resumed task a new authorization
             # version and endpoint snapshot.
-            speech = self._configured_speech(m, provider, "file", ["file"], self.provider_settings.current.revision)
+            speech = self._configured_speech(
+                m, provider, "file", ["file"], self.provider_settings.current.revision, resume=True)
             require(m["speech_authorization"].get("audio_digest") == actual,
                     "上传授权与录音不一致，请重新确认", 409)
             recording = next((row for row in m.get("recordings", [])
@@ -2870,12 +2881,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and not self.blocked_reason(meeting, q, db=db),
                     "搜索接收方或本场授权已变更，请重新确认", 403)
 
-    def permissions(self, principal, mid, value, *, require_recipient=False):
+    def permissions(self, principal, mid, value, *, require_recipient=False, audio_digest=None):
         ask = getattr(self, 'meeting_ask', None)
         with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
+            if audio_digest:
+                self._check_audio_import(db, m["project_id"], audio_digest, target=m)
             self._validate_permissions(value)
             previous = m.get("permissions") or {}
             m["permissions"] = {**value.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}

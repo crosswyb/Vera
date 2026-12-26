@@ -639,7 +639,7 @@ describe('meeting model consent', () => {
 
   it('resets upload consent and automatic title when the selected audio changes', async () => {
     const props = { open: true, onOpenChange: vi.fn(), onImport: vi.fn(), nativeAvailable: true,
-      settings: { speech: { file_provider: 'deepseek' } } as ServiceSettingsResponse }
+      settings: { revision: 1, speech: { file_provider: 'deepseek' } } as ServiceSettingsResponse }
     const dialog = (id: string) => <ImportAudioDialog {...props} nativeState={{
       audioFile: { id, digest: id.repeat(64), name: id + '.wav', durationMS: 1000, bytes: 256 },
     } as NativeState} />
@@ -1666,6 +1666,7 @@ describe('Audio-file import startup race fence and MeetingView lifecycle parity'
           headers: { 'Content-Type': 'application/json' },
         })
       if (url.endsWith('/live/v2/meetings') && init?.method === 'POST') {
+        expect(JSON.parse(String(init.body)).audio_digest).toBe('c'.repeat(64))
         createdMeeting = {
           id: 'wb-sync-import-1',
           title: 'architecture-review',
@@ -1725,6 +1726,15 @@ describe('Audio-file import startup race fence and MeetingView lifecycle parity'
       fireEvent.click(importTriggers[0])
 
       const submitBtn = await screen.findByRole('button', { name: '导入并转写' })
+      expect(submitBtn).toBeDisabled()
+      expect(screen.queryByText('architecture-review.m4a')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '选择音频' }))
+      const requestId = postedMessages.find(({ msg }) => msg.action === 'chooseAudioFile')?.msg.requestId
+      expect(requestId).toEqual(expect.any(String))
+      fireEvent(window, new CustomEvent('zsjh-native-state', {
+        detail: { ...window.__ZSJH_NATIVE__, audioSelectionRequestId: requestId },
+      }))
+      expect(submitBtn).toBeEnabled()
       fireEvent.click(submitBtn)
 
       await waitFor(() => {
@@ -1733,7 +1743,10 @@ describe('Audio-file import startup race fence and MeetingView lifecycle parity'
       const importCall = postedMessages.find((entry) => entry.msg.action === 'importAudioFile')!
       expect(importCall.msg.meetingId).toBe('wb-sync-import-1')
       expect(importCall.msg.fileId).toBe('native-file-42')
+      expect(importCall.msg.expectedSpeechProvider).toBe('apple_local')
+      expect(importCall.msg.expectedSpeechRevision).toBe(1)
       expect(importCall.selectValueAtPost).toBe('wb-sync-import-1')
+      expect(postedMessages.some(({ msg }) => msg.action === 'discardAudioSelection')).toBe(false)
 
       unmount()
     } finally {

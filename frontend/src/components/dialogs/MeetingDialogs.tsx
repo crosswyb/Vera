@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, type ReactNode } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRightLeft,
   FileAudio2,
@@ -26,7 +26,7 @@ import type {
   NativeState,
   ServiceSettingsResponse,
 } from '../../lib/types'
-import { computeSpeechUploadScope, hasSpeechScopeChanged, type SpeechUploadScope } from '../../lib/speechConsent'
+import { computeSpeechUploadScope, type SpeechUploadScope } from '../../lib/speechConsent'
 import {
   formatBytes,
   meetingDurationText,
@@ -75,12 +75,14 @@ function CloudUploadConsentBox({
   speechScope,
   checkboxId,
   checked,
+  disabled,
   onChange,
   checkboxLabel,
 }: {
   speechScope: SpeechUploadScope
   checkboxId?: string
   checked: boolean
+  disabled?: boolean
   onChange: (checked: boolean) => void
   checkboxLabel: string
 }) {
@@ -124,6 +126,7 @@ function CloudUploadConsentBox({
           id={checkboxId}
           type="checkbox"
           checked={checked}
+          disabled={disabled}
           onChange={(e) => onChange(e.target.checked)}
           className="mac-checkbox"
         />
@@ -151,9 +154,19 @@ function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
 
 import {liveMinutes,type NewSpeakerMode} from '../meeting/speakerLiveConsent'
 
+export function cloudSettingsMissing(settings: ServiceSettingsResponse | null, scope: SpeechUploadScope) {
+  return scope.requiresConsent && (!settings?.speech || !Number.isSafeInteger(settings.revision) || !scope.destination)
+}
+
+function SpeechSettingsUnavailable() {
+  return <p role="alert" className="text-[12.5px] text-[var(--danger)]">无法确认云端转写设置，请检查语音转写设置后重试。</p>
+}
+
 /* 1. Start Meeting Dialog */
 function StartMeetingDialogInner({
   open,
+  created = false,
+  inputVersion = 0,
   effectiveTheme = 'light',
   onOpenChange,
   settings,
@@ -174,6 +187,8 @@ function StartMeetingDialogInner({
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
+  created?: boolean
+  inputVersion?: number
   syntheticSpeaker?:boolean
   onCreate: (opts: {
     title: string
@@ -200,14 +215,17 @@ function StartMeetingDialogInner({
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const prevScopeRef = useRef<SpeechUploadScope | null>(null)
   const focusRef = useQuietDialogFocus(open)
 
   const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
-  const speechScope = computeSpeechUploadScope(settings, 'live', sources)
+  const speechScope = computeSpeechUploadScope(settings, 'live', sources,
+    settings?.speech?.live_provider || nativeState?.speechLiveProvider)
   const needsConsent = scope === 'real' && speechScope.requiresConsent
+  const unavailable = scope === 'real' && cloudSettingsMissing(settings, speechScope)
 
-  useEffect(() => {
+  // Reset each consent draft before its controls become interactive. A passive
+  // reset can run after the first click and undo a grant or a revocation.
+  useLayoutEffect(() => {
     if (open) {
       const now = new Date()
       const pad = (n: number) => String(n).padStart(2, '0')
@@ -215,35 +233,39 @@ function StartMeetingDialogInner({
         `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
       )
       setScope('real');setSpeakerMode('off')
-      setAudioSource(defaultAudioSource)
       setApproved(undefined)
       setApprovedSearch(undefined)
       setExampleResearch(true)
       setUploadAgreed(false)
       setError('')
     }
-  }, [open, defaultAudioSource])
+  }, [open])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setAudioSource(defaultAudioSource)
+  }, [defaultAudioSource])
+
+  useLayoutEffect(() => {
     setApproved(undefined)
     setApprovedSearch(undefined)
   }, [recipient?.recipient_id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApprovedSearch(undefined)
   }, [searchRecipient?.recipient_id])
 
   // Clear consent whenever speech destination or source changes
-  useEffect(() => {
-    if (hasSpeechScopeChanged(prevScopeRef.current, speechScope)) {
-      setUploadAgreed(false)
-    }
-    prevScopeRef.current = speechScope
-  }, [speechScope.signature])
+  useLayoutEffect(() => {
+    setUploadAgreed(false)
+  }, [speechScope.signature, speechScope.revision, inputVersion, scope])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!title.trim() || busy) return
+    if (!title.trim() || busy || unavailable) return
+    if (Array.from(title.trim()).length > 120 || /[\u0000-\u001f\u007f]/.test(title.trim())) {
+      setError('会议名称需为 1～120 个字符，不能包含换行或控制字符。')
+      return
+    }
     if (needsConsent && !uploadAgreed) {
       setError('请先勾选同意上传选定音源进行云端实时转写。')
       return
@@ -283,12 +305,14 @@ function StartMeetingDialogInner({
           <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
-              title="开始一场会议"
-              description="自动收音转写，同步识别待查证问题"
+              title={created ? '会议已创建' : '开始一场会议'}
+              description={created
+                ? scope === 'synthetic' ? '可重试进入示例会议，无需再次授权。' : '可继续收听，取消后仍可从会议列表进入。'
+                : '自动收音转写，同步识别待查证问题'}
               onClose={() => onOpenChange(false)}
             />
 
-            <div className="space-y-3.5 text-[13px]">
+            <fieldset disabled={busy} className="min-w-0 space-y-3.5 text-[13px]">
               <div className="space-y-1.5">
                 <label htmlFor="meeting-title" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
                   会议名称
@@ -310,6 +334,7 @@ function StartMeetingDialogInner({
                   </label>
                   <select
                     id="meeting-scope"
+                    disabled={created}
                     value={scope}
                     onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setSpeakerMode('off');setScope(e.target.value as 'real' | 'synthetic') }}
                     className="mac-select w-full"
@@ -340,18 +365,19 @@ function StartMeetingDialogInner({
                 )}
               </div>
 
-              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
+              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset disabled={created} className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
                 <label>声音用途 <select className="mac-select" value={speakerMode} onChange={e=>setSpeakerMode(e.target.value as NewSpeakerMode)}>
                   <option value="off">关闭，不读声音库</option><option value="groups">仅本场匿名分组</option><option value="live">本场分组，并允许实时比对</option>
                 </select></label>
                 <p className="text-xs text-[var(--muted)]">{speakerMode==='live'?'仅同意未来 '+liveMinutes+' 分钟内，在本场对内置数字输入比对另行授权给本场的样本。建议须人工确认，不授权会后归档比对。':speakerMode==='groups'?'只分组，不查声音库，不自动认人。':'不会创建本场发言人授权。'} 不使用真实麦克风。</p>
               </fieldset>}
               {scope === 'real' &&
-                (speechScope.requiresConsent ? (
+                (unavailable ? <SpeechSettingsUnavailable /> : speechScope.requiresConsent ? (
                   <CloudUploadConsentBox
                     speechScope={speechScope}
                     checkboxId="meeting-upload-agree"
                     checked={uploadAgreed}
+                    disabled={busy}
                     onChange={setUploadAgreed}
                     checkboxLabel="同意上传上述音源进行实时转写"
                   />
@@ -376,7 +402,7 @@ function StartMeetingDialogInner({
                 <input
                   type="checkbox"
                   checked={allowResearch}
-                  disabled={scope === 'real' && !recipient}
+                  disabled={created || (scope === 'real' && !recipient)}
                   onChange={(e) => {
                     if (scope === 'synthetic') setExampleResearch(e.target.checked)
                     else {
@@ -392,7 +418,7 @@ function StartMeetingDialogInner({
                 <ModelDestination recipient={recipient} />
                 <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
                   <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
-                    disabled={!allowResearch || !searchRecipient}
+                    disabled={created || !allowResearch || !searchRecipient}
                     onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
                   <span>允许向搜索服务发送公开检索词并自动查证</span>
                 </label>
@@ -404,7 +430,7 @@ function StartMeetingDialogInner({
                   {error}
                 </p>
               )}
-            </div>
+            </fieldset>
 
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
               <button
@@ -416,10 +442,11 @@ function StartMeetingDialogInner({
               </button>
               <button
                 type="submit"
-                disabled={busy || !title.trim() || (needsConsent && !uploadAgreed)}
+                disabled={busy || !title.trim() || unavailable || (needsConsent && !uploadAgreed)}
                 className="mac-btn-primary !px-4"
               >
-                {busy ? '创建中…' : scope === 'real' && nativeAvailable ? '创建并开始收听' : '创建会议'}
+                {busy ? (created ? '准备中…' : '创建中…') : scope === 'real' && nativeAvailable
+                  ? (created ? '开始收听' : '创建并开始收听') : (created ? '进入会议' : '创建会议')}
               </button>
             </div>
           </form>
@@ -444,6 +471,9 @@ function ImportAudioDialogInner({
   initialPermissions,
   nativeAvailable,
   nativeState,
+  selectionRequestId,
+  inputVersion = 0,
+  expectedAudioDigest,
   retranscribeMeetingId,
   retranscribeMeetingTitle,
   onImport,
@@ -457,6 +487,9 @@ function ImportAudioDialogInner({
   initialPermissions?: MeetingPermissions | null
   nativeAvailable: boolean
   nativeState: NativeState | null
+  selectionRequestId?: string
+  inputVersion?: number
+  expectedAudioDigest?: string
   retranscribeMeetingId?: string | null
   retranscribeMeetingTitle?: string
   onImport: (opts: {
@@ -521,9 +554,13 @@ function ImportAudioDialogInner({
     settings,
     'file',
     ['file'],
-    isRetranscribe ? replacementProvider : null,
+    chosenProvider,
   )
+  const unavailable = cloudSettingsMissing(settings, speechScope)
   const chosenReady =
+    !unavailable &&
+    (isRetranscribe || nativeState?.canImport !== false) &&
+    !['starting', 'listening', 'importing', 'stopping'].includes(nativeState?.captureState ?? '') &&
     !qwenMutating &&
     (isRetranscribe
       ? appleFileInstalled || qwenInstalled
@@ -532,35 +569,43 @@ function ImportAudioDialogInner({
         : chosenProvider === 'qwen_local'
           ? qwenInstalled
           : nativeState?.canImport !== false)
+  const differentRecording = Boolean(expectedAudioDigest && audioFile && expectedAudioDigest !== audioFile.digest)
   const focusRef = useQuietDialogFocus(open)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       titleEdited.current = false
       setTitle('')
-    } else if (retranscribeMeetingTitle) {
+    } else if (retranscribeMeetingTitle && !titleEdited.current) {
       setTitle(retranscribeMeetingTitle)
     } else if (audioFile?.name && !titleEdited.current) {
       setTitle(audioFile.name.replace(/\.[^.]+$/, ''))
     }
   }, [open, audioFile?.id, retranscribeMeetingTitle])
 
-  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature])
+  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature, speechScope.revision, inputVersion])
   const uploadAgreed = approvedUpload === uploadKey
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApprovedUpload(undefined)
   }, [uploadKey])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApproved(priorApproved)
     setApprovedSearch(priorApprovedSearch)
-  }, [open, audioFile?.id, priorApproved, recipient?.recipient_id, retranscribeMeetingId])
+  }, [open, priorApproved, recipient?.recipient_id, retranscribeMeetingId])
 
-  useEffect(() => {
+  // Replacing the file clears new grants, but never restores a meeting
+  // permission that the user explicitly unchecked in this draft.
+  useLayoutEffect(() => {
+    if (!priorApproved) setApproved(undefined)
+    if (!priorApprovedSearch) setApprovedSearch(undefined)
+  }, [audioFile?.id, audioFile?.digest, priorApproved, priorApprovedSearch])
+
+  useLayoutEffect(() => {
     setApprovedSearch(priorApprovedSearch)
   }, [priorApprovedSearch, searchRecipient?.recipient_id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       setError('')
       setApprovedUpload(undefined)
@@ -569,7 +614,11 @@ function ImportAudioDialogInner({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!audioFile || (!isRetranscribe && !title.trim()) || busy) return
+    if (!audioFile || busy || !chosenReady || !nativeAvailable || differentRecording) return
+    if (!isRetranscribe && (!title.trim() || Array.from(title.trim()).length > 120 || /[\u0000-\u001f\u007f]/.test(title.trim()))) {
+      setError('会议名称需为 1～120 个字符，不能包含换行或控制字符。')
+      return
+    }
     if (speechScope.requiresConsent && !uploadAgreed) {
       setError('请先勾选同意上传选定音频文件进行云端转写。')
       return
@@ -632,14 +681,17 @@ function ImportAudioDialogInner({
                 </div>
                 <button
                   type="button"
-                  disabled={!nativeAvailable}
-                  onClick={() => postNative({ action: 'chooseAudioFile' })}
+                  disabled={!nativeAvailable || busy}
+                  onClick={() => postNative({ action: 'chooseAudioFile', requestId: selectionRequestId })}
                   className="mac-btn-secondary shrink-0 !h-8 !px-3 !text-[12.5px]"
                 >
                   {audioFile ? '更换音频' : '选择音频'}
                 </button>
               </div>
 
+              {differentRecording && (
+                <p role="alert" className="text-[12.5px] text-[var(--danger)]">所选录音与本场原音频不同，请重新选择。</p>
+              )}
               {nativeState?.audioFileError && (
                 <p className="text-[12.5px] text-[var(--danger)]">{nativeState.audioFileError}</p>
               )}
@@ -650,6 +702,8 @@ function ImportAudioDialogInner({
                 </label>
                 <input
                   id="import-title"
+                  disabled={busy}
+                  readOnly={isRetranscribe}
                   required
                   maxLength={120}
                   value={title}
@@ -662,10 +716,11 @@ function ImportAudioDialogInner({
                 />
               </div>
 
-              {speechScope.requiresConsent ? (
+              {unavailable ? <SpeechSettingsUnavailable /> : speechScope.requiresConsent ? (
                 <CloudUploadConsentBox
                   speechScope={speechScope}
                   checked={uploadAgreed}
+                  disabled={busy}
                   onChange={(checked) => setApprovedUpload(checked ? uploadKey : undefined)}
                   checkboxLabel="同意上传选定文件进行转写"
                 />
@@ -691,7 +746,7 @@ function ImportAudioDialogInner({
                   <input
                     type="checkbox"
                     checked={allowModel}
-                    disabled={!recipient}
+                    disabled={busy || !recipient}
                     onChange={(e) => {
                       setApproved(e.target.checked ? recipient?.recipient_id : undefined)
                       if (!e.target.checked) setApprovedSearch(undefined)
@@ -703,7 +758,7 @@ function ImportAudioDialogInner({
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    disabled={!allowModel || !searchRecipient}
+                    disabled={busy || !allowModel || !searchRecipient}
                     checked={allowModel && allowSearch}
                     onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)}
                     className="mac-checkbox"
@@ -714,6 +769,11 @@ function ImportAudioDialogInner({
                 <SearchDestination recipient={searchRecipient} />
               </div>}
 
+              {busy && !isRetranscribe && (
+                <p role="status" className="text-[12.5px] text-[var(--muted)]">
+                  正在保存导入设置。现在取消不会启动转写，已创建的会议会保留。
+                </p>
+              )}
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
                   {error}
@@ -737,6 +797,7 @@ function ImportAudioDialogInner({
                   (!isRetranscribe && !title.trim()) ||
                   !nativeAvailable ||
                   !chosenReady ||
+                  differentRecording ||
                   (speechScope.requiresConsent && !uploadAgreed)
                 }
                 className="mac-btn-primary !px-4"
@@ -775,12 +836,12 @@ function SpeechConsentDialogInner({
   const focusRef = useQuietDialogFocus(open)
   const isFileScope = scope?.kind === 'file'
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setAgreed(false)
       setError('')
     }
-  }, [open, scope?.signature])
+  }, [open, scope?.signature, scope?.revision])
 
   const handleConfirm = async () => {
     if (!agreed || busy) return
@@ -813,7 +874,7 @@ function SpeechConsentDialogInner({
               title={isFileScope ? '允许上传音频继续转写？' : '允许本场上传音频？'}
               description={
                 isFileScope
-                  ? '当前已启用云端文件语音转写，勾选确认后继续上传音频文件进行转写'
+                  ? '本次将沿用原任务的云端服务继续转写，不会更改当前偏好。'
                   : '当前已启用云端实时语音转写，勾选确认后开始上传收听音频'
               }
               onClose={() => onOpenChange(false)}
@@ -824,6 +885,7 @@ function SpeechConsentDialogInner({
                 speechScope={scope}
                 checkboxId="speech-consent-dialog-agree"
                 checked={agreed}
+                disabled={busy}
                 onChange={setAgreed}
                 checkboxLabel={
                   isFileScope ? '同意上传选定文件进行转写' : '同意上传上述音源进行实时转写'
@@ -894,7 +956,7 @@ function PermissionsDialogInner({
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setApproved(prior)
       setApprovedSearch(priorSearch)

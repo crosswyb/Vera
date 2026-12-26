@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingLearning } from '../components/meeting/MeetingLearning'
@@ -1705,7 +1705,15 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
     ['empty sources', [], 'https://deepseek.example/v1/tools/asr', true],
     ['changed destination', ['file'], 'https://old.example/v1/tools/asr', true],
     ['exact file scope', ['file'], 'https://deepseek.example/v1/tools/asr', false],
+    ['local preference', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['other cloud preference', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['input switched back', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['old settings', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['unversioned grant', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['switch during authorization', [], 'https://deepseek.example/v1/tools/asr', true],
+    ['switch during recording read', ['file'], 'https://deepseek.example/v1/tools/asr', false],
     ['changed digest', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['cancel during authorization', [], 'https://deepseek.example/v1/tools/asr', true],
   ] as const)(
     'validates cloud file breakpoint resume consent scope (%s)',
     async (_label, authSources, authDest, requiresReconsent) => {
@@ -1717,10 +1725,11 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
 
       window.location.hash = '#meeting/m-file-resume'
       window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-file-resume'
+      const fileProvider = _label === 'local preference' ? 'apple_local' : _label === 'other cloud preference' ? 'dashscope' : 'deepseek'
       window.__ZSJH_NATIVE__ = {
         ready: true,
         captureState: 'idle',
-        speechFileProvider: 'deepseek',
+        speechFileProvider: fileProvider,
         audioFile: {
           id: 'file-local-1',
           name: 'recorded.m4a',
@@ -1741,6 +1750,8 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
       }
       const authPuts: Array<Record<string, unknown>> = []
 
+      let releaseAuthorization = () => {}
+      const pendingAuthorization = new Promise<void>(resolve => { releaseAuthorization = resolve })
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString()
         const json = (payload: unknown) =>
@@ -1762,7 +1773,7 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
             editable: true,
             speech: {
               live_provider: 'apple_local',
-              file_provider: 'deepseek',
+              file_provider: fileProvider,
               providers: {
                 deepseek: { destinations: { file: 'https://deepseek.example/v1/tools/asr' } },
               },
@@ -1772,6 +1783,7 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
         if (url.includes('/live/v2/meetings/m-file-resume/speech-authorization') && init?.method === 'PUT') {
           const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
           authPuts.push(body)
+          if (_label === 'cancel during authorization' || _label === 'switch during authorization') await pendingAuthorization
           return json({
             state: 'authorized',
             provider: 'deepseek',
@@ -1794,6 +1806,7 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
                 provider: 'deepseek',
                 kind: 'file',
                 destination: authDest,
+                settings_revision: _label === 'unversioned grant' ? undefined : _label === 'old settings' ? 3 : 4,
                 audio_digest: _label === 'changed digest' ? 'digest-other' : 'digest-abc',
                 sources: [...authSources],
               },
@@ -1823,11 +1836,21 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
       try {
         const { unmount } = render(<App />)
         const resumeBtn = await screen.findByRole('button', { name: '继续导入（从 01:00）' })
+        const switchBack = () => act(() => {
+          for (const provider of ['apple_local', 'deepseek']) {
+            fireEvent(window, new CustomEvent('zsjh-native-state', {
+              detail: { ...window.__ZSJH_NATIVE__, speechFileProvider: provider },
+            }))
+          }
+        })
+        if (_label === 'input switched back') switchBack()
         fireEvent.click(resumeBtn)
 
         if (requiresReconsent) {
           expect(nativeCalls.some((c) => c.action === 'resumeAudioImport')).toBe(false)
           expect(await screen.findByText('允许上传音频继续转写？')).toBeInTheDocument()
+          expect(screen.getByText(/本次将沿用原任务的云端服务继续转写，不会更改当前偏好/)).toBeInTheDocument()
+          expect(screen.getByText('https://deepseek.example/v1/tools/asr')).toBeInTheDocument()
           const confirmBtn = screen.getByRole('button', { name: '允许并继续转写' })
           expect(confirmBtn).toBeDisabled()
           fireEvent.click(screen.getByRole('checkbox', { name: '同意上传选定文件进行转写' }))
@@ -1840,13 +1863,45 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
           expect(authPuts).toHaveLength(0)
         }
 
-        await waitFor(() =>
-          expect(nativeCalls).toContainEqual({
-            action: 'resumeAudioImport',
-            meetingId: 'm-file-resume',
-            fileId: 'file-local-1',
-          }),
-        )
+        if (_label === 'switch during authorization') {
+          switchBack()
+          await act(async () => { releaseAuthorization(); await pendingAuthorization })
+          expect(nativeCalls.some(c => c.action === 'useMeetingAudio' || c.action === 'resumeAudioImport')).toBe(false)
+          unmount()
+          return
+        }
+        if (_label === 'cancel during authorization') {
+          fireEvent.click(screen.getByRole('button', { name: '取消' }))
+          fireEvent.click(resumeBtn)
+          await act(async () => { releaseAuthorization(); await pendingAuthorization })
+          expect(screen.getByText('允许上传音频继续转写？')).toBeInTheDocument()
+          expect(nativeCalls.some(c => c.action === 'useMeetingAudio' || c.action === 'resumeAudioImport')).toBe(false)
+          unmount()
+          return
+        }
+        await waitFor(() => expect(nativeCalls).toContainEqual(expect.objectContaining({
+          action: 'useMeetingAudio', meetingId: 'm-file-resume', fileId: 'imp-1:file', requestId: expect.any(String),
+        })))
+        const requestId = nativeCalls.find(c => c.action === 'useMeetingAudio')?.requestId
+        if (_label === 'switch during recording read') switchBack()
+        fireEvent(window, new CustomEvent('zsjh-native-state', {
+          detail: { ...window.__ZSJH_NATIVE__, audioSelectionRequestId: 'old-dialog', audioFileError: '旧请求失败' },
+        }))
+        expect(nativeCalls.some(c => c.action === 'resumeAudioImport')).toBe(false)
+        fireEvent(window, new CustomEvent('zsjh-native-state', {
+          detail: {
+            ...window.__ZSJH_NATIVE__, audioSelectionRequestId: requestId,
+            audioFile: { ...window.__ZSJH_NATIVE__?.audioFile, id: 'file-restored' },
+          },
+        }))
+        if (_label === 'switch during recording read') {
+          expect(nativeCalls.some(c => c.action === 'resumeAudioImport')).toBe(false)
+          unmount()
+          return
+        }
+        await waitFor(() => expect(nativeCalls).toContainEqual({
+          action: 'resumeAudioImport', meetingId: 'm-file-resume', fileId: 'file-restored',
+        }))
         unmount()
       } finally {
         globalThis.fetch = originalFetch

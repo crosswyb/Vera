@@ -173,6 +173,63 @@ class AudioImportTest(unittest.TestCase):
         self.assert_saved_transcripts("先核对预算。", "先核对合同。")
         self.assertEqual(self.wb.transcript(self.owner, self.mid)["segment_count"], 1)
 
+    def test_duplicate_import_fails_before_creating_a_meeting_or_directory(self):
+        self.job = self.job.model_copy(update={"audio_digest": hashlib.sha256(b"selected file").hexdigest()})
+        self.begin()
+        payload = {"title": "重复导入", "input_kind": "audio_file", "audio_digest": self.job.audio_digest}
+        root = self.root / "meetings"
+        before = set(root.iterdir())
+        response = self.client.post("/live/v2/meetings", json=payload, headers=self.owner_headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("原会议", response.get_data(as_text=True))
+        self.assertEqual(set(root.iterdir()), before)
+        self.assertEqual([m["id"] for m in self.wb.home(self.owner)["meetings"]], [self.mid])
+
+        self.finish("failed")
+        retry = self.client.post("/live/v2/meetings", json=payload, headers=self.owner_headers)
+        self.assertEqual(retry.status_code, 201)
+        self.assertNotIn(self.job.audio_digest, retry.get_data(as_text=True))
+        self.assertNotIn("audio_import", retry.get_json())
+        self.wb.begin_import(self.agent, retry.get_json()["id"], self.job)
+
+    def test_saved_recording_routes_back_to_original_meeting_before_new_import(self):
+        self.saved_recording("第一次转写。")
+        payload = {"title": "从同一来源导入", "input_kind": "audio_file", "audio_digest": self.job.audio_digest}
+        self.assertEqual(self.client.post("/live/v2/meetings", json=payload, headers=self.owner_headers).status_code, 409)
+        self.retranscription("in-original")
+
+    def test_bind_checks_source_before_writing_permissions_and_never_claims_the_digest(self):
+        self.job = self.job.model_copy(update={"audio_digest": hashlib.sha256(b"in progress").hexdigest()})
+        self.begin()
+        pending = self.wb.create(self.owner, NewMeeting(title="待绑定", input_kind="audio_file"))
+        url = f"/live/v2/meetings/{pending['id']}/permissions"
+        rejected = self.client.post(url, json={"audio_digest": self.job.audio_digest}, headers=self.owner_headers)
+        self.assertEqual(rejected.status_code, 409)
+        after = self.wb.snapshot(self.owner, pending["id"])["meeting"]
+        self.assertEqual(after["permissions"], pending["permissions"])
+        self.assertEqual(after["generation"], pending["generation"])
+
+        fresh = hashlib.sha256(b"other file").hexdigest()
+        accepted = self.client.post(url, json={"audio_digest": fresh}, headers=self.owner_headers)
+        self.assertEqual(accepted.status_code, 200)
+        self.assertNotIn(fresh, accepted.get_data(as_text=True))
+        self.assertEqual(self.wb.audio_source(self.owner, fresh), {})
+        self.assertNotIn("audio_digest", self.wb.snapshot(self.owner, pending["id"])["meeting"]["permissions"])
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{self.mid}/permissions",
+            json={"audio_digest": fresh}, headers=self.owner_headers).status_code, 409)
+
+    def test_import_preflight_is_optional_and_only_for_file_input(self):
+        digest = hashlib.sha256(b"file").hexdigest()
+        url = "/live/v2/meetings"
+        legacy = self.client.post(url, json={"title": "旧版新建"}, headers=self.owner_headers)
+        self.assertEqual(legacy.status_code, 201)
+        mid = legacy.get_json()["id"]
+        response = self.client.post(url, json={"title": "直播", "audio_digest": digest}, headers=self.owner_headers)
+        self.assertEqual(response.status_code, 400)
+        consent = f"{url}/{mid}/permissions"
+        self.assertEqual(self.client.post(consent, json={"audio_digest": digest}, headers=self.owner_headers).status_code, 409)
+        self.assertEqual(self.client.post(consent, json={}, headers=self.owner_headers).status_code, 200)
+
     def test_failed_copy_does_not_claim_the_only_usable_audio_identity(self):
         self.job = self.job.model_copy(update={"audio_digest": hashlib.sha256(b"failed copy").hexdigest()})
         self.begin()

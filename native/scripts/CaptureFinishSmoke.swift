@@ -9,6 +9,15 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!, path = url.path
+        if path == "/live/v2/settings" {
+            precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-owner")
+            let settings = #"{"revision":8,"speech":{"live_provider":"dashscope","file_provider":"deepseek"}}"#
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(settings.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-agent")
         let isFinish = path.hasSuffix("/capture/finish")
         precondition(isFinish || path.hasSuffix("/audio-events"))
@@ -140,6 +149,188 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifyWorkspacePreferences() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let a = SpeakerQAWorkspace(root: root.appendingPathComponent("first"), cleanupOnly: false)
+        let b = SpeakerQAWorkspace(root: root.appendingPathComponent("second"), cleanupOnly: false)
+        let signed = workspacePreferences(stateDirectory: a.state, hasTeamID: true)
+        precondition(signed === UserDefaults.standard, "Signed hosts retain their original preference domain")
+        let first = DesktopController(speakerQA: a)
+        let other = DesktopController(speakerQA: b)
+        guard let prefs = first.preferences, let otherPrefs = other.preferences,
+              prefs !== UserDefaults.standard, otherPrefs !== UserDefaults.standard else {
+            preconditionFailure("A test workspace must never use the installed application preference domain")
+        }
+        defer {
+            prefs.removePersistentDomain(forName: workspacePreferenceDomain(a.state))
+            otherPrefs.removePersistentDomain(forName: workspacePreferenceDomain(b.state))
+        }
+        precondition(workspacePreferenceDomain(a.state) != workspacePreferenceDomain(b.state))
+        precondition(workspacePreferenceDomain(a.state) == workspacePreferenceDomain(a.root.appendingPathComponent("./state/")))
+        first.applyThemePreference("dark")
+        prefs.set("b", forKey: "layoutPreference")
+        prefs.set("compact", forKey: "densityPreference")
+        first.selectInput(.microphone)
+        first.selectInput(.system)
+        let restored = DesktopController(speakerQA: a)
+        precondition(restored.themePreference == "dark" && restored.layoutPreference == "b")
+        precondition(restored.densityPreference == "compact")
+        precondition(restored.liveInput.input == .system && restored.liveInput.revision == 2)
+        let independent = DesktopController(speakerQA: b)
+        precondition(independent.themePreference == "system" && independent.layoutPreference == "a")
+        precondition(independent.densityPreference == "comfortable")
+        precondition(independent.liveInput.input == .system && independent.liveInput.revision == 0)
+        NSApp.appearance = nil
+        print("Workspace preference isolation passed: signed default, two unsigned state roots, same-root reload.")
+    }
+
+    @MainActor static func verifyLiveInputSelection() throws {
+        let domain = "vera.source-test." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: domain)!
+        defer { preferences.removePersistentDomain(forName: domain) }
+        preferences.set("microphone", forKey: "liveAudioInput")
+        let host = DesktopController()
+        host.liveInput = LiveInputSelection(defaults: preferences)
+        precondition(host.liveInput.input == .microphone && host.liveInput.revision == 0)
+
+        func registeredRevision(_ input: LiveAudioInput, provider: String = "dashscope") throws -> Int? {
+            let data = try host.recordingBody(epoch: "fixture", input: input, provider: provider, speakerReady: true)
+            let request = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(request["sources"] as? [String] == input.sources.map(\.rawValue))
+            return request["source_revision"] as? Int
+        }
+        let planned = try registeredRevision(.both)
+        precondition(planned == 1 && host.liveInput.revision == 0, "Registration changed the selection before startup")
+        host.selectInput(.both)
+        host.selectInput(.both)
+        let registered = try registeredRevision(.both)
+        precondition(registered == planned && host.liveInput.revision == 1)
+        host.selectInput(.microphone)
+        let restored = LiveInputSelection(defaults: UserDefaults(suiteName: domain)!)
+        precondition(restored.input == .microphone && restored.revision == 2,
+                     "Returning to the previous source must not restore a prior cloud grant")
+        for local in ["apple_local", "qwen_local"] {
+            let revision = try registeredRevision(.system, provider: local)
+            precondition(revision == nil)
+        }
+        preferences.set(9_007_199_254_740_991, forKey: "liveAudioInputRevision")
+        host.liveInput = LiveInputSelection(defaults: preferences)
+        let wrapped = try registeredRevision(.system)
+        host.selectInput(.system)
+        precondition(wrapped == 1 && host.liveInput.revision == 1)
+        print("Audio input revision passed (projection, repeat, reload, local registration, JS upper bound).")
+    }
+
+    @MainActor static func verifySpeechSelectionIsolation() async throws {
+        let host = DesktopController()
+        host.port = 9999
+        host.ownerToken = "fixture-owner"
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [FixtureCaptureAck.self]
+        host.session = URLSession(configuration: transport)
+        defer { host.session.invalidateAndCancel() }
+        let local = ExpectedSpeech(message: ["expectedSpeechProvider": "apple_local"])!
+        try host.verifySpeechSelection(local, provider: host.speechFileProvider)
+        let menuChoices = ["apple_local", "qwen_local"].map { provider in
+            let choice = ExpectedSpeech(localProvider: provider)!
+            precondition(choice.provider == provider && choice.revision == nil)
+            return choice
+        }
+        try await host.refreshSpeechConfiguration()
+        precondition(ExpectedSpeech(localProvider: host.speechLiveProvider) == nil,
+                     "Cloud speech must go through the workbench confirmation flow")
+        for choice in menuChoices {
+            try host.verifySpeechSelection(choice, provider: choice.provider)
+            do {
+                try host.verifySpeechSelection(choice, provider: host.speechLiveProvider)
+                preconditionFailure("A local menu action changed to cloud during refresh")
+            } catch let error as DesktopError {
+                precondition(error.message.contains("重新确认"))
+            }
+        }
+        for provider in [host.speechFileProvider, host.speechLiveProvider] {
+            let prior = ExpectedSpeech(message: ["expectedSpeechProvider": provider, "expectedSpeechRevision": 7])!
+            for stale in [local, prior] {
+                do {
+                    try host.verifySpeechSelection(stale, provider: provider)
+                    preconditionFailure("Stale speech settings were accepted")
+                } catch let error as DesktopError {
+                    precondition(error.message.contains("重新确认"))
+                }
+            }
+            let current = ExpectedSpeech(message: ["expectedSpeechProvider": provider, "expectedSpeechRevision": 8])!
+            try host.verifySpeechSelection(current, provider: provider)
+            try host.verifySpeechSelection(nil, provider: provider)
+        }
+        precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek"]) == nil)
+        precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek", "expectedSpeechRevision": true]) == nil)
+        print("Speech selection refresh passed (file/live, provider change, revision change, retry, legacy, local menu).")
+    }
+
+    @MainActor static func verifyAudioSelectionIsolation() async throws {
+        let host = DesktopController()
+        func sample(_ id: String) -> SelectedAudio {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).wav")
+            return SelectedAudio(id: id, url: url,
+                                 info: AudioFileInfo(name: url.lastPathComponent, durationMS: 500, bytes: 16_044),
+                                 digest: String(repeating: "a", count: 64))
+        }
+        let first = sample("first")
+        let second = sample("second")
+        host.readAudioSelection(requestID: "previous", fallback: "fixture") { first }
+        await host.audioSelectionTask?.value
+        let picker = UUID()
+        host.pendingAudioPicker = (picker, "retry")
+        host.finishAudioPicker(token: picker, url: nil)
+        precondition(host.selectedAudio?.id == first.id && host.audioSelectionRequestID == "previous",
+                     "Cancelling the system picker lost the existing retry selection")
+
+        let abandoned = UUID()
+        host.pendingAudioPicker = (abandoned, "discarded")
+        host.discardAudioSelection(requestID: "discarded")
+        host.finishAudioPicker(token: abandoned, url: second.url)
+        precondition(host.audioSelectionTask == nil && host.selectedAudio?.id == first.id,
+                     "A late picker callback replaced a different selection")
+
+        host.selectedAudioError = "previous error"
+        host.useMeetingAudio(meeting: "m", fileID: "recording", requestID: "resume")
+        precondition(host.selectedAudio == nil && host.selectedAudioError.isEmpty && host.audioSelectionRequestID == "resume",
+                     "Meeting audio reused a previous file or error before lookup completed")
+        let lookup = host.audioSelectionTask
+        host.discardAudioSelection(requestID: "previous")
+        precondition(lookup?.isCancelled == false, "Stale discard cancelled a new meeting lookup")
+        host.discardAudioSelection(requestID: "resume")
+        await lookup?.value
+        precondition(lookup?.isCancelled == true && host.audioSelectionRequestID == nil && host.selectedAudio == nil)
+
+        // Simulate a non-cooperative reader returning after a same-dialog change or a new dialog.
+        for lateFailure in [false, true] {
+            var release: CheckedContinuation<Void, Never>?
+            host.readAudioSelection(requestID: "a", fallback: "fixture") {
+                await withCheckedContinuation { release = $0 }
+                if lateFailure { throw DesktopError(message: "obsolete failure") }
+                return first
+            }
+            let obsolete = host.audioSelectionTask
+            while release == nil { await Task.yield() }
+            let next = lateFailure ? "b" : "a"
+            host.readAudioSelection(requestID: next, fallback: "fixture") { second }
+            await host.audioSelectionTask?.value
+            release?.resume()
+            await obsolete?.value
+            precondition(host.selectedAudio?.id == second.id && host.audioSelectionRequestID == next
+                         && host.selectedAudioError.isEmpty, "An obsolete selection overwrote the newer file")
+            host.discardAudioSelection(requestID: next)
+            precondition(host.selectedAudio == nil && host.audioSelectionRequestID == nil)
+        }
+        host.readAudioSelection(requestID: "failed", fallback: "fixture") { throw DesktopError(message: "current failure") }
+        await host.audioSelectionTask?.value
+        precondition(host.audioSelectionRequestID == "failed" && host.selectedAudioError == "current failure")
+        host.discardAudioSelection(requestID: "failed")
+        precondition(host.selectedAudioError.isEmpty && host.audioSelectionRequestID == nil)
+        print("Audio selection isolation passed (picker cancel, meeting lookup, late callbacks and matched discard).")
+    }
+
     @MainActor static func verifySpeakerReceipts() async throws {
         let sid = "ls_9_23456789abcd"
         let active: [String: Any] = ["capture_epoch": "e", "speaker_live": ["enabled": true, "live_session_id": sid]]
@@ -791,6 +982,7 @@ extension DesktopController {
         preRegHost.backend = completed.1
         preRegHost.helper = completed.1
         preRegHost.fileModelState = "installed"
+        preRegHost.audioSelectionRequestID = "retry-after-pre-registration"
         preRegHost.selectedAudio = SelectedAudio(
             id: "file-smoke-1",
             url: wavURL,
@@ -799,6 +991,7 @@ extension DesktopController {
         )
         // Unloaded webView URL simulates pre-registration failure before /audio-import commits
         preRegHost.beginFileImport(meeting: "wb-unregistered-import", fileID: "file-smoke-1")
+        preRegHost.discardAudioSelection(requestID: "retry-after-pre-registration")
         let preRegDeadline = ContinuousClock.now.advanced(by: .seconds(2))
         while preRegHost.fileTask != nil, .now < preRegDeadline {
             try await Task.sleep(for: .milliseconds(10))
@@ -807,6 +1000,7 @@ extension DesktopController {
                     preRegHost.captureFinish == "failed" &&
                     preRegHost.captureFinishMeetingId == "wb-unregistered-import" &&
                     preRegHost.selectedAudio?.id == "file-smoke-1" &&
+                    preRegHost.audioSelectionRequestID == "retry-after-pre-registration" &&
                     !preRegHost.selectedAudioError.isEmpty,
                     "pre-registration file import failure dropped meeting attribution or cleared selectedAudio")
 
@@ -2148,6 +2342,10 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        DesktopController.verifyWorkspacePreferences()
+        try DesktopController.verifyLiveInputSelection()
+        try await DesktopController.verifySpeechSelectionIsolation()
+        try await DesktopController.verifyAudioSelectionIsolation()
         try await DesktopController.verifyHostAuditContracts()
         try DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()

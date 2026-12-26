@@ -23,7 +23,8 @@ from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
-    EditQuestion, MeetingControl, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, RecordingStart,
+    EditQuestion, MeetingControl, MeetingPermissions, MeetingPermissionsUpdate, NewMeeting, NewQuestion,
+    QuestionAction, RecordingStart,
     RenameMeeting, SceneGateOverride, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
     SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
 
@@ -1000,7 +1001,8 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/permissions")
     def workbench_permissions(mid):
-        return jsonify(wb.permissions(g.member, mid, body(MeetingPermissions), require_recipient=True))
+        value = body(MeetingPermissionsUpdate)
+        return jsonify(wb.permissions(g.member, mid, value, require_recipient=True, audio_digest=value.audio_digest))
 
     @app.post("/live/v2/meetings/<mid>/questions")
     def workbench_question(mid):

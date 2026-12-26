@@ -130,8 +130,10 @@ class SpeechWorkbench:
                     settings, value.provider, kind, custom_hotwords)
                 scope = {'state': 'authorized', 'provider': value.provider, 'kind': kind,
                          'destination': destination, 'sources': sorted(set(value.sources)),
-                         'custom_hotwords': custom_hotwords,
+                         'custom_hotwords': custom_hotwords, 'settings_revision': settings.revision,
                          'vocabulary_destination': vocab_dest, 'version': version}
+                if value.source_revision is not None:
+                    scope['source_revision'] = value.source_revision
                 # Showing the same scope twice must not invalidate a running lease.
                 if kind == 'file':
                     existing_digest = meeting.get('audio_import', {}).get('audio_digest')
@@ -139,18 +141,25 @@ class SpeechWorkbench:
                     require(scope['audio_digest'], '请选择音频后重新确认上传', 409)
                     require(not existing_digest or scope['audio_digest'] == existing_digest,
                             '音频与本场原始录音不一致，请重新选择', 409)
-                if (all(previous.get(key) == scope[key] for key in ('state', 'provider', 'kind', 'destination', 'sources'))
+                if (previous.get('version') is not None
+                        and all(previous.get(key) == scope[key]
+                                for key in ('state', 'provider', 'kind', 'destination', 'sources'))
                         and previous.get('audio_digest') == scope.get('audio_digest')
                         and previous.get('custom_hotwords', []) == custom_hotwords
                         and previous.get('vocabulary_destination', '') == vocab_dest):
-                    return previous
+                    if (previous.get('settings_revision') == settings.revision
+                            and previous.get('source_revision') == value.source_revision):
+                        return previous
+                    # A fresh confirmation of the same destination and sources
+                    # updates registration consent without cutting a live lease.
+                    scope['version'] = previous['version']
             scope.update(updated_at=time.time(), actor_id=principal['id'])
             meeting['speech_authorization'] = scope
             self._event(db, meeting, 'speech.authorization', scope)
             self._save(db, meeting)
             return scope
 
-    def _configured_speech(self, meeting, provider, kind, sources, revision):
+    def _configured_speech(self, meeting, provider, kind, sources, revision, *, resume=False):
         """Validate registration while the meeting transaction is held."""
         settings = self.provider_settings.current
         if revision is not None:
@@ -163,6 +172,14 @@ class SpeechWorkbench:
         require(settings.speech.available(provider, kind), '语音服务还未通过测试', 409)
         session = settings.speech.session(provider, kind)
         scope = meeting.get('speech_authorization', {})
+        confirmed_revision = scope.get('settings_revision')
+        if resume and 'settings_revision' not in scope:
+            # Older grants have no revision. Only the already registered job
+            # can attest to the settings used with this exact authorization.
+            job = meeting.get('audio_import', {})
+            if scope.get('version') is not None and job.get('authorization_version') == scope['version']:
+                confirmed_revision = job.get('settings_revision')
+        require(confirmed_revision == settings.revision, '请主持人重新确认本场音频上传服务和音源', 409)
         expected_hotwords = self._cloud_hotwords_for_scope(settings, provider, kind)
         expected_vocab_dest = self._cloud_vocabulary_destination_for_scope(
             settings, provider, kind, expected_hotwords)
@@ -180,6 +197,9 @@ class SpeechWorkbench:
         require(all(epoch['state'] in CAPTURE_SAVED for epoch in epochs.values()), '请先完成上一轮录音收尾', 409)
         require(value.recording_id not in epochs, '录音标识已使用', 409)
         speech = self._configured_speech(meeting, value.provider, 'live', value.sources, value.settings_revision)
+        if value.provider not in LOCAL_SPEECH_PROVIDERS:
+            require(meeting['speech_authorization'].get('source_revision') == value.source_revision,
+                    '收听音源已变化，请重新确认', 409)
         epochs[value.recording_id] = {**speech, 'state': 'recording', 'sources': sorted(value.sources), 'gaps': [],
                                       'started_at': time.time()}
 
