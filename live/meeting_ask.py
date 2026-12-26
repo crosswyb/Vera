@@ -29,7 +29,14 @@ from live.model_budget import ModelBudget
 from live.model_transport import ModelHTTPError, ModelRequestError, ModelSessions
 from live.output_validation import OutputValidationError, failure_details, failure_message
 from live.speaker_ask_guard import PersonAsk, local_speaker_answer, parse_person_ask
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE,
+    WB_ASK_TURN_MULTI_OR_LEGACY_WHERE,
+    WB_ASK_TURN_SINGLE_MID_WHERE,
+    require,
+    safe_json_instr_needle,
+)
 from live.workbench_contracts import Contract, SourceRef
 from live.workbench_runtime import OutcomeUnknown, TextModel
 
@@ -618,19 +625,61 @@ class MeetingAsk:
         db.execute("DELETE FROM records WHERE kind=? AND id>? AND id<?",
                    (TURN_KIND, sid + ":", sid + ";"))
 
-    def _purge_source_turns(self, db, mid, project, segment_id, revision):
-        db.execute("PRAGMA secure_delete=ON")
-        rows = db.execute(
-            """SELECT id, data FROM records
-               WHERE kind=? AND json_extract(data,'$.project')=?
-                 AND EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
-                            WHERE json_extract(ref.value,'$.meeting_id')=?
-                              AND json_extract(ref.value,'$.segment_id')=?
-                              AND json_extract(ref.value,'$.revision')=?)""",
-            (TURN_KIND, project, mid, segment_id, revision),
-        ).fetchall()
+    def _purge_source_turns_batch(self, db, mid, project, pairs):
+        target_pairs = {(sid, rev) for sid, rev in pairs}
+        if not target_pairs:
+            return
+        mid_needle = safe_json_instr_needle(mid)
+        seg_needle = (
+            safe_json_instr_needle(next(iter(target_pairs))[0])
+            if len(target_pairs) == 1
+            else None
+        )
+        single_sql = (
+            f"SELECT id, data FROM records WHERE {WB_ASK_TURN_SINGLE_MID_WHERE}"
+            " AND json_extract(data,'$.project')=?"
+            " AND json_extract(data,'$.source_meeting_ids[0]')=?"
+            " AND json_type(data,'$.provenance')='array'"
+            " AND json_array_length(data,'$.provenance')>0"
+        )
+        single_params = [project, mid]
+        if seg_needle is not None:
+            single_sql += " AND instr(data,?)>0"
+            single_params.append(seg_needle)
+
+        multi_sql = (
+            f"SELECT id, data FROM records WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}"
+            " AND json_extract(data,'$.project')=?"
+            " AND json_type(data,'$.provenance')='array'"
+            " AND json_array_length(data,'$.provenance')>0"
+        )
+        multi_params = [project]
+        if mid_needle is not None:
+            multi_sql += " AND instr(data,?)>0"
+            multi_params.append(mid_needle)
+        if seg_needle is not None:
+            multi_sql += " AND instr(data,?)>0"
+            multi_params.append(seg_needle)
+
+        rows = db.execute(single_sql, single_params).fetchall()
+        rows.extend(db.execute(multi_sql, multi_params).fetchall())
+        if not rows:
+            return
+        matched = []
         for row_id, raw in rows:
             rec = json.loads(raw)
+            prov = rec.get("provenance")
+            if isinstance(prov, list) and any(
+                isinstance(ref, dict)
+                and ref.get("meeting_id") == mid
+                and (ref.get("segment_id"), ref.get("revision")) in target_pairs
+                for ref in prov
+            ):
+                matched.append((row_id, rec))
+        if not matched:
+            return
+        db.execute("PRAGMA secure_delete=ON")
+        for row_id, rec in matched:
             preserved_mids = self._turn_meeting_ids_from_record(rec)
             if isinstance(mid, str) and mid and mid not in preserved_mids:
                 preserved_mids.append(mid)
@@ -652,10 +701,19 @@ class MeetingAsk:
             rec.pop("artifact_ids", None)
             self.store._put(db, TURN_KIND, row_id, rec)
 
+    def purge_segments(self, db, mid, project, revisions):
+        # Caller holds LiveStore.transaction(); never acquire self.lock or mutate
+        # self.sessions here (canonical lock order: self.lock -> store transaction).
+        if not revisions:
+            return
+        pairs = list(revisions.items()) if isinstance(revisions, dict) else list(revisions)
+        if pairs:
+            self._purge_source_turns_batch(db, mid, project, pairs)
+
     def purge_segment(self, db, mid, project, segment_id, revision):
         # Caller holds LiveStore.transaction(); never acquire self.lock or mutate
         # self.sessions here (canonical lock order: self.lock -> store transaction).
-        self._purge_source_turns(db, mid, project, segment_id, revision)
+        self._purge_source_turns_batch(db, mid, project, [(segment_id, revision)])
 
     def _stored_artifact_selection(self, db, project, owner_id, question, rid):
         if not owner_id or not rid or not question:
@@ -671,14 +729,23 @@ class MeetingAsk:
     def purge_meeting(self, db, mid, project):
         """Run inside the meeting deletion fence. In-flight readers must recheck it."""
         db.execute("PRAGMA secure_delete=ON")
+        wipe_set = (
+            "UPDATE records SET data=json_set(data,'$.status','forgotten','$.question','',"
+            "'$.meeting_id',NULL,'$.source','','$.topic','','$.answer','',"
+            "'$.answer_literals',json('[]'),'$.citations',json('[]'),"
+            "'$.coverage',json('[]'),'$.uncertainty',json('[]'),"
+            "'$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','',"
+            "'$.source_meeting_ids',json('[]'),'$.artifact_receipt',NULL,'$.artifact_ids',json('[]'))"
+        )
+        mid_needle = safe_json_instr_needle(mid)
+        multi_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+        multi_params = [project, *([mid_needle] if mid_needle is not None else []), mid, mid, mid, mid, mid, mid, mid]
+        # Run multi/legacy branch before single-source so wiped single-source rows
+        # (source_meeting_ids -> []) are not re-visited in the same purge.
         affected_turn_rows = db.execute(
-            """UPDATE records SET data=json_set(data,'$.status','forgotten','$.question','',
-                 '$.meeting_id',NULL,'$.source','','$.topic','','$.answer','',
-                 '$.answer_literals',json('[]'),'$.citations',json('[]'),
-                 '$.coverage',json('[]'),'$.uncertainty',json('[]'),
-                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','',
-                 '$.source_meeting_ids',json('[]'),'$.artifact_receipt',NULL,'$.artifact_ids',json('[]'))
-               WHERE kind=? AND json_extract(data,'$.project')=?
+            f"""{wipe_set}
+               WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}
+                 AND json_extract(data,'$.project')=?{multi_instr}
                  AND (json_extract(data,'$.meeting_id')=?
                       OR json_extract(data,'$.source')=?
                       OR EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
@@ -694,16 +761,24 @@ class MeetingAsk:
                           AND EXISTS(SELECT 1 FROM json_each(data,'$.source_meeting_ids') AS sm
                                      WHERE sm.value=?)))
                RETURNING id""",
-            (TURN_KIND, project, mid, mid, mid, mid, mid, mid, mid),
+            multi_params,
         ).fetchall()
+        affected_turn_rows.extend(
+            db.execute(
+                f"""{wipe_set}
+                   WHERE {WB_ASK_TURN_SINGLE_MID_WHERE}
+                     AND json_extract(data,'$.project')=?
+                     AND json_extract(data,'$.source_meeting_ids[0]')=?
+                   RETURNING id""",
+                (project, mid),
+            ).fetchall()
+        )
         affected_sids = {row[0].split(":", 1)[0] for row in affected_turn_rows}
         artifact_rows = db.execute(
-            """SELECT id, data FROM records
-               WHERE kind=? AND json_extract(data,'$.project')=?
-                 AND json_extract(data,'$.status')!='forgotten'
-                 AND json_type(data,'$.artifact_receipt') IS NOT NULL
-                 AND json_type(data,'$.artifact_receipt')!='null'""",
-            (TURN_KIND, project),
+            f"""SELECT id, data FROM records
+               WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}
+                 AND json_extract(data,'$.project')=?""",
+            (project,),
         ).fetchall()
         session_map = {}
         if artifact_rows:

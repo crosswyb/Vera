@@ -116,7 +116,74 @@ WB_MEETING_NESTED_PATH_WHERE = (
     " OR instr(coalesce(json_extract(data,'$.output_root'),''), '//') > 0"
     ")"
 )
+WB_ASK_TURN_SINGLE_MID_WHERE = (
+    "kind='wb_ask_turn'"
+    " AND json_type(data,'$.source_meeting_ids')='array'"
+    " AND json_array_length(data,'$.source_meeting_ids')=1"
+)
+WB_ASK_TURN_MULTI_OR_LEGACY_WHERE = (
+    "kind='wb_ask_turn'"
+    " AND (json_type(data,'$.source_meeting_ids') IS NOT 'array'"
+    "      OR json_array_length(data,'$.source_meeting_ids')!=1)"
+)
+WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE = (
+    "kind='wb_ask_turn'"
+    " AND json_extract(data,'$.status')!='forgotten'"
+    " AND json_extract(data,'$.artifact_receipt') IS NOT NULL"
+)
+WB_OBS_ART_MTOK_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.state')='written'"
+    " AND json_extract(data,'$.meeting_token') IS NOT NULL"
+)
+WB_OBS_ART_XMID_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.state')='written'"
+    " AND (json_extract(data,'$.meeting_token') IS NULL"
+    "      OR (json_extract(data,'$.kind')='knowledge'"
+    "          AND (json_type(data,'$.knowledge_sources') IS NOT 'array'"
+    "               OR json_array_length(data,'$.knowledge_sources')!=1"
+    "               OR json_extract(data,'$.knowledge_sources[0]')!=json_extract(data,'$.meeting_id'))))"
+)
+WB_OBS_ART_KNOW_SOURCES_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_type(data,'$.knowledge_sources')='array'"
+)
+WB_OBS_BIND_REUSABLE_WHERE = (
+    "kind='wb_obsidian_binding'"
+    " AND json_extract(data,'$.scope')='reusable'"
+)
+WB_SPK_OWNER_REC_WHERE = (
+    "kind IN ('wb_speaker_profile','wb_speaker_profile_sample',"
+    "'wb_speaker_named_reading','wb_speaker_local_grant')"
+)
+WB_SPK_SAMPLE_ACTIVE_WHERE = (
+    "kind='wb_speaker_profile_sample'"
+    " AND json_extract(data,'$.state')!='removed'"
+)
+WB_SPK_EV_HIST_ACTIVE_WHERE = (
+    "kind='wb_speaker_evidence_history'"
+    " AND json_extract(data,'$.enabled')=1"
+)
+WB_SPK_EV_LINK_PERSON_WHERE = (
+    "kind IN ('wb_speaker_evidence_link','wb_speaker_evidence_history')"
+    " AND json_extract(data,'$.person_id') IS NOT NULL"
+)
 _ETAG_TOKEN_RE = re.compile(r'(?:W/)?"[^"]*"')
+
+
+def safe_json_instr_needle(value):
+    """Return value if it is guaranteed unescaped inside serialized JSON strings."""
+    if (
+        isinstance(value, str)
+        and value
+        and value.isascii()
+        and '"' not in value
+        and "\\" not in value
+        and all(ord(ch) >= 32 for ch in value)
+    ):
+        return value
+    return None
 
 
 def _etag_opaque(tag):
@@ -257,6 +324,10 @@ class LiveStore:
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
+                    "idx_wb_ask_turn_single_mid", "idx_wb_ask_turn_multi_or_legacy", "idx_wb_ask_turn_active_artifact",
+                    "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
+                    "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
+                    "idx_wb_spk_ev_hist_active", "idx_wb_spk_ev_link_person",
                 }
                 for obsolete in (
                     "idx_events_non_interim",
@@ -332,6 +403,39 @@ class LiveStore:
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
                 db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
                 db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_single_mid
+                    ON records(json_extract(data,'$.project'), json_extract(data,'$.source_meeting_ids[0]'), id)
+                    WHERE {WB_ASK_TURN_SINGLE_MID_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_multi_or_legacy
+                    ON records(json_extract(data,'$.project'), id)
+                    WHERE {WB_ASK_TURN_MULTI_OR_LEGACY_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_ask_turn_active_artifact
+                    ON records(json_extract(data,'$.project'), id)
+                    WHERE {WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_mtok
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.meeting_token'))
+                    WHERE {WB_OBS_ART_MTOK_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_xmid
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), id)
+                    WHERE {WB_OBS_ART_XMID_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
+                    ON records(json_extract(data,'$.project_id'), id)
+                    WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
+                    WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
+                    WHERE {WB_SPK_OWNER_REC_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_sample_proj_active
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.state'), id)
+                    WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_hist_active
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.purpose'), json_extract(data,'$.expires_at'), json_extract(data,'$.meeting_id'))
+                    WHERE {WB_SPK_EV_HIST_ACTIVE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_link_person
+                    ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
+                    WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)

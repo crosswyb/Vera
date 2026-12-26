@@ -16,7 +16,7 @@ from pydantic import Field, model_validator
 
 from live.contracts import Contract
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
-from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _all
+from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _active_samples, _all
 from live.store import LiveError, require
 
 JOB = "wb_speaker_match_qa_job"
@@ -119,11 +119,16 @@ class SpeakerMatchQA:
         # purpose plus this one-time selected B cut are checked independently.
         self._owners(db, agent, job)
         items = []
+        samples_by_profile = {}
+        sample_by_id = {}
+        for sid, sample in _active_samples(db, job["project_id"], state="active"):
+            samples_by_profile.setdefault(sample["profile_id"], []).append((sid, sample))
+            sample_by_id[sid] = sample
         for pid, profile in _all(db, PROFILE, "project_id", job["project_id"]):
             if profile["state"] != "available" or profile["owner_id"] != job["owner_id"]:
                 continue
-            for sid, sample in _all(db, SAMPLE, "profile_id", pid):
-                if (sample["state"] == "active" and "match_archived" in sample["consent"]["purposes"]
+            for sid, sample in samples_by_profile.get(pid, ()):
+                if ("match_archived" in sample["consent"]["purposes"]
                         and job["meeting_id"] in sample["consent"]["match_meetings"]
                         and self.profiles._source_current(db, sample)):
                     items.append({"profile_id": pid, "sample_id": sid, "sample_version": sample["version"],
@@ -134,7 +139,7 @@ class SpeakerMatchQA:
         require(len(items) <= MAX_GALLERY, "合成档案超出已校验范围", 409)
         result = []
         for item in sorted(items, key=lambda row: (row["profile_id"], row["sample_id"])):
-            sample = _get(db, SAMPLE, item["sample_id"])
+            sample = sample_by_id[item["sample_id"]]
             source = sample["source"]
             start, end = source["source_range"]
             # A and B must differ. The only exercised operating point is a
