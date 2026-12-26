@@ -290,6 +290,32 @@ def require(condition, message="没有此操作的权限", status=403, **details
 class _PooledConnection(sqlite3.Connection):
     """Only managed, current read snapshots may reuse a writer-local check."""
 
+    writable_blob_opened = False
+
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        self.handles.add(cursor)
+        return cursor
+
+    # sqlite3's convenience methods bypass an overridden cursor().
+    def execute(self, sql, parameters=(), /):
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, parameters, /):
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script, /):
+        return self.cursor().executescript(sql_script)
+
+    if hasattr(sqlite3.Connection, "blobopen"):
+        def blobopen(self, *args, **kwargs):
+            blob = super().blobopen(*args, **kwargs)
+            if not kwargs.get("readonly", False):
+                # Incremental writes bypass UPDATE triggers, even after closing the handle.
+                self.writable_blob_opened = True
+            self.handles.add(blob)
+            return blob
+
     def idle_writer_confirms(self, check):
         store = self.store_ref()
         if store is None:
@@ -1079,6 +1105,7 @@ class LiveStore:
                 identity = os.stat(self._resolved_path)
                 db.file_identity = (identity.st_dev, identity.st_ino)
                 db.store_ref = weakref.ref(self)
+                db.handles = weakref.WeakSet()
             db.row_factory = sqlite3.Row
             db.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
             db.execute(f"PRAGMA mmap_size={self._sqlite_mmap_bytes()}")
@@ -1095,6 +1122,16 @@ class LiveStore:
 
     def _release_conn(self, db, write, reusable=True):
         limit = SQLITE_WRITE_POOL_LIMIT if write else SQLITE_READ_POOL_LIMIT
+        # An unfinished statement can pin a WAL snapshot past COMMIT or END,
+        # even though in_transaction is false. Leave that connection with its
+        # caller instead of pooling it or closing their still-readable cursor.
+        if isinstance(db, _PooledConnection) and db.handles:
+            if not write:
+                with self._pool_lock:
+                    self._read_conn_dv.pop(id(db), None)
+            return
+        if isinstance(db, _PooledConnection) and db.writable_blob_opened:
+            reusable = False
         if write and reusable:
             try:
                 if db.execute("PRAGMA secure_delete").fetchone()[0]:

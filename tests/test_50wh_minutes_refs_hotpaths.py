@@ -667,6 +667,63 @@ class QueryPlanAndParityTests(unittest.TestCase):
             with store.read_transaction() as db:
                 self.assertFalse(_passage_meta_synced(db))
 
+    def test_open_cursor_cannot_carry_a_snapshot_into_the_next_checkout(self):
+        query = "SELECT * FROM wb_local_passage_meta ORDER BY passage_rowid"
+        for kind in ("writer", "reader"):
+            with self.subTest(kind=kind):
+                store = LiveStore(self.root / f"cursor-{kind}.sqlite3")
+                self.addCleanup(store.close)
+                with store.transaction() as writer:
+                    writer.executemany(
+                        "INSERT INTO wb_local_passage VALUES('m','d',?,0,'p','original')",
+                        [(str(i),) for i in range(3)],
+                    )
+                    refs_mod._ensure_passage_meta(writer)
+                    if kind == "writer":
+                        cursor = writer.execute(query)
+                        self.assertIsNotNone(cursor.fetchone())
+                    else:
+                        writer.execute("UPDATE wb_local_passage_meta SET text='stale'")
+                if kind == "writer":
+                    # COMMIT ended the explicit transaction, but the cursor
+                    # still pins the validating writer's old data_version.
+                    other = sqlite3.connect(store.path, isolation_level=None)
+                    try:
+                        other.execute("UPDATE wb_local_passage_meta SET text='external'")
+                    finally:
+                        other.close()
+                    store.sync_external_version()
+                else:
+                    with store.read_transaction() as reader:
+                        cursor = reader.cursor()
+                        cursor.execute(query)
+                        self.assertIsNotNone(cursor.fetchone())
+                        self.assertFalse(refs_mod._passage_meta_stats_match(reader))
+                    with store.transaction() as writer:
+                        refs_mod._ensure_passage_meta(writer)
+                with store.read_transaction() as current:
+                    exact = refs_mod._passage_meta_stats_match(current)
+                    self.assertEqual(_passage_meta_synced(current), exact)
+                    self.assertEqual(exact, kind == "reader")
+                # Retirement must not close a cursor owned by the caller.
+                self.assertEqual(len(cursor.fetchall()), 2)
+                cursor.close()
+
+    @unittest.skipUnless(hasattr(sqlite3.Connection, "blobopen"), "SQLite incremental BLOB I/O unavailable")
+    def test_incremental_write_invalidates_previous_passage_check(self):
+        store = LiveStore(self.root / "blob.sqlite3")
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            db.execute("INSERT INTO wb_local_passage VALUES('m','d','c',0,'p','original')")
+            refs_mod._ensure_passage_meta(db)
+            # Incremental BLOB writes do not run the table's UPDATE triggers.
+            with db.blobopen("wb_local_passage_meta", "text", 1) as blob:
+                blob.write(b"modified")
+            del blob
+        with store.read_transaction() as db:
+            self.assertEqual(db.execute("SELECT text FROM wb_local_passage_meta").fetchone()[0], "modified")
+            self.assertFalse(_passage_meta_synced(db))
+
     def test_passage_proof_can_fall_back_without_shadow_triggers(self):
         store = LiveStore(self.root / "defensive.sqlite3")
         self.addCleanup(store.close)
