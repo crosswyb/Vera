@@ -67,18 +67,200 @@ function readElementHeight(el: HTMLElement): number {
   return rectH > 0 ? Math.round(rectH) : 0
 }
 
-function binarySearchOffset(offsets: Float64Array, count: number, target: number): number {
-  let lo = 0
-  let hi = count - 1
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (offsets[mid + 1] <= target) {
-      lo = mid + 1
+function nextPow2(n: number): number {
+  let p = 16
+  while (p < n) p <<= 1
+  return p
+}
+
+/**
+ * 1-indexed Binary Indexed Tree (Fenwick Tree) storing positive per-item stride
+ * heights `size(i) + gap`. Supports O(N) linear construction, O(log N) point
+ * updates, O(log N) amortized tail append, O(log N) prefix offset lookup, and
+ * O(log N) binary-lifting lower-bound search.
+ */
+export class FenwickOffsets {
+  private values: Float64Array
+  private tree: Float64Array
+  private cap: number
+  private _length: number
+  private _gap: number
+  private _totalStride: number
+
+  constructor(initialCapacity = 256) {
+    this.cap = nextPow2(initialCapacity)
+    this.values = new Float64Array(this.cap)
+    this.tree = new Float64Array(this.cap + 1)
+    this._length = 0
+    this._gap = 0
+    this._totalStride = 0
+  }
+
+  get length(): number {
+    return this._length
+  }
+
+  get totalHeight(): number {
+    if (this._length <= 0) return 0
+    return Math.max(0, this._totalStride - this._gap)
+  }
+
+  /** Build from scratch in O(cap) linear time, maintaining invariant over `[1..cap]`. */
+  reset(count: number, gap: number, getSize: (index: number) => number): void {
+    this._gap = gap
+    this._length = count
+    if (count > this.cap) {
+      this.cap = nextPow2(count)
+      this.values = new Float64Array(this.cap)
+      this.tree = new Float64Array(this.cap + 1)
     } else {
-      hi = mid
+      this.values.fill(0, count, this.cap)
+      this.tree.fill(0)
+    }
+    let total = 0
+    const values = this.values
+    const tree = this.tree
+    const cap = this.cap
+    for (let i = 0; i < count; i++) {
+      const stride = Math.max(1, getSize(i)) + gap
+      values[i] = stride
+      tree[i + 1] = stride
+      total += stride
+    }
+    for (let ti = 1; ti <= cap; ti++) {
+      const parent = ti + (ti & -ti)
+      if (parent <= cap) {
+        tree[parent] += tree[ti]
+      }
+    }
+    this._totalStride = total
+  }
+
+  /** O(log N) point update at 0-based index `idx` with new item height (excluding gap). */
+  setSize(idx: number, size: number): void {
+    if (idx < 0 || idx >= this._length) return
+    const nextStride = Math.max(1, size) + this._gap
+    const delta = nextStride - this.values[idx]
+    if (delta === 0) return
+    this.values[idx] = nextStride
+    this._totalStride += delta
+    const tree = this.tree
+    const cap = this.cap
+    for (let i = idx + 1; i <= cap; i += i & -i) {
+      tree[i] += delta
     }
   }
-  return lo
+
+  /** O(log N) amortized tail append of one item height (excluding gap). */
+  append(size: number): void {
+    const idx = this._length
+    const nextLen = idx + 1
+    const nextStride = Math.max(1, size) + this._gap
+    if (nextLen > this.cap) {
+      const nextCap = nextPow2(nextLen)
+      const nextValues = new Float64Array(nextCap)
+      nextValues.set(this.values.subarray(0, idx), 0)
+      nextValues[idx] = nextStride
+      const nextTree = new Float64Array(nextCap + 1)
+      let total = 0
+      for (let i = 0; i < nextLen; i++) {
+        const v = nextValues[i]
+        nextTree[i + 1] = v
+        total += v
+      }
+      for (let ti = 1; ti <= nextCap; ti++) {
+        const parent = ti + (ti & -ti)
+        if (parent <= nextCap) {
+          nextTree[parent] += nextTree[ti]
+        }
+      }
+      this.cap = nextCap
+      this.values = nextValues
+      this.tree = nextTree
+      this._length = nextLen
+      this._totalStride = total
+      return
+    }
+    this._length = nextLen
+    this.values[idx] = nextStride
+    this._totalStride += nextStride
+    const tree = this.tree
+    const cap = this.cap
+    for (let i = idx + 1; i <= cap; i += i & -i) {
+      tree[i] += nextStride
+    }
+  }
+
+  /** Shrink tail down to `nextLen` while preserving the full `[1..cap]` invariant. */
+  truncate(nextLen: number): void {
+    const target = Math.max(0, nextLen)
+    if (target >= this._length) return
+    const tree = this.tree
+    const values = this.values
+    const cap = this.cap
+    for (let idx = this._length - 1; idx >= target; idx--) {
+      const old = values[idx]
+      if (old !== 0) {
+        values[idx] = 0
+        this._totalStride -= old
+        for (let i = idx + 1; i <= cap; i += i & -i) {
+          tree[i] -= old
+        }
+      }
+    }
+    this._length = target
+  }
+
+  /** O(log N) prefix offset of item `idx` (matching `offsets[idx]` for `0 <= idx <= length`). */
+  getOffset(idx: number): number {
+    if (idx <= 0) return 0
+    if (idx >= this._length) return this.totalHeight
+    let sum = 0
+    const tree = this.tree
+    for (let i = idx; i > 0; i -= i & -i) {
+      sum += tree[i]
+    }
+    return sum
+  }
+
+  /** O(1) item height (excluding gap) at 0-based index `idx`. */
+  getSize(idx: number): number {
+    if (idx < 0 || idx >= this._length) return 0
+    return Math.max(0, this.values[idx] - this._gap)
+  }
+
+  /**
+   * O(log N) binary lifting search returning the smallest index `lo` in
+   * `[0, length - 1]` such that `getOffset(lo + 1) > target` (or `length - 1`
+   * if `target >= getOffset(length - 1)`). Exact match to `binarySearchOffset`.
+   */
+  findIndex(target: number): number {
+    const len = this._length
+    if (len <= 1 || target < 0) return 0
+    let pos = 0
+    let acc = 0
+    const tree = this.tree
+    for (let step = this.cap; step > 0; step >>= 1) {
+      const next = pos + step
+      if (next < len && acc + tree[next] <= target) {
+        pos = next
+        acc += tree[next]
+      }
+    }
+    return pos
+  }
+}
+
+interface BitState {
+  bit: FenwickOffsets
+  keys: string[]
+  keyToIndex: Map<string, number>
+  duplicateKeys: boolean
+  estimate: number
+  gap: number
+  resetKey: string | number | undefined
+  lastGetItemKey: ((index: number) => string) | undefined
+  valid: boolean
 }
 
 export function useVirtualWindow({
@@ -108,15 +290,31 @@ export function useVirtualWindow({
 
   const scrollElRef = useRef<HTMLElement | null>(null)
   const sizeCacheRef = useRef<Map<string, number>>(new Map())
+  const dirtyKeysRef = useRef<Set<string>>(new Set())
   const keyIndexCacheRef = useRef<Map<string, number>>(new Map())
   const mountedIndexMapRef = useRef<Map<string, number>>(new Map())
   const mountedElementsRef = useRef<Map<string, HTMLElement>>(new Map())
   const elementToKeyRef = useRef<WeakMap<HTMLElement, string>>(new WeakMap())
   const itemRefCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map())
   const itemResizeObserverRef = useRef<ResizeObserver | null>(null)
+  const bitStateRef = useRef<BitState | null>(null)
+  if (!bitStateRef.current) {
+    bitStateRef.current = {
+      bit: new FenwickOffsets(256),
+      keys: [],
+      keyToIndex: new Map(),
+      duplicateKeys: false,
+      estimate: 0,
+      gap: 0,
+      resetKey: undefined,
+      lastGetItemKey: undefined,
+      valid: false,
+    }
+  }
 
   const scrollTopRef = useRef(0)
   const listOffsetRef = useRef(0)
+  const listOffsetValidRef = useRef(false)
   const hasScrolledRef = useRef(false)
   const lastWidthRef = useRef<number | null>(null)
   const prevResetKeyRef = useRef(resetKey)
@@ -125,25 +323,36 @@ export function useVirtualWindow({
   const pendingAnchorDeltaRef = useRef(0)
   const widthAnchorRef = useRef<{ index: number; inset: number } | null>(null)
   const previousCountRef = useRef(count)
+  const countRef = useRef(count)
+  countRef.current = count
   const lastAppliedLocateKeyRef = useRef<string | number | null>(null)
   const pendingLayoutLocateRef = useRef<{ index: number; align: 'start' | 'center' | 'end'; scrollTop: number } | null>(null)
 
   const gap = Math.max(0, itemGap)
   const safeEstimate = Math.max(1, estimateSize)
   const stride = safeEstimate + gap
+  const strideRef = useRef(stride)
+  strideRef.current = stride
 
   const measureListOffset = useCallback(
     (el: HTMLElement | null): number => {
       const listEl = listRef?.current
-      if (!el || !listEl || listEl === el) return 0
+      if (!el || !listEl || listEl === el) {
+        listOffsetValidRef.current = true
+        return 0
+      }
       const scrollRect = el.getBoundingClientRect()
       const listRect = listEl.getBoundingClientRect()
       const hasScrollRect = scrollRect.width > 0 || scrollRect.height > 0 || scrollRect.top !== 0
       const hasListRect = listRect.width > 0 || listRect.height > 0 || listRect.top !== 0
       if (hasScrollRect && hasListRect) {
         const diff = listRect.top - scrollRect.top + el.scrollTop
-        if (Number.isFinite(diff)) return Math.max(0, diff)
+        if (Number.isFinite(diff)) {
+          listOffsetValidRef.current = true
+          return Math.max(0, diff)
+        }
       }
+      listOffsetValidRef.current = false
       return Math.max(0, listEl.offsetTop)
     },
     [listRef],
@@ -156,6 +365,7 @@ export function useVirtualWindow({
       }
       if (scrollElRef.current !== el) {
         scrollElRef.current = el
+        listOffsetValidRef.current = false
         setScrollEl(el)
       }
     },
@@ -177,12 +387,15 @@ export function useVirtualWindow({
     widthAnchorRef.current = null
     lastAppliedLocateKeyRef.current = null
     sizeCacheRef.current.clear()
+    dirtyKeysRef.current.clear()
     keyIndexCacheRef.current.clear()
+    bitStateRef.current.valid = false
     pendingAnchorDeltaRef.current = 0
     scrollTopRef.current = 0
     hasScrolledRef.current = false
     pendingScrollResetRef.current = resetScroll
     pendingLayoutLocateRef.current = null
+    listOffsetValidRef.current = false
   }
 
   const prevIsVirtualizedRef = useRef(isVirtualized)
@@ -195,6 +408,8 @@ export function useVirtualWindow({
     // picking a window so a reader midway through tall rows keeps that position.
     if (measureVariable) {
       sizeCacheRef.current.clear()
+      dirtyKeysRef.current.clear()
+      bitStateRef.current.valid = false
       mountedElementsRef.current.forEach((node, key) => {
         const height = readElementHeight(node)
         if (height > 0) sizeCacheRef.current.set(key, height)
@@ -208,48 +423,129 @@ export function useVirtualWindow({
     }
   }
 
-  // Compute prefix offsets for variable-size mode once actual measurements exist (O(1) on mount)
-  const offsets = useMemo(() => {
-    if (!isVirtualized || !measureVariable || sizeCacheRef.current.size === 0) return null
-    const arr = new Float64Array(count + 1)
+  // Synchronize Fenwick Tree offsets in O(log N) on measurements & monotonic tail appends,
+  // falling back to linear O(N) rebuild only on structural key/reset/width changes.
+  const bitState = bitStateRef.current
+  const useBit = isVirtualized && measureVariable && sizeCacheRef.current.size > 0 && count > 0
+  if (!useBit) {
+    bitState.valid = false
+    dirtyKeysRef.current.clear()
+  } else {
     const cache = sizeCacheRef.current
-    let sum = 0
-    for (let i = 0; i < count; i++) {
-      arr[i] = sum
-      const key = getItemKey ? getItemKey(i) : String(i)
-      const size = cache.get(key) ?? safeEstimate
-      sum += size + (i < count - 1 ? gap : 0)
-    }
-    arr[count] = sum
-    return arr
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isVirtualized, measureVariable, count, safeEstimate, gap, getItemKey, measureVersion, resetKey])
+    const dirtyKeys = dirtyKeysRef.current
+    const prevLen = bitState.bit.length
+    const needsFullRebuild =
+      !bitState.valid ||
+      bitState.resetKey !== resetKey ||
+      bitState.estimate !== safeEstimate ||
+      bitState.gap !== gap ||
+      bitState.lastGetItemKey !== getItemKey ||
+      bitState.duplicateKeys ||
+      (count < prevLen && prevLen - count > 64) ||
+      dirtyKeys.size > Math.max(64, count >>> 2)
 
-  const totalHeight = useMemo(() => {
-    if (!isVirtualized || count <= 0) return 0
-    if (offsets) return offsets[count] ?? 0
-    return count * safeEstimate + Math.max(0, count - 1) * gap
-  }, [isVirtualized, offsets, count, safeEstimate, gap])
+    if (needsFullRebuild) {
+      const keyToIndex = bitState.keyToIndex
+      keyToIndex.clear()
+      const keys = bitState.keys
+      keys.length = count
+      let hasDup = false
+      bitState.bit.reset(count, gap, (i) => {
+        const k = getItemKey ? getItemKey(i) : String(i)
+        keys[i] = k
+        if (keyToIndex.has(k)) {
+          hasDup = true
+        } else {
+          keyToIndex.set(k, i)
+        }
+        return cache.get(k) ?? safeEstimate
+      })
+      bitState.duplicateKeys = hasDup
+      bitState.estimate = safeEstimate
+      bitState.gap = gap
+      bitState.resetKey = resetKey
+      bitState.lastGetItemKey = getItemKey
+      bitState.valid = true
+      dirtyKeys.clear()
+    } else {
+      const keyToIndex = bitState.keyToIndex
+      const keys = bitState.keys
+      if (count > prevLen) {
+        if (prevLen > 0) {
+          const tailIdx = prevLen - 1
+          const nextTailKey = getItemKey ? getItemKey(tailIdx) : String(tailIdx)
+          if (nextTailKey !== keys[tailIdx]) {
+            keyToIndex.delete(keys[tailIdx])
+            keys[tailIdx] = nextTailKey
+            if (keyToIndex.has(nextTailKey)) bitState.duplicateKeys = true
+            else keyToIndex.set(nextTailKey, tailIdx)
+            bitState.bit.setSize(tailIdx, cache.get(nextTailKey) ?? safeEstimate)
+          }
+        }
+        for (let i = prevLen; i < count; i++) {
+          const k = getItemKey ? getItemKey(i) : String(i)
+          keys[i] = k
+          if (keyToIndex.has(k)) bitState.duplicateKeys = true
+          else keyToIndex.set(k, i)
+          bitState.bit.append(cache.get(k) ?? safeEstimate)
+        }
+      } else if (count < prevLen) {
+        for (let i = count; i < prevLen; i++) {
+          keyToIndex.delete(keys[i])
+        }
+        keys.length = count
+        bitState.bit.truncate(count)
+      } else if (prevLen > 0) {
+        const tailIdx = prevLen - 1
+        const nextTailKey = getItemKey ? getItemKey(tailIdx) : String(tailIdx)
+        if (nextTailKey !== keys[tailIdx]) {
+          keyToIndex.delete(keys[tailIdx])
+          keys[tailIdx] = nextTailKey
+          if (keyToIndex.has(nextTailKey)) bitState.duplicateKeys = true
+          else keyToIndex.set(nextTailKey, tailIdx)
+          bitState.bit.setSize(tailIdx, cache.get(nextTailKey) ?? safeEstimate)
+        }
+      }
+
+      if (dirtyKeys.size > 0) {
+        dirtyKeys.forEach((k) => {
+          const idx = keyToIndex.get(k)
+          if (idx !== undefined) {
+            bitState.bit.setSize(idx, cache.get(k) ?? safeEstimate)
+          }
+        })
+        dirtyKeys.clear()
+      }
+    }
+  }
+
+  const useBitRef = useRef(useBit)
+  useBitRef.current = useBit
+
+  const totalHeight =
+    !isVirtualized || count <= 0
+      ? 0
+      : useBit
+        ? bitState.bit.totalHeight
+        : count * safeEstimate + Math.max(0, count - 1) * gap
 
   const getItemOffset = useCallback(
     (idx: number) => {
       if (idx <= 0) return 0
       if (idx >= count) return totalHeight
-      if (offsets) return offsets[idx]
+      if (useBit) return bitStateRef.current!.bit.getOffset(idx)
       return idx * stride
     },
-    [count, totalHeight, offsets, stride],
+    [count, totalHeight, useBit, stride],
   )
 
   const getItemSize = useCallback(
     (idx: number) => {
       if (idx < 0 || idx >= count) return safeEstimate
-      if (offsets) {
-        return Math.max(0, (offsets[idx + 1] ?? totalHeight) - (offsets[idx] ?? 0) - (idx < count - 1 ? gap : 0))
-      }
+      if (useBit) return bitStateRef.current!.bit.getSize(idx)
       return safeEstimate
     },
-    [count, offsets, totalHeight, gap, safeEstimate],
+    [count, useBit, safeEstimate],
   )
 
   const getItemOffsetRef = useRef(getItemOffset)
@@ -323,9 +619,10 @@ export function useVirtualWindow({
         const visibleCount = Math.ceil(safeVp / Math.max(16, stride)) + overscan
         start = Math.max(0, count - visibleCount)
         end = count
-      } else if (offsets) {
-        const firstVisible = binarySearchOffset(offsets, count, relTop)
-        const lastVisible = binarySearchOffset(offsets, count, relTop + safeVp)
+      } else if (useBit) {
+        const bit = bitStateRef.current!.bit
+        const firstVisible = bit.findIndex(relTop)
+        const lastVisible = bit.findIndex(relTop + safeVp)
         start = Math.max(0, firstVisible - overscan)
         end = Math.min(count, lastVisible + 1 + overscan)
       } else {
@@ -337,8 +634,13 @@ export function useVirtualWindow({
 
       return [start, end]
     },
-    [count, threshold, initialAlign, stride, overscan, offsets, totalHeight],
+    [count, threshold, initialAlign, stride, overscan, useBit, totalHeight],
   )
+
+  const computeRangeRef = useRef(computeRange)
+  computeRangeRef.current = computeRange
+  const effectiveViewportRef = useRef(effectiveViewport)
+  effectiveViewportRef.current = effectiveViewport
 
   const [startIndex, endIndex]: [number, number] = !isVirtualized
     ? [0, count]
@@ -385,10 +687,12 @@ export function useVirtualWindow({
     })
     candidates.sort((a, b) => b[1] - a[1])
     const toRemove = Math.max(1, cache.size - EVICT_TARGET_CACHE_ENTRIES)
+    const dirtyKeys = dirtyKeysRef.current
     for (let i = 0; i < toRemove && i < candidates.length; i++) {
       const k = candidates[i][0]
       cache.delete(k)
       keyIdx.delete(k)
+      dirtyKeys.add(k)
     }
   }, [])
 
@@ -398,7 +702,10 @@ export function useVirtualWindow({
       const cache = sizeCacheRef.current
       const prevCached = cache.get(key)
       const prevHeight = prevCached ?? safeEstimateRef.current
-      const idx = mountedIndexMapRef.current.get(key) ?? keyIndexCacheRef.current.get(key)
+      const idx =
+        mountedIndexMapRef.current.get(key) ??
+        bitStateRef.current?.keyToIndex.get(key) ??
+        keyIndexCacheRef.current.get(key)
       if (idx !== undefined) {
         keyIndexCacheRef.current.set(key, idx)
       }
@@ -406,6 +713,7 @@ export function useVirtualWindow({
       if (prevCached === undefined && Math.abs(prevHeight - height) <= 1) {
         if (cache.size >= MAX_SIZE_CACHE_ENTRIES) evictFarthestCacheEntries()
         cache.set(key, height)
+        dirtyKeysRef.current.add(key)
         return
       }
 
@@ -429,6 +737,7 @@ export function useVirtualWindow({
         evictFarthestCacheEntries()
       }
       cache.set(key, height)
+      dirtyKeysRef.current.add(key)
       scheduleMeasureFlush()
     },
     [evictFarthestCacheEntries, scheduleMeasureFlush],
@@ -447,7 +756,9 @@ export function useVirtualWindow({
           const rawH =
             typeof borderSize === 'number' && borderSize > 0
               ? Math.round(borderSize)
-              : readElementHeight(target) || Math.round(entry.contentRect.height)
+              : entry.contentRect.height > 0
+                ? Math.round(entry.contentRect.height)
+                : readElementHeight(target)
           if (rawH > 0) {
             recordMeasurement(key, rawH, true)
           }
@@ -466,8 +777,8 @@ export function useVirtualWindow({
     }
   }, [])
 
-  const measureItem = useCallback(
-    (key: string, el: HTMLElement | null) => {
+  const registerItemNode = useCallback(
+    (key: string, el: HTMLElement | null, readSync: boolean) => {
       const mounted = mountedElementsRef.current
       const prevEl = mounted.get(key)
       if (!el) {
@@ -483,14 +794,24 @@ export function useVirtualWindow({
       mounted.set(key, el)
       elementToKeyRef.current.set(el, key)
       if (measureVariableRef.current && isVirtualizedRef.current) {
-        ensureItemResizeObserver()?.observe(el)
-        const h = readElementHeight(el)
-        if (h > 0) {
-          recordMeasurement(key, h, true)
+        const observer = ensureItemResizeObserver()
+        observer?.observe(el)
+        if (readSync || !observer) {
+          const h = readElementHeight(el)
+          if (h > 0) {
+            recordMeasurement(key, h, true)
+          }
         }
       }
     },
     [ensureItemResizeObserver, recordMeasurement],
+  )
+
+  const measureItem = useCallback(
+    (key: string, el: HTMLElement | null) => {
+      registerItemNode(key, el, true)
+    },
+    [registerItemNode],
   )
 
   const getItemRef = useCallback(
@@ -508,17 +829,25 @@ export function useVirtualWindow({
           }
         }
         cb = (el: HTMLElement | null) => {
-          measureItem(key, el)
+          registerItemNode(key, el, false)
         }
         callbacks.set(key, cb)
       }
       return cb
     },
-    [measureItem],
+    [registerItemNode],
   )
 
+  const didMountResetEffectRef = useRef(false)
+
   // A filter can retain DOM nodes whose stable refs will not run again.
+  // Skip initial mount: `getItemRef` already observed every mounted node via ResizeObserver
+  // without forcing synchronous `offsetHeight` layout thrashing.
   useLayoutEffect(() => {
+    if (!didMountResetEffectRef.current) {
+      didMountResetEffectRef.current = true
+      return
+    }
     if (!isVirtualized || !measureVariable) return
     const observer = ensureItemResizeObserver()
     mountedElementsRef.current.forEach((node, key) => {
@@ -639,18 +968,17 @@ export function useVirtualWindow({
           lastWidthRef.current = measuredW
           if (measureVariableRef.current && isVirtualizedRef.current) {
             const relTop = scrollTopRef.current - listOffsetRef.current
-            if (relTop > 0 && count > 0 && !pendingLayoutLocateRef.current) {
+            const currentCount = countRef.current
+            if (relTop > 0 && currentCount > 0 && !pendingLayoutLocateRef.current) {
               const offset = getItemOffsetRef.current
-              let low = 0
-              let high = count - 1
-              while (low < high) {
-                const mid = (low + high) >>> 1
-                if (offset(mid + 1) <= relTop) low = mid + 1
-                else high = mid
-              }
+              const low = useBitRef.current
+                ? bitStateRef.current!.bit.findIndex(relTop)
+                : Math.max(0, Math.min(currentCount - 1, Math.floor(relTop / strideRef.current)))
               widthAnchorRef.current = { index: low, inset: relTop - offset(low) }
             }
             sizeCacheRef.current.clear()
+            dirtyKeysRef.current.clear()
+            bitStateRef.current!.valid = false
             pendingAnchorDeltaRef.current = 0
             mountedElementsRef.current.forEach((node, key) => {
               const h = readElementHeight(node)
@@ -670,7 +998,7 @@ export function useVirtualWindow({
       return () => ro.disconnect()
     }
     return undefined
-  }, [scrollEl, externalScrollRef, viewportHeightOverride, measureListOffset, count])
+  }, [scrollEl, externalScrollRef, viewportHeightOverride, measureListOffset])
 
   // A nested window's layout effects run before the parent scroller's ref is
   // attached. Bind once after commit so its initial locate and resize observer
@@ -688,15 +1016,17 @@ export function useVirtualWindow({
       const nextTop = el.scrollTop
       scrollTopRef.current = nextTop
       hasScrolledRef.current = true
-      listOffsetRef.current = measureListOffset(el)
-      const [nextStart, nextEnd] = computeRange(nextTop, effectiveViewport)
+      if (!listOffsetValidRef.current) {
+        listOffsetRef.current = measureListOffset(el)
+      }
+      const [nextStart, nextEnd] = computeRangeRef.current(nextTop, effectiveViewportRef.current)
       if (nextStart !== renderedRangeRef.current[0] || nextEnd !== renderedRangeRef.current[1]) {
         setRange([nextStart, nextEnd])
       }
     }
     el.addEventListener('scroll', onScroll, { passive: true })
     return () => el.removeEventListener('scroll', onScroll)
-  }, [scrollEl, externalScrollRef, isVirtualized, computeRange, effectiveViewport, measureListOffset])
+  }, [scrollEl, externalScrollRef, isVirtualized, measureListOffset])
 
   const scrollToIndex = useCallback(
     (index: number, opts?: { align?: 'start' | 'center' | 'end'; sync?: boolean }) => {

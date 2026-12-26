@@ -257,12 +257,13 @@ const LearningRecordsList = memo(function LearningRecordsList({
   api: MemorySettingsTabProps['api']
   onSelectRetryMeeting: (meetingId: string) => void
 }) {
+  const getJobKey = useCallback((i: number) => jobs[i]?.id ?? String(i), [jobs])
   const virtual = useVirtualWindow({
     count: jobs.length,
     estimateSize: 56,
     itemGap: 8,
     measureVariable: true,
-    getItemKey: (i) => jobs[i].id,
+    getItemKey: getJobKey,
     overscan: 6,
     threshold: 40,
     resetKey: recipientId,
@@ -1043,12 +1044,16 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
     () => (selectedEntry ? getEntrySources(selectedEntry, meetingTitleMap) : []),
     [selectedEntry, meetingTitleMap],
   )
+  const getFilteredEntryKey = useCallback(
+    (i: number) => filteredEntries[i]?.id ?? String(i),
+    [filteredEntries],
+  )
   const libraryVirtual = useVirtualWindow({
     count: view === 'library' ? filteredEntries.length : 0,
     estimateSize: 52,
     itemGap: 4,
     measureVariable: true,
-    getItemKey: (i) => filteredEntries[i].id,
+    getItemKey: getFilteredEntryKey,
     overscan: 8,
     threshold: 40,
     locateIndex: selectedEntryIdx,

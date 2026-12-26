@@ -175,6 +175,9 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
 
     let target: Box | null = null
+    let maxOptionH = 0
+    let optionsDirty = true
+    let lastPaintKey = ''
     let active = false
     let pressed = false
     /** The one pointer a press follows: a second finger on the options changes nothing. */
@@ -327,10 +330,11 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
         const pc = clamp(press.x)
         const frost = 1 - pc
         const padX = 16
-        // Room for the larger of the lens and its target: it may travel between sizes.
-        const tall = Math.max(target.h, mh.x)
-        const padTop = Math.round(tall * 0.3 + 6)
-        const padBottom = Math.round(tall * 1.1 + 8)
+        // Lock vertical padding to stable option height (with 5% spring-overshoot headroom)
+        // so spring micro-jitter on `mh.x` never resizes the refraction canvas mid-flight.
+        const stableTall = Math.ceil(Math.max(target.h, maxOptionH) * 1.05)
+        const padTop = Math.round(stableTall * 0.3 + 6)
+        const padBottom = Math.round(stableTall * 1.1 + 8)
         const box = root.getBoundingClientRect()
         // The optics follow the lens's own height, so they scale as it changes size.
         const unit = (mh.x / OPTION_UNITS) * s
@@ -365,13 +369,23 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
           surface,
           edgeClear: 0,
           refraction: {
+            // Keep 2-arg signature so engine keeps `fronted = true`. Return `false` when option
+            // labels/theme/size are unchanged so the engine reuses existing WebGL textures.
             paint: (back, front) => {
+              const paintKey = `${back.canvas.width}:${back.canvas.height}:${padTop}:${selectedColor}:${track[0].toFixed(3)},${track[1].toFixed(3)},${track[2].toFixed(3)}`
+              if (!optionsDirty && paintKey === lastPaintKey) {
+                return false
+              }
+              optionsDirty = false
+              lastPaintKey = paintKey
               back.translate(padX, padTop)
               front.translate(padX, padTop)
               paintOptions(back, front, root, selectedColor, through, () => {
+                optionsDirty = true
                 view.dirty = true
                 engine.wake()
               })
+              return true
             },
             refract: lerp(6, 37, pc) * OPTICS * lerp(0.06, 1, pc),
             magnify: 0.12 * pc,
@@ -384,7 +398,7 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
           pointerLight: true,
           // What the lens's rim mirrors while it travels (clear): the page around the options.
           reflection: {
-            height: tall,
+            height: stableTall,
             paint: (around, reach) => {
               drawAround(around, document.body, { left: box.left - padX, top: box.top - padTop, width: root.offsetWidth + 2 * padX, height: root.offsetHeight + padTop + padBottom }, reach, {
                 skip: (el) => el === canvas || el.hasAttribute('data-glass-skip'),
@@ -411,6 +425,8 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
         pressed = false
         finger = -1
         dragX = dragY = null
+        optionsDirty = true
+        lastPaintKey = ''
         stop()
       },
     }
@@ -422,6 +438,12 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
       const a = root.getBoundingClientRect()
       const b = el.getBoundingClientRect()
       if (b.width < 2 || b.height < 2) return null
+      let tallest = b.height
+      for (const opt of root.querySelectorAll<HTMLElement>('[role="radio"], [role="tab"]')) {
+        const h = opt.getBoundingClientRect().height
+        if (h > tallest) tallest = h
+      }
+      maxOptionH = tallest
       const c = engine.resolveColor(getComputedStyle(hl).backgroundColor)
       color = [c[0], c[1], c[2]]
       const s = engine.resolveColor(surfaceColorOf(root.parentElement))
@@ -441,6 +463,7 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
       const keepColor = selectedColor
       const old = target
       const next = measure()
+      optionsDirty = true
       const same =
         !!next &&
         !!old &&
@@ -579,9 +602,42 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
     })
     io.observe(root)
     const ro = new ResizeObserver(() => {
+      optionsDirty = true
       if (!active) sync(false)
     })
     ro.observe(root)
+    const mo =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver((records) => {
+            for (let i = 0; i < records.length; i++) {
+              const rec = records[i]
+              if (rec.target === canvas) continue
+              if (
+                rec.target instanceof Element &&
+                rec.target.hasAttribute('data-glass-highlight')
+              ) {
+                continue
+              }
+              if (
+                rec.type === 'attributes' &&
+                rec.target === root &&
+                (rec.attributeName === 'data-glass-moving' ||
+                  rec.attributeName === 'data-glass-traveling')
+              ) {
+                continue
+              }
+              optionsDirty = true
+              return
+            }
+          })
+        : null
+    mo?.observe(root, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'disabled', 'aria-disabled'],
+    })
     engine.add(view)
 
     return () => {
@@ -589,6 +645,7 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       io.disconnect()
       ro.disconnect()
+      mo?.disconnect()
       root.removeEventListener('pointerdown', onDown)
       root.removeEventListener('keydown', onKey, { capture: true })
       removeEventListener('pointermove', onMove)

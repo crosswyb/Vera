@@ -1,4 +1,5 @@
 import type { createApiClient } from '../../lib/api'
+import { getSegmentTailTransitionAny } from '../../lib/snapshotMerge'
 import type {
   CapabilitiesInfo,
   FeishuNeedsConfirmation,
@@ -219,15 +220,71 @@ export function matchesQuestionTab(presentedState: string, tab: QuestionTabKey):
   return NORMALIZED_DONE_STATES.has(presentedState)
 }
 
+interface SegmentLookup<V> {
+  get(key: string): V | undefined
+}
+
+type SegmentBackingSlot = {
+  seg: TranscriptSegment
+  index: number
+}
+
 type SegmentIndexEntry = {
   len: number
   first: TranscriptSegment | undefined
   last: TranscriptSegment | undefined
-  byId: Map<string, TranscriptSegment>
-  indexById: Map<string, number>
+  backing: Map<string, SegmentBackingSlot>
+  baseValidLen: number
+  owned: boolean
+  tailOverlay: Map<string, SegmentBackingSlot> | null
+  hasDuplicates: boolean
+  byId: SegmentLookup<TranscriptSegment>
+  indexById: SegmentLookup<number>
 }
 
+const MAX_SEGMENT_TAIL_OVERLAY = 64
 const segmentIndexCache = new WeakMap<TranscriptSegment[], SegmentIndexEntry>()
+
+function makeSegmentLookups(
+  backing: Map<string, SegmentBackingSlot>,
+  baseValidLen: number,
+  tailOverlay: Map<string, SegmentBackingSlot> | null,
+): { byId: SegmentLookup<TranscriptSegment>; indexById: SegmentLookup<number> } {
+  if (!tailOverlay) {
+    return {
+      byId: {
+        get(key: string) {
+          const slot = backing.get(key)
+          return slot && slot.index < baseValidLen ? slot.seg : undefined
+        },
+      },
+      indexById: {
+        get(key: string) {
+          const slot = backing.get(key)
+          return slot && slot.index < baseValidLen ? slot.index : undefined
+        },
+      },
+    }
+  }
+  return {
+    byId: {
+      get(key: string) {
+        const over = tailOverlay.get(key)
+        if (over) return over.seg
+        const slot = backing.get(key)
+        return slot && slot.index < baseValidLen ? slot.seg : undefined
+      },
+    },
+    indexById: {
+      get(key: string) {
+        const over = tailOverlay.get(key)
+        if (over) return over.index
+        const slot = backing.get(key)
+        return slot && slot.index < baseValidLen ? slot.index : undefined
+      },
+    },
+  }
+}
 
 function getSegmentIndex(segments: TranscriptSegment[]): SegmentIndexEntry {
   const len = segments.length
@@ -237,17 +294,142 @@ function getSegmentIndex(segments: TranscriptSegment[]): SegmentIndexEntry {
   if (cached && cached.len === len && cached.first === first && cached.last === last) {
     return cached
   }
-  const byId = new Map<string, TranscriptSegment>()
-  const indexById = new Map<string, number>()
+
+  // O(1) incremental tail-append / tail-1 replacement path when `segments` shares
+  // an immutable prefix with an already-indexed base array from `snapshotMerge`.
+  const transition = getSegmentTailTransitionAny(segments)
+  if (transition && transition.base.length > 0 && transition.stablePrefix >= 0) {
+    const baseEntry = segmentIndexCache.get(transition.base)
+    if (
+      baseEntry &&
+      !baseEntry.hasDuplicates &&
+      baseEntry.len === transition.base.length &&
+      baseEntry.first === transition.base[0] &&
+      baseEntry.last === transition.base[transition.base.length - 1]
+    ) {
+      const stablePrefix = transition.stablePrefix
+      // Case A: Pure monotonic tail append (`stablePrefix === baseEntry.len`) on an owned base without overlay
+      if (stablePrefix === baseEntry.len && baseEntry.owned && !baseEntry.tailOverlay) {
+        let duplicate = false
+        for (let i = stablePrefix; i < len; i++) {
+          const sid = segments[i]?.segment_id
+          if (sid && baseEntry.backing.has(sid)) {
+            duplicate = true
+            break
+          }
+        }
+        if (!duplicate) {
+          const backing = baseEntry.backing
+          baseEntry.owned = false
+          for (let i = stablePrefix; i < len; i++) {
+            const seg = segments[i]
+            const sid = seg?.segment_id
+            if (sid) {
+              backing.set(sid, { seg, index: i })
+            }
+          }
+          const lookups = makeSegmentLookups(backing, len, null)
+          const entry: SegmentIndexEntry = {
+            len,
+            first,
+            last,
+            backing,
+            baseValidLen: len,
+            owned: true,
+            tailOverlay: null,
+            hasDuplicates: false,
+            byId: lookups.byId,
+            indexById: lookups.indexById,
+          }
+          segmentIndexCache.set(segments, entry)
+          return entry
+        }
+      }
+
+      // Case B: Tail-1 replacement (e.g. interim -> final) or small delta overlay
+      const nextOverlaySize = (baseEntry.tailOverlay?.size ?? 0) + (len - stablePrefix)
+      if (stablePrefix <= baseEntry.baseValidLen && nextOverlaySize <= MAX_SEGMENT_TAIL_OVERLAY) {
+        const overlay = new Map<string, SegmentBackingSlot>()
+        if (baseEntry.tailOverlay) {
+          baseEntry.tailOverlay.forEach((slot, k) => {
+            if (slot.index < stablePrefix) overlay.set(k, slot)
+          })
+        }
+        let duplicate = false
+        for (let i = stablePrefix; i < len; i++) {
+          const seg = segments[i]
+          const sid = seg?.segment_id
+          if (!sid) continue
+          const existing = baseEntry.backing.get(sid)
+          if (existing && existing.index < stablePrefix) {
+            duplicate = true
+            break
+          }
+          overlay.set(sid, { seg, index: i })
+        }
+        if (!duplicate) {
+          const effectiveBaseValid = Math.min(baseEntry.baseValidLen, stablePrefix)
+          const lookups = makeSegmentLookups(baseEntry.backing, effectiveBaseValid, overlay)
+          const entry: SegmentIndexEntry = {
+            len,
+            first,
+            last,
+            backing: baseEntry.backing,
+            baseValidLen: effectiveBaseValid,
+            owned: false,
+            tailOverlay: overlay,
+            hasDuplicates: false,
+            byId: lookups.byId,
+            indexById: lookups.indexById,
+          }
+          segmentIndexCache.set(segments, entry)
+          return entry
+        }
+      }
+    }
+  }
+
+  // Cold build: single backing Map for unique segment IDs, preserving exact first-wins
+  // for `byId` and last-wins for `indexById` if duplicate IDs ever occur.
+  const backing = new Map<string, SegmentBackingSlot>()
+  let dupById: Map<string, TranscriptSegment> | null = null
+  let dupIndexById: Map<string, number> | null = null
   for (let i = 0; i < len; i++) {
     const seg = segments[i]
     const sid = seg?.segment_id
-    if (sid) {
-      if (!byId.has(sid)) byId.set(sid, seg)
-      indexById.set(sid, i)
+    if (!sid) continue
+    if (!backing.has(sid)) {
+      backing.set(sid, { seg, index: i })
+      if (dupById && !dupById.has(sid)) dupById.set(sid, seg)
+      if (dupIndexById) dupIndexById.set(sid, i)
+    } else {
+      if (!dupById) {
+        dupById = new Map<string, TranscriptSegment>()
+        dupIndexById = new Map<string, number>()
+        backing.forEach((slot, k) => {
+          dupById!.set(k, slot.seg)
+          dupIndexById!.set(k, slot.index)
+        })
+      }
+      dupIndexById!.set(sid, i)
     }
   }
-  const entry: SegmentIndexEntry = { len, first, last, byId, indexById }
+  const hasDuplicates = dupById !== null
+  const lookups = hasDuplicates
+    ? { byId: dupById!, indexById: dupIndexById! }
+    : makeSegmentLookups(backing, len, null)
+  const entry: SegmentIndexEntry = {
+    len,
+    first,
+    last,
+    backing,
+    baseValidLen: len,
+    owned: !hasDuplicates,
+    tailOverlay: null,
+    hasDuplicates,
+    byId: lookups.byId,
+    indexById: lookups.indexById,
+  }
   segmentIndexCache.set(segments, entry)
   return entry
 }
@@ -353,7 +535,7 @@ function issueFast(
   q: QuestionRecord,
   kind: Kind,
   ref: TranscriptReference,
-  segById: Map<string, TranscriptSegment>,
+  segById: SegmentLookup<TranscriptSegment>,
   pageIdx: PageIndexEntry | null,
   ctxValid: boolean,
 ): string {
@@ -510,7 +692,7 @@ function presentQuestionWithIndexes(
   ctx: ReadScope | undefined,
   q: QuestionRecord,
   readable: boolean,
-  segById: Map<string, TranscriptSegment> | null,
+  segById: SegmentLookup<TranscriptSegment> | null,
   pageIdx: PageIndexEntry | null,
 ): PresentedQuestion {
   const pending = !!ctx?.awaitingRefresh?.(q.id)
@@ -803,33 +985,61 @@ function extractQuestionTerms(text: string): Array<{ key: string; display: strin
 }
 
 type QuestionTermCacheEntry = {
-  title: string | undefined
-  originalTitle: string | undefined
   tokens: Set<string>
   titleTerms: Array<{ key: string; display: string }>
 }
 
-const questionTermCache = new WeakMap<QuestionRecord, QuestionTermCacheEntry>()
+const MAX_QUESTION_TERM_CACHE = 1024
+const questionTermCache = new Map<string, QuestionTermCacheEntry>()
+let questionTermCacheHits = 0
+let questionTermCacheMisses = 0
+
+export function getQuestionTermCacheStats(): { hits: number; misses: number; size: number; maxSize: number } {
+  return {
+    hits: questionTermCacheHits,
+    misses: questionTermCacheMisses,
+    size: questionTermCache.size,
+    maxSize: MAX_QUESTION_TERM_CACHE,
+  }
+}
+
+export function clearQuestionTermCache(): void {
+  questionTermCache.clear()
+  questionTermCacheHits = 0
+  questionTermCacheMisses = 0
+}
 
 function getQuestionTermEntry(q: QuestionRecord): QuestionTermCacheEntry {
-  const cached = questionTermCache.get(q)
-  if (cached && cached.title === q.title && cached.originalTitle === q.original_title) {
+  const title = q.title ?? ''
+  const originalTitle = q.original_title ?? ''
+  const cacheKey = `${originalTitle}\0${title}`
+  const cached = questionTermCache.get(cacheKey)
+  if (cached) {
+    questionTermCacheHits += 1
+    // Refresh LRU recency in O(1)
+    questionTermCache.delete(cacheKey)
+    questionTermCache.set(cacheKey, cached)
     return cached
   }
-  const titleTerms = extractQuestionTerms(q.title ?? '')
-  const combined = q.original_title ? `${q.original_title} ${q.title ?? ''}` : (q.title ?? '')
+  questionTermCacheMisses += 1
+  const titleTerms = extractQuestionTerms(title)
+  const combined = originalTitle ? `${originalTitle} ${title}` : title
   const tokens = new Set<string>()
-  const items = q.original_title ? extractQuestionTerms(combined) : titleTerms
+  const items = originalTitle ? extractQuestionTerms(combined) : titleTerms
   for (const item of items) {
     tokens.add(item.key)
   }
   const entry: QuestionTermCacheEntry = {
-    title: q.title,
-    originalTitle: q.original_title,
     tokens,
     titleTerms,
   }
-  questionTermCache.set(q, entry)
+  if (questionTermCache.size >= MAX_QUESTION_TERM_CACHE) {
+    const oldestKey = questionTermCache.keys().next().value
+    if (oldestKey !== undefined) {
+      questionTermCache.delete(oldestKey)
+    }
+  }
+  questionTermCache.set(cacheKey, entry)
   return entry
 }
 
@@ -952,7 +1162,7 @@ function hasNearSegIndex(set: Set<number>, segIndices: number[]): boolean {
 
 function prepareClusterRow(
   row: PresentedQuestionRow,
-  segIndexById: Map<string, number>,
+  segIndexById: SegmentLookup<number>,
 ): PreparedClusterRow {
   const q = row.q
   const meetingId = q.meeting_id || ''

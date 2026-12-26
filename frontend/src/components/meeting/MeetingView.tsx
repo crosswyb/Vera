@@ -31,7 +31,8 @@ import {
 } from '../liquid-glass/glass-dropdown-menu'
 import { SpeakerNamedReading } from './SpeakerOutputs'
 import { SpeakerReview } from './SpeakerReview'
-import { SpeakerLocalBar } from './SpeakerLocalBar'
+import { SpeakerLocalBar, type SpeakerFilterValue } from './SpeakerLocalBar'
+import { getSegmentTailTransition, segmentKey } from '../../lib/snapshotMerge'
 import { deriveSpeakerLiveFollowMode } from './SpeakerEditScope'
 import { useSpeakerLocalMeeting } from './useSpeakerLocalMeeting'
 import { TranscriptPane } from './TranscriptPane'
@@ -400,6 +401,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const [evidencePinnedSegmentId, setEvidencePinnedSegmentId] = useState<string | null>(null)
   const [pendingLocate, setPendingLocate] = useState<{ segmentId: string; seq: number } | null>(null)
   const pendingLocateSeqRef = useRef(0)
+  const summaryScrollRef = useRef<HTMLDivElement | null>(null)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -573,6 +575,59 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     [props.onOpenQuestionDialog],
   )
 
+  const latestSegmentsRef = useRef(segments)
+  latestSegmentsRef.current = segments
+
+  const questionReferencedSegIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (let i = 0; i < currentQuestions.length; i++) {
+      const q = currentQuestions[i]
+      if (q.anchor_ref?.segment_id) ids.add(q.anchor_ref.segment_id)
+      if (Array.isArray(q.source_refs)) {
+        for (let j = 0; j < q.source_refs.length; j++) {
+          const sid = q.source_refs[j]?.segment_id
+          if (sid) ids.add(sid)
+        }
+      }
+      if (Array.isArray(q.transcript_dependencies)) {
+        for (let j = 0; j < q.transcript_dependencies.length; j++) {
+          const sid = q.transcript_dependencies[j]?.segment_id
+          if (sid) ids.add(sid)
+        }
+      }
+      const ev = q.result?.meeting_evidence ?? q.meeting_evidence
+      if (Array.isArray(ev)) {
+        for (let j = 0; j < ev.length; j++) {
+          const sid = ev[j]?.segment_id
+          if (sid) ids.add(sid)
+        }
+      }
+    }
+    return ids
+  }, [currentQuestions])
+
+  const prevEvidenceSegmentsRef = useRef<TranscriptSegment[]>(segments)
+  const evidenceSegmentsVersionRef = useRef(0)
+  if (prevEvidenceSegmentsRef.current !== segments) {
+    const prevSegs = prevEvidenceSegmentsRef.current
+    prevEvidenceSegmentsRef.current = segments
+    const transition = getSegmentTailTransition(prevSegs, segments)
+    let affectsEvidence = !transition
+    if (transition) {
+      for (let i = transition.stablePrefix; i < segments.length; i++) {
+        const sid = segmentKey(segments[i])
+        if (sid && questionReferencedSegIds.has(sid)) {
+          affectsEvidence = true
+          break
+        }
+      }
+    }
+    if (affectsEvidence) {
+      evidenceSegmentsVersionRef.current += 1
+    }
+  }
+  const evidenceSegmentsVersion = evidenceSegmentsVersionRef.current
+
   const evidenceContext = useMemo(() => {
     if (!snapshot || !props.localApi || !props.evidenceCurrent || props.authGeneration === undefined) {
       return undefined
@@ -581,7 +636,9 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     return {
       api: props.localApi,
       meetingId: mid,
-      segments,
+      get segments() {
+        return latestSegmentsRef.current
+      },
       page: snapshot.transcript_page,
       authGeneration: props.authGeneration,
       current: props.evidenceCurrent,
@@ -626,9 +683,174 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     props.onEvidenceDenied,
     props.awaitingRefresh,
     props.snapshotFailed,
-    segments,
+    evidenceSegmentsVersion,
     speakerReviewVersion,
   ])
+
+  const atomicSearch = useMemo(
+    () =>
+      props.searchPayload !== undefined
+        ? props.searchPayload
+        : searchResult
+          ? { query: searchQuery, result: searchResult }
+          : null,
+    [props.searchPayload, searchResult, searchQuery],
+  )
+  const projectedSearchResult = useMemo(
+    () =>
+      fullSearchOpen && atomicSearch && evidenceContext
+        ? projectMeetingSearch(evidenceContext, atomicSearch.result, atomicSearch.query, currentQuestions)
+        : null,
+    [fullSearchOpen, atomicSearch, evidenceContext, currentQuestions],
+  )
+
+  const searchSelectContextRef = useRef({
+    currentQuestions,
+    meetingId: snapMeetingId,
+    evidenceContext,
+    queueFilter,
+    onQueueFilterChange: props.onQueueFilterChange,
+    onFocusSegmentOnly: props.onFocusSegmentOnly,
+    onLocateSegment: props.onLocateSegment,
+    onCloseFullSearch: props.onCloseFullSearch,
+    onSelectQuestion: props.onSelectQuestion,
+  })
+  searchSelectContextRef.current = {
+    currentQuestions,
+    meetingId: snapMeetingId,
+    evidenceContext,
+    queueFilter,
+    onQueueFilterChange: props.onQueueFilterChange,
+    onFocusSegmentOnly: props.onFocusSegmentOnly,
+    onLocateSegment: props.onLocateSegment,
+    onCloseFullSearch: props.onCloseFullSearch,
+    onSelectQuestion: props.onSelectQuestion,
+  }
+  const handleSelectSearchQuestion = useCallback((qid: string) => {
+    const cur = searchSelectContextRef.current
+    if (cur.meetingId) {
+      const target = selectCurrentQuestionById(cur.currentQuestions, qid, cur.meetingId)
+      if (target && cur.evidenceContext) {
+        const presented = questionPresentation(cur.evidenceContext, target)
+        if (!matchesQuestionTab(presented.state, cur.queueFilter)) {
+          cur.onQueueFilterChange('all')
+        }
+        const anchor = validAnchorRef(cur.evidenceContext, target)
+        if (anchor && loaded(cur.evidenceContext, anchor)) {
+          ;(cur.onFocusSegmentOnly ?? cur.onLocateSegment)(anchor.segment_id)
+        }
+      }
+    }
+    cur.onCloseFullSearch()
+    cur.onSelectQuestion(qid)
+  }, [])
+
+  const speakerReviewPermissionCurrent = useCallback(
+    () =>
+      Boolean(
+        snapMeetingId &&
+          props.authGeneration !== undefined &&
+          props.evidenceCurrent?.(snapMeetingId, props.authGeneration),
+      ),
+    [props.evidenceCurrent, snapMeetingId, props.authGeneration],
+  )
+
+  const followLatestRef = useRef(followLatest)
+  followLatestRef.current = followLatest
+  const handleSpeakerLocalFilterChange = useCallback(
+    (nextFilter: SpeakerFilterValue) => {
+      // The manual filter supersedes earlier search and citation jumps.
+      if (nextFilter !== 'all') {
+        props.onClearFocusedSegment?.()
+        setEvidencePinnedSegmentId(null)
+        setPendingLocate(null)
+        if (followLatestRef.current) handleFollowLatestChange(false)
+      }
+      speakerLocal.setFilter(nextFilter)
+    },
+    [props.onClearFocusedSegment, handleFollowLatestChange, speakerLocal.setFilter],
+  )
+
+  const handleClearSpeakerFilter = useCallback(
+    () => speakerLocal.setFilter('all'),
+    [speakerLocal.setFilter],
+  )
+
+  const auditSpeakerScope = useMemo(
+    () =>
+      props.localApi &&
+      snapMeetingId &&
+      speakerReviewVersion !== undefined &&
+      snapshot?.capabilities?.speaker_audit_binding_review === true
+        ? {
+            api: props.localApi,
+            meetingId: snapMeetingId,
+            current: speakerReviewPermissionCurrent,
+          }
+        : undefined,
+    [
+      props.localApi,
+      snapMeetingId,
+      speakerReviewVersion,
+      snapshot?.capabilities?.speaker_audit_binding_review,
+      speakerReviewPermissionCurrent,
+    ],
+  )
+
+  const claimAuditGen =
+    props.claimAuditDoc?.doc_generation ??
+    props.claimAuditDoc?.generation ??
+    snapshot?.meeting.claim_audit?.doc_generation ??
+    snapshot?.meeting.claim_audit?.generation ??
+    1
+  const claimAuditCallbacksRef = useRef({
+    onRunClaimAudit: props.onRunClaimAudit,
+    onClaimAuditItemAction: props.onClaimAuditItemAction,
+    onOpenQuestionDialog: props.onOpenQuestionDialog,
+    onInspectAuditSource: props.onInspectAuditSource,
+    onLocateSegment: props.onLocateSegment,
+    onRetryClaimAuditLoad: props.onRetryClaimAuditLoad,
+    auditGen: claimAuditGen,
+  })
+  claimAuditCallbacksRef.current = {
+    onRunClaimAudit: props.onRunClaimAudit,
+    onClaimAuditItemAction: props.onClaimAuditItemAction,
+    onOpenQuestionDialog: props.onOpenQuestionDialog,
+    onInspectAuditSource: props.onInspectAuditSource,
+    onLocateSegment: props.onLocateSegment,
+    onRetryClaimAuditLoad: props.onRetryClaimAuditLoad,
+    auditGen: claimAuditGen,
+  }
+  const handleRunClaimAudit = useCallback(async (confirmReplace: boolean) => {
+    await claimAuditCallbacksRef.current.onRunClaimAudit?.(confirmReplace)
+  }, [])
+  const handleClaimAuditItemAction = useCallback(
+    async (item: ClaimAuditItem, action: 'ack' | 'dismiss') => {
+      await claimAuditCallbacksRef.current.onClaimAuditItemAction?.(item, action)
+    },
+    [],
+  )
+  const handlePromoteClaimAuditItem = useCallback((item: ClaimAuditItem) => {
+    const cur = claimAuditCallbacksRef.current
+    cur.onOpenQuestionDialog(item.title, undefined, {
+      itemId: item.id,
+      generation: cur.auditGen,
+      route: item.route,
+      sourceRefs: item.source_refs,
+      initialTitle: item.title,
+    })
+  }, [])
+  const handleInspectClaimAuditSource = useCallback((sid: string) => {
+    const cur = claimAuditCallbacksRef.current
+    if (cur.onInspectAuditSource) {
+      cur.onInspectAuditSource(sid)
+    } else {
+      cur.onLocateSegment(sid)
+    }
+  }, [])
+  const handleRetryClaimAuditLoad = useCallback(() => {
+    claimAuditCallbacksRef.current.onRetryClaimAuditLoad?.()
+  }, [])
 
   if (!snapshot) {
     if (props.snapshotFailed) {
@@ -1655,48 +1877,23 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             layout === 'b' ? 'w-[42%]' : 'flex-1'
           }`}
         >
-          {fullSearchOpen ? (() => {
-            const atomicSearch =
-              props.searchPayload !== undefined
-                ? props.searchPayload
-                : searchResult
-                  ? { query: searchQuery, result: searchResult }
-                  : null
-            const searchDisplayQuery = atomicSearch ? atomicSearch.query : searchQuery
-            return (
-              <MeetingSearchPane
-                query={searchDisplayQuery}
-                filter={searchFilter}
-                result={atomicSearch && evidenceContext
-                  ? projectMeetingSearch(evidenceContext, atomicSearch.result, atomicSearch.query, currentQuestions)
-                  : null}
-                questions={currentQuestions}
-                evidenceContext={evidenceContext}
-                isOwner={isOwner}
-                loading={searchLoading}
-                effectiveTheme={effectiveTheme}
-                onFilterChange={props.onSearchFilterChange}
-                onLoadMore={props.onLoadMoreSearch}
-                onSelectSegment={props.onLocateSegment}
-                onSelectQuestion={(qid) => {
-                  const target = selectCurrentQuestionById(currentQuestions, qid, meeting.id)
-                  if (target && evidenceContext) {
-                    const presented = questionPresentation(evidenceContext, target)
-                    if (!matchesQuestionTab(presented.state, queueFilter)) {
-                      props.onQueueFilterChange('all')
-                    }
-                    const anchor = validAnchorRef(evidenceContext, target)
-                    if (anchor && loaded(evidenceContext, anchor)) {
-                      ;(props.onFocusSegmentOnly ?? props.onLocateSegment)(anchor.segment_id)
-                    }
-                  }
-                  props.onCloseFullSearch()
-                  props.onSelectQuestion(qid)
-                }}
-                onClose={props.onCloseFullSearch}
-              />
-            )
-          })() : effectiveTab === 'transcript' ? (
+          {fullSearchOpen ? (
+            <MeetingSearchPane
+              query={atomicSearch ? atomicSearch.query : searchQuery}
+              filter={searchFilter}
+              result={projectedSearchResult}
+              questions={currentQuestions}
+              evidenceContext={evidenceContext}
+              isOwner={isOwner}
+              loading={searchLoading}
+              effectiveTheme={effectiveTheme}
+              onFilterChange={props.onSearchFilterChange}
+              onLoadMore={props.onLoadMoreSearch}
+              onSelectSegment={props.onLocateSegment}
+              onSelectQuestion={handleSelectSearchQuestion}
+              onClose={props.onCloseFullSearch}
+            />
+          ) : effectiveTab === 'transcript' ? (
             <div className="h-full min-h-0 flex flex-col">
               {props.returnToClaimAuditVisible && props.onReturnToClaimAudit && (
                 <div
@@ -1729,7 +1926,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               {props.localApi && speakerReviewVersion !== undefined && (
                   <SpeakerViewFence preserveShell api={props.localApi}><SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
                     api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} liveSelections={snapshot.capabilities?.speaker_live_match_enrollment===true} matchAvailable={snapshot.capabilities?.speaker_match_review===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
-                    permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
+                    permissionCurrent={speakerReviewPermissionCurrent}
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} /></SpeakerViewFence>
                 )}
@@ -1760,16 +1957,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         hasMoreOlder={hasMoreOlder}
                         loadingOlder={loadingOlder}
                         onLoadOlder={props.onLoadOlderSegments}
-                        onFilterChange={(nextFilter) => {
-                          // The manual filter supersedes earlier search and citation jumps.
-                          if (nextFilter !== 'all') {
-                            props.onClearFocusedSegment?.()
-                            setEvidencePinnedSegmentId(null)
-                            setPendingLocate(null)
-                            if (followLatest) handleFollowLatestChange(false)
-                          }
-                          speakerLocal.setFilter(nextFilter)
-                        }}
+                        onFilterChange={handleSpeakerLocalFilterChange}
                         onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
                         onAnalyze={speakerLocal.triggerAnalyze}
                         onUndo={speakerLocal.undoLabel}
@@ -1816,7 +2004,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         speakerLiveFollowMode={speakerLiveFollowMode}
                         speakerFilterKey={speakerLocal.filter}
                         speakerFilterLabel={speakerFilterLabel}
-                        onClearSpeakerFilter={() => speakerLocal.setFilter('all')}
+                        onClearSpeakerFilter={handleClearSpeakerFilter}
                         onApplySpeakerLabel={speakerLocalContextOk ? speakerLocal.applyLabel : undefined}
                         onEnrollVoiceprint={speakerLocalContextOk ? speakerLocal.enrollVoiceprint : undefined}
                       />
@@ -1834,12 +2022,6 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                 props.claimAuditDoc?.unresolved_p0_count ??
                 meeting.claim_audit?.unresolved_p0_count ??
                 0
-              const auditGen =
-                props.claimAuditDoc?.doc_generation ??
-                props.claimAuditDoc?.generation ??
-                meeting.claim_audit?.doc_generation ??
-                meeting.claim_audit?.generation ??
-                1
               const auditState = meeting.claim_audit?.state ?? props.claimAuditDoc?.state ?? 'idle'
               const auditSubtitle =
                 auditState === 'completed'
@@ -1853,7 +2035,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         : '可按需梳理本场高风险主张'
 
               return (
-                <div className="h-full min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-4">
+                <div ref={summaryScrollRef} className="h-full min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
                     <div className="flex flex-wrap items-center gap-3 min-w-0">
                       <div className="min-w-[168px]">
@@ -1939,38 +2121,20 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                   </div>
                   {activeSummarySubTab === 'claim_audit' ? (
                     <ClaimAuditPane
-                      speakerScope={props.localApi&&speakerReviewVersion!==undefined&&snapshot.capabilities?.speaker_audit_binding_review===true ?
-                        {api:props.localApi,meetingId:meeting.id,current:()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}:undefined}
+                      speakerScope={auditSpeakerScope}
                       meeting={meeting}
                       doc={props.claimAuditDoc ?? null}
                       loading={Boolean(props.claimAuditLoading)}
                       error={props.claimAuditError ?? null}
                       capabilities={snapshot.capabilities}
                       hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
-                      onRunAudit={async (confirmReplace) => {
-                        await props.onRunClaimAudit?.(confirmReplace)
-                      }}
-                      onItemAction={async (item, action) => {
-                        await props.onClaimAuditItemAction?.(item, action)
-                      }}
-                      onPromoteItem={(item) => {
-                        props.onOpenQuestionDialog(item.title, undefined, {
-                          itemId: item.id,
-                          generation: auditGen,
-                          route: item.route,
-                          sourceRefs: item.source_refs,
-                          initialTitle: item.title,
-                        })
-                      }}
-                      onInspectSource={(sid) => {
-                        if (props.onInspectAuditSource) {
-                          props.onInspectAuditSource(sid)
-                        } else {
-                          props.onLocateSegment(sid)
-                        }
-                      }}
-                      onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
-                      onRetryLoad={() => props.onRetryClaimAuditLoad?.()}
+                      scrollContainerRef={summaryScrollRef}
+                      onRunAudit={handleRunClaimAudit}
+                      onItemAction={handleClaimAuditItemAction}
+                      onPromoteItem={handlePromoteClaimAuditItem}
+                      onInspectSource={handleInspectClaimAuditSource}
+                      onSelectQuestion={props.onSelectQuestion}
+                      onRetryLoad={handleRetryClaimAuditLoad}
                       onOpenPermissions={props.onOpenPermissionsDialog}
                       onNotify={props.onNotify}
                     />

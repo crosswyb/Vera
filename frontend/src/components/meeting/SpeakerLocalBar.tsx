@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AudioLines,
   Check,
@@ -62,7 +62,7 @@ export interface SpeakerLocalBarProps {
   onNotify?: (message: string) => void
 }
 
-export function SpeakerLocalBar({
+export const SpeakerLocalBar = memo(function SpeakerLocalBar({
   meetingId,
   view,
   profiles = [],
@@ -157,22 +157,52 @@ export function SpeakerLocalBar({
     [profiles],
   )
 
-  // Enrollment needs a visible utterance. Keep the selected ID even if a longer one arrives.
-  const samples = useMemo(() => {
-    const candidates: SpeakerSample[] = []
-    if (!selectedGroupId || !view) return candidates
-    for (const segment of segments) {
+  const enrollPanelOpen = inlinePanel === 'enroll'
+  const renamePanelOpen = inlinePanel === 'rename'
+
+  // Fast short-circuit check when a speaker group chip is selected without building/sorting
+  // the entire 5,000-segment sample list until the user actually opens the enroll panel.
+  const hasEnrollableSample = useMemo(() => {
+    if (!selectedGroupId || !view) return false
+    const segMap = view.segments
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i]
       const id = segment.segment_id
       if (!id || segment.interim || segment.retracted || segment.transcript_disputed) continue
-      const info = view.segments[id]
+      const info = segMap[id]
+      if (info?.group === selectedGroupId && info.can_enroll && info.state !== 'overlap') {
+        return true
+      }
+    }
+    return false
+  }, [selectedGroupId, view?.segments, segments])
+
+  // Enrollment needs a visible utterance. Only collect & sort all candidates when enroll panel is open.
+  const samples = useMemo(() => {
+    const candidates: SpeakerSample[] = []
+    if (!enrollPanelOpen || !selectedGroupId || !view) return candidates
+    const segMap = view.segments
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i]
+      const id = segment.segment_id
+      if (!id || segment.interim || segment.retracted || segment.transcript_disputed) continue
+      const info = segMap[id]
       if (info?.group !== selectedGroupId || !info.can_enroll || info.state === 'overlap') continue
       candidates.push({ id, token: info.segment_state_token, voicedMs: info.voiced_ms, segment })
     }
     return candidates.sort((a, b) => b.voicedMs - a.voicedMs)
-  }, [selectedGroupId, view?.segments, segments])
-  const preview = selectedGroup
-    ? segments.find(s => s.segment_id && view?.segments[s.segment_id]?.group === selectedGroup.group_id)
-    : undefined
+  }, [enrollPanelOpen, selectedGroupId, view?.segments, segments])
+
+  const preview = useMemo(() => {
+    if (!renamePanelOpen || !selectedGroup || !view) return undefined
+    const segMap = view.segments
+    const gid = selectedGroup.group_id
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i]
+      if (s.segment_id && segMap[s.segment_id]?.group === gid) return s
+    }
+    return undefined
+  }, [renamePanelOpen, selectedGroup, segments, view?.segments])
   const canAnalyze = view?.feature_enabled && view.enabled && view.can_analyze && modelsInstalled && !isListening && !isImporting
   const historyRequired = canAnalyze && view.history_consent_required
   const historyToken = historyRequired ? view.consent_token : undefined
@@ -264,6 +294,28 @@ export function SpeakerLocalBar({
     }
   }, [hasFloatingPopover])
 
+  const visibleGroups = useMemo(() => {
+    if (showAllGroups || sortedGroups.length <= DEFAULT_VISIBLE_GROUPS) return sortedGroups
+    const head = sortedGroups.slice(0, DEFAULT_VISIBLE_GROUPS)
+    if (selectedGroup && !head.some((g) => g.group_id === selectedGroup.group_id)) {
+      return [...head, selectedGroup]
+    }
+    return head
+  }, [showAllGroups, sortedGroups, selectedGroup])
+
+  const hiddenTentativeCount = useMemo(() => {
+    if (tentativeGroups.length === 0) return 0
+    const visibleIds = new Set<string>()
+    for (let i = 0; i < visibleGroups.length; i++) {
+      visibleIds.add(visibleGroups[i].group_id)
+    }
+    let hidden = 0
+    for (let i = 0; i < tentativeGroups.length; i++) {
+      if (!visibleIds.has(tentativeGroups[i].group_id)) hidden += 1
+    }
+    return hidden
+  }, [tentativeGroups, visibleGroups])
+
   if (!view || !view.feature_enabled) return null
 
   const analysisState = view.analysis?.state ?? 'idle'
@@ -274,14 +326,6 @@ export function SpeakerLocalBar({
     totalConfirmedCount > 0
 
   const hiddenGroupCount = Math.max(0, sortedGroups.length - DEFAULT_VISIBLE_GROUPS)
-  const visibleGroups = (() => {
-    if (showAllGroups || sortedGroups.length <= DEFAULT_VISIBLE_GROUPS) return sortedGroups
-    const head = sortedGroups.slice(0, DEFAULT_VISIBLE_GROUPS)
-    if (selectedGroup && !head.some((g) => g.group_id === selectedGroup.group_id)) {
-      return [...head, selectedGroup]
-    }
-    return head
-  })()
 
   const run = async (
     kind: 'toggle' | 'analyze' | 'undo' | 'export' | 'confirm' | 'rename',
@@ -345,8 +389,13 @@ export function SpeakerLocalBar({
     const seedName = isGroupNamed(selectedGroup)
       ? selectedGroup.label_display
       : selectedGroup.suggested_name || ''
+    const initialPreview =
+      preview ??
+      (view
+        ? segments.find((s) => s.segment_id && view.segments[s.segment_id]?.group === selectedGroup.group_id)
+        : undefined)
     setOriginalGroup(selectedGroup)
-    setOriginalPreview(preview)
+    setOriginalPreview(initialPreview)
     setRenameInput(seedName)
     setRenameProfileId(selectedGroup.profile_id || selectedGroup.suggested_profile_id || '')
     setInlineError('')
@@ -948,9 +997,6 @@ export function SpeakerLocalBar({
 
       {/* Compact 1-Line Post-Meeting Consolidated Sign-Off Strip */}
       {view.enabled && !liveFollowMode && tentativeGroups.length > 0 && onApplyLabel && (() => {
-        const hiddenTentativeCount = tentativeGroups.filter(
-          (g) => !visibleGroups.some((v) => v.group_id === g.group_id),
-        ).length
         const pendingPreview =
           tentativeGroups
             .slice(0, 4)
@@ -1123,7 +1169,7 @@ export function SpeakerLocalBar({
                     ? `已锁定 ${selectedGroup.confirmed_count ?? 0} 句 · 同组跟随 ${selectedGroup.tentative_count} 句`
                     : `共 ${selectedGroup.segment_count} 句`}
                 </span>
-                {(filteredVisibleCount === 0 || !samples.length) && hasMoreOlder && onLoadOlder && (
+                {(filteredVisibleCount === 0 || !hasEnrollableSample) && hasMoreOlder && onLoadOlder && (
                   <button
                     type="button"
                     disabled={loadingOlder}
@@ -1203,12 +1249,12 @@ export function SpeakerLocalBar({
                     type="button"
                     id="speaker-bar-enroll-btn"
                     aria-label="记住TA的声纹"
-                    disabled={busyAction !== null || !modelsInstalled || !samples.length || !selectedGroup.group_state_token}
+                    disabled={busyAction !== null || !modelsInstalled || !hasEnrollableSample || !selectedGroup.group_state_token}
                     onClick={openEnrollPanel}
                     title={
                       !modelsInstalled
                         ? '请先在「设置 → 发言人识别」安装本机声纹模型'
-                        : !samples.length
+                        : !hasEnrollableSample
                           ? '当前页暂无至少 2.5 秒的清晰单人原话，可加载更早发言后再试'
                           : '选取该声音最清晰的原话登记本机加密声纹'
                     }
@@ -1237,4 +1283,4 @@ export function SpeakerLocalBar({
       )}
     </div>
   )
-}
+})
