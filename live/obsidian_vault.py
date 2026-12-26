@@ -1,5 +1,6 @@
 """Owner-scoped, opt-in vault grants and immutable local artifacts. No cloud client."""
 
+import collections
 from datetime import datetime, timezone
 import errno
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 import unicodedata
 import weakref
@@ -39,6 +41,7 @@ from live.store import (
     JSON_IDENTIFIER_CANDIDATE,
     LiveError,
     WB_OBS_ART_KNOW_SOURCES_WHERE,
+    database_files_signature,
     require,
     safe_json_instr_needle,
 )
@@ -218,6 +221,70 @@ def _published_task_blocks(receipt, content, wanted, by_block):
         yield tid, {**target, "missing": not (usable and checkbox)}, proof
 
 
+def _artifact_witness_token(store, db):
+    fence = getattr(store, "_minutes_restore_fence", None)
+    return fence.token(db) if fence is not None else None
+
+
+def load_artifact_suppression(service, db, principal, v):
+    """Fetch immutable (all_paths, written_paths, known_lines, Denials), using VaultService cache when available."""
+    snap_fn = getattr(service, "artifact_suppression_snapshot", None)
+    if snap_fn is not None:
+        return snap_fn(db, principal, v)
+    from live.obsidian_suppression import load as load_denials
+
+    records = scoped(db, ART, principal, v["id"])
+    denied = load_denials(db, principal, v, records)
+    all_paths = frozenset(r["path"] for r in records)
+    written_paths = frozenset(r["path"] for r in records if r["state"] == "written")
+    known_lines = frozenset(h for r in records for h in r.get("line_hashes", ()))
+    return all_paths, written_paths, known_lines, denied
+
+
+class _ArtifactSuppressionCache:
+    """Bounded, thread-safe LRU cache for immutable (all_paths, written_paths, known_lines, Denials)."""
+
+    def __init__(self, *, maxsize=32, max_bytes=96 * 1024 * 1024):
+        self._lock = threading.Lock()
+        self._items = collections.OrderedDict()
+        self._sizes = {}
+        self._total_bytes = 0
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    def get(self, key):
+        with self._lock:
+            payload = self._items.get(key)
+            if payload is None:
+                return None
+            self._items.move_to_end(key)
+            return payload
+
+    def put(self, key, snapshot, size_estimate):
+        if size_estimate > self._max_bytes:
+            return
+        with self._lock:
+            old_size = self._sizes.pop(key, None)
+            if old_size is not None:
+                self._items.pop(key, None)
+                self._total_bytes -= old_size
+            self._items[key] = snapshot
+            self._sizes[key] = size_estimate
+            self._total_bytes += size_estimate
+            while (
+                len(self._items) > self._maxsize
+                or self._total_bytes > self._max_bytes
+            ) and self._items:
+                old_k, _ = self._items.popitem(last=False)
+                self._total_bytes -= self._sizes.pop(old_k, 0)
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
+
+
 class VaultService:
     def __init__(self, wb, project_minutes):
         self.wb, self.store, self.minutes = wb, wb.store, project_minutes
@@ -233,14 +300,19 @@ class VaultService:
         self.indexes = IndexPool()
         self.entity_indexes = EntityIndexPool()
         self._knowledge_active_cache = _KnowledgeActiveCache()
+        self._artifact_suppression_cache = _ArtifactSuppressionCache()
         cache_ref = weakref.ref(self._knowledge_active_cache)
+        art_cache_ref = weakref.ref(self._artifact_suppression_cache)
 
-        def _clear_knowledge_cache(_external):
+        def _clear_vault_caches(_external):
             cache = cache_ref()
             if cache is not None:
                 cache.clear()
+            art_cache = art_cache_ref()
+            if art_cache is not None:
+                art_cache.clear()
 
-        self.store.add_invalidation_listener(_clear_knowledge_cache)
+        self.store.add_invalidation_listener(_clear_vault_caches)
         from live.obsidian_monitor import IndexMonitor
 
         self.index_monitor = IndexMonitor(self)
@@ -251,6 +323,87 @@ class VaultService:
         self.indexes.close()
         self.entity_indexes.close()
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
+
+    def artifact_suppression_snapshot(self, db, principal, v):
+        """Return immutable (all_paths, written_paths, known_lines, Denials) under fenced cache."""
+        from live.minutes_restore import check_current
+        from live.obsidian_suppression import load as load_denials
+
+        # Security invariant: ALWAYS enforce the restore fence on every call.
+        check_current(self.store, db)
+        store = self.store
+        cache = getattr(self, "_artifact_suppression_cache", None)
+        probe = None
+        if cache is not None:
+            tx_ctx = getattr(store, "tx_cache_context", None)
+            info = tx_ctx(db) if tx_ctx else None
+            if info is not None:
+                clean, entry_wv, entry_files = info
+                if clean:
+                    cur_wv = store.sync_external_version()
+                    if cur_wv == entry_wv and store.write_version == entry_wv:
+                        db_path = store._resolved_path
+                        files = database_files_signature(db_path)
+                        if files[0] is not None and (
+                            entry_files is None or entry_files == files
+                        ):
+                            data_version = db.execute("PRAGMA data_version").fetchone()[0]
+                            witness = _artifact_witness_token(store, db)
+                            disk_sig = (files, witness)
+                            key = (
+                                db_path,
+                                entry_wv,
+                                data_version,
+                                disk_sig,
+                                v["id"],
+                                v["epoch"],
+                                principal["id"],
+                                principal["project_id"],
+                                v.get("owner"),
+                                v.get("project_id"),
+                                v.get("suppression_salt") or "",
+                            )
+                            hit = cache.get(key)
+                            if hit is not None:
+                                return hit
+                            probe = (cache, key, db_path, entry_wv, disk_sig)
+        records = scoped(db, ART, principal, v["id"])
+        denied = load_denials(db, principal, v, records)
+        all_paths = frozenset(r["path"] for r in records)
+        written_paths = frozenset(r["path"] for r in records if r["state"] == "written")
+        known_lines = frozenset(
+            h for r in records for h in r.get("line_hashes", ())
+        )
+        snapshot = (all_paths, written_paths, known_lines, denied)
+        if probe is not None:
+            cache_obj, key, db_path, write_version, disk_sig = probe
+            info2 = store.tx_cache_context(db)
+            if (
+                info2 is not None
+                and info2[0]
+                and info2[1] == write_version
+                and store.sync_external_version() == write_version
+                and store.write_version == write_version
+                and (
+                    database_files_signature(db_path),
+                    _artifact_witness_token(store, db),
+                )
+                == disk_sig
+            ):
+                size_estimate = (
+                    (
+                        len(all_paths)
+                        + len(written_paths)
+                        + len(known_lines)
+                        + len(denied.tokens)
+                        + sum(len(s) for s in denied.curr.values())
+                    )
+                    * 96
+                    + 512
+                )
+                cache_obj.put(key, snapshot, size_estimate)
+        return snapshot
 
     def owner(self, db, principal):
         from live.minutes_restore import check_current
@@ -283,6 +436,7 @@ class VaultService:
             self.indexes.drop(result["id"])
             self.entity_indexes.drop(result["id"])
             self._knowledge_active_cache.clear()
+            self._artifact_suppression_cache.clear()
             self.shares.forget(result["id"])
             self.index_monitor.refresh_registrations()
         return result
@@ -487,6 +641,7 @@ class VaultService:
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return result
@@ -764,6 +919,7 @@ class VaultService:
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
         self._knowledge_active_cache.clear()
+        self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
         return {"excluded": value}

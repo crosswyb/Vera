@@ -579,9 +579,40 @@ class Knowledge:
             return self._projection(db, p, mid, v, rid, group)
 
     def _projection(self, db, p, mid, v, rid, group):
+        from live.minutes_restore import check_current
+
+        check_current(self.store, db)
+        if v["paused"] or not v["enabled"] or "knowledge" not in v["outputs"]:
+            raise LiveError("该会议证据、范围或授权已变化，知识未发布", 409)
+        existing = scoped(db, KNOW, p, v["id"])
+        target = next(
+            (
+                r
+                for r in existing
+                if r["id"] == rid
+                and r["meeting_id"] == mid
+                and r.get("state") == "accepted"
+            ),
+            None,
+        )
+        require(target is not None, "该会议证据、范围或授权已变化，知识未发布", 409)
+        target_type = target.get("type")
+        target_topic_canon = canonical(target.get("topic"))
+        target_scope_canon = canonical(target.get("scope"))
+        narrowed = [
+            r
+            for r in existing
+            if r["id"] == rid
+            or (
+                r.get("state") == "accepted"
+                and r.get("type") == target_type
+                and canonical(r.get("topic")) == target_topic_canon
+                and canonical(r.get("scope")) == target_scope_canon
+            )
+        ]
         srcs = [
             (r, f, t)
-            for r, f, t in self.active(db, p, v, _readonly=True)
+            for r, f, t in self.active(db, p, v, narrowed, _readonly=True)
             if group_id(v["id"], f, r["scope"]) == group
         ]
         active = next(
@@ -665,9 +696,21 @@ class Knowledge:
             f = derive(current).get(kid)
             require(f, "候选不存在", 404)
             existing = scoped(db, KNOW, p, vid)
-            old = self.active(
-                db, p, v, existing, _existing_from_db=True, _readonly=True
-            )
+            f_type = f["type"]
+            f_topic_canon = canonical(f["title"])
+            narrowed = [
+                r
+                for r in existing
+                if r.get("state") == "accepted"
+                and (
+                    (
+                        r.get("type") == f_type
+                        and canonical(r.get("topic")) == f_topic_canon
+                    )
+                    or (r.get("meeting_id") == mid and r.get("fact_id") == kid)
+                )
+            ]
+            old = self.active(db, p, v, narrowed, _readonly=True)
             item = self.compare(p, v, mid, f, existing, old)
             require(item["mode"] != "off", "这类知识已关闭", 403)
             rid = opaque(vid, mid, kid, f["source_hash"])

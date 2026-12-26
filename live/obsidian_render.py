@@ -84,20 +84,120 @@ _STATUS_LABELS = {
 }
 
 
+_STRIP_CATEGORIES = frozenset(("Cf", "Cc"))
+_HR_RE = re.compile(r"[-*_](?:\s*[-*_]){2,}")
+_OL_RE = re.compile(r"\d{1,9}[.)]\s")
+_ASCII_TRANSLATE = {
+    **{
+        cp: None
+        for cp in range(128)
+        if unicodedata.category(chr(cp)) in _STRIP_CATEGORIES
+    },
+    **{ord(k): v for k, v in _MD_ESCAPE.items()},
+}
+_ASCII_SPECIAL_RE = re.compile(
+    "[" + "".join(re.escape(chr(cp)) for cp in sorted(_ASCII_TRANSLATE)) + "]"
+)
+_PRECOMPUTED_STRIP_RANGES = {
+    "15.0.0": (
+        (0, 31),
+        (127, 159),
+        (173, 173),
+        (1536, 1541),
+        (1564, 1564),
+        (1757, 1757),
+        (1807, 1807),
+        (2192, 2193),
+        (2274, 2274),
+        (6158, 6158),
+        (8203, 8207),
+        (8234, 8238),
+        (8288, 8292),
+        (8294, 8303),
+        (65279, 65279),
+        (65529, 65531),
+        (69821, 69821),
+        (69837, 69837),
+        (78896, 78911),
+        (113824, 113827),
+        (119155, 119162),
+        (917505, 917505),
+        (917536, 917631),
+    ),
+}
+_FULL_TEXT_TRANSLATE = None
+_FULL_TEXT_SPECIAL_RE = None
+
+
+def _get_full_text_tables():
+    global _FULL_TEXT_TRANSLATE, _FULL_TEXT_SPECIAL_RE
+    table = _FULL_TEXT_TRANSLATE
+    regex = _FULL_TEXT_SPECIAL_RE
+    if table is not None and regex is not None:
+        return table, regex
+    precomputed = _PRECOMPUTED_STRIP_RANGES.get(unicodedata.unidata_version)
+    if precomputed is not None:
+        built = {
+            cp: None
+            for start, end in precomputed
+            for cp in range(start, end + 1)
+        }
+    else:
+        built = {
+            cp: None
+            for cp in range(0x110000)
+            if unicodedata.category(chr(cp)) in _STRIP_CATEGORIES
+        }
+    built.update({ord(k): v for k, v in _MD_ESCAPE.items()})
+    cps = sorted(built)
+    ranges = []
+    start = prev = cps[0]
+    for cp in cps[1:]:
+        if cp == prev + 1:
+            prev = cp
+        else:
+            ranges.append((start, prev))
+            start = prev = cp
+    ranges.append((start, prev))
+    pattern = (
+        "["
+        + "".join(
+            re.escape(chr(a))
+            if a == b
+            else f"{re.escape(chr(a))}-{re.escape(chr(b))}"
+            for a, b in ranges
+        )
+        + "]"
+    )
+    compiled = re.compile(pattern)
+    _FULL_TEXT_TRANSLATE = built
+    _FULL_TEXT_SPECIAL_RE = compiled
+    return built, compiled
+
+
+def _md_escape_match(match):
+    return _MD_ESCAPE.get(match.group(0), "")
+
+
 def text(value):
     # Keep user content readable while preventing HTML, wikilink, embed, fence, math, comment or block injection.
     raw = " ".join(str(value or "").split())
-    escaped = "".join(
-        _MD_ESCAPE.get(ch, ch)
-        for ch in raw
-        if unicodedata.category(ch) not in {"Cf", "Cc"}
-    ).replace("%%", "&#37;&#37;")
-    if escaped and (
-        re.fullmatch(r"[-*_](?:\s*[-*_]){2,}", escaped)
-        or escaped.startswith(("- ", "* ", "+ "))
-        or re.match(r"\d{1,9}[.)]\s", escaped)
-    ):
-        return f"&#{ord(escaped[0])};" + escaped[1:]
+    if not raw:
+        return ""
+    if raw.isascii():
+        escaped = _ASCII_SPECIAL_RE.sub(_md_escape_match, raw)
+    else:
+        _, special_re = _get_full_text_tables()
+        escaped = special_re.sub(_md_escape_match, raw)
+    if "%%" in escaped:
+        escaped = escaped.replace("%%", "&#37;&#37;")
+    if escaped:
+        c0 = escaped[0]
+        if (
+            c0 in "-*+_"
+            and (escaped.startswith(("- ", "* ", "+ ")) or _HR_RE.fullmatch(escaped))
+        ) or ("0" <= c0 <= "9" and _OL_RE.match(escaped)):
+            return f"&#{ord(c0)};" + escaped[1:]
     return escaped
 
 
