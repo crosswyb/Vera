@@ -206,7 +206,7 @@ class MinutesAndSearchAudit1225Tests(unittest.TestCase):
             },
         )
         self.assertEqual(409, stale_edit.status_code)
-        with self.wb.store.read_transaction() as db:
+        with self.wb.store.read_transaction(fenced=True) as db:
             m = self.wb._meeting(db, self.owner, self.mid)
             self.assertEqual(
                 {"topics": [], "decisions": [], "actions": [], "open_questions": []},

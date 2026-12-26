@@ -93,7 +93,7 @@ def view(r, ok=True):
 
 
 def bindings(s, p, mid, vid):
-    with s.store.read_transaction() as db:
+    with s.store.read_transaction(fenced=True) as db:
         v = s.grant(db, p, vid)
         accessible(s, db, p, mid, v)
         own = []
@@ -167,7 +167,7 @@ def history(s, p, mid, vid, q):
         "请输入历史会议标题或主题关键词",
         400,
     )
-    with s.store.read_transaction() as db:
+    with s.store.read_transaction(fenced=True) as db:
         v = s.grant(db, p, vid)
         accessible(s, db, p, mid, v)
         require(
@@ -287,7 +287,11 @@ def move_binding(s, p, mid, vid, rid, inp, query):
 
 
 def moved_note(s, p, mid, vid, aid, inp=None):
-    with s.store.transaction() if inp is not None else s.store.read_transaction() as db:
+    with (
+        s.store.transaction()
+        if inp is not None
+        else s.store.read_transaction(fenced=True)
+    ) as db:
         v = s.grant(db, p, vid)
         accessible(s, db, p, mid, v)
         a = s.store._get(db, ART, aid)

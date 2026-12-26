@@ -104,7 +104,7 @@ class Shares:
         from live.provider_settings import normalize_base_url
 
         endpoint = normalize_base_url(config.base_url) + "/chat/completions"
-        with self.s.store.read_transaction() as db:
+        with self.s.store.read_transaction(fenced=True) as db:
             v = self.s.grant(db, p, vid)
             m = w._meeting(db, p, mid)
             recipient = w.meeting_ask._recipient(db, allow_write=False)

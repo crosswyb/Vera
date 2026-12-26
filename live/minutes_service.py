@@ -119,7 +119,7 @@ def select_meeting(wb, db, principal, mid, owner=False):
     identity = wb.store._get(db, "member", principal["id"])
     require(identity["project_id"] == raw["project_id"], "会议不存在", 404)
     m = wb._meeting(db, principal, mid, owner)
-    if wb.capabilities.get("minutes_v2"):
+    if wb.capabilities.get("minutes_v2") or getattr(wb.store, "_minutes_restore_fence", None) is not None:
         check_current(wb.store, db)
     if owner:
         wb.store._acl(db, principal, m["project_id"], {"owner"})
@@ -1221,7 +1221,7 @@ def register_minutes(app, wb):
 
     def project(principal, mid, *, include_local_speakers=True):
         gate()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, principal, mid, True)
             return make_projection(
                 wb,
@@ -1244,7 +1244,7 @@ def register_minutes(app, wb):
             with (
                 wb.store.transaction()
                 if request.method == "PUT"
-                else wb.store.read_transaction()
+                else wb.store.read_transaction(fenced=True)
             ) as db:
                 m = select_meeting(wb, db, g.member, mid, True)
                 require(
@@ -1264,7 +1264,7 @@ def register_minutes(app, wb):
     @app.get("/live/v2/meetings/<mid>/minutes")
     def minutes_section(mid):
         local_only()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             if not wb.capabilities.get("minutes_v2") and not head(db, m):
                 return jsonify(enabled=False)
@@ -1403,7 +1403,7 @@ def register_minutes(app, wb):
         term = request.args.get("q", "").strip()
         require(1 <= len(term) <= 200, "请输入1到200字查询", 400)
         norm = lambda x: unicodedata.normalize("NFKC", x).casefold()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             require(
                 wb.capabilities.get("minutes_v2") or head(db, m), "新版纪要未启用", 404
@@ -1484,7 +1484,7 @@ def register_minutes(app, wb):
             "生成选项无效",
             400,
         )
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid, True)
             if m.get("summary", {}).get("state") == "outcome_unknown":
                 require(
@@ -1700,7 +1700,7 @@ def register_minutes(app, wb):
     def personal_notes(mid):
         local_only()
         gate()
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid, True)
             rows = db.execute(
                 "SELECT id,rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND NOT COALESCE(json_extract(data,'$.deleted'),0) ORDER BY id",
@@ -1824,7 +1824,7 @@ def page_callbacks(wb, actor, work):
         return (p, mid, scope, phase, ix)
 
     def load(phase, ix):
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             row = db.execute(
                 "SELECT data FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? AND pass=? AND ix=?",
                 operation(db, phase, ix),

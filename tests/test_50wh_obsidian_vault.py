@@ -595,10 +595,10 @@ class Obsidian50WHTests(unittest.TestCase):
         orig_rt = self.store.read_transaction
         rt_count = 0
 
-        def counting_rt():
+        def counting_rt(*args, **kwargs):
             nonlocal rt_count
             rt_count += 1
-            return orig_rt()
+            return orig_rt(*args, **kwargs)
 
         with patch.object(self.store, "read_transaction", counting_rt):
             self.service.index_monitor.cycle(self.service, vid, self.p, v["epoch"], sig, 32)
