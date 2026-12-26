@@ -204,39 +204,43 @@ function ActivityDialogInner({
               description="本场会议的自动转写、查证与归档事件"
               onClose={() => onOpenChange(false)}
             />
-            <ol
+            <div
               ref={virtual.scrollRef}
-              className="max-h-[360px] overflow-y-auto vera-scroll space-y-2 text-[12.5px]"
-              style={
-                virtual.isVirtualized
-                  ? { paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }
-                  : undefined
-              }
+              className="max-h-[360px] overflow-y-auto vera-scroll"
             >
-              {items.length === 0 ? (
-                <li className="py-8 text-center text-[var(--muted)]">暂无运行记录。</li>
-              ) : (
-                visibleItems.map((item, offset) => {
-                  const idx = virtual.isVirtualized ? virtual.startIndex + offset : offset
-                  const key = String(item.id || idx)
-                  return (
-                    <li
-                      key={key}
-                      ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
-                      className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 space-y-0.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
-                        <span className="font-medium text-[var(--text)]">{item.title || item.kind || '事件'}</span>
-                        <span className="tabular">{formatTime(item.at ?? item.timestamp, true)}</span>
-                      </div>
-                      {(item.message || item.detail) && (
-                        <p className="text-[var(--body-ink)] leading-relaxed">{item.message || item.detail}</p>
-                      )}
-                    </li>
-                  )
-                })
-              )}
-            </ol>
+              <ol
+                className="space-y-2 text-[12.5px]"
+                style={
+                  virtual.isVirtualized
+                    ? { paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }
+                    : undefined
+                }
+              >
+                {items.length === 0 ? (
+                  <li className="py-8 text-center text-[var(--muted)]">暂无运行记录。</li>
+                ) : (
+                  visibleItems.map((item, offset) => {
+                    const idx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+                    const key = String(item.id || idx)
+                    return (
+                      <li
+                        key={key}
+                        ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
+                        className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
+                          <span className="font-medium text-[var(--text)]">{item.title || item.kind || '事件'}</span>
+                          <span className="tabular">{formatTime(item.at ?? item.timestamp, true)}</span>
+                        </div>
+                        {(item.message || item.detail) && (
+                          <p className="text-[var(--body-ink)] leading-relaxed">{item.message || item.detail}</p>
+                        )}
+                      </li>
+                    )
+                  })
+                )}
+              </ol>
+            </div>
             <div className="flex items-center justify-end pt-3 border-t border-[var(--line)]">
               <button
                 type="button"

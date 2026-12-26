@@ -176,7 +176,11 @@ let svgTaintState: 'unknown' | 'clean' | 'taints' = 'unknown'
 
 const stripSwitchingClass = (cls: string) =>
   cls.includes('vera-theme-switching')
-    ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
+    ? cls
+        .replace(/\bvera-theme-switching\b/g, '')
+        .replace(/\s+/g, ' ')
+        .replace(/\s*\|\s*/g, '|')
+        .trim()
     : cls
 
 /**
@@ -716,7 +720,10 @@ function localeOf(lang: string) {
 
 export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: DomSnapshotOptions) {
   const { origin, region, pinnedIn, skip, onStale, found } = options
-  const cacheKey = stripSwitchingClass(options.cacheKey ?? document.documentElement.className)
+  const cacheKey = stripSwitchingClass(
+    options.cacheKey ??
+      `${document.documentElement.className}|${document.documentElement.getAttribute('data-theme') ?? ''}`,
+  )
   const originX = origin.left
   const originY = origin.top
   type RectLike = { left: number; top: number; right: number; bottom: number }

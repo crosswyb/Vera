@@ -1,7 +1,7 @@
 import {VaultRelocation} from './VaultRelocation'
 import {LocalVaultLookup} from './LocalVaultLookup'
 import {memo,useCallback,useEffect,useRef,useState} from 'react'
-import {ArtifactNavigation,VaultKnowledge} from './VaultKnowledge'
+import {ArtifactNavigation,VaultKnowledge,type ArtifactNavDraft} from './VaultKnowledge'
 import {VaultRelations} from './VaultRelations'
 import {useVirtualWindow} from '../../hooks/useVirtualWindow'
 import {postNative} from '../../lib/nativeBridge'
@@ -10,18 +10,24 @@ import {btn,input,message,outputNames,toggle,type Vault,type VaultApi,type Vault
 interface Artifact {track?:string;duration_ms?:number;sha256?:string;blocks?:string[];vault_id?:string;id?:string;kind:string;path?:string;state:string;rev?:number;bytes?:number;content?:string;message?:string;edited?:boolean}
 const states:Record<string,string>={blocked:'已阻止，没有写入',empty:'本场无内容',preview:'预览 · 尚未写入',written:'已写入本机库',unchanged:'本版已有，无需重复写入',partial:'部分完成',failed:'未完成',paused:'已暂停'}
 
+const EMPTY_ARTIFACT_NAV_DRAFT: ArtifactNavDraft = { uri: '', agree: false, open: false }
+
 const VaultExportHistoryList = memo(function VaultExportHistoryList({
   history,
   api,
   vault,
   meetingId,
   onChanged,
+  getArtifactNavDraft,
+  onArtifactNavDraftChange,
 }: {
   history: Artifact[]
   api: VaultApi
   vault: Vault
   meetingId: string
   onChanged: () => void
+  getArtifactNavDraft: (artifactKey: string) => ArtifactNavDraft
+  onArtifactNavDraftChange: (artifactKey: string, next: ArtifactNavDraft) => void
 }) {
   const getItemKey = useCallback((idx: number) => String(history[idx].id ?? idx), [history])
   const virtual = useVirtualWindow({
@@ -54,7 +60,13 @@ const VaultExportHistoryList = memo(function VaultExportHistoryList({
         {x.path} · 第 {x.rev} 版 · {states[x.state] ?? '待核对'}
         {x.kind !== 'audio' && x.id && x.state === 'written' && (
           <>
-            <ArtifactNavigation api={api} v={vault} artifact={x} />
+            <ArtifactNavigation
+              api={api}
+              v={vault}
+              artifact={x}
+              getDraft={getArtifactNavDraft}
+              onDraftChange={onArtifactNavDraftChange}
+            />
             <VaultRelocation api={api} v={vault} mid={meetingId} aid={x.id} onChanged={onChanged} />
           </>
         )}
@@ -79,9 +91,15 @@ export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string
   const [msg,setMsg]=useState(''),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0)
   const [history,setHistory]=useState<Artifact[]|null>(null),[excluded,setExcluded]=useState<boolean|null>(null)
   const seq=useRef(0)
+  const artifactNavDraftsRef=useRef<Map<string,ArtifactNavDraft>>(new Map())
+  const getArtifactNavDraft=useCallback((artifactKey:string):ArtifactNavDraft=>artifactNavDraftsRef.current.get(artifactKey)??EMPTY_ARTIFACT_NAV_DRAFT,[])
+  const setArtifactNavDraft=useCallback((artifactKey:string,next:ArtifactNavDraft)=>{
+    if(!next.uri&&!next.agree&&!next.open)artifactNavDraftsRef.current.delete(artifactKey)
+    else artifactNavDraftsRef.current.set(artifactKey,next)
+  },[])
   const vault=vaults.find(x=>x.id===vid)
   const eligible=(v:Vault)=>(v.outputs??[]).filter(x=>['minutes','personal','verification','note','transcript','audio'].includes(x))
-  const choose=(v?:Vault)=>{++seq.current;setVid(v?.id??'');setKinds(v?eligible(v).filter(k=>['minutes','personal','verification'].includes(k)):[]);setItems(null);setReceipt('');setHistory(null);setExcluded(null);setBusy(false);setMsg('')}
+  const choose=(v?:Vault)=>{++seq.current;artifactNavDraftsRef.current.clear();setVid(v?.id??'');setKinds(v?eligible(v).filter(k=>['minutes','personal','verification'].includes(k)):[]);setItems(null);setReceipt('');setHistory(null);setExcluded(null);setBusy(false);setMsg('')}
   useEffect(()=>{
     let live=true
     api<VaultIndex>('/live/v2/vaults',{fresh:true}).then(d=>{if(live){setVaults(d.vaults);choose(d.vaults.find(x=>x.enabled&&!x.paused)??d.vaults.find(x=>!x.paused))}}).catch(e=>{if(live)setMsg(message(e))})
@@ -128,7 +146,7 @@ export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string
       <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void additional('history')}>查看本场同步记录</button>
         <button className={btn} disabled={busy||excluded===true} onClick={()=>void additional('exclude')}>排除本场同步</button>
         <button className={btn} disabled={busy||excluded===false} onClick={()=>void additional('include')}>解除本场排除</button></div>
-      {history&&<VaultExportHistoryList history={history} api={api} vault={vault} meetingId={meetingId} onChanged={refreshHistory}/>}</>}
+      {history&&<VaultExportHistoryList history={history} api={api} vault={vault} meetingId={meetingId} onChanged={refreshHistory} getArtifactNavDraft={getArtifactNavDraft} onArtifactNavDraftChange={setArtifactNavDraft}/>}</>}
     {msg&&<p role="alert">{msg}</p>}{items?.map((i,n)=><div key={i.id??n} className="space-y-1 border-l-2 border-[var(--line)] pl-3">
       <strong>{outputNames[i.kind]??'文件'}</strong> · {states[i.state]??'待核对'} {i.rev&&'· 第 '+i.rev+' 版'}
       {i.path&&<p className="break-all">{i.path}</p>}{i.message&&<p>{i.message}</p>}{i.bytes!==undefined&&<small>{i.bytes.toLocaleString()} 字节</small>}

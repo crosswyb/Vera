@@ -8,6 +8,7 @@ import { SpeakerLocalSettingsTab } from '../components/settings/SpeakerLocalSett
 import { ActivityDialog } from '../components/dialogs/ContentDialogs'
 import { PersonalNotes } from '../components/meeting/MinutesWorkspace'
 import { VaultRelations } from '../components/meeting/VaultRelations'
+import { VaultKnowledge } from '../components/meeting/VaultKnowledge'
 import { VaultMeetingTools } from '../components/meeting/VaultMeetingTools'
 import { LocalVaultLookup } from '../components/meeting/LocalVaultLookup'
 import { TopBar } from '../components/layout/TopBar'
@@ -194,6 +195,15 @@ describe('50WH R5 Frontend Virtualization, Lazy Disclosure & Theme Fast Paths', 
     expect(screen.getByText('合成事件-0')).toBeInTheDocument()
     expect(screen.queryByText('合成事件-1999')).toBeNull()
     expect(document.querySelectorAll('ol li').length).toBeLessThan(60)
+    const activityOl = document.querySelector('ol') as HTMLOListElement
+    const activityScroller = activityOl.parentElement as HTMLDivElement
+    expect(activityScroller.className).toContain('max-h-[360px]')
+    expect(activityScroller.className).toContain('overflow-y-auto')
+    expect(activityScroller.style.paddingTop).toBe('')
+    expect(activityScroller.style.paddingBottom).toBe('')
+    expect(activityOl.className).not.toContain('max-h-[360px]')
+    expect(activityOl.className).not.toContain('overflow-y-auto')
+    expect(parseFloat(activityOl.style.paddingBottom)).toBeGreaterThan(0)
     unmountAct()
 
     // 2. PersonalNotes with 2,000 notes
@@ -319,6 +329,16 @@ describe('50WH R5 Frontend Virtualization, Lazy Disclosure & Theme Fast Paths', 
     await screen.findByText('命中片段-0')
     expect(screen.queryByText('命中片段-199')).toBeNull()
     expect(lookup.container.querySelectorAll('blockquote').length).toBeLessThan(60)
+    // Single scroll container (no double nested max-h-56 scrollbars)
+    const lookupScrollers = lookup.container.querySelectorAll('.max-h-56')
+    expect(lookupScrollers.length).toBe(1)
+    const lookupScroller = lookupScrollers[0] as HTMLDivElement
+    expect(lookupScroller.style.paddingTop).toBe('')
+    expect(lookupScroller.style.paddingBottom).toBe('')
+    lookupScroller.scrollTop = 7200
+    fireEvent.scroll(lookupScroller)
+    expect(screen.queryByText('命中片段-0')).toBeNull()
+    expect(lookup.container.querySelectorAll('blockquote').length).toBeGreaterThan(0)
     lookup.unmount()
 
     // 4. OutputSettingsTab with 1,000 rules & 200 candidates
@@ -479,6 +499,258 @@ describe('50WH R5 Frontend Virtualization, Lazy Disclosure & Theme Fast Paths', 
     expect(document.querySelector('#transcript-form input')).toBe(composerBefore)
     expect(composerBefore.value).toBe('正在输入的会议笔记')
     expect(document.activeElement).toBe(composerBefore)
+  })
+
+  it('Virtualization scroll unmount/remount preserves active drafts & expanded rows without re-rendering siblings', async () => {
+    // 1. SpeakerLocalSettingsTab: renameDraft survives scroll-away + scroll-back,
+    //    autoFocus fires ONLY on initial rename click (never on scroll-back),
+    //    and typing triggers 0 re-renders on sibling SpeakerProfileRow.
+    let siblingProfileReads = 0
+    const profiles: SpeakerLocalProfile[] = Array.from({ length: 120 }, (_, i) => ({
+      profile_id: `sp-${i}`,
+      display_name: `合成发言人-${i}`,
+      state: 'active',
+      version: 1,
+      active_samples: 2,
+      pending_samples: 0,
+      failed_samples: 0,
+      cleanup_pending_samples: 0,
+      source_meeting_count: 1,
+      samples: [],
+    }))
+    Object.defineProperty(profiles[1], 'display_name', {
+      enumerable: true,
+      get() {
+        siblingProfileReads += 1
+        return '合成发言人-1'
+      },
+    })
+    const spApi = vi.fn(async (path: string) => {
+      if (path.endsWith('/settings')) return { enabled: true, retention_days: 90 }
+      if (path.endsWith('/profiles')) return { profiles, vault_warning: '' }
+      return {}
+    })
+    const sp = render(
+      <SpeakerLocalSettingsTab
+        api={spApi as never}
+        effectiveTheme="light"
+        nativeAvailable={false}
+        nativeState={null}
+        onOpenTranscriptSource={() => {}}
+      />,
+    )
+    await screen.findByText('合成发言人-0')
+    fireEvent.click(screen.getAllByRole('button', { name: '改名' })[0])
+    const renameInput = screen.getByLabelText('修改发言人称呼') as HTMLInputElement
+    expect(document.activeElement).toBe(renameInput)
+
+    siblingProfileReads = 0
+    for (let k = 0; k < 6; k++) {
+      fireEvent.change(renameInput, { target: { value: `草稿称呼-${k}` } })
+    }
+    expect(siblingProfileReads).toBe(0)
+    expect(renameInput.value).toBe('草稿称呼-5')
+
+    const spScroller = sp.container.querySelector('.max-h-\\[60vh\\]') as HTMLDivElement
+    expect(spScroller).not.toBeNull()
+    spScroller.scrollTop = 6000
+    fireEvent.scroll(spScroller)
+    expect(screen.queryByLabelText('修改发言人称呼')).toBeNull()
+
+    // Scroll back: draft preserved, NO autofocus hijack
+    spScroller.scrollTop = 0
+    fireEvent.scroll(spScroller)
+    const remountedRenameInput = screen.getByLabelText('修改发言人称呼') as HTMLInputElement
+    expect(remountedRenameInput).not.toBe(renameInput)
+    expect(remountedRenameInput.value).toBe('草稿称呼-5')
+    expect(document.activeElement).not.toBe(remountedRenameInput)
+    sp.unmount()
+
+    // 2. VaultKnowledge (<KnowledgeReview>): checked conflict targets, action & scope survive scroll unmount/remount
+    //    and typing scope causes 0 re-renders on sibling KnowledgeReview rows.
+    const vault: Vault = {
+      id: 'vault-k1',
+      name: '合成知识库',
+      enabled: true,
+      paused: false,
+      auto: false,
+      template: 'default',
+      folder: 'Meetings',
+      quotes: false,
+      shared: false,
+      epoch: 2,
+      outputs: ['minutes', 'personal', 'verification', 'knowledge'],
+      match_folders: ['客户'],
+      read_folders: ['客户'],
+      purposes: ['ask', 'verify', 'understand', 'organize'],
+    }
+    let siblingKnowledgeReads = 0
+    const knowledgeItems = Array.from({ length: 60 }, (_, i) => ({
+      id: `cand-${i}`,
+      type: 'method',
+      title: `合成候选-${i}`,
+      body: `候选正文-${i}`,
+      scope: '试点范围',
+      reason: '合成理由',
+      state: 'proposed',
+      evidence_count: 2,
+      eligible: true,
+      decision_token: `tok-${i}`,
+      previous: [
+        {
+          id: `prior-${i}-a`,
+          title: `旧说法-${i}-A`,
+          scope: '华北区',
+          body: '旧结论A',
+          relation: 'conflict',
+        },
+        {
+          id: `prior-${i}-b`,
+          title: `旧说法-${i}-B`,
+          scope: '华南区',
+          body: '旧结论B',
+          relation: 'different_scope',
+        },
+      ],
+    }))
+    Object.defineProperty(knowledgeItems[1], 'title', {
+      enumerable: true,
+      get() {
+        siblingKnowledgeReads += 1
+        return '合成候选-1'
+      },
+    })
+    const kApi = vi.fn(async () => ({ revision: 3, items: knowledgeItems }))
+    const vk = render(<VaultKnowledge api={kApi as unknown as VaultApi} v={vault} mid="m-k1" />)
+    fireEvent.click(screen.getByText('从会议留下可复用的知识'))
+    fireEvent.click(screen.getByRole('button', { name: '读取本场知识候选' }))
+    await screen.findByText('合成候选-0')
+
+    const firstArticle = screen.getByText('合成候选-0').closest('article') as HTMLElement
+    const cbs = firstArticle.querySelectorAll('input[type="checkbox"]')
+    expect(cbs.length).toBe(2)
+
+    siblingKnowledgeReads = 0
+    fireEvent.click(cbs[0])
+    fireEvent.click(cbs[1])
+    const actionSelect = firstArticle.querySelector('select') as HTMLSelectElement
+    fireEvent.change(actionSelect, { target: { value: 'restrict' } })
+    const scopeInput = firstArticle.querySelector('input:not([type="checkbox"])') as HTMLInputElement
+    fireEvent.change(scopeInput, { target: { value: '仅限华东区试点' } })
+    expect(siblingKnowledgeReads).toBe(0)
+
+    const vkScroller = vk.container.querySelector('.max-h-\\[320px\\]') as HTMLDivElement
+    expect(vkScroller).not.toBeNull()
+    vkScroller.scrollTop = 8000
+    fireEvent.scroll(vkScroller)
+    expect(screen.queryByText('合成候选-0')).toBeNull()
+
+    vkScroller.scrollTop = 0
+    fireEvent.scroll(vkScroller)
+    const remountedArticle = screen.getByText('合成候选-0').closest('article') as HTMLElement
+    const remountedCbs = remountedArticle.querySelectorAll('input[type="checkbox"]') as NodeListOf<HTMLInputElement>
+    expect(remountedCbs[0].checked).toBe(true)
+    expect(remountedCbs[1].checked).toBe(true)
+    expect((remountedArticle.querySelector('select') as HTMLSelectElement).value).toBe('restrict')
+    expect((remountedArticle.querySelector('input:not([type="checkbox"])') as HTMLInputElement).value).toBe('仅限华东区试点')
+    expect(remountedArticle.querySelector('button')).not.toBeDisabled()
+    vk.unmount()
+
+    // 3. VaultMeetingTools (<ArtifactNavigation>): pasted Obsidian URI, confirmation checkbox & open state survive scroll unmount/remount
+    let siblingArtifactPathReads = 0
+    const exportItems = Array.from({ length: 60 }, (_, i) => ({
+      id: `exp-${i}`,
+      vault_id: vault.id,
+      kind: 'minutes',
+      path: `会议/合成导出-${i}.md`,
+      state: 'written',
+      rev: i + 1,
+    }))
+    Object.defineProperty(exportItems[1], 'path', {
+      enumerable: true,
+      get() {
+        siblingArtifactPathReads += 1
+        return '会议/合成导出-1.md'
+      },
+    })
+    const toolsApi = vi.fn(async (path: string) => {
+      if (path === '/live/v2/vaults') return { vaults: [vault] }
+      if (path.endsWith('/exports')) return { items: exportItems }
+      return {}
+    })
+    const tools = render(<VaultMeetingTools api={toolsApi as unknown as VaultApi} meetingId="m-t1" />)
+    fireEvent.click(await screen.findByRole('button', { name: '查看本场同步记录' }))
+    await screen.findByText(/会议\/合成导出-0\.md · 第 1 版/)
+
+    siblingArtifactPathReads = 0
+    fireEvent.click(screen.getAllByText('核对此页的 Obsidian 库标识')[0])
+    const uriInput = screen.getByLabelText('此文件的 URI') as HTMLInputElement
+    fireEvent.change(uriInput, { target: { value: 'obsidian://open?vault=synthetic&file=0' } })
+    const agreeCb = screen.getByRole('checkbox', { name: /已核对是同一库中的「会议\/合成导出-0\.md」/ }) as HTMLInputElement
+    fireEvent.click(agreeCb)
+    expect(siblingArtifactPathReads).toBe(0)
+    expect(agreeCb.checked).toBe(true)
+
+    const toolsScroller = tools.container.querySelector('.max-h-\\[320px\\]') as HTMLDivElement
+    expect(toolsScroller).not.toBeNull()
+    toolsScroller.scrollTop = 3200
+    fireEvent.scroll(toolsScroller)
+    expect(screen.queryByText(/会议\/合成导出-0\.md · 第 1 版/)).toBeNull()
+    expect(screen.queryByLabelText('此文件的 URI')).toBeNull()
+
+    toolsScroller.scrollTop = 0
+    fireEvent.scroll(toolsScroller)
+    expect(screen.getByText(/会议\/合成导出-0\.md · 第 1 版/)).toBeInTheDocument()
+    expect((screen.getByLabelText('此文件的 URI') as HTMLInputElement).value).toBe(
+      'obsidian://open?vault=synthetic&file=0',
+    )
+    expect(
+      (screen.getByRole('checkbox', { name: /已核对是同一库中的「会议\/合成导出-0\.md」/ }) as HTMLInputElement)
+        .checked,
+    ).toBe(true)
+    expect(screen.getByRole('button', { name: '核对并绑定库 ID' })).toBeEnabled()
+    tools.unmount()
+
+    // 4. PersonalNotes: expanded note state survives scroll unmount/remount & toggling one note does not re-render expanded siblings
+    let siblingNoteTextReads = 0
+    const notes = Array.from({ length: 60 }, (_, i) => ({
+      id: `note-${i}`,
+      text: `合成手记标题-${i}\n正文第二行-${i}`,
+      offset_ms: i * 1000,
+      revision: 1,
+    }))
+    const notesApi = vi.fn(async () => ({ notes }))
+    const pn = render(<PersonalNotes api={notesApi as unknown as VaultApi} base="/live/v2/meetings/s-pn" />)
+    await screen.findByText(/合成手记标题-0$/, { selector: 'summary' })
+
+    // Expand note-1 first so its body renders note.text, then attach getter to detect re-renders
+    fireEvent.click(screen.getByText(/合成手记标题-1$/, { selector: 'summary' }))
+    expect(screen.getByText(/正文第二行-1$/)).toBeInTheDocument()
+    Object.defineProperty(notes[1], 'text', {
+      enumerable: true,
+      get() {
+        siblingNoteTextReads += 1
+        return '合成手记标题-1\n正文第二行-1'
+      },
+    })
+
+    siblingNoteTextReads = 0
+    fireEvent.click(screen.getByText(/合成手记标题-0$/, { selector: 'summary' }))
+    expect(screen.getByText(/正文第二行-0$/)).toBeInTheDocument()
+    expect(siblingNoteTextReads).toBe(0)
+
+    const pnScroller = pn.container.querySelector('.max-h-\\[360px\\]') as HTMLDivElement
+    expect(pnScroller).not.toBeNull()
+    pnScroller.scrollTop = 2800
+    fireEvent.scroll(pnScroller)
+    expect(screen.queryByText(/合成手记标题-0$/, { selector: 'summary' })).toBeNull()
+    expect(screen.queryByText(/正文第二行-0$/)).toBeNull()
+
+    pnScroller.scrollTop = 0
+    fireEvent.scroll(pnScroller)
+    expect(screen.getByText(/合成手记标题-0$/, { selector: 'summary' })).toBeInTheDocument()
+    expect(screen.getByText(/正文第二行-0$/)).toBeInTheDocument()
+    pn.unmount()
   })
 })
 
@@ -705,6 +977,106 @@ describe('50WH R5 Liquid-Glass Theme Switch, SVG Taint Cache & Downsampled Blur 
     drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 400, bottom: 120 } })
     expect(filterWrites.length).toBe(1)
     expect(filterWrites[0]).toBe('blur(24px)')
+
+    root.remove()
+  })
+
+  it('dom-snapshot.ts: default cacheKey includes data-theme and normalizes vera-theme-switching without stale SVG hits', async () => {
+    const drawnSvgSrcs: string[] = []
+    let createdImages = 0
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string) {
+      if (type !== '2d') return null
+      return {
+        canvas: this,
+        globalAlpha: 1,
+        imageSmoothingEnabled: true,
+        fillStyle: '#000',
+        strokeStyle: '#000',
+        lineWidth: 1,
+        filter: 'none',
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        roundRect: () => {},
+        clip: () => {},
+        fill: () => {},
+        stroke: () => {},
+        setLineDash: () => {},
+        clearRect: () => {},
+        drawImage: (img: unknown) => {
+          const src = (img as { src?: string } | null)?.src
+          if (src && src.startsWith('data:image/svg+xml')) drawnSvgSrcs.push(src)
+        },
+        setTransform: () => {},
+        getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+        getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 255]) }),
+      } as unknown as CanvasRenderingContext2D
+    } as typeof HTMLCanvasElement.prototype.getContext
+
+    globalThis.Image = class MockImage {
+      complete = true
+      naturalWidth = 16
+      naturalHeight = 16
+      src = ''
+      constructor() {
+        createdImages += 1
+      }
+      addEventListener() {}
+    } as unknown as typeof Image
+
+    const root = document.createElement('div')
+    root.getBoundingClientRect = () => makeRect(0, 0, 100, 40)
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    path.setAttribute('d', 'M0 0 L12 12')
+    svg.appendChild(path)
+    svg.style.color = 'rgb(20, 20, 20)'
+    svg.getBoundingClientRect = () => makeRect(8, 8, 16, 16)
+    root.appendChild(svg)
+    document.body.appendChild(root)
+
+    // Path stroke depends purely on data-theme while html.className and svg.style.color stay identical!
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      const st = origGetComputedStyle(el, pseudo)
+      if (el !== path) return st
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
+      return new Proxy(st, {
+        get(target, prop, receiver) {
+          if (prop === 'stroke') return isDark ? 'rgb(238, 238, 238)' : 'rgb(17, 17, 17)'
+          const val = Reflect.get(target, prop, receiver)
+          return typeof val === 'function' ? val.bind(target) : val
+        },
+      })
+    })
+
+    const targetCanvas = document.createElement('canvas')
+    targetCanvas.width = 100
+    targetCanvas.height = 40
+    const ctx = targetCanvas.getContext('2d')!
+    const { drawDom } = await import('../components/liquid-glass/dom-snapshot')
+
+    // 1. data-theme="light" with empty html.className
+    document.documentElement.className = ''
+    document.documentElement.setAttribute('data-theme', 'light')
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
+    expect(decodeURIComponent(drawnSvgSrcs.at(-1) ?? '')).toContain('rgb(17, 17, 17)')
+    expect(createdImages).toBe(1)
+
+    // 2. Toggle ONLY data-theme="dark" (html.className stays "" and svg.style.color stays identical):
+    //    MUST NOT hit stale light SVG!
+    document.documentElement.setAttribute('data-theme', 'dark')
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
+    expect(decodeURIComponent(drawnSvgSrcs.at(-1) ?? '')).toContain('rgb(238, 238, 238)')
+    expect(createdImages).toBe(2)
+
+    // 3. Transient vera-theme-switching class on html.className normalizes identically to class without it
+    document.documentElement.className = 'dark vera-theme-switching'
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
+    const imagesAfterSwitching = createdImages
+    document.documentElement.className = 'dark'
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
+    expect(createdImages).toBe(imagesAfterSwitching)
 
     root.remove()
   })

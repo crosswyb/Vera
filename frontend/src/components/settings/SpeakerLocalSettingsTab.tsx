@@ -62,26 +62,44 @@ function formatClipRange(startMS: number, endMS: number): string {
 }
 
 function SpeakerRenameInlineForm({
-  initialName,
+  profileId,
+  fallbackName,
   isBusy,
+  getInitialDraft,
+  onDraftChange,
+  consumeAutoFocus,
   onSubmit,
   onCancel,
 }: {
-  initialName: string
+  profileId: string
+  fallbackName: string
   isBusy: boolean
+  getInitialDraft: (profileId: string, fallback: string) => string
+  onDraftChange: (profileId: string, draft: string) => void
+  consumeAutoFocus: (profileId: string) => boolean
   onSubmit: (draft: string) => void
   onCancel: () => void
 }) {
-  const [draft, setDraft] = useState(initialName)
+  const [draft, setDraft] = useState(() => getInitialDraft(profileId, fallbackName))
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (consumeAutoFocus(profileId)) {
+      inputRef.current?.focus()
+    }
+  }, [profileId, consumeAutoFocus])
   return (
     <div className="flex items-center gap-2 flex-wrap">
       <input
+        ref={inputRef}
         type="text"
         aria-label="修改发言人称呼"
         value={draft}
         maxLength={40}
-        autoFocus
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          const next = e.target.value
+          setDraft(next)
+          onDraftChange(profileId, next)
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') onSubmit(draft)
           if (e.key === 'Escape') onCancel()
@@ -115,6 +133,9 @@ const SpeakerProfileRow = React.memo(function SpeakerProfileRow({
   isForgetting,
   isBusy,
   itemRef,
+  getRenameDraft,
+  onRenameDraftChange,
+  consumeRenameAutoFocus,
   onToggleExpand,
   onStartRename,
   onCancelRename,
@@ -132,6 +153,9 @@ const SpeakerProfileRow = React.memo(function SpeakerProfileRow({
   isForgetting: boolean
   isBusy: boolean
   itemRef?: (el: HTMLElement | null) => void
+  getRenameDraft: (profileId: string, fallback: string) => string
+  onRenameDraftChange: (profileId: string, draft: string) => void
+  consumeRenameAutoFocus: (profileId: string) => boolean
   onToggleExpand: (profileId: string) => void
   onStartRename: (profileId: string) => void
   onCancelRename: () => void
@@ -151,8 +175,12 @@ const SpeakerProfileRow = React.memo(function SpeakerProfileRow({
         <div className="min-w-0 flex-1 space-y-1">
           {isRenaming ? (
             <SpeakerRenameInlineForm
-              initialName={profile.display_name}
+              profileId={profile.profile_id}
+              fallbackName={profile.display_name}
               isBusy={isBusy}
+              getInitialDraft={getRenameDraft}
+              onDraftChange={onRenameDraftChange}
+              consumeAutoFocus={consumeRenameAutoFocus}
               onSubmit={(draft) => onSubmitRename(profile, draft)}
               onCancel={onCancelRename}
             />
@@ -375,6 +403,9 @@ const SpeakerProfilesList = React.memo(function SpeakerProfilesList({
   renamingId,
   forgettingId,
   busyProfileId,
+  getRenameDraft,
+  onRenameDraftChange,
+  consumeRenameAutoFocus,
   onToggleExpand,
   onStartRename,
   onCancelRename,
@@ -391,6 +422,9 @@ const SpeakerProfilesList = React.memo(function SpeakerProfilesList({
   renamingId: string | null
   forgettingId: string | null
   busyProfileId: string | null
+  getRenameDraft: (profileId: string, fallback: string) => string
+  onRenameDraftChange: (profileId: string, draft: string) => void
+  consumeRenameAutoFocus: (profileId: string) => boolean
   onToggleExpand: (profileId: string) => void
   onStartRename: (profileId: string) => void
   onCancelRename: () => void
@@ -426,6 +460,9 @@ const SpeakerProfilesList = React.memo(function SpeakerProfilesList({
       isForgetting={forgettingId === profile.profile_id}
       isBusy={busyProfileId === profile.profile_id}
       itemRef={virtual.isVirtualized ? virtual.getItemRef(profile.profile_id) : undefined}
+      getRenameDraft={getRenameDraft}
+      onRenameDraftChange={onRenameDraftChange}
+      consumeRenameAutoFocus={consumeRenameAutoFocus}
       onToggleExpand={onToggleExpand}
       onStartRename={onStartRename}
       onCancelRename={onCancelRename}
@@ -476,6 +513,8 @@ export function SpeakerLocalSettingsTab({
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null)
   const busyProfileIdRef = useRef<string | null>(null)
   busyProfileIdRef.current = busyProfileId
+  const renameDraftsRef = useRef<Map<string, string>>(new Map())
+  const pendingRenameFocusIdRef = useRef<string | null>(null)
 
   const aliveRef = useRef(true)
   useEffect(() => {
@@ -600,12 +639,33 @@ export function SpeakerLocalSettingsTab({
     })
   }, [])
 
+  const getRenameDraft = useCallback((profileId: string, fallback: string) => {
+    const saved = renameDraftsRef.current.get(profileId)
+    return saved !== undefined ? saved : fallback
+  }, [])
+
+  const handleRenameDraftChange = useCallback((profileId: string, draft: string) => {
+    renameDraftsRef.current.set(profileId, draft)
+  }, [])
+
+  const consumeRenameAutoFocus = useCallback((profileId: string) => {
+    if (pendingRenameFocusIdRef.current === profileId) {
+      pendingRenameFocusIdRef.current = null
+      return true
+    }
+    return false
+  }, [])
+
   const startRename = useCallback((profileId: string) => {
+    renameDraftsRef.current.clear()
+    pendingRenameFocusIdRef.current = profileId
     setRenamingId(profileId)
     setForgettingId(null)
   }, [])
 
   const cancelRename = useCallback(() => {
+    renameDraftsRef.current.clear()
+    pendingRenameFocusIdRef.current = null
     setRenamingId(null)
   }, [])
 
@@ -629,6 +689,8 @@ export function SpeakerLocalSettingsTab({
         body: { action: 'rename', display_name: clean },
       })
       if (!aliveRef.current) return
+      renameDraftsRef.current.delete(profile.profile_id)
+      pendingRenameFocusIdRef.current = null
       setRenamingId(null)
       if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
       setFeedback(`已将声纹称呼更新为「${clean}」`)
@@ -677,6 +739,11 @@ export function SpeakerLocalSettingsTab({
         body: { action: 'forget' },
       })
       if (!aliveRef.current) return
+      renameDraftsRef.current.delete(profile.profile_id)
+      if (pendingRenameFocusIdRef.current === profile.profile_id) {
+        pendingRenameFocusIdRef.current = null
+      }
+      setRenamingId((prev) => (prev === profile.profile_id ? null : prev))
       setForgettingId(null)
       if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
       setFeedback(`已移除「${profile.display_name}」的本机声纹档案并安排清除加密样本`)
@@ -1054,6 +1121,9 @@ export function SpeakerLocalSettingsTab({
             renamingId={renamingId}
             forgettingId={forgettingId}
             busyProfileId={busyProfileId}
+            getRenameDraft={getRenameDraft}
+            onRenameDraftChange={handleRenameDraftChange}
+            consumeRenameAutoFocus={consumeRenameAutoFocus}
             onToggleExpand={toggleExpand}
             onStartRename={startRename}
             onCancelRename={cancelRename}
