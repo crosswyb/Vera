@@ -15,7 +15,7 @@ class MinutesReadConsistency(TestCase):
     def test_committed_snapshot_stays_consistent_during_a_new_commit(self):
         self.build()
         store = self.wb.store
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             h0 = db.execute(
                 "SELECT rev FROM wb_minutes_head WHERE mid=?", (self.mid,)
             ).fetchone()[0]

@@ -1614,7 +1614,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
 
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=(kind == "summary")) as db:
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议文件已清理", 409)
             record = m.get("base_files", {}).get(kind)

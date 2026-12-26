@@ -576,14 +576,17 @@ class LiveStore:
             self._release_conn(db, write=True, reusable=reusable)
 
     @contextmanager
-    def read_transaction(self):
+    def read_transaction(self, *, fenced=False):
         db, poolable = self._acquire_conn(write=False)
         reusable = poolable
         minutes_fence = getattr(self, "_minutes_restore_fence", None)
         try:
             db.execute("BEGIN DEFERRED")
             if minutes_fence is not None:
-                minutes_fence.begin_read(db)
+                if fenced:
+                    minutes_fence.begin_read(db)
+                else:
+                    minutes_fence.mark_unfenced_read(db)
             yield db
         finally:
             if minutes_fence is not None:

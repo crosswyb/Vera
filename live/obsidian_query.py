@@ -108,7 +108,7 @@ class VaultQuery:
         self.store = service.store
 
     def _snapshot(self, principal, vid):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             v = self.service.grant(db, principal, vid)
             require(not v["paused"], "库连接已暂停", 409)
             return v

@@ -380,7 +380,7 @@ class Knowledge:
     def list(self, p, mid, vid):
         from live.obsidian_relations import accessible
 
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             v = self.service.grant(db, p, vid)
             accessible(self.service, db, p, mid, v)
             require(not v["paused"], "连接已暂停", 409)
@@ -399,7 +399,7 @@ class Knowledge:
             }
 
     def projection(self, p, mid, vid, rid, group):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             _, v = self.service._scope(db, p, mid, vid, "knowledge", False)
             return self._projection(db, p, mid, v, rid, group)
 

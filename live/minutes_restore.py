@@ -129,38 +129,10 @@ class MinutesFence(SpeakerRestoreFence):
             except OSError as exc:
                 return exc
 
-    @contextmanager
     def _directory(self, *, create=False, lock=False):
-        if not self._location_is_independent():
-            raise OSError("minutes authority has no independently controlled location")
-        parent = os.open(
-            self.authority.parent,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
+        return self._open_verified_directory(
+            create=create, lock=lock, label="minutes authority"
         )
-        folder = None
-        try:
-            name = self.authority.name
-            if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
-            folder = os.open(
-                name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
-                dir_fd=parent,
-            )
-        finally:
-            os.close(parent)
-        try:
-            info = os.fstat(folder)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise PermissionError("minutes authority directory must be private")
-            if lock:
-                fcntl.flock(folder, fcntl.LOCK_EX)
-            yield folder
-        finally:
-            os.close(folder)
 
     def _read_state(self, directory):
         fd = os.open(
@@ -469,18 +441,16 @@ class MinutesFence(SpeakerRestoreFence):
             )
 
     def begin(self, db):
-        active = getattr(self._local, "active", None)
-        if active is None:
-            active = self._local.active = {}
-        active[db] = (self.token(db), self._protected_seq(db))
+        self._local.active[db] = (self.token(db), self._protected_seq(db))
+
+    def mark_unfenced_read(self, db):
+        self._local.read_snapshots[db] = "unfenced"
 
     def begin_read(self, db):
         # WAL readers keep one SQLite snapshot even if another normal writer
         # commits immediately afterwards. Capture the independent witness and
         # that exact snapshot together, not a live marker halfway into a read.
-        reads = getattr(self._local, "read_snapshots", None)
-        if reads is None:
-            reads = self._local.read_snapshots = {}
+        reads = self._local.read_snapshots
         reads[db] = "mismatch"
         if self.bootstrap_error:
             return
@@ -503,9 +473,15 @@ class MinutesFence(SpeakerRestoreFence):
             reads[db] = "transient" if _is_transient_os_error(exc) else "mismatch"
 
     def end_read(self, db):
-        getattr(self._local, "read_snapshots", {}).pop(db, None)
+        self._local.read_snapshots.pop(db, None)
 
     def require_current(self, db):
+        reads = self._local.read_snapshots
+        state = reads.get(db)
+        if state == "unfenced":
+            raise RuntimeError(
+                "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
+            )
         if self.bootstrap_error:
             raise LiveError(_DENY, 409)
         settle_err = self._try_settle_unsettled()
@@ -513,15 +489,13 @@ class MinutesFence(SpeakerRestoreFence):
             if _is_transient_os_error(settle_err):
                 raise LiveError(_BUSY, 503) from settle_err
             raise LiveError(_DENY, 409) from settle_err
-        reads = getattr(self._local, "read_snapshots", {})
-        if db in reads:
-            state = reads[db]
+        if state is not None:
             if state == "ok":
                 return
             if state == "transient":
                 raise LiveError(_BUSY, 503)
             raise LiveError(_DENY, 409)
-        active = getattr(self._local, "active", {})
+        active = self._local.active
         expected = active[db][0] if db in active else self.token(db)
         try:
             with self._directory() as folder:
@@ -632,7 +606,7 @@ class MinutesFence(SpeakerRestoreFence):
             dir_cm.__exit__(None, None, None)
 
     def end(self, db):
-        getattr(self._local, "active", {}).pop(db, None)
+        self._local.active.pop(db, None)
 
 
 def install(app, wb, init):

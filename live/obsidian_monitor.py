@@ -131,7 +131,7 @@ class IndexMonitor:
         with self.condition:
             if self.closed:
                 return
-            with s.store.read_transaction() as db:
+            with s.store.read_transaction(fenced=True) as db:
                 # Determine scope only from local explicit grants. Never scan a home directory.
                 grants = {}
                 for row in db.execute("""SELECT id,json_extract(data,'$.owner'),json_extract(data,'$.project_id'),
@@ -183,7 +183,7 @@ class IndexMonitor:
                 )
                 gen = self.generation
             ver = s.store.write_version
-            with s.store.read_transaction() as db:
+            with s.store.read_transaction(fenced=True) as db:
                 now = s.grant(db, p, vid)
                 require(
                     now["epoch"] == epoch
@@ -214,7 +214,7 @@ class IndexMonitor:
         authorize.strict = full_authorize
 
         full_authorize()
-        with s.store.read_transaction() as db:
+        with s.store.read_transaction(fenced=True) as db:
             v = s.grant(db, p, vid)
             records = scoped(db, ART, p, vid)
             denied = load(db, p, v, records)
