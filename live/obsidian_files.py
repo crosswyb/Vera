@@ -560,14 +560,26 @@ class VaultFS:
             raise
 
     @classmethod
-    def _open_subdir_from(cls, root_fd, root_dev, uid, relative, *, create=False):
+    def _open_subdir_from(
+        cls, root_fd, root_dev, uid, relative, *, create=False, ancestor_stamps=None
+    ):
         parts = components(relative) if relative is not None else []
         if not parts:
             return os.dup(root_fd)
         fd = None
         try:
             cur = root_fd
-            for part in parts:
+            for i, part in enumerate(parts):
+                # A parent can move without a vnode event on the selected
+                # descendant. Watch the verified ancestors too, without
+                # enumerating any of their unrelated children.
+                if ancestor_stamps is not None and i:
+                    parent = "/".join(parts[:i])
+                    if parent not in ancestor_stamps:
+                        st = os.fstat(cur)
+                        ancestor_stamps[parent] = (
+                            st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+                        )
                 nxt = cls._open_child_dir(cur, root_dev, uid, part, create=create)
                 if fd is not None:
                     os.close(fd)
@@ -1132,7 +1144,9 @@ class VaultFS:
             visited.add(rel)
             require(len(visited) <= 10000, "子目录超过本次限制，请缩小范围", 409)
             dst = os.fstat(dir_fd)
-            dir_stamps[rel] = (dst.st_dev, dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns)
+            dir_stamps.setdefault(
+                rel, (dst.st_dev, dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns)
+            )
             subdirs = []
             prefix = rel + "/"
             existing_get = existing_stamps.get if has_existing else None
@@ -1248,7 +1262,9 @@ class VaultFS:
             for rel in folders:
                 if rel in visited:
                     continue
-                dir_fd = self._open_subdir_from(root_fd, root_dev, uid, rel)
+                dir_fd = self._open_subdir_from(
+                    root_fd, root_dev, uid, rel, ancestor_stamps=dir_stamps
+                )
                 try:
                     _descend(dir_fd, rel, rel.count("/") + 1)
                 finally:

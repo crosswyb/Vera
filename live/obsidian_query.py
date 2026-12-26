@@ -503,8 +503,11 @@ class VaultQuery:
             idx = pool.get(
                 vid, v["root"], v["identity"], v["epoch"], v["match_folders"]
             )
-            idx.sync(fs, v["match_folders"])
-            found = idx.lookup(vid, v["epoch"], query)
+            # Eviction clears the index, even when the grant is unchanged.
+            # Keep the synchronized entries alive until candidates are copied.
+            with idx.lock:
+                idx.sync(fs, v["match_folders"])
+                found = idx.lookup(vid, v["epoch"], query)
         else:
             found = []
             match = normalize(query)
