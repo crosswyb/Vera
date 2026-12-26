@@ -109,11 +109,15 @@ public enum SpeakerGroupMedoid {
                 gramBuf.withUnsafeBufferPointer { buf in
                     guard let ptr = buf.baseAddress else { return }
                     for localRow in 0..<count {
-                        let rowBase = localRow * validCount
+                        // Accumulate positives in the host's original order, including
+                        // near ties. Avoid a range iterator per element of the Gram matrix.
+                        let row = ptr.advanced(by: localRow * validCount)
                         var support = 0.0
-                        for j in 0..<validCount {
-                            let dot = Double(ptr[rowBase + j])
+                        var j = 0
+                        while j < validCount {
+                            let dot = Double(row[j])
                             if dot > 0 { support += dot }
+                            j += 1
                         }
                         if support > bestSupport {
                             bestSupport = support
@@ -143,9 +147,15 @@ public enum SpeakerGroupMedoid {
         var avg = [Double](repeating: 0.0, count: dimension)
         queryMat.withUnsafeBufferPointer { mat in
             guard let base = mat.baseAddress else { return }
-            for idx in activeIndices {
-                let row = base.advanced(by: idx * dimension)
-                for d in 0..<dimension { avg[d] += Double(row[d]) }
+            // Vectorize across dimensions only. Rows must still add in segment order.
+            var values = [Double](repeating: 0, count: dimension)
+            avg.withUnsafeMutableBufferPointer { sums in
+                guard let totals = sums.baseAddress else { return }
+                for idx in activeIndices {
+                    let row = base.advanced(by: idx * dimension)
+                    vDSP_vspdp(row, 1, &values, 1, vDSP_Length(dimension))
+                    vDSP_vaddD(totals, 1, values, 1, totals, 1, vDSP_Length(dimension))
+                }
             }
         }
         var avgSumSq = 0.0
