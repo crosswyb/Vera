@@ -154,7 +154,7 @@ enum MultiArrayFastIO {
 }
 
 /// Bounded streaming 16 kHz mono decoder feeding 4s source blocks into a callback (zero full-file RAM buffer).
-private func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk: (UnsafeBufferPointer<Float>) throws -> Void) throws {
+func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk: (UnsafeBufferPointer<Float>) throws -> Void) throws {
     let file = try AVAudioFile(forReading: url)
     let srcFmt = file.processingFormat
     let totalFrames = file.length
@@ -215,7 +215,7 @@ private func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk
 
 /// Single-handle sequential 16 kHz mono window reader for Pass 2 & handleEmbedCut.
 /// Reuses one AVAudioFile + AVAudioConverter; seeks forward with 100 ms source-rate AAC preroll when gap > 2s.
-private final class SequentialAudioWindowReader {
+final class SequentialAudioWindowReader {
     private let file: AVAudioFile
     private let srcFmt: AVAudioFormat
     private let dstFmt: AVAudioFormat
@@ -354,22 +354,254 @@ private final class SequentialAudioWindowReader {
     }
 }
 
+/// Anonymous unlinked 0600 temp-file writer + read-only mmap reader for Pass-1 -> Pass-2 16 kHz PCM handoff.
+/// Immediately `unlink()`s the `mkstemp` path while keeping the open fd so ZERO disk files exist during or
+/// after execution — even on crash or SIGKILL. Any I/O, ENOSPC, size-cap, or mmap error fails cleanly to `nil`,
+/// letting Pass 2 fall back seamlessly to `SequentialAudioWindowReader`.
+final class AnonymousMappedPCM16k {
+    private var mappedBase: UnsafeMutableRawPointer?
+    private var mappedByteLength: Int = 0
+    let sampleCount: Int64
+
+    init?(fd: Int32, sampleCount: Int64) {
+        guard fd >= 0, sampleCount > 0 else {
+            if fd >= 0 { Darwin.close(fd) }
+            return nil
+        }
+        let maxInt = Int64(Int.max / MemoryLayout<Float>.size)
+        guard sampleCount <= maxInt else {
+            Darwin.close(fd)
+            return nil
+        }
+        let byteLength = Int(sampleCount) * MemoryLayout<Float>.size
+        let ptr = Darwin.mmap(nil, byteLength, PROT_READ, MAP_PRIVATE, fd, 0)
+        // POSIX mmap retains the unlinked vnode reference; close the fd immediately.
+        Darwin.close(fd)
+        guard let ptr, ptr != MAP_FAILED else {
+            return nil
+        }
+        _ = Darwin.madvise(ptr, byteLength, MADV_SEQUENTIAL)
+        self.mappedBase = ptr
+        self.mappedByteLength = byteLength
+        self.sampleCount = sampleCount
+    }
+
+    func close() {
+        if let base = mappedBase {
+            _ = Darwin.munmap(base, mappedByteLength)
+            mappedBase = nil
+            mappedByteLength = 0
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    func readWindow(startMS: Int, endMS: Int) -> [Float] {
+        guard let raw = mappedBase, endMS > startMS, startMS >= 0 else { return [] }
+        let wantStart = Int64(startMS) * 16
+        let wantEnd = Int64(endMS) * 16
+        let availStart = max(Int64(0), wantStart)
+        let availEnd = min(sampleCount, wantEnd)
+        guard availEnd > availStart else { return [] }
+        let count = Int(availEnd - availStart)
+        let floatBase = raw.assumingMemoryBound(to: Float.self).advanced(by: Int(availStart))
+        return [Float](unsafeUninitializedCapacity: count) { dst, initializedCount in
+            memcpy(dst.baseAddress!, floatBase, count * MemoryLayout<Float>.size)
+            initializedCount = count
+        }
+    }
+}
+
+final class AnonymousPCM16kWriter {
+    // Cap anonymous PCM scratch at 1 GiB (~4.66 hours @ 16 kHz Float32) to protect constrained disks.
+    static let defaultMaxBytes: Int64 = 1024 * 1024 * 1024
+
+    private var fd: Int32 = -1
+    private(set) var sampleCount: Int64 = 0
+    private var writtenBytes: Int64 = 0
+    private let maxBytes: Int64
+    private var failed = false
+
+    var isActive: Bool { fd >= 0 && !failed }
+
+    init?(directory: URL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+          maxBytes: Int64 = AnonymousPCM16kWriter.defaultMaxBytes) {
+        guard maxBytes >= Int64(MemoryLayout<Float>.size) else { return nil }
+        let templatePath = directory.appendingPathComponent("vera-pcm16k-XXXXXX").path
+        var tmpl = Array(templatePath.utf8CString)
+        let opened = Darwin.mkstemp(&tmpl)
+        guard opened >= 0 else { return nil }
+        // Enforce 0600 permissions + FD_CLOEXEC and IMMEDIATELY unlink so zero files ever remain on disk.
+        let createdPath = String(cString: tmpl)
+        let chmodRC = Darwin.fchmod(opened, 0o600)
+        _ = Darwin.fcntl(opened, F_SETFD, FD_CLOEXEC)
+        let unlinkRC = Darwin.unlink(createdPath)
+        guard chmodRC == 0, unlinkRC == 0 else {
+            Darwin.close(opened)
+            return nil
+        }
+        self.fd = opened
+        self.maxBytes = maxBytes
+    }
+
+    func append(_ samples: UnsafeBufferPointer<Float>) {
+        guard isActive, !samples.isEmpty, let base = samples.baseAddress else { return }
+        let byteCount = Int64(samples.count) * Int64(MemoryLayout<Float>.size)
+        if writtenBytes + byteCount > maxBytes {
+            abort()
+            return
+        }
+        var remaining = Int(byteCount)
+        var cursor = UnsafeRawPointer(base)
+        while remaining > 0 {
+            let n = Darwin.write(fd, cursor, remaining)
+            if n > 0 {
+                remaining -= n
+                cursor = cursor.advanced(by: n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                abort()
+                return
+            }
+        }
+        writtenBytes += byteCount
+        sampleCount += Int64(samples.count)
+    }
+
+    func finalizeForReading(simulateMapFailure: Bool = false) -> AnonymousMappedPCM16k? {
+        guard isActive, sampleCount > 0 else {
+            abort()
+            return nil
+        }
+        let handoffFD = fd
+        fd = -1
+        if simulateMapFailure {
+            Darwin.close(handoffFD)
+            return nil
+        }
+        return AnonymousMappedPCM16k(fd: handoffFD, sampleCount: sampleCount)
+    }
+
+    func abort() {
+        failed = true
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+}
+
 private func loadMonoAudioWindow(_ url: URL, startMS: Int, endMS: Int) throws -> [Float] {
     let reader = try SequentialAudioWindowReader(url: url)
     return try reader.readWindow(startMS: startMS, endMS: endMS)
 }
 
-private func decimate16kTo8k(_ samples16k: [Float]) -> [Float] {
+func decimate16kTo8k(_ samples16k: [Float]) -> [Float] {
     guard samples16k.count >= 2 else { return [] }
     let count = samples16k.count / 2
-    var out = [Float](repeating: 0, count: count)
-    for i in 0..<count {
-        out[i] = 0.5 * (samples16k[2 * i] + samples16k[2 * i + 1])
+    var half: Float = 0.5
+    return [Float](unsafeUninitializedCapacity: count) { dst, initializedCount in
+        samples16k.withUnsafeBufferPointer { src in
+            guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+            vDSP_vasm(s, 2, s.advanced(by: 1), 2, &half, d, 1, vDSP_Length(count))
+        }
+        initializedCount = count
     }
-    return out
 }
 
-private struct MaskWindowSummary {
+/// Vectorized 100 ms (1,600-sample) step RMS accumulation across arbitrary streaming chunk boundaries.
+func accumulateStepRMS16k(
+    src: UnsafePointer<Float>,
+    count: Int,
+    stepEnergyAcc: inout Double,
+    stepSampleCount: inout Int,
+    into rmsSteps: inout [Float]
+) {
+    guard count > 0 else { return }
+    var pos = 0
+    if stepSampleCount > 0 {
+        let take = min(1_600 - stepSampleCount, count)
+        var partSq: Float = 0
+        vDSP_svesq(src, 1, &partSq, vDSP_Length(take))
+        stepEnergyAcc += Double(partSq)
+        stepSampleCount += take
+        pos += take
+        if stepSampleCount == 1_600 {
+            let rms = sqrt(stepEnergyAcc / 1_600.0)
+            rmsSteps.append(rms.isFinite ? Float(rms) : 0)
+            stepEnergyAcc = 0.0
+            stepSampleCount = 0
+        }
+    }
+    while pos + 1_600 <= count {
+        var rmsF: Float = 0
+        vDSP_rmsqv(src.advanced(by: pos), 1, &rmsF, 1_600)
+        rmsSteps.append(rmsF.isFinite ? rmsF : 0)
+        pos += 1_600
+    }
+    let tail = count - pos
+    if tail > 0 {
+        var tailSq: Float = 0
+        vDSP_svesq(src.advanced(by: pos), 1, &tailSq, vDSP_Length(tail))
+        stepEnergyAcc += Double(tailSq)
+        stepSampleCount += tail
+    }
+}
+
+/// Vectorized 2:1 boxcar decimation (`vDSP_vasm`) preserving exact odd-sample carry across streaming chunks.
+func decimateChunk16kTo8k(
+    src: UnsafePointer<Float>,
+    count: Int,
+    carryOddSample: inout Float?,
+    into chunk8k: inout [Float]
+) {
+    chunk8k.removeAll(keepingCapacity: true)
+    guard count > 0 else { return }
+    let firstOut: Float?
+    let pairStart: Int
+    if let carry = carryOddSample {
+        firstOut = 0.5 * (carry + src[0])
+        carryOddSample = nil
+        pairStart = 1
+    } else {
+        firstOut = nil
+        pairStart = 0
+    }
+    let pairCount = (count - pairStart) / 2
+    let totalOut = (firstOut != nil ? 1 : 0) + pairCount
+    if totalOut > 0 {
+        chunk8k.append(contentsOf: repeatElement(Float(0), count: totalOut))
+        chunk8k.withUnsafeMutableBufferPointer { dstBuf in
+            guard let dst = dstBuf.baseAddress else { return }
+            var outIdx = 0
+            if let first = firstOut {
+                dst[0] = first
+                outIdx = 1
+            }
+            if pairCount > 0 {
+                var half: Float = 0.5
+                let s = src.advanced(by: pairStart)
+                vDSP_vasm(s, 2, s.advanced(by: 1), 2, &half, dst.advanced(by: outIdx), 1, vDSP_Length(pairCount))
+            }
+        }
+    }
+    let consumed = pairStart + pairCount * 2
+    if consumed < count {
+        carryOddSample = src[consumed]
+    }
+}
+
+struct MaskWindowSummary {
     let activeSteps: Int
     let overlapSteps: Int
     let singleSpeakerSteps: Int
@@ -391,7 +623,7 @@ private struct MaskWindowSummary {
     )
 }
 
-private func summarizeMaskWindow(smoothedMasks: [UInt16], loStep: Int, hiStep: Int) -> MaskWindowSummary {
+func summarizeMaskWindow(smoothedMasks: [UInt16], loStep: Int, hiStep: Int) -> MaskWindowSummary {
     guard hiStep > loStep else { return .empty }
     var windowMasks: [UInt16] = []
     windowMasks.reserveCapacity(hiStep - loStep)
@@ -431,23 +663,23 @@ private func summarizeMaskWindow(smoothedMasks: [UInt16], loStep: Int, hiStep: I
     )
 }
 
-private func computeSliceRMS(_ samples: ArraySlice<Float>) -> Double {
+func computeSliceRMS(_ samples: ArraySlice<Float>) -> Double {
     guard !samples.isEmpty else { return 0.0 }
-    var energy = 0.0
-    for x in samples {
-        let d = Double(x)
-        energy += d * d
+    let rmsF: Float = samples.withUnsafeBufferPointer { buf in
+        guard let ptr = buf.baseAddress else { return 0 }
+        var out: Float = 0
+        vDSP_rmsqv(ptr, 1, &out, vDSP_Length(buf.count))
+        return out
     }
-    let rms = sqrt(energy / Double(samples.count))
+    let rms = Double(rmsF)
     return rms.isFinite ? rms : 0.0
 }
 
-private func computeLockedSpeechThreshold(
+func computeLockedSpeechThreshold(
     _ samples16k: ArraySlice<Float>,
     ambientNoiseRMS: Double?
 ) -> (speechRMS: Double, rawVoicedMS: Int, frameRMS: [Double], isFlatEnvelope: Bool) {
     guard !samples16k.isEmpty else { return (0.0090, 0, [], true) }
-    let base = samples16k.startIndex
     let count = samples16k.count
     let frameCount = (count + 159) / 160
     var frameRMS = [Double](repeating: 0.0, count: frameCount)
@@ -455,25 +687,24 @@ private func computeLockedSpeechThreshold(
     var nonZeroRMS: [Double] = []
     nonZeroRMS.reserveCapacity(frameCount)
 
-    var pos = 0
-    var fIdx = 0
-    while pos < count {
-        let end = min(pos + 160, count)
-        var energy = 0.0
-        for idx in (base + pos)..<(base + end) {
-            let v = Double(samples16k[idx])
-            energy += v * v
+    samples16k.withUnsafeBufferPointer { buf in
+        guard let ptr = buf.baseAddress else { return }
+        var pos = 0
+        var fIdx = 0
+        while pos < count {
+            let len = min(160, count - pos)
+            var rmsF: Float = 0
+            vDSP_rmsqv(ptr.advanced(by: pos), 1, &rmsF, vDSP_Length(len))
+            let rms = Double(rmsF)
+            let safeRMS = rms.isFinite ? rms : 0.0
+            frameRMS[fIdx] = safeRMS
+            frameLengths[fIdx] = len
+            if safeRMS > 0.0 {
+                nonZeroRMS.append(safeRMS)
+            }
+            pos += len
+            fIdx += 1
         }
-        let len = end - pos
-        let rms = sqrt(energy / Double(len))
-        let safeRMS = rms.isFinite ? rms : 0.0
-        frameRMS[fIdx] = safeRMS
-        frameLengths[fIdx] = len
-        if safeRMS > 0.0 {
-            nonZeroRMS.append(safeRMS)
-        }
-        pos = end
-        fIdx += 1
     }
 
     let windowP15: Double
@@ -500,25 +731,23 @@ private func computeLockedSpeechThreshold(
     return (speechRMS, voicedSamples * 1000 / 16_000, frameRMS, isFlatEnvelope)
 }
 
-private func voicedDurationMS(_ samples16k: ArraySlice<Float>, speechRMS: Double) -> Int {
+func voicedDurationMS(_ samples16k: ArraySlice<Float>, speechRMS: Double) -> Int {
     guard !samples16k.isEmpty else { return 0 }
-    let base = samples16k.startIndex
     let count = samples16k.count
-    let thresh2 = speechRMS * speechRMS
     var voicedFrames = 0
-    var pos = 0
-    while pos < count {
-        let end = min(pos + 160, count)
-        var energy = 0.0
-        for idx in (base + pos)..<(base + end) {
-            let v = Double(samples16k[idx])
-            energy += v * v
+    samples16k.withUnsafeBufferPointer { buf in
+        guard let ptr = buf.baseAddress else { return }
+        var pos = 0
+        while pos < count {
+            let len = min(160, count - pos)
+            var rmsF: Float = 0
+            vDSP_rmsqv(ptr.advanced(by: pos), 1, &rmsF, vDSP_Length(len))
+            let rms = Double(rmsF)
+            if rms.isFinite && rms >= speechRMS {
+                voicedFrames += len
+            }
+            pos += len
         }
-        let rms2 = energy / Double(end - pos)
-        if rms2.isFinite && rms2 >= thresh2 {
-            voicedFrames += (end - pos)
-        }
-        pos = end
     }
     return voicedFrames * 1000 / 16_000
 }
@@ -602,7 +831,7 @@ private func selectAndTaperDominantSteps(
     return out
 }
 
-private func compactDominantSpeech(
+func compactDominantSpeech(
     samples16k: ArraySlice<Float>,
     summary: MaskWindowSummary,
     ambientNoiseRMS: Double?,
@@ -888,10 +1117,194 @@ private final class StaticFeatureProvider: NSObject, MLFeatureProvider {
     }
 }
 
+/// 128-byte (multiple of 64-byte) aligned Float32 scratch buffer via `posix_memalign`.
+/// Guarantees Apple Silicon `vDSP_fft_zrip` and AMX `cblas_sgemm` take identical SIMD paths across threads.
+private final class AlignedFloatBuffer {
+    let pointer: UnsafeMutablePointer<Float>
+    let count: Int
+
+    init(count: Int, alignment: Int = 128) throws {
+        precondition(count > 0 && alignment >= 64 && (alignment & (alignment - 1)) == 0)
+        var raw: UnsafeMutableRawPointer? = nil
+        let bytes = count * MemoryLayout<Float>.stride
+        let rc = posix_memalign(&raw, alignment, bytes)
+        guard rc == 0, let base = raw else {
+            throw WorkerEngineError.modelUnavailable
+        }
+        memset(base, 0, bytes)
+        self.pointer = base.assumingMemoryBound(to: Float.self)
+        self.count = count
+    }
+
+    deinit {
+        free(pointer)
+    }
+}
+
+/// Vectorized LS-EEND 23-band log10 Mel frontend using 1024-pt real FFT (`vDSP_fft_zrip` on 128-byte aligned
+/// scratch buffers) + batched 64-byte row-aligned AMX `cblas_sgemm` + `vvlog10f`, preserving exact causal `mean`.
+final class LSEENDMelDSP {
+    static let melBatchCap = 512
+    // Pad 513 spectrum bins to 528 floats (2,112 bytes = 33 * 64B) so every row in powerMat & flatFilter is 64B aligned.
+    private static let spectrumRowStride = 528
+    private let fft: FFTSetup
+    private let windowBuf: AlignedFloatBuffer     // 200 floats
+    private let flatFilterBuf: AlignedFloatBuffer // 23 x 528 row-major (bins 513..<528 zeroed)
+    private let windowedBuf: AlignedFloatBuffer   // 200 floats
+    private let fftRealBuf: AlignedFloatBuffer    // 512 floats (N/2 for 1024-pt real FFT)
+    private let fftImagBuf: AlignedFloatBuffer    // 512 floats
+    private let powerMatBuf: AlignedFloatBuffer   // [melBatchCap, 528] row-major
+    private let melMatBuf: AlignedFloatBuffer     // [melBatchCap, 23] row-major
+
+    init() throws {
+        guard let fft = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
+            throw WorkerEngineError.modelUnavailable
+        }
+        do {
+            let win = try AlignedFloatBuffer(count: 200)
+            for n in 0..<200 {
+                win.pointer[n] = 0.5 - 0.5 * cos(2 * Float.pi * Float(n) / 200)
+            }
+            func hz(_ mel: Double) -> Double { mel < 15 ? mel * (200 / 3) : 1000 * exp(log(6.4) / 27 * (mel - 15)) }
+            let maxMel = 15 + log(4) / (log(6.4) / 27)
+            let nodes = (0..<25).map { hz(maxMel * Double($0) / 24) }
+            let filt = try AlignedFloatBuffer(count: 23 * Self.spectrumRowStride)
+            for i in 0..<23 {
+                let rowBase = i * Self.spectrumRowStride
+                for bin in 0...512 {
+                    let f = Double(bin) * 8000 / 1024
+                    let a = (f - nodes[i]) / (nodes[i + 1] - nodes[i])
+                    let b = (nodes[i + 2] - f) / (nodes[i + 2] - nodes[i + 1])
+                    filt.pointer[rowBase + bin] = Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
+                }
+            }
+            self.windowBuf = win
+            self.flatFilterBuf = filt
+            self.windowedBuf = try AlignedFloatBuffer(count: 200)
+            self.fftRealBuf = try AlignedFloatBuffer(count: 512)
+            self.fftImagBuf = try AlignedFloatBuffer(count: 512)
+            self.powerMatBuf = try AlignedFloatBuffer(count: Self.melBatchCap * Self.spectrumRowStride)
+            self.melMatBuf = try AlignedFloatBuffer(count: Self.melBatchCap * 23)
+            self.fft = fft
+        } catch {
+            vDSP_destroy_fftsetup(fft)
+            throw error
+        }
+    }
+
+    deinit {
+        vDSP_destroy_fftsetup(fft)
+    }
+
+    var is64ByteAligned: Bool {
+        (UInt(bitPattern: windowedBuf.pointer) % 64 == 0) &&
+        (UInt(bitPattern: fftRealBuf.pointer) % 64 == 0) &&
+        (UInt(bitPattern: fftImagBuf.pointer) % 64 == 0) &&
+        (UInt(bitPattern: powerMatBuf.pointer) % 64 == 0) &&
+        (UInt(bitPattern: melMatBuf.pointer) % 64 == 0)
+    }
+
+    /// Computes `frameCount` consecutive 23-band causal CMVN log10-mel frames starting at `pcm[pcmHead...]`
+    /// (hop = 80, frame = 200), updating `mean` & `processedMels` with exact causal parity and appending to `mels`.
+    func appendMelFrames(
+        fromPCM pcm: [Float],
+        pcmHead: Int,
+        frameCount: Int,
+        mean: inout [Float],
+        processedMels: inout Int,
+        into mels: inout [Float]
+    ) {
+        guard frameCount > 0 else { return }
+        let oldCount = mels.count
+        mels.append(contentsOf: repeatElement(Float(0), count: frameCount * 23))
+
+        let winPtr = windowBuf.pointer
+        let filtPtr = flatFilterBuf.pointer
+        let windowedPtr = windowedBuf.pointer
+        let rPtr = fftRealBuf.pointer
+        let iPtr = fftImagBuf.pointer
+        let powerPtr = powerMatBuf.pointer
+        let melPtr = melMatBuf.pointer
+        let zeroTailBytes = 412 * MemoryLayout<Float>.size
+        let rowStride = Self.spectrumRowStride
+
+        pcm.withUnsafeBufferPointer { pcmBuf in
+            mels.withUnsafeMutableBufferPointer { melsBuf in
+                mean.withUnsafeMutableBufferPointer { meanBuf in
+                    guard let pcmBase = pcmBuf.baseAddress,
+                          let mOutBase = melsBuf.baseAddress?.advanced(by: oldCount),
+                          let meanPtr = meanBuf.baseAddress else { return }
+
+                    var split = DSPSplitComplex(realp: rPtr, imagp: iPtr)
+                    var done = 0
+                    while done < frameCount {
+                        let batch = min(frameCount - done, Self.melBatchCap)
+                        for t in 0..<batch {
+                            let frameStart = pcmBase.advanced(by: pcmHead + (done + t) * 80)
+                            vDSP_vmul(frameStart, 1, winPtr, 1, windowedPtr, 1, 200)
+                            // Power spectrum |X[k]|^2 is invariant to circular time shift (412 -> 0).
+                            windowedPtr.withMemoryRebound(to: DSPComplex.self, capacity: 100) { cPtr in
+                                vDSP_ctoz(cPtr, 2, &split, 1, 100)
+                            }
+                            memset(rPtr.advanced(by: 100), 0, zeroTailBytes)
+                            memset(iPtr.advanced(by: 100), 0, zeroTailBytes)
+                            vDSP_fft_zrip(fft, &split, 1, 10, FFTDirection(kFFTDirection_Forward))
+                            let rowPtr = powerPtr.advanced(by: t * rowStride)
+                            let dcVal = rPtr[0]
+                            let nyqVal = iPtr[0]
+                            vDSP_zvmags(&split, 1, rowPtr, 1, 512)
+                            rowPtr[0] = dcVal * dcVal
+                            rowPtr[512] = nyqVal * nyqVal
+                        }
+
+                        // Batched AMX GEMM: [batch, 528] * [23, 528]^T -> [batch, 23] with 0.25 real-FFT scale.
+                        cblas_sgemm(
+                            CblasRowMajor,
+                            CblasNoTrans,
+                            CblasTrans,
+                            Int32(batch),
+                            23,
+                            Int32(rowStride),
+                            0.25,
+                            powerPtr,
+                            Int32(rowStride),
+                            filtPtr,
+                            Int32(rowStride),
+                            0.0,
+                            melPtr,
+                            23
+                        )
+
+                        var floorVal: Float = 1e-10
+                        let totalElems = batch * 23
+                        vDSP_vthr(melPtr, 1, &floorVal, melPtr, 1, vDSP_Length(totalElems))
+                        var logCount = Int32(totalElems)
+                        vvlog10f(melPtr, melPtr, &logCount)
+
+                        for t in 0..<batch {
+                            processedMels += 1
+                            let invN = 1.0 / Float(processedMels)
+                            let rowIn = melPtr.advanced(by: t * 23)
+                            let rowOut = mOutBase.advanced(by: (done + t) * 23)
+                            for bandIdx in 0..<23 {
+                                let val = rowIn[bandIdx]
+                                let updated = meanPtr[bandIdx] + (val - meanPtr[bandIdx]) * invN
+                                meanPtr[bandIdx] = updated
+                                rowOut[bandIdx] = val - updated
+                            }
+                        }
+                        done += batch
+                    }
+                }
+            }
+        }
+    }
+}
+
 private final class ProductionLSEEND {
     private let model: MLModel
     private let cleanup: () -> Void
-    private let fft: FFTSetup
+    private let melDSP: LSEENDMelDSP
     private let stateNames = ["enc_ret_kv", "enc_ret_scale", "enc_conv_cache", "dec_ret_kv", "dec_ret_scale", "top_buffer"]
 
     // Ping-pong pre-allocated state banks + zero-copy MLPredictionOptions.outputBackings (eliminates 260k IOSurface allocs/hr).
@@ -916,15 +1329,8 @@ private final class ProductionLSEEND {
     private var processedMels = 0
     private var modelSteps = 0
 
-    // Pre-allocated DSP work buffers (zero per-10ms heap allocation).
-    private let window = (0..<200).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / 200) }
-    private let flatFilter: [Float] // contiguous 23 x 513 row-major matrix
-    private var fftReal = [Float](repeating: 0, count: 1024)
-    private var fftImag = [Float](repeating: 0, count: 1024)
-    private var fftPowers = [Float](repeating: 0, count: 513)
-    private var bandEnergies = [Float](repeating: 0, count: 23)
-
     init(modelDir: URL, computeUnits: MLComputeUnits = .cpuOnly) throws {
+        self.melDSP = try LSEENDMelDSP()
         // LS-EEND step is a tiny stateful recurrent model (15x23 inputs, ~37k steps/hour);
         // .cpuOnly + ping-pong outputBackings avoids ANE IPC & per-step IOSurface allocation while staying bit-exact.
         let envCU = ProcessInfo.processInfo.environment["VERA_LSEEND_COMPUTE_UNITS"]
@@ -936,31 +1342,11 @@ private final class ProductionLSEEND {
         )
         self.model = loaded.model
         self.cleanup = loaded.cleanup
-        func hz(_ mel: Double) -> Double { mel < 15 ? mel * (200 / 3) : 1000 * exp(log(6.4) / 27 * (mel - 15)) }
-        let maxMel = 15 + log(4) / (log(6.4) / 27)
-        let nodes = (0..<25).map { hz(maxMel * Double($0) / 24) }
-        var flat = [Float](repeating: 0, count: 23 * 513)
-        for i in 0..<23 {
-            let rowBase = i * 513
-            for bin in 0...512 {
-                let f = Double(bin) * 8000 / 1024
-                let a = (f - nodes[i]) / (nodes[i + 1] - nodes[i])
-                let b = (nodes[i + 2] - f) / (nodes[i + 2] - nodes[i + 1])
-                flat[rowBase + bin] = Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
-            }
-        }
-        self.flatFilter = flat
-        guard let fft = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
-            loaded.cleanup()
-            throw WorkerEngineError.modelUnavailable
-        }
-        self.fft = fft
         try allocateBuffers()
         try reset()
     }
 
     deinit {
-        vDSP_destroy_fftsetup(fft)
         cleanup()
     }
 
@@ -1032,44 +1418,26 @@ private final class ProductionLSEEND {
         }
     }
 
-    private func computeNextMelFrame() {
-        _ = fftReal.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
-        _ = fftImag.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
-        pcm.withUnsafeBufferPointer { pBuf in
-            window.withUnsafeBufferPointer { wBuf in
-                fftReal.withUnsafeMutableBufferPointer { rBuf in
-                    vDSP_vmul(pBuf.baseAddress!.advanced(by: pcmHead), 1,
-                              wBuf.baseAddress!, 1,
-                              rBuf.baseAddress!.advanced(by: 412), 1,
-                              200)
-                }
-            }
-        }
-        fftReal.withUnsafeMutableBufferPointer { r in
-            fftImag.withUnsafeMutableBufferPointer { im in
-                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                vDSP_fft_zip(fft, &split, 1, 10, FFTDirection(FFT_FORWARD))
-                fftPowers.withUnsafeMutableBufferPointer { pOut in
-                    vDSP_zvmags(&split, 1, pOut.baseAddress!, 1, 513)
-                }
-            }
-        }
-        vDSP_mmul(flatFilter, 1, fftPowers, 1, &bandEnergies, 1, 23, 1, 513)
-        processedMels += 1
-        let invN = 1.0 / Float(processedMels)
-        for bandIdx in 0..<23 {
-            let val = log10(max(bandEnergies[bandIdx], 1e-10))
-            mean[bandIdx] += (val - mean[bandIdx]) * invN
-            mels.append(val - mean[bandIdx])
-        }
+    private func computeMelFramesBatch(count: Int) {
+        guard count > 0 else { return }
+        melDSP.appendMelFrames(
+            fromPCM: pcm,
+            pcmHead: pcmHead,
+            frameCount: count,
+            mean: &mean,
+            processedMels: &processedMels,
+            into: &mels
+        )
+        pcmHead += count * 80
     }
 
     /// Push 8 kHz mono samples (arbitrary length) and return 10 Hz slot bitmasks (bit k = speaker slot k+1).
     func push(_ samples8k: [Float]) throws -> [UInt16] {
         pcm.append(contentsOf: samples8k)
-        while pcm.count - pcmHead >= 200 {
-            computeNextMelFrame()
-            pcmHead += 80
+        let avail = pcm.count - pcmHead
+        if avail >= 200 {
+            let frameCount = (avail - 200) / 80 + 1
+            computeMelFramesBatch(count: frameCount)
         }
         if pcmHead >= 16_384 {
             pcm.removeFirst(pcmHead)
@@ -1193,9 +1561,8 @@ private final class ProductionLSEEND {
         if neededZeros > 0 {
             pcm.append(contentsOf: repeatElement(Float(0), count: neededZeros))
         }
-        for _ in 0..<neededNewMels {
-            computeNextMelFrame()
-            pcmHead += 80
+        if neededNewMels > 0 {
+            computeMelFramesBatch(count: neededNewMels)
         }
         let masks = (try? stepAvailable(maxSteps: stepsToRun, compactMels: false)) ?? []
         return Array(masks.prefix(maxSteps))
@@ -2566,32 +2933,17 @@ private func runPass1SparseIslands(
                         let hi = Int(min(Int64(nFrames), islandEnd16k - chunkStart))
                         if hi > lo {
                             let count = hi - lo
+                            let subPtr = ptr.advanced(by: lo)
                             islandSamplesConsumed += Int64(count)
-                            for sIdx in lo..<hi {
-                                let s = Double(ptr[sIdx])
-                                stepEnergyAcc += s * s
-                                stepSampleCount += 1
-                                if stepSampleCount == 1600 {
-                                    let rms = sqrt(stepEnergyAcc / 1600.0)
-                                    rmsSteps.append(rms.isFinite ? Float(rms) : 0)
-                                    stepEnergyAcc = 0.0
-                                    stepSampleCount = 0
-                                }
-                            }
-                            chunk8k.removeAll(keepingCapacity: true)
-                            var i = lo
-                            if let carry = carryOddSample {
-                                chunk8k.append(0.5 * (carry + ptr[lo]))
-                                carryOddSample = nil
-                                i = lo + 1
-                            }
-                            while i + 1 < hi {
-                                chunk8k.append(0.5 * (ptr[i] + ptr[i + 1]))
-                                i += 2
-                            }
-                            if i < hi {
-                                carryOddSample = ptr[i]
-                            }
+                            accumulateStepRMS16k(
+                                src: subPtr, count: count,
+                                stepEnergyAcc: &stepEnergyAcc, stepSampleCount: &stepSampleCount,
+                                into: &rmsSteps
+                            )
+                            decimateChunk16kTo8k(
+                                src: subPtr, count: count,
+                                carryOddSample: &carryOddSample, into: &chunk8k
+                            )
                             if !chunk8k.isEmpty {
                                 rawMasks.append(contentsOf: try lseend.push(chunk8k))
                             }
@@ -2651,15 +3003,21 @@ private func handleAnalyzeFile(_ data: Data) throws {
 
     // Pass 1: On-demand sparse-track islands (<45% coverage) or bounded 4s full streaming decode ->
     // exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND.
+    // On dense tracks, stream-writes decoded 16 kHz Float32 into an anonymous unlinked 0600 temp file
+    // so Pass 2 reads segment windows directly via mmap with zero redundant AAC decode and zero disk residue.
     // Scoped inside autoreleasepool so LS-EEND CoreML model & temp dir deallocate BEFORE Pass 2 loads Community-1.
-    let (smoothed, stepRMS, pass1MS, pass1Islands): ([UInt16], [Float], Int, [Pass1Island]?) = try autoreleasepool {
+    let disableMmapCache = ProcessInfo.processInfo.environment["VERA_PASS2_DISABLE_MMAP_CACHE"] == "1"
+    let simulateMmapFail = ProcessInfo.processInfo.environment["VERA_PASS2_SIMULATE_MMAP_FAIL"] == "1"
+    let (smoothed, stepRMS, pass1MS, pass1Islands, mappedPCM): ([UInt16], [Float], Int, [Pass1Island]?, AnonymousMappedPCM16k?) = try autoreleasepool {
         let p1Start = DispatchTime.now().uptimeNanoseconds
         let lseend = try ProductionLSEEND(modelDir: modelDir)
         if let sparse = try runPass1SparseIslands(audioURL: audioURL, segments: req.segments, lseend: lseend) {
             let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-            return (sparse.smoothed, sparse.stepRMS, elapsed, sparse.islands)
+            return (sparse.smoothed, sparse.stepRMS, elapsed, sparse.islands, nil)
         }
         try lseend.reset()
+        let pcmWriter = disableMmapCache ? nil : AnonymousPCM16kWriter()
+        defer { pcmWriter?.abort() }
         var rawMasks: [UInt16] = []
         var rmsSteps: [Float] = []
         var stepEnergyAcc: Double = 0.0
@@ -2669,48 +3027,38 @@ private func handleAnalyzeFile(_ data: Data) throws {
         chunk8k.reserveCapacity(36_000)
 
         try streamDecodeMono16k(audioURL, chunkSeconds: 4.0) { buf in
-            guard !buf.isEmpty else { return }
-            for sampleIdx in 0..<buf.count {
-                let s = Double(buf[sampleIdx])
-                stepEnergyAcc += s * s
-                stepSampleCount += 1
-                if stepSampleCount == 1600 {
-                    let rms = sqrt(stepEnergyAcc / 1600.0)
-                    rmsSteps.append(rms.isFinite ? Float(rms) : 0)
-                    stepEnergyAcc = 0.0
-                    stepSampleCount = 0
-                }
-            }
-            chunk8k.removeAll(keepingCapacity: true)
-            var i = 0
-            if let carry = carryOddSample {
-                chunk8k.append(0.5 * (carry + buf[0]))
-                carryOddSample = nil
-                i = 1
-            }
-            while i + 1 < buf.count {
-                chunk8k.append(0.5 * (buf[i] + buf[i + 1]))
-                i += 2
-            }
-            if i < buf.count {
-                carryOddSample = buf[i]
-            }
+            guard !buf.isEmpty, let base = buf.baseAddress else { return }
+            pcmWriter?.append(buf)
+            accumulateStepRMS16k(
+                src: base, count: buf.count,
+                stepEnergyAcc: &stepEnergyAcc, stepSampleCount: &stepSampleCount,
+                into: &rmsSteps
+            )
+            decimateChunk16kTo8k(
+                src: base, count: buf.count,
+                carryOddSample: &carryOddSample, into: &chunk8k
+            )
             if !chunk8k.isEmpty {
                 rawMasks.append(contentsOf: try lseend.push(chunk8k))
             }
         }
         rawMasks.append(contentsOf: try lseend.finish())
         let sm = ProductionLSEEND.medianSmooth(rawMasks)
+        let mapped = pcmWriter?.finalizeForReading(simulateMapFailure: simulateMmapFail)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-        return (sm, rmsSteps, elapsed, nil)
+        return (sm, rmsSteps, elapsed, nil, mapped)
     }
+    defer { mappedPCM?.close() }
 
     let ambientByStep = pass1AmbientByStep(smoothed: smoothed, stepRMS: stepRMS, islands: pass1Islands)
 
-    // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments + offline AHC clustering.
+    // Pass 2: Read windows directly from Pass-1 anonymous unlinked mmap (zero redundant AAC decode),
+    // falling back seamlessly to SequentialAudioWindowReader on sparse tracks or any mmap/write failure.
     let p2Start = DispatchTime.now().uptimeNanoseconds
     let embedder = try Community1Embedder(modelDir: modelDir)
-    let reader = try SequentialAudioWindowReader(url: audioURL)
+    let sequentialReader: SequentialAudioWindowReader? = (mappedPCM == nil)
+        ? try SequentialAudioWindowReader(url: audioURL)
+        : nil
 
     struct PendingSeg {
         let origIndex: Int
@@ -2778,7 +3126,14 @@ private func handleAnalyzeFile(_ data: Data) throws {
                 working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
                 return
             }
-            let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
+            let samples: [Float]
+            if let mappedPCM {
+                samples = mappedPCM.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
+            } else if let sequentialReader {
+                samples = try sequentialReader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
+            } else {
+                samples = []
+            }
             guard !samples.isEmpty else {
                 working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: false)
                 return
