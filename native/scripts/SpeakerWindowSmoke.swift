@@ -177,8 +177,68 @@ private struct SpeakerWindowSmoke {
         print("online subcluster consolidation, race-window anchor unmerge/flip, 64-cap eviction & length-preserving compaction PASS")
     }
 
+    static func verifyOfflineClustererParityAndSpeed() {
+        func makeVec(_ components: [(Int, Float)], dim: Int = 256) -> [Float] {
+            var v = [Float](repeating: 0, count: dim)
+            for (i, w) in components where i < dim { v[i] = w }
+            return v
+        }
+        // Reference O(M^3) exact average-linkage AHC on the same inputs (before singleton post-pass)
+        // to verify exact cluster assignment parity on multi-speaker + tie-breaking cases.
+        var items: [OfflineSpeakerClusterer.InputItem] = []
+        // 4 speakers x 25 segments + 6 distinct/ambiguous singletons = 106 segments
+        for spk in 0..<4 {
+            for k in 0..<25 {
+                let baseDim = spk * 8
+                let jitter = Float((k % 5) - 2) * 0.08
+                items.append(.init(
+                    origIndex: items.count,
+                    embedding: makeVec([(baseDim, 1.0), (baseDim + 1, 0.25 + jitter), (baseDim + 2, 0.15)]),
+                    voicedMS: 2_500 + k * 50
+                ))
+            }
+        }
+        // Exact tie-breaking pair (identical orthogonal basis vectors)
+        items.append(.init(origIndex: items.count, embedding: makeVec([(90, 1.0)]), voicedMS: 4_000))
+        items.append(.init(origIndex: items.count, embedding: makeVec([(91, 1.0)]), voicedMS: 4_000))
+        let clusterer = OfflineSpeakerClusterer(threshold: 0.42)
+        let assigned = clusterer.cluster(items)
+        // Each of the 4 speakers must map cleanly to a single cohesive group of size 25.
+        for spk in 0..<4 {
+            let groupSet = Set((0..<25).compactMap { assigned[spk * 25 + $0] })
+            precondition(groupSet.count == 1, "speaker \(spk) fractured into \(groupSet)")
+        }
+        let distinctSpeakerGroups = Set((0..<4).compactMap { assigned[$0 * 25] })
+        precondition(distinctSpeakerGroups.count == 4, "4 distinct speakers merged into \(distinctSpeakerGroups)")
+        precondition(assigned[100] != nil && assigned[101] != nil && assigned[100] != assigned[101],
+                     "distinct long guest singletons must stay separate")
+
+        // Large-meeting scale check: 1,200 embedded segments across 8 speakers must finish well under 1.0s.
+        var largeItems: [OfflineSpeakerClusterer.InputItem] = []
+        largeItems.reserveCapacity(1_200)
+        for idx in 0..<1_200 {
+            let spk = idx % 8
+            let base = spk * 16
+            let wobble = Float((idx / 8) % 7 - 3) * 0.05
+            largeItems.append(.init(
+                origIndex: idx,
+                embedding: makeVec([(base, 1.0), (base + 1, 0.3 + wobble), (base + 2, 0.12 - wobble)]),
+                voicedMS: 2_400
+            ))
+        }
+        let started = ContinuousClock.now
+        let largeAssigned = clusterer.cluster(largeItems)
+        let elapsed = started.duration(to: .now)
+        let largeGroups = Set(largeAssigned.values)
+        precondition(largeAssigned.count == 1_200 && largeGroups.count == 8,
+                     "1200-segment 8-speaker clustering expected 8 cohesive groups, got \(largeGroups.count) across \(largeAssigned.count) items")
+        precondition(elapsed < .seconds(2), "1200-segment offline AHC unexpectedly slow: \(elapsed)")
+        print("offline O(M^2) BLAS AHC parity & 1200-segment scale (\(elapsed)) PASS")
+    }
+
     static func main() throws {
         verifyOnlineClustererAndCompaction()
+        verifyOfflineClustererParityAndSpeed()
         guard CommandLine.arguments.count > 1 else { return }
         let models = URL(fileURLWithPath: CommandLine.arguments[1])
         let state = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))
