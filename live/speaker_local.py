@@ -68,24 +68,36 @@ def _normalize_profile_name(raw: str | None) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", raw or "")).strip().casefold()
 
 
+_PROJECT_INDEXED_KINDS = ("member", MEETING_KIND, PROFILE_KIND, SAMPLE_KIND)
+
+
 def _all_by_project(db, kind: str, project_id: str) -> list[tuple[str, dict]]:
-    rows = db.execute(
-        "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?",
-        (kind, project_id),
-    )
+    if kind in _PROJECT_INDEXED_KINDS:
+        rows = db.execute(
+            """SELECT id, data FROM records
+               WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')
+                 AND kind=? AND json_extract(data,'$.project_id')=?""",
+            (kind, project_id),
+        )
+    else:
+        rows = db.execute(
+            "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?",
+            (kind, project_id),
+        )
     return [(k, json.loads(raw)) for k, raw in rows]
 
 
 def _active_meetings_by_project(db, project_id: str) -> list[tuple[str, dict]]:
     rows = db.execute(
         """SELECT id, data FROM records
-           WHERE kind=?
+           WHERE kind IN ('member','wb_voice_local_meeting','wb_voice_local_profile','wb_voice_local_sample')
+             AND kind='wb_voice_local_meeting'
              AND json_extract(data, '$.project_id')=?
              AND (
                  json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
                  OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
              )""",
-        (MEETING_KIND, project_id),
+        (project_id,),
     )
     return [(k, json.loads(raw)) for k, raw in rows]
 
@@ -597,6 +609,7 @@ class SpeakerLocalService:
         windows: dict[str, list | None] = {}
         rows = db.execute(
             """SELECT data FROM events WHERE meeting=?
+               AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')
                AND json_extract(data, '$.type') IN ('transcript.final', 'transcript.retracted')
                ORDER BY seq""",
             (mid,),
@@ -2868,8 +2881,11 @@ class SpeakerLocalService:
                         }
 
             if not needs_write:
-                global_digest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, None)
-                v_digest, v_samples = self._compute_vault_cohort_digest(db, project_id, owner["id"], settings)
+                if samples:
+                    global_digest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, None)
+                    v_digest, v_samples = self._compute_vault_cohort_digest(db, project_id, owner["id"], settings)
+                else:
+                    global_digest, v_digest, v_samples = None, None, []
                 cached_health = self._vault_health.get((project_id, owner["id"])) or {}
                 cached_v_digest = cached_health.get("vault_cohort_digest")
                 cached_status = cached_health.get("status")
