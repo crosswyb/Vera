@@ -104,7 +104,7 @@ class LocalMaterialsTests(unittest.TestCase):
         self.store.close()
         self.assertEqual(maintain_local_material_index(self.path)["state"], "maintained")
         self.assertEqual(maintain_local_material_index(self.path, dry_run=True)["state"], "not_needed")
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("SELECT doc_id FROM wb_local_material").fetchone()[0], kept["doc_id"])
             matches = db.execute("SELECT doc_id FROM wb_local_passage WHERE text MATCH ?", ('"Retained"',)).fetchall()
         self.assertEqual([row[0] for row in matches], [kept["doc_id"]])
@@ -145,7 +145,7 @@ class LocalMaterialsTests(unittest.TestCase):
         self.store.close()
         reopened = LiveStore(self.path)
         self.addCleanup(reopened.close)
-        with reopened.read_transaction() as db:
+        with reopened.read_transaction(fenced=True) as db:
             for table in ("wb_local_passage", "wb_local_material"):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0)
 
@@ -191,7 +191,7 @@ class LocalMaterialsTests(unittest.TestCase):
             db.execute("INSERT INTO wb_local_material VALUES('local-test','meeting','sample.PDF',1,0)")
         for _ in range(2):
             store = LiveStore(legacy)
-            with store.read_transaction() as db:
+            with store.read_transaction(fenced=True) as db:
                 record = db.execute("SELECT * FROM wb_local_material").fetchone()
                 self.assertEqual(record['file_name'], "sample.PDF")
                 self.assertIn("未记录逐页", record['extraction_note'])
@@ -289,6 +289,6 @@ class LocalMaterialsTests(unittest.TestCase):
 
         with patch("live.meeting_references.parse_reference_document", side_effect=remove_meeting):
             self.request("POST", self.url, 404, data={"file": (io.BytesIO(b"<p>test</p>"), "late.html")})
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             for table in ("wb_local_passage", "wb_local_material"):
                 self.assertFalse(db.execute(f"SELECT 1 FROM {table} WHERE meeting_id=?", (self.mid,)).fetchone())

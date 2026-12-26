@@ -126,7 +126,7 @@ class TestDeriskPR131ReferencesAskPool(unittest.TestCase):
             "# 第一节\n绝密标底ALPHA参数9001\n# 第二节\n绝密标底ALPHA复核9002\n".encode("utf-8"),
         )
         self.assertEqual(doc_a["chunk_count"], 2)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
             self.assertEqual(db.execute("SELECT dirty FROM wb_local_passage_meta_dirty WHERE id=1").fetchone()[0], 0)
             orig_rowids = [r[0] for r in db.execute("SELECT rowid FROM wb_local_passage ORDER BY rowid")]
@@ -162,7 +162,7 @@ class TestDeriskPR131ReferencesAskPool(unittest.TestCase):
 
         # Step 3 (Upgrade back to Version N): full wipe & rebuild must sync Doc B with ZERO secret residue!
         refs_n = MeetingReferences(wb)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
             rows = [tuple(r) for r in db.execute(
                 "SELECT passage_rowid, meeting_id, doc_id, text FROM wb_local_passage_meta ORDER BY passage_rowid"
@@ -198,10 +198,10 @@ class TestDeriskPR131ReferencesAskPool(unittest.TestCase):
 
         # Even if triggers are restored externally, _passage_meta_synced MUST reject the doc_id mismatch
         # and _ensure_passage_meta MUST fully wipe and rebuild (never skip reused rowids [1, 2])!
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         refs_healed = MeetingReferences(wb)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
             rows_c = [tuple(r) for r in db.execute(
                 "SELECT passage_rowid, meeting_id, doc_id, text FROM wb_local_passage_meta ORDER BY passage_rowid"

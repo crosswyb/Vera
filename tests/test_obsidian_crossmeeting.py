@@ -438,7 +438,7 @@ class CrossMeetingTests(unittest.TestCase):
                 self.assertFalse(any(phrase in x for x in hits("缤纷浮标")))
                 self.assertTrue(any(healthy in x for x in hits("雪山灯塔")))
         self.assertEqual(self.local_manifest(), prior)
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             tombs = [
                 r[0]
                 for r in db.execute(

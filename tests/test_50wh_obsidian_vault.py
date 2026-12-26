@@ -156,7 +156,7 @@ class Obsidian50WHTests(unittest.TestCase):
                 )
 
         # Verify EXPLAIN QUERY PLAN uses idx_records_meeting_id.
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             plan = [
                 tuple(row)
                 for row in db.execute(

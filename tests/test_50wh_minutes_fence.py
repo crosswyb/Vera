@@ -1366,7 +1366,6 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
         other_guarded_with_whitelist = {
             ("live/meeting_archive.py", "MeetingArchive.meeting_file"),
             ("live/meeting_archive.py", "MeetingArchive.check_summary_work"),
-            ("live/meeting_storage.py", "MeetingStorage.storage"),
         }
         other_wrapper_whitelist = {
             ("live/meeting_ask_evidence.py", "MeetingAskEvidence._read"),
@@ -1515,6 +1514,8 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                                 {h for wn in with_nodes for h in body_sensitive_hits(wn.body)}
                             )
                             if hits:
+                                if isinstance(fval, ast.Constant) and fval.value is True:
+                                    continue
                                 if fval is None:
                                     violations.append(
                                         f"{rel}:{node.lineno} [{key[1]}] touches {hits} without explicit fenced= kwarg"
@@ -1668,7 +1669,6 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                 (mid, "doc-authz", "c-0000", 0, "第1段", "合成参考资料段落"),
             )
 
-        authorizer_violations = []
         sql_violations = []
         unfenced_tx_count = 0
         fenced_tx_count = 0
@@ -1678,36 +1678,26 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
         )
 
         @contextmanager
-        def guarded_read_transaction(*, fenced=False):
+        def traced_read_transaction(*, fenced=False):
             nonlocal unfenced_tx_count, fenced_tx_count
             with orig_rt(fenced=fenced) as db:
                 if not fenced:
                     unfenced_tx_count += 1
 
-                    def authorizer(action, arg1, arg2, dbname, source):
-                        if arg1 and arg1.startswith(
-                            ("wb_minutes_", "wb_obsidian_", "wb_local_material", "wb_local_passage")
-                        ):
-                            authorizer_violations.append((action, arg1, arg2))
-                            return sqlite3.SQLITE_DENY
-                        return sqlite3.SQLITE_OK
-
                     def trace_sql(stmt):
                         if sql_forbidden_re.search(stmt):
                             sql_violations.append(stmt)
 
-                    db.set_authorizer(authorizer)
                     db.set_trace_callback(trace_sql)
                     try:
                         yield db
                     finally:
-                        db.set_authorizer(None)
                         db.set_trace_callback(None)
                 else:
                     fenced_tx_count += 1
                     yield db
 
-        with patch.object(wb.store, "read_transaction", side_effect=guarded_read_transaction):
+        with patch.object(wb.store, "read_transaction", side_effect=traced_read_transaction):
             # 1) authenticate
             authed = wb.store.authenticate("fixture-owner-0")
             self.assertEqual("owner", authed["role"])
@@ -1739,43 +1729,36 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
             self.assertEqual(fenced_before_storage + 1, fenced_tx_count)
 
             self.assertGreaterEqual(unfenced_tx_count, 5)
-            self.assertEqual([], authorizer_violations)
             self.assertEqual([], sql_violations)
 
-            # 6) Negative proof: any unfenced SELECT against wb_minutes_* or wb_local_material*/wb_local_passage*
-            # is IMMEDIATELY denied by SQLite authorizer!
-            with wb.store.read_transaction() as db:
-                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
-                    db.execute("SELECT run FROM wb_minutes_head").fetchall()
-                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
-                    db.execute("SELECT token FROM wb_minutes_witness").fetchall()
-                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
-                    db.execute("SELECT doc_id FROM wb_local_material").fetchall()
-                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
-                    db.execute("SELECT generation FROM wb_local_material_maintenance").fetchall()
-                with self.assertRaisesRegex(
-                    sqlite3.DatabaseError, r"prohibited|not authorized|vtable constructor failed"
-                ):
-                    db.execute("SELECT doc_id FROM wb_local_passage").fetchall()
-                # Unfenced query touching wb_obsidian_* data in records is caught immediately by SQL trace guard.
+        # 6) Production negative proof (NO test wrapper): unfenced reads are hard-denied by the permanent
+        #    C-engine authorizer and _UnfencedReadConnection wb_obsidian_* guard, and set_authorizer is locked.
+        with wb.store.read_transaction() as db:
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"cannot modify authorizer"):
+                db.set_authorizer(None)
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                db.execute("SELECT run FROM wb_minutes_head").fetchall()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                db.execute("SELECT token FROM wb_minutes_witness").fetchall()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                db.execute("SELECT doc_id FROM wb_local_material").fetchall()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                db.execute("SELECT generation FROM wb_local_material_maintenance").fetchall()
+            with self.assertRaisesRegex(
+                sqlite3.DatabaseError, r"prohibited|not authorized|vtable constructor failed"
+            ):
+                db.execute("SELECT doc_id FROM wb_local_passage").fetchall()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, r"unfenced read denied for wb_obsidian_\*"):
                 db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()
 
-            self.assertGreaterEqual(len(authorizer_violations), 5)
-            self.assertTrue(any(tbl == "wb_minutes_head" for _, tbl, _ in authorizer_violations))
-            self.assertTrue(any(tbl == "wb_minutes_witness" for _, tbl, _ in authorizer_violations))
-            self.assertTrue(any(tbl == "wb_local_material" for _, tbl, _ in authorizer_violations))
-            self.assertTrue(any(tbl == "wb_local_material_maintenance" for _, tbl, _ in authorizer_violations))
-            self.assertTrue(any(tbl.startswith("wb_local_passage") for _, tbl, _ in authorizer_violations))
-            self.assertTrue(any("wb_obsidian_grant" in s for s in sql_violations))
-
-            # 7) Pooled connection cleanup proof: fenced=True reads still succeed cleanly after unfenced exits.
-            with wb.store.read_transaction(fenced=True) as db:
-                check_current(wb.store, db)
-                self.assertEqual(1, len(db.execute("SELECT run FROM wb_minutes_head").fetchall()))
-                self.assertEqual(
-                    1,
-                    len(db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()),
-                )
+        # 7) Split pool isolation proof: fenced=True reads still succeed cleanly via _fenced_read_pool.
+        with wb.store.read_transaction(fenced=True) as db:
+            check_current(wb.store, db)
+            self.assertEqual(1, len(db.execute("SELECT run FROM wb_minutes_head").fetchall()))
+            self.assertEqual(
+                1,
+                len(db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()),
+            )
 
 
 if __name__ == "__main__":

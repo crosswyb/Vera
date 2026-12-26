@@ -142,7 +142,15 @@ class QueryPlanAndParityTests(unittest.TestCase):
         self.wb.utterance(self.owner, mid, Utterance(segment_id="s1", text="星桥网关切流阈值确认。"))
         self.wb.control(self.owner, mid, "end")
         refs = MeetingReferences(self.wb)
-        refs.attach(self.owner, mid, "spec.md", "# 节一\n星桥指标 ALPHA_OK 参数\n".encode())
+        target = refs.attach(self.owner, mid, "spec.md", "# 节一\n星桥指标 ALPHA_OK 参数\n".encode())
+        # One passage is cheaper to scan than to seek on SQLite 3.45/3.46.
+        # Populate both joined tables via the normal multi-document import path.
+        for i in range(8):
+            other = self.wb.create(self.owner, NewMeeting(title=f"历史资料会议{i}", data_scope="synthetic"))
+            self.wb.control(self.owner, other["id"], "end")
+            for j in range(3):
+                text = "".join(f"# 阶段{k}\n星桥指标 历史记录 {i}-{j}-{k}\n" for k in range(5))
+                refs.attach(self.owner, other["id"], f"history-{j}.md", text.encode())
 
         # Populate enough rows so SQLite planner sees realistic cardinality after ANALYZE
         with self.store.transaction() as db:
@@ -178,7 +186,9 @@ class QueryPlanAndParityTests(unittest.TestCase):
             )
             db.execute("ANALYZE")
 
-        with self.store.read_transaction() as db:
+        result = refs.search(self.owner, mid, "星桥指标")
+        self.assertEqual([hit["doc_id"] for hit in result["hits"]], [target["doc_id"]])
+        with self.store.read_transaction(fenced=True) as db:
             # 1. materials correlated subquery uses idx_wb_local_passage_meta_ord
             mat_plan = _explain_text(
                 db,
@@ -313,7 +323,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
         )
         self.assertEqual(r_priced.status_code, 200)
         got1 = self.client.get(f"/live/v2/meetings/{mid}/minutes/budget", headers=self.h).get_json()
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             m_row = self.store._get(db, "wb_meeting", mid)
             segs = final_segments(self.wb, db, m_row, include_disputed=True)
             ref_status = budget_mod.status(db, m_row, self.wb.provider_settings.current.model, segs)
@@ -433,9 +443,10 @@ class QueryPlanAndParityTests(unittest.TestCase):
         )
         self.assertEqual(self.store.write_version, wv_before)
         with self.store._pool_lock:
-            for c in self.store._read_pool:
+            for c in (*self.store._unfenced_read_pool, *self.store._fenced_read_pool):
                 c.close()
-            self.store._read_pool.clear()
+            self.store._unfenced_read_pool.clear()
+            self.store._fenced_read_pool.clear()
         with self.store.read_transaction(fenced=True) as db:
             m_row = self.store._get(db, "wb_meeting", mid)
             segs4, _, d4 = snapshot(self.wb, db, m_row)
@@ -591,7 +602,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             db.execute("ANALYZE")
         with self.store.transaction() as db:
             db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1")
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             with patch.object(refs_mod, "_passage_meta_stats_match", wraps=refs_mod._passage_meta_stats_match) as scan:
                 self.assertTrue(_passage_meta_synced(db))
                 scan.assert_not_called()
@@ -600,12 +611,12 @@ class QueryPlanAndParityTests(unittest.TestCase):
         # A pinned, inconsistent reader must not borrow a later writer's repair.
         with self.store.transaction() as db:
             db.execute("UPDATE wb_local_passage SET locator_label='不同位置'")
-        with self.store.read_transaction() as old:
+        with self.store.read_transaction(fenced=True) as old:
             self.assertFalse(_passage_meta_synced(old))
             with self.store.transaction() as db:
                 refs_mod._ensure_passage_meta(db)
             self.assertFalse(_passage_meta_synced(old))
-        with self.store.read_transaction() as current:
+        with self.store.read_transaction(fenced=True) as current:
             self.assertTrue(_passage_meta_synced(current))
 
         # Same rowid, count and owners. Only the final text changes externally.
@@ -614,7 +625,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             other.execute("UPDATE wb_local_passage SET text='来自另一连接的内容。'")
         finally:
             other.close()
-        with self.store.read_transaction() as current:
+        with self.store.read_transaction(fenced=True) as current:
             self.assertFalse(_passage_meta_synced(current))
 
     def test_passage_proof_obeys_savepoint_rollback_and_replaced_tables(self):
@@ -628,18 +639,18 @@ class QueryPlanAndParityTests(unittest.TestCase):
             refs_mod._ensure_passage_meta(db)
             db.execute("ROLLBACK TO attempt")
             db.execute("RELEASE attempt")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         with self.assertRaisesRegex(RuntimeError, "rollback"):
             with store.transaction() as db:
                 refs_mod._ensure_passage_meta(db)
                 raise RuntimeError("rollback")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         with store.transaction() as db:
             refs_mod._ensure_passage_meta(db)
             db.execute("UPDATE wb_local_passage SET text='updated'")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         with store.transaction() as db:
             refs_mod._ensure_passage_meta(db)
@@ -651,12 +662,12 @@ class QueryPlanAndParityTests(unittest.TestCase):
             db.execute(refs_mod._PASSAGE_META_IDX_CHUNK)
             db.execute(refs_mod._PASSAGE_META_IDX_ORD)
             db.execute("INSERT INTO wb_local_passage_meta VALUES(1,'m','d','c',0,'p','swapped')")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         with store.transaction() as db:
             refs_mod._ensure_passage_meta(db)
             db.execute("UPDATE wb_local_passage_meta SET ordinal=1")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
         if sqlite3.sqlite_version_info >= (3, 35, 0):
             with store.transaction() as db:
@@ -664,7 +675,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
                 # No UPDATE trigger fires for replacing a column via DDL.
                 db.execute("ALTER TABLE wb_local_passage_meta DROP COLUMN text")
                 db.execute("ALTER TABLE wb_local_passage_meta ADD COLUMN text TEXT NOT NULL DEFAULT 'changed'")
-            with store.read_transaction() as db:
+            with store.read_transaction(fenced=True) as db:
                 self.assertFalse(_passage_meta_synced(db))
 
     def test_open_cursor_cannot_carry_a_snapshot_into_the_next_checkout(self):
@@ -694,14 +705,14 @@ class QueryPlanAndParityTests(unittest.TestCase):
                         other.close()
                     store.sync_external_version()
                 else:
-                    with store.read_transaction() as reader:
+                    with store.read_transaction(fenced=True) as reader:
                         cursor = reader.cursor()
                         cursor.execute(query)
                         self.assertIsNotNone(cursor.fetchone())
                         self.assertFalse(refs_mod._passage_meta_stats_match(reader))
                     with store.transaction() as writer:
                         refs_mod._ensure_passage_meta(writer)
-                with store.read_transaction() as current:
+                with store.read_transaction(fenced=True) as current:
                     exact = refs_mod._passage_meta_stats_match(current)
                     self.assertEqual(_passage_meta_synced(current), exact)
                     self.assertEqual(exact, kind == "reader")
@@ -741,7 +752,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             with db.blobopen("wb_local_passage_meta", "text", 1) as blob:
                 blob.write(b"modified")
             del blob
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertEqual(db.execute("SELECT text FROM wb_local_passage_meta").fetchone()[0], "modified")
             self.assertFalse(_passage_meta_synced(db))
 
@@ -756,14 +767,14 @@ class QueryPlanAndParityTests(unittest.TestCase):
             self.assertFalse(db.execute(
                 "SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name='wb_local_passage_content'"
             ).fetchone())
-            with store.read_transaction() as reader:
+            with store.read_transaction(fenced=True) as reader:
                 # A reader must never wait on, or inspect, an uncommitted writer.
                 self.assertFalse(_passage_meta_synced(reader))
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
         with store.transaction() as db:
             db.execute("UPDATE wb_local_passage SET text='different'")
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
 
     def test_meeting_references_search_exact_parity_with_fts5_trigram(self):
@@ -818,7 +829,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
                 (1, "m0", "d0", "c0", 0, "P1", "hello"),
             )
             db.execute("UPDATE wb_local_material_maintenance SET generation=2, maintained_generation=1 WHERE id=1")
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertTrue(_startup_scope_safe(db, self.db_path))
 
         closed_meeting = {"state": "ended", "coordinator_state": "idle", "recordings": [{"state": "saved", "archive_state": "saved"}]}
@@ -885,7 +896,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             with self.subTest(kind=kind, payload=payload):
                 with self.store.transaction() as db:
                     self.store._put(db, kind, rec_id, payload)
-                with self.store.read_transaction() as db:
+                with self.store.read_transaction(fenced=True) as db:
                     self.assertTrue(_startup_records_pending(db))
                     self.assertFalse(_startup_scope_safe(db, self.db_path))
                 with self.store.transaction() as db:
@@ -900,7 +911,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             ckpt.close()
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertFalse(_startup_records_pending(db))
             self.assertTrue(_startup_scope_safe(db, self.db_path))
         with self.store.transaction() as db:
@@ -966,7 +977,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
         )
         wb2 = app2.extensions["workbench"]
         self.addCleanup(wb2.store.close)
-        with wb2.store.read_transaction() as db:
+        with wb2.store.read_transaction(fenced=True) as db:
             idx_names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             self.assertIn("idx_wb_seg_relisten_support", idx_names)
             self.assertIn("idx_wb_seg_manual_corr", idx_names)
@@ -978,7 +989,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
         # Verify legacy fallback path when wb_local_passage_meta is absent (e.g. older schema reader)
         with wb2.store.transaction() as db:
             db.execute("DROP TABLE IF EXISTS wb_local_passage_meta")
-        with wb2.store.read_transaction() as db:
+        with wb2.store.read_transaction(fenced=True) as db:
             self.assertFalse(_passage_meta_synced(db))
 
         resp = app2.test_client().get(
@@ -992,7 +1003,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
 
         # Re-initializing MeetingReferences restores wb_local_passage_meta cleanly
         MeetingReferences(wb2)
-        with wb2.store.read_transaction() as db:
+        with wb2.store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
 
     def test_claim_relisten_zero_write_lock_when_no_eligible_candidates(self):
@@ -1186,7 +1197,7 @@ class HarshConditions50WHTests(unittest.TestCase):
         wb.business_memory.configure(owner, pid, True, learn_completed=True)
 
         # Simulate constrained low-cache legacy device (512 KiB SQLite page cache)
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             db.execute("PRAGMA cache_size=-512")
 
         # 1. materials endpoint < 50ms even with 100k passages
@@ -1206,7 +1217,7 @@ class HarshConditions50WHTests(unittest.TestCase):
 
         # 3. _passage_meta_synced on 100k passages < 50ms
         t0 = time.perf_counter()
-        with store.read_transaction() as db:
+        with store.read_transaction(fenced=True) as db:
             self.assertTrue(_passage_meta_synced(db))
         sync_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(sync_ms, 50.0)

@@ -24,7 +24,7 @@ class VaultRetry(TestCase):
         return v["epoch"]
 
     def job(self):
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             import json
 
             row = db.execute(

@@ -147,7 +147,7 @@ class MeetingManagementTest(unittest.TestCase):
         self.assertIn("权限", response.json["error"])
         self.assertNotIn("private fixture", json.dumps(response.json))
         self.assertEqual(remaining.read_text(), "合成未清文件")
-        with self.store.read_transaction() as db:
+        with self.store.read_transaction(fenced=True) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM wb_local_material WHERE doc_id=?", (doc["doc_id"],)).fetchone())
             self.assertIsNone(db.execute("SELECT 1 FROM wb_local_passage WHERE meeting_id=?", (mid,)).fetchone())
         owner_status = self.wb.home(self.owner)

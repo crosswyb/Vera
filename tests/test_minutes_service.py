@@ -207,7 +207,7 @@ class MinutesServiceTests(unittest.TestCase):
         self.assertNotEqual(
             200, self.client.get(self.base + "/minutes", headers=self.h).status_code
         )
-        with self.wb.store.read_transaction() as db:
+        with self.wb.store.read_transaction(fenced=True) as db:
             for table in ("fact", "edit", "head", "note", "run", "page"):
                 self.assertEqual(
                     0,
