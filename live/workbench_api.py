@@ -10,6 +10,7 @@ from flask import Response, g, jsonify, render_template, request
 from pydantic import Field, ValidationError
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from live.artifact_writer import digest
 from live.reference_parser import MAX_FILE_BYTES
 from live.deletion_originals import DeletedOriginals
 from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
@@ -18,7 +19,7 @@ from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
-from live.store import LiveError, match_if_none_match, require
+from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
@@ -674,6 +675,12 @@ def register_workbench(app, store):
         originals.authorize_publication(g.member, mid, value.ticket, value.sha256)
         return jsonify(authorized=True)
 
+    def _cursor_basis(mid, cursor, tag_id):
+        # A cursor belongs to one rendered baseline. Never combine a stale
+        # cursor with another response's ETag, even for the same meeting.
+        fingerprint = digest(encode([mid, g.member["id"], cursor, tag_id]))[:24]
+        return f"{tag_id}.{fingerprint}"
+
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
         # This QA-only capability has a different authority boundary from the
@@ -740,13 +747,17 @@ def register_workbench(app, store):
                 ev_seq = request.args.get("since_ev_seq", type=int)
                 if ev_seq is not None:
                     parsed["since_ev_seq"] = ev_seq
-                delta_cursor = parsed
-                cursor_valid_for_304 = (
-                    parsed["boot"] == wb.boot_id
-                    and parsed["role"] == g.member["role"]
-                    and parsed["since_seq"] >= 0
-                    and parsed["db_seg_count"] >= 0
-                )
+                basis = request.args.get("basis", "")
+                tag_id = basis.partition(".")[0]
+                # Only one cached representation can be the delta baseline.
+                # A list naming different versions must request a full reset.
+                validators = {digest(tag.removesuffix("-gzip"))[:24]
+                              for tag in request.if_none_match.as_set(include_weak=True)}
+                if (parsed["boot"] == wb.boot_id and parsed["role"] == g.member["role"]
+                        and basis == _cursor_basis(mid, parsed, tag_id)
+                        and (not request.headers.get("If-None-Match") or validators == {tag_id})):
+                    delta_cursor = parsed
+                    cursor_valid_for_304 = True
         etag_base = wb.state_etag(g.member, "snapshot", mid)
         etag_non_poll = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if passive_poll:
@@ -778,12 +789,19 @@ def register_workbench(app, store):
             if speaker_local_available:
                 payload["capabilities"]["speaker_local_available"] = True
                 payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
+        # A concurrent writer can advance the counters after SQLite pins the
+        # reader. In that case neither a validator nor a cursor can be reused.
+        verified = (payload.get("feishu_pending_status") != "unknown"
+                    and _verified_etag(etag_base, "snapshot", mid))
+        if not verified:
+            payload.pop("delta_cursor", None)
+            return jsonify(payload)
+        if cursor_out:
+            cursor_out["basis"] = _cursor_basis(mid, cursor_out, digest(etag_before.strip('"'))[:24])
         response = jsonify(payload)
         if cursor_out:
             response.headers["X-Vera-Delta-Cursor"] = wb.encode_delta_cursor(cursor_out)
-        if (payload.get("feishu_pending_status") != "unknown"
-                and (etag := _verified_etag(etag_base, "snapshot", mid))):
-            response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
+        response.headers["ETag"] = etag_before
         return response
 
     @app.get("/internal/live/v2/meetings/<mid>/capture-state")

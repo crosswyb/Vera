@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -891,6 +892,121 @@ class FiftyWinHuntRound5LivePollingInterimTest(unittest.TestCase):
         self.assertFalse(r_restart.json["delta"])
         self.assertEqual(r_restart.json["segment_count"], 5002)
         self.assertFalse(any(s["type"] == "transcript.interim" for s in r_restart.json["segments"]))
+
+
+    def _live_event(self, mid, seq, *, source="microphone", stage="final"):
+        return self.wb.audio(self.agent, mid, AudioEvent(
+            meeting_id=mid, capture_epoch="ep1", stream_id=source, seq=seq,
+            type=f"transcript.{stage}", source=source, occurred_at="2026-12-26T10:00:00Z",
+            segment_id=f"s{seq}", revision=1, audio_start_ms=seq * 100,
+            audio_end_ms=seq * 100 + 50, text=f"合成发言 {seq}", provider="apple_local",
+        ))
+
+    def _poll(self, mid, *, cursor="", etag="", headers=None):
+        path = f"/live/v2/meetings/{mid}/snapshot"
+        if cursor:
+            path += "?delta=1&" + cursor
+        h = {**(headers or self.owner_h), "X-Vera-Snapshot-Poll": "1"}
+        if etag:
+            h["If-None-Match"] = etag
+        return self.client.get(path, headers=h)
+
+    def test_cursor_never_outlives_a_read_that_lost_its_validator(self):
+        for initial in (True, False):
+            with self.subTest(initial=initial):
+                mid = self._new_live_meeting()
+                cursor = "" if initial else self._poll(mid).headers["X-Vera-Delta-Cursor"]
+                hook = "_snapshot_in" if initial else "_snapshot_delta_in"
+                original = getattr(self.wb, hook)
+
+                def write_during_read():
+                    self.wb.rename_meeting(self.owner, mid, "新会议名")
+                    self.wb.question(self.owner, mid, NewQuestion(title="已提交的问题"))
+
+                # The reader has pinned its WAL snapshot before this call.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    def interleave(*args, **kwargs):
+                        pool.submit(write_during_read).result(timeout=5)
+                        return original(*args, **kwargs)
+
+                    with patch.object(self.wb, hook, side_effect=interleave):
+                        stale = self._poll(mid, cursor=cursor)
+                self.assertEqual(stale.status_code, 200)
+                self.assertNotIn("ETag", stale.headers)
+                self.assertNotIn("X-Vera-Delta-Cursor", stale.headers)
+                self.assertNotIn("delta_cursor", stale.json)
+                fresh = self._poll(mid)
+                self.assertEqual(fresh.json["meeting"]["title"], "新会议名")
+                self.assertEqual([q["title"] for q in fresh.json["questions"]], ["已提交的问题"])
+                self.assertEqual(self._poll(
+                    mid, cursor=fresh.headers["X-Vera-Delta-Cursor"], etag=fresh.headers["ETag"],
+                ).status_code, 304)
+
+    def test_cursor_rejects_other_meeting_wrong_validator_and_mixed_fields(self):
+        first, second = self._new_live_meeting("甲"), self._new_live_meeting("乙")
+        first_cursor = self._poll(first).headers["X-Vera-Delta-Cursor"]
+        base = self._poll(second)
+        old_cursor = base.headers["X-Vera-Delta-Cursor"]
+        for variant in ('W/' + base.headers["ETag"], base.headers["ETag"][:-1] + '-gzip"'):
+            with self.subTest(variant=variant[:2]):
+                idle = self._poll(second, cursor=old_cursor, etag=variant)
+                self.assertEqual(idle.status_code, 304)
+                self.assertEqual(idle.headers["ETag"], variant)
+        for etag in ("", base.headers["ETag"]):
+            with self.subTest(cross_meeting=bool(etag)):
+                response = self._poll(second, cursor=first_cursor, etag=etag)
+                self.assertEqual(response.status_code, 200)
+                self.assertIs(response.json["delta"], False)
+                self.assertEqual(response.json["meeting"]["id"], second)
+        self._live_event(second, 1)
+        current = self._poll(second)
+        new_cursor = current.headers["X-Vera-Delta-Cursor"]
+        both = base.headers["ETag"] + ", " + current.headers["ETag"]
+        with self.subTest(validator_list=True):
+            mixed = self._poll(second, cursor=old_cursor, etag=both)
+            self.assertEqual(mixed.status_code, 200)
+            self.assertIs(mixed.json["delta"], False)
+        for cursor in (old_cursor, new_cursor.replace("since_seq=", "since_seq=999999&old=")):
+            with self.subTest(mixed_fields=cursor != old_cursor):
+                response = self._poll(second, cursor=cursor, etag=current.headers["ETag"])
+                self.assertEqual(response.status_code, 200)
+                self.assertIs(response.json["delta"], False)
+                self._assert_snap_equal(_apply_delta_python({}, response.json), current.json)
+        self.wb.capabilities["model_enabled"] = False
+        updated = self._poll(second, cursor=new_cursor, etag=current.headers["ETag"])
+        self.assertEqual(updated.status_code, 200)
+        self._assert_snap_equal(_apply_delta_python(current.json, updated.json), self._poll(second).json)
+
+    def test_cursor_keeps_latest_activity_across_large_live_bursts(self):
+        mid = self._new_live_meeting()
+        base = self._poll(mid)
+        for seq in range(1, 42):
+            self._live_event(mid, seq)
+        update = self._poll(mid, cursor=base.headers["X-Vera-Delta-Cursor"], etag=base.headers["ETag"])
+        self.assertTrue(update.json["delta"])
+        merged = _apply_delta_python(base.json, update.json)
+        self.assertEqual([e["seq"] for e in merged["activity"]],
+                         [e["seq"] for e in self._poll(mid).json["activity"]])
+
+    def test_cursor_pages_interleaved_interims_without_skipping_a_tied_final(self):
+        mid = self._new_live_meeting()
+        self._live_event(mid, 1, source="system", stage="interim")
+        for seq in range(1, 120):
+            self._live_event(mid, seq)
+        base = self._poll(mid)
+        for seq in (120, 121, 122):
+            self._live_event(mid, seq)
+            delta = self._poll(mid, cursor=base.headers["X-Vera-Delta-Cursor"], etag=base.headers["ETag"])
+            full = self._poll(mid)
+            with self.subTest(count=seq):
+                merged = _apply_delta_python(base.json, delta.json)
+                boundary = full.json["transcript_page"]["next_before"]
+                older = self.wb.earlier_segments(self.owner, mid, boundary)["segments"]
+                visible = [s["id"] for s in older + full.json["segments"] if s["type"] == "transcript.final"]
+                self.assertEqual(len(set(visible)), seq)
+                self.assertEqual(len(visible), seq)
+                self._assert_snap_equal(merged, full.json)
+            base = full
 
 
 if __name__ == "__main__":

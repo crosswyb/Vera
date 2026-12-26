@@ -14,7 +14,8 @@ export class ApiError extends Error {
 export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
-  etag?: string
+  /** null requests a new baseline but still retains the next validated response. */
+  etag?: string | null
   etagCacheKey?: string
   transformForCache?: (payload: unknown, prevCached: unknown, headers: Headers) => unknown
   fresh?: boolean
@@ -169,7 +170,7 @@ export function createApiClient(config: ApiClientConfig) {
       if (noDiskCache) {
         headers['Cache-Control'] = 'no-store'
       }
-      if (cached && (!opts.etag || opts.etag === cached.etag)) {
+      if (cached && opts.etag !== null && (!opts.etag || opts.etag === cached.etag)) {
         headers['If-None-Match'] = cached.etag
       }
     }
@@ -270,10 +271,18 @@ export function createApiClient(config: ApiClientConfig) {
           resultPayload = opts.transformForCache(payload, cached?.data, res.headers)
         }
         const resEtag = res.headers.get('ETag')
-        const effectiveBytes =
-          isDeltaPayload && cached ? Math.max(text.length, Math.floor(cached.bytes / 2)) : text.length
-        if (key && resEtag && resultPayload != null) setEtagEntry(key, cachePath, resEtag, resultPayload, effectiveBytes)
-        else if (key) deleteEtagEntry(key)
+        const mergedDelta = isDeltaPayload && resultPayload !== payload
+        if (key && resEtag && resultPayload != null && (!mergedDelta || cached)) {
+          // An evicted or oversized baseline must not re-enter the cache at
+          // the cost of a tiny delta. Account for growth conservatively and
+          // only measure the full snapshot when the upper bound reaches the cap.
+          let units = text.length
+          if (mergedDelta && cached) {
+            units += cached.bytes / 2
+            if (units > MAX_POLLED_ENTRY_BYTES) units = JSON.stringify(resultPayload).length
+          }
+          setEtagEntry(key, cachePath, resEtag, resultPayload, units)
+        } else if (key) deleteEtagEntry(key)
         // A 304 reuses the original body, not a fresh sample of server time.
         const seconds = (payload as { server_time?: unknown } | null)?.server_time
         if (res.status === 200 && typeof seconds === 'number' && Number.isFinite(seconds)) {

@@ -513,7 +513,11 @@ export function App() {
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
   const lastRawSnapshotRef = useRef<MeetingSnapshot | null>(null)
-  const snapshotDeltaCursorRef = useRef<{ meetingId: string; cursor: SnapshotDeltaCursor } | null>(null)
+  const snapshotDeltaCursorRef = useRef<{
+    meetingId: string
+    etag: string
+    cursor: SnapshotDeltaCursor | null
+  } | null>(null)
   snapshotRef.current = snapshot
   const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
   const [snapshotFailed, setSnapshotFailed] = useState(false)
@@ -1434,19 +1438,19 @@ export function App() {
       try {
         const baseSnapshotPath = `/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`
         const prevSnapBeforeReq = snapshotRef.current
-        const heldCursor = snapshotDeltaCursorRef.current
-        const useDelta =
-          !showSpinner &&
-          prevSnapBeforeReq?.meeting.id === mid &&
-          heldCursor?.meetingId === mid
-        const requestPath = useDelta
-          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(heldCursor.cursor)}`
+        const held = snapshotDeltaCursorRef.current
+        const validator = prevSnapBeforeReq?.meeting.id === mid && held?.meetingId === mid ? held : null
+        const requestPath = !showSpinner && validator?.cursor
+          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}`
           : baseSnapshotPath
         const data = await api<MeetingSnapshot>(requestPath, {
           isCurrent,
           onServerTime: syncServerClock,
           snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
           etagCacheKey: baseSnapshotPath,
+          // A 304 cannot restore a lost cursor. Ask for a fresh baseline once
+          // after a failed poll, while retaining 304s on older full-only servers.
+          etag: validator?.etag ?? null,
           transformForCache: (raw, prevCached, headers) => {
             const headerCursor = parseDeltaCursorHeader(headers.get('X-Vera-Delta-Cursor'))
             const baseline =
@@ -1458,9 +1462,9 @@ export function App() {
               baseline,
               raw as MeetingSnapshot | SnapshotDeltaPayload,
             )
-            const nextCursor = merged.cursor ?? headerCursor
-            snapshotDeltaCursorRef.current = nextCursor
-              ? { meetingId: mid, cursor: nextCursor }
+            const etag = headers.get('ETag')
+            snapshotDeltaCursorRef.current = etag
+              ? { meetingId: mid, etag, cursor: merged.cursor ?? headerCursor }
               : null
             return merged.snapshot
           },

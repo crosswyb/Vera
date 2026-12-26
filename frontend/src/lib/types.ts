@@ -698,6 +698,7 @@ export interface MeetingSnapshot {
 }
 
 export interface SnapshotDeltaCursor {
+  basis?: string
   boot: string
   ext: number
   since_seq: number

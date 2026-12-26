@@ -1554,6 +1554,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ("retracted_count", cursor["retracted_count"]),
             ("seg_reset_ver", cursor["seg_reset_ver"]),
             ("role", cursor["role"]),
+            ("basis", cursor.get("basis", "")),
         ])
 
     def _prepare_meeting_for_snapshot(self, db, raw_meeting, actor):
@@ -1694,36 +1695,28 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
         # Exact has_more / next_before for the combined 120-segment window.
         total_visible = db_visible_count + ephem_new_count
-        db_slots = max(0, TRANSCRIPT_PAGE_SIZE - len(public_interims))
-        if total_visible <= TRANSCRIPT_PAGE_SIZE:
-            has_earlier = False
-            first_window_seq = None
-        elif db_slots == 0:
-            has_earlier = db.execute(
-                "SELECT 1 FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.final' LIMIT 1",
-                (mid,),
-            ).fetchone() is not None
-            first_window_seq = public_interims[0]["event_seq"] if has_earlier and public_interims else None
-        else:
-            boundary = db.execute(
-                """SELECT id, event_seq FROM wb_segment_meta
-                   WHERE meeting_id=? AND type!='transcript.retracted'
-                   ORDER BY event_seq DESC, id DESC LIMIT 1 OFFSET ?""",
-                (mid, db_slots - 1),
-            ).fetchone()
-            if boundary:
-                first_id, first_seq = boundary[0], boundary[1]
-                has_earlier = db.execute(
-                    """SELECT 1 FROM wb_segment_meta
-                       WHERE meeting_id=? AND type='transcript.final'
-                         AND (event_seq<? OR (event_seq=? AND id<?))
-                       LIMIT 1""",
-                    (mid, first_seq, first_seq, first_id),
-                ).fetchone() is not None
-                first_window_seq = first_seq if has_earlier else None
-            else:
-                has_earlier = False
-                first_window_seq = None
+        first_window_seq = None
+        if total_visible > TRANSCRIPT_PAGE_SIZE:
+            # An interim keeps its original event position as the other
+            # microphone advances. Only read the durable IDs near the cutoff:
+            # all earlier (newer) rows in DESC order fit even with every interim.
+            offset = max(0, TRANSCRIPT_PAGE_SIZE - 1 - len(public_interims))
+            rows = db.execute(
+                """SELECT event_seq, id FROM wb_segment_meta
+                   WHERE meeting_id=? AND type='transcript.final'
+                   ORDER BY event_seq DESC, id DESC LIMIT ? OFFSET ?""",
+                (mid, TRANSCRIPT_PAGE_SIZE + 1 - offset, offset),
+            )
+            boundary = [(seq, key, True) for seq, key in rows]
+            boundary.extend((s["event_seq"], mid + ":" + s["id"], False) for s in public_interims)
+            boundary.sort(reverse=True)
+            cut = TRANSCRIPT_PAGE_SIZE - offset
+            older_seq = next((seq for seq, _, final in boundary[cut:] if final), None)
+            if older_seq is not None:
+                # /segments?before= is exclusive. A durable final can share
+                # its sequence with the first, provisional, row in the window.
+                first_window_seq = max(boundary[cut - 1][0], older_seq + 1)
+        has_earlier = first_window_seq is not None
 
         q_changed = cursor["q_ver"] != current_cursor["q_ver"]
         d_changed = cursor["d_ver"] != current_cursor["d_ver"]
@@ -1902,9 +1895,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if since_ev_seq is None:
                 since_ev_seq = since_seq
             new_activity = [json.loads(r[0]) for r in db.execute(
-                "SELECT data FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq ASC LIMIT 40",
+                "SELECT data FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40",
                 (mid, since_ev_seq),
-            )]
+            )][::-1]
             if actor["role"] != "owner":
                 new_activity = [ev for ev in new_activity if not str(ev.get("type", "")).startswith("claim_audit.")]
             if new_activity:
@@ -1953,7 +1946,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             first_id = mid + ":" + segments[0]["id"]
             agg = db.execute(
                 """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
-                          SUM(CASE WHEN type='transcript.final' AND (event_seq<? OR (event_seq=? AND id<?)) THEN 1 ELSE 0 END),
+                          MAX(CASE WHEN type='transcript.final' AND (event_seq<? OR (event_seq=? AND id<?))
+                                   THEN event_seq + 1 END),
                           SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
                           SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
                           SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
@@ -2044,7 +2038,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
         m = self._redact_meeting_for_role(m, actor["role"])
         payload = {"server_time": time.time(), "meeting": m, "segments": segments,
-                   "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
+                   "transcript_page": {"has_more": has_earlier,
+                                       "next_before": max(segments[0]["event_seq"], agg[1]) if has_earlier else None,
                                        "revision_epoch": m.get('transcript_revision_epoch', 0),
                                        "changes": m.get('transcript_revision_changes', []),
                                        "retracted_ids": retracted_ids},

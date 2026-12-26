@@ -579,6 +579,7 @@ function parseNonNegInt(raw: string | null): number | null {
 export function parseDeltaCursorHeader(header: string | null): SnapshotDeltaCursor | null {
   if (!header) return null
   const params = new URLSearchParams(header)
+  const basis = params.get('basis')
   const boot = params.get('boot')
   const q_ver = params.get('q_ver')
   const d_ver = params.get('d_ver')
@@ -608,6 +609,7 @@ export function parseDeltaCursorHeader(header: string | null): SnapshotDeltaCurs
     return null
   }
   return {
+    ...(basis ? { basis } : {}),
     boot,
     ext,
     since_seq,
@@ -626,6 +628,7 @@ export function parseDeltaCursorHeader(header: string | null): SnapshotDeltaCurs
 
 export function formatDeltaCursorQuery(cursor: SnapshotDeltaCursor): string {
   const params = new URLSearchParams()
+  if (cursor.basis) params.set('basis', cursor.basis)
   params.set('boot', cursor.boot)
   params.set('ext', String(cursor.ext))
   params.set('since_seq', String(cursor.since_seq))
