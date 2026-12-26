@@ -94,7 +94,9 @@ def main():
             if args.speaker_model_dir:
                 speaker_engine_cmd.append(args.speaker_model_dir)
             commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
+                             ("native_speaker_vault_and_feed", ["/bin/zsh", "native/scripts/test-speaker-native.sh"]),
                              ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
+                             ("native_realtime_asr_enhancement", ["/bin/zsh", "native/scripts/test-realtime-asr.sh"]),
                              ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
                              ("native_speaker_local_engine", speaker_engine_cmd),
                              ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",

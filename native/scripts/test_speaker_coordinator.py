@@ -6,12 +6,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from urllib.parse import urlparse
+
+
+class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 NATIVE = Path(__file__).resolve().parents[1]
 SAMPLE = "a" * 32
@@ -103,9 +112,18 @@ def compile_fixture(folder):
     coordinator = folder / "Coordinator.swift"
     coordinator.write_text((source / "SpeakerLocalCoordinator.swift").read_text() + "\n" +
                            (NATIVE / "scripts/SpeakerCoordinatorSmoke.swift").read_text())
-    subprocess.run(["swiftc", "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-macos26.0",
-                    *sorted((NATIVE / "Sources/AudioCore").glob("*.swift")), source / "SpeakerVault.swift",
-                    source / "SpeakerMatcher.swift", coordinator, "-o", folder / "Smoke"], check=True)
+    cached = subprocess.check_output([
+        "/bin/zsh", "-c",
+        'set -euo pipefail; source "$1/scripts/_smoke_cache.sh"; '
+        'vera_ensure_audiocore "$1"; vera_ensure_speaker_vault_obj "$1"; vera_ensure_speaker_matcher_obj "$1" ""; '
+        'vera_build_cached_bin "SpeakerCoordinatorSmoke" 1 "" "" '
+        '--objs "$VERA_SPEAKER_VAULT_OBJ" "$VERA_SPEAKER_MATCHER_OBJ" '
+        '--compile "$2" '
+        '--peers "$1/Sources/DesktopHost/SpeakerVault.swift" "$1/Sources/DesktopHost/SpeakerMatcher.swift"; '
+        'print -r -- "$VERA_CACHED_BIN"',
+        "_", str(NATIVE), str(coordinator),
+    ], text=True).strip().splitlines()[-1]
+    os.symlink(cached, folder / "Smoke")
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -309,9 +327,9 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
     state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=False, checked=False,
                  mode=mode, complete=None, identity=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
                  offline=mode in {"cancel", "slow"})
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         service.state = state
-        threading.Thread(target=service.serve_forever, daemon=True).start()
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
@@ -380,9 +398,9 @@ def check_live(folder):
     root = folder / "live"
     root.mkdir()
     seed_isolated_speaker_models(root)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
-        threading.Thread(target=service.serve_forever, daemon=True).start()
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         env.pop("VERA_SPEAKER_MODELS_DIR", None)
@@ -413,13 +431,13 @@ def check_poll_resilience(folder):
     root = folder / "poll_resilience"
     root.mkdir()
     seed_isolated_speaker_models(root)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(
             root=root, calls=[], closed=[], identity=[], polls=[], heartbeats=[],
             disabled=False, receipt=None, claimed=False, offline=False,
             mode="poll_resilience", poll_count=0, phase="transient",
         )
-        threading.Thread(target=service.serve_forever, daemon=True).start()
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         env.pop("VERA_SPEAKER_MODELS_DIR", None)
@@ -490,9 +508,9 @@ def check_mask_retry_and_flush(folder):
     root = folder / "mask_flush"
     root.mkdir()
     seed_isolated_speaker_models(root)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
-        threading.Thread(target=service.serve_forever, daemon=True).start()
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         env.pop("VERA_SPEAKER_MODELS_DIR", None)

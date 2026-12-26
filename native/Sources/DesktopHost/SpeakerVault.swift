@@ -404,6 +404,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var vals = URLResourceValues()
         vals.isExcludedFromBackup = true
         try tmpURL.setResourceValues(vals)
+        tmpURL.removeAllCachedResourceValues()
         if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
             throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
         }
@@ -456,6 +457,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var vals = URLResourceValues()
         vals.isExcludedFromBackup = true
         try tmpURL.setResourceValues(vals)
+        tmpURL.removeAllCachedResourceValues()
         if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
             throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
         }
@@ -655,7 +657,8 @@ final class SpeakerVault {
                 var values = URLResourceValues()
                 values.isExcludedFromBackup = true
                 try mutableLocation.setResourceValues(values)
-                try Self.assertExcludedFromBackup(location)
+                mutableLocation.removeAllCachedResourceValues()
+                try Self.assertExcludedFromBackup(mutableLocation)
                 if mode == .create {
                     let intent = CreationIntentReceipt(version: 1, scope: scope, inode: identity.inode, keychainPath: target?.path)
                     try Self.putReceipt(intent, ".creating", fd, encoder: receiptEncoder)
@@ -767,8 +770,15 @@ final class SpeakerVault {
         return sawIntent
     }
 
+    private static let backupExcludeXattr = "com.apple.metadata:com_apple_backup_excludeItem"
+
     private static func assertExcludedFromBackup(_ url: URL) throws {
-        guard try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+        // Check the item's own APFS xattr directly so CFURL property-cache staleness
+        // and $TMPDIR ancestor Time Machine exclusion inheritance never cause flakes.
+        let size = url.path.withCString { pathPtr in
+            getxattr(pathPtr, Self.backupExcludeXattr, nil, 0, 0, XATTR_NOFOLLOW)
+        }
+        guard size >= 0 else {
             throw SpeakerVaultError.unsafeDirectory
         }
     }

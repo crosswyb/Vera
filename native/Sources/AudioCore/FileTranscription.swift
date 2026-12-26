@@ -157,15 +157,18 @@ public final class FileTranscription {
     private var running = false
     private var cancelled = false
     private var cloudTransport: CloudFileRecognition.Transport?
+    private var cloudRetryDelay: (@Sendable (Int) -> Duration)?
     public init() {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
     }
 
-    init(cloudTransport: @escaping CloudFileRecognition.Transport) {
+    init(cloudTransport: @escaping CloudFileRecognition.Transport,
+         cloudRetryDelay: (@Sendable (Int) -> Duration)? = nil) {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
         self.cloudTransport = cloudTransport
+        self.cloudRetryDelay = cloudRetryDelay
     }
 
     init(qwenClient: QwenASRClient, qwenInstalledOverride: Bool? = nil) {
@@ -319,7 +322,12 @@ public final class FileTranscription {
                           initialSequence: Int) async throws {
         try Task.checkCancellation()
         guard !cancelled else { throw CancellationError() }
-        let worker = try CloudFileRecognition(config: config, lease: lease, transport: cloudTransport)
+        let worker: CloudFileRecognition
+        if let cloudRetryDelay {
+            worker = try CloudFileRecognition(config: config, lease: lease, transport: cloudTransport, retryDelay: cloudRetryDelay)
+        } else {
+            worker = try CloudFileRecognition(config: config, lease: lease, transport: cloudTransport)
+        }
         cloud = worker
         defer { worker.close(); cloud = nil }
         let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url))

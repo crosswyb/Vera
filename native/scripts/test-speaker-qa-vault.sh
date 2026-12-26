@@ -1,6 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 root="${0:A:h:h}"
+source "$root/scripts/_smoke_cache.sh"
 types=()
 features=()
 mode=()
@@ -18,11 +19,24 @@ if (( ${#mode} > 0 && $# != 3 )); then
   print -u2 '--match requires the approved local Community-1 graphs.'
   exit 64
 fi
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-qa-vault.XXXXXXXX")"
-trap 'rm -rf -- "$tmp"' EXIT
-swiftc -parse-as-library -swift-version 5 -DVERA_SPEAKER_QA -DVERA_SPEAKER_VAULT_LAB "${features[@]}" -target arm64-apple-macos26.0 \
-  "$root/Sources/AudioCore/SpeakerPinnedModelLab.swift" \
-  "$root/Sources/DesktopHost/"Speaker{Vault,VaultLabBridge,SealedTrackAudio,SelectedEmbeddingLab,QAVaultCoordinator}.swift \
-  "${types[@]}" \
-  "$root/scripts/SpeakerQAVaultCoordinatorSmoke.swift" -o "$tmp/native-coordinator"
-"$1" "$root/scripts/SpeakerQAVaultCoordinatorSmoke.py" "${mode[@]}" "$tmp/native-coordinator" "$2" "${@:3}"
+
+flags_str="-DVERA_SPEAKER_QA -DVERA_SPEAKER_VAULT_LAB"
+if (( ${#features} > 0 )); then
+  flags_str="${flags_str} ${features[*]}"
+fi
+vera_ensure_vault_lab_objs "$root" "$flags_str"
+extra_objs=()
+extra_peers=()
+if (( ${#types} > 0 )); then
+  vera_ensure_speaker_matcher_obj "$root" "$flags_str"
+  extra_objs+=("$VERA_SPEAKER_MATCHER_OBJ")
+  extra_peers+=("$root/Sources/DesktopHost/SpeakerMatcher.swift")
+fi
+
+vera_build_cached_bin "SpeakerQAVaultCoordinatorSmoke" 0 "$flags_str" "" \
+  --objs "${VERA_VAULT_LAB_OBJS[@]}" "${extra_objs[@]}" \
+  --compile "$root/Sources/DesktopHost/SpeakerQAVaultCoordinator.swift" \
+            "$root/scripts/SpeakerQAVaultCoordinatorSmoke.swift" \
+  --peers "${VERA_VAULT_LAB_PEERS[@]}" "${extra_peers[@]}"
+
+"$1" "$root/scripts/SpeakerQAVaultCoordinatorSmoke.py" "${mode[@]}" "$VERA_CACHED_BIN" "$2" "${@:3}"

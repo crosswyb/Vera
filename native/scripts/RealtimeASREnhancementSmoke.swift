@@ -1,3 +1,4 @@
+@testable import AudioCore
 import AVFoundation
 import Foundation
 
@@ -5,9 +6,15 @@ import Foundation
 private final class VocabCheckingSocket: DashScopeSocket {
     var response: HTTPURLResponse?
     private(set) var lastRunTaskParameters: [String: Any]?
+    private var runTaskWaiter: CheckedContinuation<Void, Never>?
     private var inbox: [URLSessionWebSocketTask.Message] = []
     private var waiter: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
     private var closed = false
+
+    func waitForRunTask() async {
+        if lastRunTaskParameters != nil { return }
+        await withCheckedContinuation { runTaskWaiter = $0 }
+    }
 
     func send(_ message: URLSessionWebSocketTask.Message) async throws {
         if case let .string(json) = message,
@@ -16,6 +23,8 @@ private final class VocabCheckingSocket: DashScopeSocket {
            (header["action"] as? String) == "run-task",
            let payload = obj["payload"] as? [String: Any] {
             lastRunTaskParameters = payload["parameters"] as? [String: Any]
+            runTaskWaiter?.resume()
+            runTaskWaiter = nil
             let taskID = header["task_id"] as? String ?? ""
             let started = try JSONSerialization.data(withJSONObject: ["header": ["task_id": taskID, "event": "task-started"]])
             let msg = URLSessionWebSocketTask.Message.data(started)
@@ -126,7 +135,7 @@ enum RealtimeASREnhancementSmoke {
         let socket = VocabCheckingSocket()
         let recog = try DashScopeRecognition(config: config, lease: SpeechLease(seconds: 10), makeSocket: { _ in socket })
         recog.start(until: ContinuousClock().now.advanced(by: .seconds(5)))
-        try await Task.sleep(for: .milliseconds(50))
+        await socket.waitForRunTask()
         assert((socket.lastRunTaskParameters?["vocabulary_id"] as? String) == "vocab-custom-123", "Expected vocabulary_id in run-task parameters")
         recog.cancel()
 

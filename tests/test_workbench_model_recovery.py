@@ -6,11 +6,12 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
 import requests
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import urllib3
 
 from live.failure_diagnostics import RequestOutcomeUnknown, transport_details
@@ -72,7 +73,7 @@ class TransportRecoveryTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
         thread.start()

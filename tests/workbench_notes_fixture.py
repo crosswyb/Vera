@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+from loopback_http import LoopbackThreadingHTTPServer
 from test_workbench_original_evidence import GB_QUERY, GB_QUESTION, GB_QUOTE, model_answer, search_item
 
 
@@ -72,9 +73,9 @@ def main():
                 errors.append(type(exc).__name__)
                 self.send_error(500)
 
-    provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    provider = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Provider)
     provider.daemon_threads = True
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory(prefix="zsjh-notes-") as directory:
             root = Path(directory)

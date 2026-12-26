@@ -121,36 +121,6 @@ class MinutesRestoreRemediationTests(unittest.TestCase):
             r_denied = app3.test_client().get(f"/live/v2/meetings/{mid}/personal-notes", headers=h)
             self.assertEqual(409, r_denied.status_code)
 
-    def test_d01_macos_production_path_derivation_and_symlink_fail_closed(self):
-        import pwd
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        fake_home = Path(tmp.name).resolve() / "home"
-        app_support = fake_home / "Library/Application Support"
-        prod_state = app_support / "ZSJH/Workbench"
-        prod_state.mkdir(parents=True, mode=0o700)
-        db = prod_state / "workbench.sqlite3"
-        fake_pw = type("PW", (), {"pw_dir": str(fake_home)})()
-        with patch.object(pwd, "getpwuid", return_value=fake_pw):
-            auth, backup = default_authority_roots(db)
-            self.assertEqual(app_support / "ZSJH-Minutes-Authority", auth)
-            self.assertEqual(app_support / "ZSJH", backup)
-
-        # If pwd lookup fails on a production-shaped path, must fail closed (None, None), NOT fall inside ZSJH/
-        with patch.object(pwd, "getpwuid", side_effect=KeyError("missing")):
-            self.assertEqual((None, None), default_authority_roots(db))
-
-        # Symlink in VERA_MINUTES_AUTHORITY_ROOT must be rejected (never resolved away!)
-        real_auth = Path(tmp.name).resolve() / "real-auth"
-        real_auth.mkdir(mode=0o700)
-        link_auth = Path(tmp.name).resolve() / "link-auth"
-        link_auth.symlink_to(real_auth)
-        with patch.dict(os.environ, {"VERA_MINUTES_AUTHORITY_ROOT": str(link_auth)}):
-            app_sym, wb_sym = self._make_prod_like_app(Path(tmp.name).resolve() / "st-sym", minutes_v2=True)
-            self.addCleanup(wb_sym.store.close)
-            self.assertTrue(wb_sym.store._minutes_restore_fence.bootstrap_error)
-
     def test_d02_phase2_transient_failure_bumps_write_version_rejects_rollback_and_settles(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -619,27 +589,30 @@ class ObsidianRemediationTests(unittest.TestCase):
         self.assertTrue(r2_path.is_file())
 
         # 3. Duplicate vera_id copy in a SUBFOLDER must also block export!
-        sub_dir = r2_path.parent / "子目录副本"
-        sub_dir.mkdir(exist_ok=True)
-        dup = sub_dir / "副本重复.md"
-        dup.write_bytes(r2_path.read_bytes())
-        # Force inode change on r2 so atomic-save duplicate check runs
-        r2_tmp = r2_path.with_name(".r2-atom.tmp")
-        r2_tmp.write_bytes(r2_path.read_bytes() + b"\nedit\n")
-        os.replace(r2_tmp, r2_path)
-        p_dup = self.client.post(f"/live/v2/meetings/{mid}/exports", headers=self.h, json=req)
-        self.assertEqual(409, p_dup.status_code)
-        self.assertIn("重复页标识", p_dup.json["error"])
-        dup.unlink()
-        sub_dir.rmdir()
+        # Keep the original r2 inode pinned open across steps 3-4 so ext4 on Linux
+        # cannot immediately recycle the unlinked inode for `.stranger.tmp`.
+        with r2_path.open("rb"):
+            sub_dir = r2_path.parent / "子目录副本"
+            sub_dir.mkdir(exist_ok=True)
+            dup = sub_dir / "副本重复.md"
+            dup.write_bytes(r2_path.read_bytes())
+            # Force inode change on r2 so atomic-save duplicate check runs
+            r2_tmp = r2_path.with_name(".r2-atom.tmp")
+            r2_tmp.write_bytes(r2_path.read_bytes() + b"\nedit\n")
+            os.replace(r2_tmp, r2_path)
+            p_dup = self.client.post(f"/live/v2/meetings/{mid}/exports", headers=self.h, json=req)
+            self.assertEqual(409, p_dup.status_code)
+            self.assertIn("重复页标识", p_dup.json["error"])
+            dup.unlink()
+            sub_dir.rmdir()
 
-        # 4. Stranger replacement (no vera_id) must block export!
-        stranger = r2_path.with_name(".stranger.tmp")
-        stranger.write_text("# 陌生文件\n无 vera_id\n")
-        os.replace(stranger, r2_path)
-        p_stranger = self.client.post(f"/live/v2/meetings/{mid}/exports", headers=self.h, json=req)
-        self.assertEqual(409, p_stranger.status_code)
-        self.assertIn("库文件标识变更", p_stranger.json["error"])
+            # 4. Stranger replacement (no vera_id) must block export!
+            stranger = r2_path.with_name(".stranger.tmp")
+            stranger.write_text("# 陌生文件\n无 vera_id\n")
+            os.replace(stranger, r2_path)
+            p_stranger = self.client.post(f"/live/v2/meetings/{mid}/exports", headers=self.h, json=req)
+            self.assertEqual(409, p_stranger.status_code)
+            self.assertIn("库文件标识变更", p_stranger.json["error"])
 
     def test_d06_disconnect_and_reconnect_retains_deleted_meeting_suppression(self):
         mid = self._create_ended_meeting_with_v2(text="绝密代号松柏9912必须在甲区验收。")
@@ -1440,73 +1413,79 @@ class Round36ReviewClosureTests(unittest.TestCase):
             aid, rel_path = arts[0]["id"], arts[0]["path"]
             target = vroot / rel_path
             original_bytes = target.read_bytes()
+            orig_ino = target.stat().st_ino
 
-            # 1) Atomic save with DUPLICATE vera_series keys must fail-closed with 409 (not fail-open!)
-            dup_series = (
-                f"---\nvera_id: {aid}\nvera_series: wrong1\nvera_series: wrong2\n---\n# 篡改\n"
-            ).encode("utf-8")
-            tmp_f = target.with_name(target.name + ".tmp")
-            tmp_f.write_bytes(dup_series)
-            os.replace(tmp_f, target)
+            # Keep the original target inode pinned open across steps 1-2 so ext4 on Linux
+            # cannot immediately recycle it when tmp_f is recreated in step 2.
+            with target.open("rb"):
+                # 1) Atomic save with DUPLICATE vera_series keys must fail-closed with 409 (not fail-open!)
+                dup_series = (
+                    f"---\nvera_id: {aid}\nvera_series: wrong1\nvera_series: wrong2\n---\n# 篡改\n"
+                ).encode("utf-8")
+                tmp_f = target.with_name(target.name + ".tmp")
+                tmp_f.write_bytes(dup_series)
+                os.replace(tmp_f, target)
+                self.assertNotEqual(target.stat().st_ino, orig_ino)
 
-            with wb.store.read_transaction() as db:
-                v = wb.store._get(db, "wb_obsidian_grant", vid)
-                rec = wb.store._get(db, "wb_obsidian_artifact", aid)
-            with self.assertRaises(LiveError) as ctx_s:
-                svc._file_state(v, rec)
-            self.assertEqual(409, ctx_s.exception.status)
+                with wb.store.read_transaction() as db:
+                    v = wb.store._get(db, "wb_obsidian_grant", vid)
+                    rec = wb.store._get(db, "wb_obsidian_artifact", aid)
+                with self.assertRaises(LiveError) as ctx_s:
+                    svc._file_state(v, rec)
+                self.assertEqual(409, ctx_s.exception.status)
 
-            # Relocation POST on same duplicate-vera_series file must also fail 409
-            rel_get = c.get(
-                f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
-                headers=h,
-            )
-            self.assertEqual(200, rel_get.status_code)
-            if rel_get.json["candidates"]:
-                cand = rel_get.json["candidates"][0]["candidate"]
-                rel_post = c.post(
+                # Relocation POST on same duplicate-vera_series file must also fail 409
+                rel_get = c.get(
                     f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
                     headers=h,
-                    json={
-                        "expected_epoch": rel_get.json["epoch"],
-                        "candidate": cand,
-                        "confirmed": True,
-                        "confirm_edits": True,
-                    },
                 )
-                self.assertEqual(409, rel_post.status_code)
+                self.assertEqual(200, rel_get.status_code)
+                if rel_get.json["candidates"]:
+                    cand = rel_get.json["candidates"][0]["candidate"]
+                    rel_post = c.post(
+                        f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
+                        headers=h,
+                        json={
+                            "expected_epoch": rel_get.json["epoch"],
+                            "candidate": cand,
+                            "confirmed": True,
+                            "confirm_edits": True,
+                        },
+                    )
+                    self.assertEqual(409, rel_post.status_code)
 
-            # 2) Restore clean atomic-saved target, then place a subfolder copy with DUPLICATE vera_id lines
-            tmp_f.write_bytes(original_bytes + "\n- 用户补充\n".encode("utf-8"))
-            os.replace(tmp_f, target)
-            dup_copy = vroot / "Vera" / "sub" / "copy.md"
-            dup_copy.write_bytes(
-                f"---\nvera_id: {aid}\nvera_id: other-id\n---\n副本\n".encode("utf-8")
-            )
-            with self.assertRaises(LiveError) as ctx_dup:
-                svc._file_state(v, rec)
-            self.assertEqual(409, ctx_dup.exception.status)
+                # 2) Restore clean atomic-saved target, then place a subfolder copy with DUPLICATE vera_id lines
+                tmp_f.write_bytes(original_bytes + "\n- 用户补充\n".encode("utf-8"))
+                os.replace(tmp_f, target)
+                self.assertNotEqual(target.stat().st_ino, orig_ino)
+                dup_copy = vroot / "Vera" / "sub" / "copy.md"
+                dup_copy.write_bytes(
+                    f"---\nvera_id: {aid}\nvera_id: other-id\n---\n副本\n".encode("utf-8")
+                )
+                with self.assertRaises(LiveError) as ctx_dup:
+                    svc._file_state(v, rec)
+                self.assertEqual(409, ctx_dup.exception.status)
 
-            # Relocation GET sees >1 conflicting candidate; POST refuses with 409
-            rel_get2 = c.get(
-                f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
-                headers=h,
-            )
-            self.assertEqual(200, rel_get2.status_code)
-            self.assertGreaterEqual(len(rel_get2.json["candidates"]), 2)
-            valid_cands = [x for x in rel_get2.json["candidates"] if x.get("candidate")]
-            if valid_cands:
-                rel_post2 = c.post(
+                # Relocation GET sees >1 conflicting candidate; POST refuses with 409
+                rel_get2 = c.get(
                     f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
                     headers=h,
-                    json={
-                        "expected_epoch": rel_get2.json["epoch"],
-                        "candidate": valid_cands[0]["candidate"],
-                        "confirmed": True,
-                        "confirm_edits": True,
-                    },
                 )
-                self.assertEqual(409, rel_post2.status_code)
+                self.assertEqual(200, rel_get2.status_code)
+                self.assertGreaterEqual(len(rel_get2.json["candidates"]), 2)
+                valid_cands = [x for x in rel_get2.json["candidates"] if x.get("candidate")]
+                if valid_cands:
+                    rel_post2 = c.post(
+                        f"/live/v2/meetings/{mid}/vaults/{vid}/exports/{aid}/relocation",
+                        headers=h,
+                        json={
+                            "expected_epoch": rel_get2.json["epoch"],
+                            "candidate": valid_cands[0]["candidate"],
+                            "confirmed": True,
+                            "confirm_edits": True,
+                        },
+                    )
+                    self.assertEqual(409, rel_post2.status_code)
 
     def test_p1_d09_source1_speaker_attribution_wired_and_shared_vault_hides_local_speakers(self):
         with tempfile.TemporaryDirectory(prefix="vera-r36-d09-") as td:

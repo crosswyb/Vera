@@ -1,9 +1,9 @@
 """Ordinary Ask paths and local speaker isolation using only synthetic fixtures."""
-from http.server import ThreadingHTTPServer
 import os
 import threading
 import time
 import unittest
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from unittest.mock import patch
 
 from live.meeting_ask import AskTurn
@@ -16,9 +16,9 @@ from tests import test_workbench_ask_session as ask_harness
 
 class SpeakerAskGuardTest(unittest.TestCase):
     def setUp(self):
-        self.provider = ThreadingHTTPServer(("127.0.0.1",0),ask_harness.CaptureModel)
+        self.provider = LoopbackThreadingHTTPServer(("127.0.0.1",0),ask_harness.CaptureModel)
         self.provider.calls,self.provider.on_call=[],None
-        thread=threading.Thread(target=self.provider.serve_forever,daemon=True)
+        thread=threading.Thread(target=self.provider.serve_forever,kwargs={"poll_interval":0.01},daemon=True)
         thread.start()
         self.addCleanup(self.provider.server_close)
         self.addCleanup(self.provider.shutdown)

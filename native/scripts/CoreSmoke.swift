@@ -2,6 +2,7 @@
 // The full suite remains in Tests/AudioCoreTests and runs with swift test + Xcode.
 @testable import AudioCore
 import AVFoundation
+import CoreMedia
 import Foundation
 
 @main
@@ -583,6 +584,47 @@ struct CoreSmoke {
         try require(!runningAfterSyncKill, "terminateProcessSynchronously() must synchronously reap running Qwen worker")
         await syncKillClient.shutdown()
 
-        print("AudioCore smoke: transcript, lifecycle, WAV, Opus-in-M4A, QwenModelManager and QwenASRClient checks passed; no capture or external service used.")
+        // Ported from AudioCoreTests (PCMConverterTests & RelistenWindowTests) so CI executes them without Xcode XCTest.
+        let convInFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
+        let convOutFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+        let convIn = AVAudioPCMBuffer(pcmFormat: convInFormat, frameCapacity: 48000)!
+        convIn.frameLength = 48000
+        for index in 0..<48000 { convIn.floatChannelData![0][index] = Float(sin(Double(index) * 2 * .pi * 440 / 48000)) * 0.2 }
+        let convOut = try { () -> AVAudioPCMBuffer in
+            guard let buf = PCMConverter().convert(convIn, to: convOutFormat) else {
+                throw NSError(domain: "AudioCoreSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "PCMConverter returned nil"])
+            }
+            return buf
+        }()
+        try require(convOut.format.sampleRate == 16000 && convOut.format.channelCount == 1
+                    && convOut.frameLength > 15800 && convOut.frameLength <= 16064
+                    && (0..<Int(convOut.frameLength)).contains { abs(Int(convOut.int16ChannelData![0][$0])) > 100 },
+                    "PCMConverter 48kHz Float32 -> 16kHz Int16 mono conversion failed")
+
+        let relistenDir = temporary.appendingPathComponent("relisten-window", isDirectory: true)
+        try FileManager.default.createDirectory(at: relistenDir, withIntermediateDirectories: true)
+        let relistenFmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+        let relistenBuf = AVAudioPCMBuffer(pcmFormat: relistenFmt, frameCapacity: 48000)!
+        relistenBuf.frameLength = 48000
+        for frame in 0..<48000 { relistenBuf.floatChannelData![0][frame] = (12000..<24000).contains(frame) ? 0.5 : 0 }
+        let relistenRec = try CaptureRecording(directory: relistenDir, epoch: "window", source: .system)
+        try relistenRec.append(relistenBuf)
+        relistenRec.close()
+        let relistenRange = CMTimeRange(start: CMTime(value: 1, timescale: 4), duration: CMTime(value: 1, timescale: 4))
+        let relistenDecoder = try await FileAudioDecoder.open(AVURLAsset(url: relistenRec.url), range: relistenRange)
+        defer { relistenDecoder.cancel() }
+        var relistenFrames = 0
+        while let samples = try relistenDecoder.nextBuffer() {
+            let count = Int(samples.frameLength)
+            guard let values = samples.floatChannelData else {
+                throw NSError(domain: "AudioCoreSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "RelistenWindow missing float samples"])
+            }
+            try require((0..<count).allSatisfy { abs(values[0][$0] - 0.5) < 0.0001 },
+                        "RelistenWindow decoded outside requested interval")
+            relistenFrames += count
+        }
+        try require(relistenFrames == 12000, "RelistenWindow expected 12000 frames, got \(relistenFrames)")
+
+        print("AudioCore smoke: transcript, lifecycle, WAV, Opus-in-M4A, PCMConverter, RelistenWindow, QwenModelManager and QwenASRClient checks passed; no capture or external service used.")
     }
 }

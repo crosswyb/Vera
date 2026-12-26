@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { toast } from '../components/liquid-glass/glass-toast'
 import { App } from '../App'
-import type { TranscriptReading } from '../lib/types'
+import { detectionStatus } from '../lib/detectionStatus'
+import type { MeetingSnapshot, TranscriptReading } from '../lib/types'
 
 vi.mock('../components/liquid-glass', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../components/liquid-glass')>()),
@@ -83,6 +84,7 @@ const preview = () => document.getElementById('meeting-file-preview')
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
   window.sessionStorage.removeItem('wb_access')
@@ -249,50 +251,113 @@ describe('meeting snapshot reads', () => {
   })
 })
 
-it.each([200, 409, 503, 0])('holds retry pending across a pre-action poll, even on action status %s', async status => {
-  const previous = { id: 'test-card', title: '合成题', state: 'completed', meeting_id: 'a',
-    version: 2, generation: 3, result: { answer: '合成正文', brief: { short_answer: '旧轮结论' }, evidence_status: 'supported' } }
-  const original = { ...snapshot(), questions: [previous] }
-  const action = deferred()
-  const { refreshes } = mount(Promise.resolve(Response.json(original)), action)
-  await screen.findByText('阅读纪要')
-  navigate('#meeting/a?view=questions&question=test-card')
-  await screen.findByText('修改与操作')
-  expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
-  dirty()
-  await waitFor(() => expect(refreshes).toHaveLength(1))
-  fireEvent.click(screen.getByText('修改与操作'))
-  fireEvent.click(screen.getByText('重新查证'))
-  expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
-  if (status === 0) await action.disconnect()
-  else if (status === 409) await action.send({ write_status: 'not_applied', error: '问题已有新版本，请刷新' }, status)
-  else await action.send({ ...previous, generation: 6, version: 3, state: 'queued' }, status)
-  await refreshes[0].send(original)
-  await waitFor(() => expect(refreshes).toHaveLength(2))
-  expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
-  await refreshes[1].send(original)
-  if (status === 409) expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
-  else {
-    expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
-    if (status === 503 || status === 0) expect(document.getElementById('results-panel')).toHaveTextContent('操作结果未确认')
-    if (status === 200) {
-      for (const fields of [{ version: 3, generation: 4 }, { version: 2, generation: 6 }]) {
+it.each([{ statuses: [200, 409] as const }, { statuses: [503, 0] as const }])('holds retry pending across a pre-action poll, even on action statuses $statuses', async ({ statuses }) => {
+  vi.useFakeTimers()
+  try {
+    const flush = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+    const makeCard = (id: string) => ({
+      id, title: '合成题-' + id, state: 'completed', meeting_id: 'a',
+      version: 2, generation: 3, result: { answer: '合成正文', brief: { short_answer: '旧轮结论' }, evidence_status: 'supported' },
+    })
+    const cardA = makeCard('card-a')
+    const cardB = makeCard('card-b')
+    const cards = [cardA, cardB]
+    const actions = new Map<string, ReturnType<typeof deferred>>([
+      ['card-a', deferred()],
+      ['card-b', deferred()],
+    ])
+    const base = snapshot()
+    window.history.replaceState(null, '', '#meeting/a?view=files')
+    window.sessionStorage.setItem('wb_access', 'synthetic')
+    const refreshes: ReturnType<typeof deferred>[] = []
+    let first = true
+    vi.stubGlobal('fetch', vi.fn((path: string) => {
+      for (const [id, d] of actions) {
+        if (path.endsWith('/questions/' + id + '/actions')) return d.response
+      }
+      if (path.endsWith('/home')) {
+        return Promise.resolve(Response.json({ member: { role: 'owner' }, meetings: [alpha, beta], materials: [] }))
+      }
+      if (path.endsWith('/snapshot') && first) {
+        first = false
+        return Promise.resolve(Response.json({ ...base, questions: [cardA] }))
+      }
+      if (path.endsWith('/snapshot')) {
+        const request = deferred()
+        refreshes.push(request)
+        return request.response
+      }
+      return Promise.resolve(Response.json({}))
+    }))
+    render(<App />)
+    await flush()
+    expect(screen.getByText('阅读纪要')).toBeInTheDocument()
+
+    for (let idx = 0; idx < statuses.length; idx++) {
+      const status = statuses[idx]
+      const card = cards[idx]
+      const action = actions.get(card.id)!
+      const snapForCard = { ...base, questions: [card] }
+      if (idx > 0) {
+        const swapIdx = refreshes.length
+        dirty()
+        await flush(60)
+        expect(refreshes).toHaveLength(swapIdx + 1)
+        await refreshes[swapIdx].send(snapForCard)
+        await flush()
+      }
+      navigate('#meeting/a?view=questions&question=' + card.id)
+      await flush()
+      expect(screen.getByText('修改与操作')).toBeInTheDocument()
+      expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
+      const preIndex = refreshes.length
+      dirty()
+      await flush(60)
+      expect(refreshes).toHaveLength(preIndex + 1)
+      fireEvent.click(screen.getByText('修改与操作'))
+      fireEvent.click(screen.getByText('重新查证'))
+      expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+      if (status === 0) await action.disconnect()
+      else if (status === 409) await action.send({ write_status: 'not_applied', error: '问题已有新版本，请刷新' }, status)
+      else await action.send({ ...card, generation: 6, version: 3, state: 'queued' }, status)
+      await flush()
+      await refreshes[preIndex].send(snapForCard)
+      await flush(60)
+      expect(refreshes).toHaveLength(preIndex + 2)
+      expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+      await refreshes[preIndex + 1].send(snapForCard)
+      await flush()
+      if (status === 409) {
+        expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
+      } else {
+        expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+        if (status === 503 || status === 0) expect(document.getElementById('results-panel')).toHaveTextContent('操作结果未确认')
+        if (status === 200) {
+          for (const fields of [{ version: 3, generation: 4 }, { version: 2, generation: 6 }]) {
+            const next = refreshes.length
+            dirty()
+            await flush(60)
+            expect(refreshes).toHaveLength(next + 1)
+            await refreshes[next].send({ ...base, questions: [{ ...card, ...fields }] })
+            await flush()
+            expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+          }
+        }
         const next = refreshes.length
         dirty()
-        await waitFor(() => expect(refreshes).toHaveLength(next + 1))
-        await refreshes[next].send({ ...original, questions: [{ ...previous, ...fields }] })
-        expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+        await flush(60)
+        expect(refreshes).toHaveLength(next + 1)
+        await refreshes[next].send({ ...base, questions: [{
+          ...card, version: 3, generation: 6, state: 'outcome_unknown', error: '连接提前结束',
+        }] })
+        await flush()
+        expect(screen.getByText('连接提前结束')).toBeInTheDocument()
+        expect(document.getElementById('results-panel')).not.toHaveTextContent('操作结果未确认')
+        expect(screen.queryByText(/旧轮结论|有来源支持|依据已变化/)).toBeNull()
       }
     }
-    const next = refreshes.length
-    dirty()
-    await waitFor(() => expect(refreshes).toHaveLength(next + 1))
-    await refreshes[next].send({ ...original, questions: [{
-      ...previous, version: 3, generation: 6, state: 'outcome_unknown', error: '连接提前结束',
-    }] })
-    expect(screen.getByText('连接提前结束')).toBeInTheDocument()
-    expect(document.getElementById('results-panel')).not.toHaveTextContent('操作结果未确认')
-    expect(screen.queryByText(/旧轮结论|有来源支持|依据已变化/)).toBeNull()
+  } finally {
+    vi.useRealTimers()
   }
 })
 
@@ -411,28 +476,37 @@ it.each(['same', 'switch', 'late'])('keeps actionable edit feedback only in the 
 })
 
 it('retires the desktop session once on 401 and waits for a fresh document handshake', async () => {
-  const postMessage = vi.fn()
-  vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
-  vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
-  const { files, refreshes } = mount()
-  fireEvent.click(await screen.findByText('阅读纪要'))
-  dirty()
-  await waitFor(() => expect(refreshes).toHaveLength(1))
-  await files[0].send({}, 401)
-  expect(screen.queryByText('在线预览')).toBeNull()
-  expect(screen.queryByLabelText('工作区访问码')).toBeNull()
-  const calls = vi.mocked(fetch).mock.calls.length
-  await refreshes[0].send(snapshot({ ...alpha, title: '失效页面' }))
-  dirty()
-  await act(async () => { await new Promise(r => setTimeout(r, 130)) })
-  expect(fetch).toHaveBeenCalledTimes(calls)
-  expect(document.body).not.toHaveTextContent('失效页面')
-  expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnectionFailed')).toHaveLength(1)
-  cleanup()
-  vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
-  mount()
-  expect(await screen.findByText('在线预览')).toBeInTheDocument()
-  expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnected')).toHaveLength(2)
+  vi.useFakeTimers()
+  try {
+    const postMessage = vi.fn()
+    vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
+    vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
+    const { files, refreshes } = mount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    fireEvent.click(screen.getByText('阅读纪要'))
+    dirty()
+    await act(async () => { await vi.advanceTimersByTimeAsync(60) })
+    expect(refreshes).toHaveLength(1)
+    await files[0].send({}, 401)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.queryByText('在线预览')).toBeNull()
+    expect(screen.queryByLabelText('工作区访问码')).toBeNull()
+    const calls = vi.mocked(fetch).mock.calls.length
+    await refreshes[0].send(snapshot({ ...alpha, title: '失效页面' }))
+    dirty()
+    await act(async () => { await vi.advanceTimersByTimeAsync(130) })
+    expect(fetch).toHaveBeenCalledTimes(calls)
+    expect(document.body).not.toHaveTextContent('失效页面')
+    expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnectionFailed')).toHaveLength(1)
+    cleanup()
+    vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
+    mount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByText('在线预览')).toBeInTheDocument()
+    expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnected')).toHaveLength(2)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('projects search hits through the current authorized meeting, including pending, changed and missing cards', async () => {
@@ -610,47 +684,61 @@ describe('new speech detection feedback', () => {
   const failed = { ...timedOut, coordinator_state: 'outcome_unknown' }
 
   it.each([
-    [failed, '问题识别已中断', '未收到完整结果', true],
-    [{ coordinator_state: 'outcome_unknown' }, '问题识别已中断', '上次识别结果未确认', true],
+    [failed, '问题识别已中断', '未收到完整结果', true, undefined],
+    [{ coordinator_state: 'outcome_unknown' }, '问题识别已中断', '上次识别结果未确认', true, undefined],
     [{ coordinator_state: 'failed', coordinator_error: 'model_contract_invalid',
-      coordinator_error_details: { issues: [{ code: 'invalid_json' }] } }, '问题识别已中断', '结果未通过校验', true],
-    [{ coordinator_state: 'failed', coordinator_error: 'continuation_limit' }, '问题识别已中断', '请先核对转写', true],
+      coordinator_error_details: { issues: [{ code: 'invalid_json' }] } }, '问题识别已中断', '结果未通过校验', true, undefined],
+    [{ coordinator_state: 'failed', coordinator_error: 'continuation_limit' }, '问题识别已中断', '请先核对转写', true, undefined],
     [{ coordinator_state: 'failed', coordinator_error_details: { http_status: 429, provider_code: 'insufficient_quota' } },
-      '问题识别已中断', '模型服务额度不足', true],
+      '问题识别已中断', '模型服务额度不足', true, undefined],
     [{ coordinator_state: 'pending', detection_service_retry: { state: 'exhausted' },
-      detection_service_error: { http_status: 401 } }, '问题识别已中断', '认证失败', true],
+      detection_service_error: { http_status: 401 } }, '问题识别已中断', '认证失败', true, undefined],
     [{ coordinator_state: 'pending', detection_service_retry: { state: 'exhausted' } },
-      '问题识别已中断', '确认模型服务状态', false],
+      '问题识别已中断', '确认模型服务状态', false, undefined],
     [{ ...timedOut, coordinator_state: 'retry_wait', coordinator_retry: scheduled,
       detection_service_retry: { state: 'exhausted' }, detection_service_error: { http_status: 401 } },
-      '问题识别已中断', '认证失败', true],
+      '问题识别已中断', '认证失败', true, undefined],
     [{ ...timedOut, coordinator_retry: { state: 'running' }, detection_service_retry: { state: 'exhausted' },
-      detection_service_error: { http_status: 403 } }, '问题识别已中断', '拒绝访问', false],
+      detection_service_error: { http_status: 403 } }, '问题识别已中断', '拒绝访问', false, undefined],
     [{ ...timedOut, coordinator_state: 'retry_wait', coordinator_retry: scheduled },
-      '问题识别等待重试', '等待自动重试（第 2/3 次）', false],
+      '问题识别等待重试', '等待自动重试（第 2/3 次）', false, undefined],
     [{ coordinator_state: 'pending', coordinator_retry: scheduled, coordinator_error_details: { http_status: 429 } },
-      '问题识别等待重试', '限制了请求', false],
+      '问题识别等待重试', '限制了请求', false, undefined],
     [{ ...timedOut, coordinator_retry: { ...scheduled, state: 'running' } },
-      '正在重试问题识别', '请等待本次结果', false],
+      '正在重试问题识别', '请等待本次结果', false, undefined],
     [{ ...timedOut, coordinator_retry: { state: 'running' }, detection_service_retry: scheduled },
-      '问题识别等待恢复', '正在等待服务恢复', false],
+      '问题识别等待恢复', '正在等待服务恢复', false, undefined],
     [{ ...failed, coordinator_error: 'https://example.invalid/secret', coordinator_error_details: '私密内容' },
-      '问题识别已中断', '确认模型服务状态', true],
-    [{ ...failed, research_paused: true }, '自动查证已暂停', '恢复自动查证', false],
-    [{ permissions: { model: true, model_recipient_changed: true } }, '问题识别待授权', '重新确认本场授权', false],
-    [{ permissions: { model: false } }, '问题识别待授权', '启用本场查证', false],
-    [{ coordinator_state: 'idle' }, '问题识别待命', '', false],
-    [{ coordinator_state: 'pending' }, '等待问题识别', '', false],
-    [{ coordinator_error_message: '私密内容' }, '问题识别状态待确认', '', false],
-    [{ coordinator_state: undefined }, '问题识别状态待确认', '', false],
-    [{ coordinator_state: 'unknown' }, '问题识别状态待确认', '', false],
-    [{ detection_service_retry: { state: 'unknown' } }, '问题识别状态待确认', '', false],
-    [{ coordinator_retry: scheduled }, '问题识别状态待确认', '', false],
-    [{ permissions: undefined }, '问题识别状态待确认', '', false],
-    [{ research_paused: undefined }, '问题识别状态待确认', '', false],
-    [{ mode: 'demo', data_scope: 'synthetic' }, '示例模式', '', false],
+      '问题识别已中断', '确认模型服务状态', true, undefined],
+    [{ ...failed, research_paused: true }, '自动查证已暂停', '', false, undefined],
+    [{ permissions: { model: true, model_recipient_changed: true } }, '问题识别待授权', '', false, 'changed'],
+    [{ permissions: { model: false } }, '问题识别待授权', '', false, 'missing'],
+    [{ coordinator_state: 'idle' }, '问题识别待命', '', false, undefined],
+    [{ coordinator_state: 'pending' }, '等待问题识别', '', false, undefined],
+    [{ coordinator_error_message: '私密内容' }, '问题识别状态待确认', '', false, undefined],
+    [{ coordinator_state: undefined }, '问题识别状态待确认', '', false, undefined],
+    [{ coordinator_state: 'unknown' }, '问题识别状态待确认', '', false, undefined],
+    [{ detection_service_retry: { state: 'unknown' } }, '问题识别状态待确认', '', false, undefined],
+    [{ coordinator_retry: scheduled }, '问题识别状态待确认', '', false, undefined],
+    [{ permissions: undefined }, '问题识别状态待确认', '', false, undefined],
+    [{ research_paused: undefined }, '问题识别状态待确认', '', false, undefined],
+    [{ mode: 'demo', data_scope: 'synthetic' }, '示例模式', '', false, undefined],
+    [{}, '正在识别问题', '', false, undefined],
+  ] as const)('projects detectionStatus accurately without leaking raw diagnostics for %o', (meeting, label, notice, canRetry, permission) => {
+    const status = detectionStatus(reading(meeting) as unknown as MeetingSnapshot)
+    expect(status.label).toBe(label)
+    expect(status.tone === 'active').toBe(label === '正在识别问题')
+    if (notice) expect(status.notice).toContain(notice)
+    expect(Boolean(status.retry)).toBe(canRetry)
+    expect(status.permission).toBe(permission)
+    expect(JSON.stringify(status)).not.toMatch(/outcome_unknown|example.invalid|私密内容|自动查证运行中/)
+  })
+
+  it.each([
     [{}, '正在识别问题', '', false],
-  ] as const)('keeps all outlets consistent for %o', async (meeting, label, notice, canRetry) => {
+    [failed, '问题识别已中断', '未收到完整结果', true],
+    [{ coordinator_state: 'unknown' }, '问题识别状态待确认', '', false],
+  ] as const)('keeps all App outlets consistent for representative state %o', async (meeting, label, notice, canRetry) => {
     mount(Promise.resolve(Response.json(reading(meeting))))
     fireEvent.click(await screen.findByRole('button', { name: '会议信息' }))
     expect(badge()).toHaveTextContent(label)

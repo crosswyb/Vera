@@ -6,11 +6,11 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from live.meeting_ask import MeetingAsk
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.provider_settings import ProviderSettings, credential_endpoint
 from live.source_reader import (
     Researcher,
@@ -36,10 +36,10 @@ class AskPurgeIntegrity1226Test(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        provider = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        provider = LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.provider = provider
         provider.calls, provider.on_call = [], None
-        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(provider.server_close)
         self.addCleanup(provider.shutdown)
         env_patch = patch.dict(os.environ, {

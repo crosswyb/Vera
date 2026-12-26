@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +19,7 @@ from werkzeug.serving import WSGIRequestHandler, make_server
 from live.store import LiveStore
 from live.workbench_runtime import WorkbenchRuntime
 from live_api import create_app
+from tests.loopback_http import LoopbackThreadingHTTPServer
 
 
 QUOTE = "工作流通过明确的步骤和条件组织任务，具体适用范围仍需要结合会议讨论核对。"
@@ -88,8 +89,8 @@ def main():
     args = parser.parse_args()
     root = args.state_dir.resolve()
     root.mkdir(parents=True, mode=0o700)
-    provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    provider = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     endpoint = "http://127.0.0.1:" + str(provider.server_port)
     os.environ.update(ZSJH_LIVE_MODEL_PROVIDER="deepseek", ZSJH_LIVE_MODEL_ENDPOINT=endpoint,
         ZSJH_LIVE_MODEL_NAME="ui-fixture-model", ZSJH_LIVE_MODEL_API_KEY="local-model-fixture",
@@ -107,7 +108,7 @@ def main():
     server = make_server("127.0.0.1", 0, app, threaded=True, request_handler=QuietRequests)
     print(json.dumps({"url": "http://127.0.0.1:" + str(server.server_port) + "/workbench", "provider": endpoint}), flush=True)
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.01)
     except KeyboardInterrupt:
         pass
     finally:

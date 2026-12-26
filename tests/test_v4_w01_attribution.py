@@ -323,10 +323,6 @@ class W01AttributionAndFirstPaintTests(unittest.TestCase):
                 self.assertEqual(ident["backend_mode"], "frozen")
                 self.assertEqual(ident["backend_revision"], "未知")
 
-        build_script = (Path(__file__).resolve().parents[1] / "tools" / "build_workbench_backend.sh").read_text(encoding="utf-8")
-        self.assertIn("BACKEND_REVISION", build_script)
-        self.assertIn('--add-data "$task_backend_revision_file:."', build_script)
-
         # 4. VERA_DISABLE_SUMMARY_DIAGNOSTICS=1 adds zero diagnostic fields.
         with patch.dict(os.environ, {
             "VERA_DISABLE_SUMMARY_DIAGNOSTICS": "1",

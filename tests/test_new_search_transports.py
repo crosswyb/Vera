@@ -7,7 +7,8 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -230,6 +231,9 @@ class ProviderTransportTests(unittest.TestCase):
     def test_real_loopback_http_all_seven_and_jina_concurrency(self):
         calls, lock = [], threading.Lock()
         active = [0, 0]
+        jina_concurrent = False
+        jina_concurrent_seen = 0
+        jina_pair_barrier = threading.Barrier(2, timeout=2.0)
         result = self.page(URL)
         routes = {
             "/deepseek/v1/tools/search": {"results":[{"url":URL,"content":BODY}]},
@@ -247,14 +251,19 @@ class ProviderTransportTests(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                nonlocal jina_concurrent_seen
                 data=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                use_barrier = False
                 with lock:
                     calls.append((self.path, dict(self.headers), data))
                     if self.path == "/jina":
                         active[0]+=1
                         active[1]=max(active)
-                if self.path == "/jina":
-                    time.sleep(.015)
+                        if jina_concurrent:
+                            jina_concurrent_seen += 1
+                            use_barrier = jina_concurrent_seen <= 2
+                if use_barrier:
+                    jina_pair_barrier.wait()
                 raw=json.dumps(routes[self.path]).encode()
                 self.send_response(200)
                 self.send_header("Content-Length",str(len(raw)))
@@ -264,8 +273,12 @@ class ProviderTransportTests(unittest.TestCase):
                     if self.path == "/jina":
                         active[0]-=1
 
-        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
-        worker=threading.Thread(target=server.serve_forever,daemon=True)
+        class BoundedLoopbackServer(LoopbackThreadingHTTPServer):
+            request_queue_size = 64
+            daemon_threads = True
+
+        server=BoundedLoopbackServer(("127.0.0.1",0),Handler)
+        worker=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":0.01},daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -283,6 +296,7 @@ class ProviderTransportTests(unittest.TestCase):
                 self.assertNotIn("authorization",normalized)
             else:
                 self.assertEqual(normalized["authorization"],"Bearer synthetic-key")
+        jina_concurrent = True
         jina=self.client("jina",endpoint+"/jina")
         with ThreadPoolExecutor(max_workers=5) as pool:
             self.assertEqual(len(list(pool.map(jina.search,[f"synthetic {i}" for i in range(5)]))),5)

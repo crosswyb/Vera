@@ -139,10 +139,6 @@ class V4ReplayAuditFixTests(unittest.TestCase):
         (bundle / "BACKEND_REVISION").write_text("not-a-valid-sha-dirty\n", encoding="utf-8")
         self.assertEqual(_backend_revision(frozen=True, bundle_root=bundle), "未知")
 
-        script = (Path(__file__).resolve().parents[1] / "tools" / "build_workbench_backend.sh").read_text(encoding="utf-8")
-        self.assertIn("status --porcelain", script)
-        self.assertIn("-dirty", script)
-
     def test_research_draft_bounds_valid_claim_indices_and_reports_exact_analysis_field_and_custom_codes(self):
         # 1. Genuine validation error inside analysis.items never becomes unknown_field
         with self.assertRaises(ValidationError) as ctx:

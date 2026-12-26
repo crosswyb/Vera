@@ -12,8 +12,9 @@ from live.store import require
 
 
 class FeishuWorker:
-    def __init__(self, sync):
+    def __init__(self, sync, *, poll_interval=2.0):
         self.sync = sync
+        self.poll_interval = poll_interval
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, name="feishu-delivery", daemon=True)
 
@@ -25,7 +26,7 @@ class FeishuWorker:
             except Exception as exc:
                 # Subprocess details may contain private identifiers or text.
                 logging.getLogger(__name__).warning("Feishu delivery loop: %s", type(exc).__name__)
-            self.stopped.wait(2)
+            self.stopped.wait(self.poll_interval)
 
     def start(self):
         self.thread.start()

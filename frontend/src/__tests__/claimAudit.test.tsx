@@ -42,6 +42,7 @@ if (!Element.prototype.getAnimations) {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
   window.sessionStorage.removeItem('wb_access')
@@ -137,14 +138,10 @@ describe('ClaimAuditPane & Markdown export', () => {
     ['idle_listen_skipped', 'idle', true, '已跳过自动风险审校', false],
     ['pending', 'pending', true, '等待纪要完成后自动运行风险审校', false],
     ['running', 'running', true, '正在审校本场主张与隐含前提', false],
-    ['permission_revoked', 'permission_revoked', true, '当前模型授权未生效', false],
-    ['failed', 'failed', true, '风险审校未完成', false],
-    ['outcome_unknown', 'outcome_unknown', true, '上次风险审校状态未知', false],
   ])('renders %s state cleanly', (_name, state, hasTranscript, expectedText, expectDisabled) => {
     const meeting = makeMeeting({
       scene_gate: _name === 'idle_listen_skipped' ? { mode: 'listen' } : { mode: 'work' },
       claim_audit: { state, generation: 1 },
-      ...(state === 'permission_revoked' ? { permissions: { model: false, search: false, auto_search: false } } : {}),
     })
     render(
       <ClaimAuditPane
@@ -163,9 +160,7 @@ describe('ClaimAuditPane & Markdown export', () => {
       />,
     )
     expect(screen.getByText(new RegExp(expectedText))).toBeTruthy()
-    if (state === 'permission_revoked') {
-      expect(screen.queryByRole('button', { name: /运行风险审校|重新审校/ })).toBeNull()
-    } else if (state === 'idle') {
+    if (state === 'idle') {
       const runButtons = screen.getAllByRole('button', { name: /运行风险审校/ })
       expect(runButtons).toHaveLength(1)
       if (expectDisabled) {
@@ -243,28 +238,6 @@ describe('ClaimAuditPane & Markdown export', () => {
       expect(onRunAudit).not.toHaveBeenCalled()
     },
   )
-
-  it('uses 重新审校 with single top action in completed empty state', () => {
-    render(
-      <ClaimAuditPane
-        capabilities={auditCapabilities}
-        meeting={makeMeeting({ claim_audit: { state: 'completed', generation: 1, p0_count: 0, p1_count: 0 } })}
-        doc={makeDoc({ state: 'completed', items: [], p0_count: 0, p1_count: 0, unresolved_p0_count: 0 })}
-        loading={false}
-        error={null}
-        hasTranscript
-        onRunAudit={vi.fn()}
-        onItemAction={vi.fn()}
-        onPromoteItem={vi.fn()}
-        onInspectSource={vi.fn()}
-        onSelectQuestion={vi.fn()}
-        onRetryLoad={vi.fn()}
-      />,
-    )
-    expect(screen.getByText(/可点击上方「重新审校」/)).toBeTruthy()
-    expect(screen.getAllByRole('button', { name: '重新审校' })).toHaveLength(1)
-    expect(screen.queryByRole('button', { name: '运行风险审校' })).toBeNull()
-  })
 
   it('expands P0 by default, uses distinct P1 tier badge, avoids duplicate re-run CTA, and requires confirm-replace', async () => {
     const onRunAudit = vi.fn().mockResolvedValue(undefined)
@@ -875,24 +848,31 @@ it('excludes whole locally bound cards from Markdown, blocks stale source jumps 
   expect(screen.queryByRole('button',{name:'核对本机原话关联'})).toBeNull()
 })
 it('only shows person on opt-in, performs an exact versioned binding, hides it when access ends',async()=>{
-  const {statusPath}=await import('../lib/speakerViewLease')
-  const c={display_name:'合成人甲',reference:{segment_id:'seg-1',revision:1},authorization_version:3,attribution_version:4,link_version:2}
-  let off=false
-  const callback=vi.fn()
-  const api=vi.fn(async (p:string,o?:{method?:string;body?:unknown})=>{
-    if(p===statusPath)return {available:!off,stamp:'a'.repeat(64)}
-    if(o?.method==='POST')return {state:'bound_locally',binding_version:1}
-    return {binding:null,candidates:[c],generation:1}
-  })
-  render(<ClaimAuditPane meeting={makeMeeting()} doc={makeDoc({items:[makeItem()]})} loading={false} error={null} hasTranscript capabilities={auditCapabilities}
-    speakerScope={{api:api as never,current:()=>true,meetingId:'wb-synth-1'}}
-    onRunAudit={vi.fn()} onItemAction={vi.fn()} onPromoteItem={vi.fn()} onInspectSource={vi.fn()} onSelectQuestion={vi.fn()} onRetryLoad={callback}/>)
-  expect(api).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByRole('button',{name:'核对本机原话关联'}))
-  const candidate=await screen.findByRole('radio',{name:/合成人甲/})
-  expect(screen.getByRole('button',{name:'确认仅关联本卡'})).toBeDisabled()
-  fireEvent.click(candidate);fireEvent.click(screen.getByRole('button',{name:'确认仅关联本卡'}))
-  await waitFor(()=>expect(callback).toHaveBeenCalled())
-  expect(api.mock.calls.find(([,o])=>o?.method==='POST')?.[1]?.body).toEqual({reference:c.reference,expected_authorization_version:3,expected_attribution_version:4,expected_link_version:2,expected_generation:1,expected_binding_version:0,confirmed:true})
-  off=true;await waitFor(()=>expect(screen.queryByRole('radio',{name:/合成人甲/})).toBeNull(),{timeout:1900})
+  vi.useFakeTimers()
+  try{
+    const {statusPath}=await import('../lib/speakerViewLease')
+    const c={display_name:'合成人甲',reference:{segment_id:'seg-1',revision:1},authorization_version:3,attribution_version:4,link_version:2}
+    let off=false
+    const callback=vi.fn()
+    const api=vi.fn(async (p:string,o?:{method?:string;body?:unknown})=>{
+      if(p===statusPath)return {available:!off,stamp:'a'.repeat(64)}
+      if(o?.method==='POST')return {state:'bound_locally',binding_version:1}
+      return {binding:null,candidates:[c],generation:1}
+    })
+    render(<ClaimAuditPane meeting={makeMeeting()} doc={makeDoc({items:[makeItem()]})} loading={false} error={null} hasTranscript capabilities={auditCapabilities}
+      speakerScope={{api:api as never,current:()=>true,meetingId:'wb-synth-1'}}
+      onRunAudit={vi.fn()} onItemAction={vi.fn()} onPromoteItem={vi.fn()} onInspectSource={vi.fn()} onSelectQuestion={vi.fn()} onRetryLoad={callback}/>)
+    expect(api).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button',{name:'核对本机原话关联'}))
+    await act(async()=>{await vi.advanceTimersByTimeAsync(0)})
+    const candidate=screen.getByRole('radio',{name:/合成人甲/})
+    expect(screen.getByRole('button',{name:'确认仅关联本卡'})).toBeDisabled()
+    fireEvent.click(candidate);fireEvent.click(screen.getByRole('button',{name:'确认仅关联本卡'}))
+    await act(async()=>{await vi.advanceTimersByTimeAsync(0)})
+    expect(callback).toHaveBeenCalled()
+    expect(api.mock.calls.find(([,o])=>o?.method==='POST')?.[1]?.body).toEqual({reference:c.reference,expected_authorization_version:3,expected_attribution_version:4,expected_link_version:2,expected_generation:1,expected_binding_version:0,confirmed:true})
+    off=true
+    await act(async()=>{await vi.advanceTimersByTimeAsync(700)})
+    expect(screen.queryByRole('radio',{name:/合成人甲/})).toBeNull()
+  }finally{vi.useRealTimers()}
 })

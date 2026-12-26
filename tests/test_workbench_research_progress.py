@@ -5,11 +5,12 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from live.model_budget import ModelBudget
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.model_stream import read_completion, short_answer_preview
 from live.provider_settings import ModelService
 from live.source_reader import Researcher, read_sources
@@ -109,8 +110,8 @@ class ResearchProgressTest(unittest.TestCase):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -321,7 +322,7 @@ class ResearchProgressTest(unittest.TestCase):
 
     def test_decoded_stream_and_wire_limits_remain_bounded(self):
         for frames in ([sse({"reasoning_content": "字" * 200000})] * 2,
-                       [b": heartbeat\n\n"] * 1250000):
+                       [b": " + b"x" * 65534 + b"\n\n"] * 300):
             with self.subTest(kind="decoded" if frames[0].startswith(b"data") else "wire"):
                 with patch("requests.Session.post", return_value=Response(frames)) as post:
                     with self.assertRaises(OutcomeUnknown) as caught:

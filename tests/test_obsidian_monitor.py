@@ -86,8 +86,9 @@ class BackgroundIndexTests(unittest.TestCase):
             self.assertIsNone(self.s.index_monitor.thread)
             self.assertEqual(touched, [])
             self.update(a, read_folders=["可读"], purposes=["ask"])
-            self.wait_for(lambda: "甲初始" in self.indexed(a))
             monitor = self.s.index_monitor
+            monitor.settle = 0.02
+            self.wait_for(lambda: "甲初始" in self.indexed(a))
             first = monitor.thread.ident
             self.update(b, purposes=["verify"])
             self.wait_for(lambda: "乙初始" in self.indexed(b))
@@ -110,7 +111,13 @@ class BackgroundIndexTests(unittest.TestCase):
             count = sum(root == str(adir.parent) for root, _ in touched)
             anote.write_text("撤权之后")
             self.wait_for(lambda: a not in monitor.signals)
-            time.sleep(0.25)
+            # Trigger and wait for an explicit full monitor scan cycle on the surviving vault
+            # instead of sleeping for a fixed duration.
+            scans_before = monitor.stats["scans"]
+            with monitor.condition:
+                monitor.schedule[b] = 0
+                monitor.condition.notify_all()
+            self.wait_for(lambda: monitor.stats["scans"] > scans_before)
             self.assertEqual(
                 sum(root == str(adir.parent) for root, _ in touched), count
             )
@@ -138,7 +145,7 @@ class BackgroundIndexTests(unittest.TestCase):
         m = self.s.index_monitor
         with patch.object(Signals, "changed", return_value=False):
             # Shorter synthetic reconciliation interval; no search and no vnode events.
-            m.period = 0.3
+            m.period = 0.05
             with m.condition:
                 m.generation += 1
                 m.condition.notify_all()

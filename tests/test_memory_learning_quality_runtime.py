@@ -5,11 +5,11 @@ import threading
 import time
 import unittest
 from collections import Counter
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from live.business_memory import BusinessMemory
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.meeting_archive import SUMMARY_REVISION_RECORD, final_segments, transcript_fingerprint
 from live.memory_learning_quality import contains_credential_instruction, surface_conflict
 from live.model_transport import ModelHTTPError
@@ -46,10 +46,10 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        self.model = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        self.model = LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.model.calls, self.model.on_call = [], self.fixture_reply
         self.model_reply = self.default_reply
-        worker = threading.Thread(target=self.model.serve_forever, daemon=True)
+        worker = threading.Thread(target=self.model.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
         self.addCleanup(self.model.server_close)
         self.addCleanup(self.model.shutdown)

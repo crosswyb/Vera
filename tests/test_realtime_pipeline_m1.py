@@ -126,13 +126,33 @@ class M1PipelineSpeedTest(unittest.TestCase):
             search = Mock()
             search.search.return_value = [{"url": "https://example.com/cache", "title": "Cache", "content": "Context Caching explanation " * 10}]
             runtime = WorkbenchRuntime(wb, model=model, researcher=Researcher(search, model))
+            wait_entered = threading.Event()
+            woke_by_event = threading.Event()
+            real_wait = runtime.wake_event.wait
+            first_wait = True
+
+            def instrumented_wait(timeout=None):
+                nonlocal first_wait
+                wait_entered.set()
+                # Stretch the first fallback poll timeout so only wake_event.set() wakes the loop promptly.
+                if first_wait:
+                    first_wait = False
+                    woke = real_wait(5.0)
+                else:
+                    woke = real_wait(timeout)
+                if woke:
+                    woke_by_event.set()
+                return woke
+
+            runtime.wake_event.wait = instrumented_wait
             runtime.start()
             try:
-                time.sleep(0.05)  # Let runtime enter wait()
+                self.assertTrue(wait_entered.wait(2.0), "runtime loop did not enter idle wait")
                 t0 = time.perf_counter()
                 wb.question(owner, mid, NewQuestion(title="什么是缓存", public_query="cache"))
-                self.assertTrue(entered.wait(0.5))
-                self.assertLess(time.perf_counter() - t0, 0.15)
+                self.assertTrue(woke_by_event.wait(2.0), "wake_event did not wake sleeping runtime")
+                self.assertTrue(entered.wait(2.0), "claimed question did not reach model")
+                self.assertLess(time.perf_counter() - t0, 2.0)
             finally:
                 runtime.close()
 

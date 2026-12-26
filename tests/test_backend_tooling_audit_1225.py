@@ -212,6 +212,7 @@ class BackendToolingAudit1225Test(unittest.TestCase):
                 recovered.set()
                 return False
 
+            runtime.error_backoff_seconds = 0.02
             with patch.object(runtime, "tick", side_effect=flaky_tick):
                 runtime.thread = threading.Thread(target=runtime._run, daemon=True, name="wb-runtime-test")
                 runtime.thread.start()

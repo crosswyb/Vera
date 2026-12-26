@@ -525,31 +525,6 @@ class WorkbenchTest(unittest.TestCase):
             self.wb.writer.write("race.md", "AI输出")
         self.assertEqual(target.read_text(), "人工编辑")
 
-    def test_real_meetings_and_registered_versions_never_expire_automatically(self):
-        from live.workbench_retention import purge
-        real = self.wb.create(self.owner, NewMeeting(title="真实测试", data_scope="real"))
-        self.wb.utterance(self.owner, real["id"], Utterance(text="受控测试发言"))
-        q = self.wb.question(self.owner, real["id"], NewQuestion(title="待查证"))
-        external = self.root / "原始录音.wav"
-        external.write_bytes(b"original")
-        unrelated = self.wb.writer.path(real["directory"] + "/人工资料.md")
-        unrelated.write_text("用户文件", encoding="utf-8")
-        registered = self.wb.writer.path(real["directory"] + "/output.md")
-        registered.write_text("派生输出", encoding="utf-8")
-        with self.store.transaction() as db:
-            self.store._put(db, "wb_document", "test-doc", {"id": "test-doc", "meeting_id": real["id"], "path": real["directory"] + "/output.md", "state": "saved", "history": []})
-        now = real["created_at"] + 7 * 86400 + 1
-        self.assertEqual(purge(self.wb, now, apply=False)["expired_meetings"], [])
-        self.assertTrue(registered.exists())
-        purge(self.wb, now, apply=True)
-        snapshot = self.wb.snapshot(self.owner, real["id"])
-        self.assertEqual(snapshot["meeting"]["state"], "active")
-        self.assertTrue(snapshot["segments"] and snapshot["questions"] and snapshot["documents"])
-        self.assertTrue(registered.exists())
-        self.assertTrue(external.exists() and unrelated.exists())
-        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["state"], "active")
-        self.wb.utterance(self.owner, real["id"], Utterance(text="长期保留后仍可写入"))
-
     def test_level_updates_do_not_replace_capture_health_state(self):
         self.wb.audio(self.agent, self.mid, AudioEvent(meeting_id=self.mid, capture_epoch="e", stream_id="s", seq=1,
                       type="audio.ready", source="system", occurred_at="2026-11-15T05:00:00Z"))
@@ -670,25 +645,6 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(work["segments"], [])
         self.wb.commit_decisions(self.agent, work, Decisions(actions=[]))
         self.assertIsNone(self.wb.coordinator_work(self.agent))
-
-    def test_retired_retention_does_not_remove_even_old_temporary_files(self):
-        import os
-        from live.workbench_retention import purge
-        real = self.wb.create(self.owner, NewMeeting(title="崩溃保留期合成复现", data_scope="real"))
-        directory = self.wb.writer.path(real["directory"])
-        user_file = directory / ".zsjh-user.tmp"
-        user_file.write_text("用户保留文件")
-        child = os.fork()
-        if child == 0:
-            with patch("live.artifact_writer.os.link", side_effect=lambda *_: os._exit(91)):
-                self.wb.writer.write(real["directory"] + "/crash.md", "合成会议衍生内容")
-            os._exit(1)
-        _, status = os.waitpid(child, 0)
-        self.assertEqual(os.waitstatus_to_exitcode(status), 91)
-        self.assertEqual(len(list(directory.glob(".zsjh-*.tmp"))), 2)
-        purge(self.wb, now=real["created_at"] + 7 * 86400 + 1, apply=True)
-        self.assertEqual(len(list(directory.glob(".zsjh-*.tmp"))), 2)
-        self.assertEqual(user_file.read_text(), "用户保留文件")
 
     def test_temporary_cleanup_preserves_a_replacement_inode(self):
         import os

@@ -295,10 +295,22 @@ class DetectionRecoveryTest(unittest.TestCase):
     def test_deleting_meeting_discards_late_task_failure(self):
         self.bad_batch()
         task = self.wb.detection_recovery_work(self.agent)
+        self.assertIsNotNone(task)
         with self.wb.store.transaction() as db:
             db.execute("DELETE FROM records WHERE kind='wb_detection_task'")
             db.execute("DELETE FROM records WHERE kind='wb_meeting' AND id=?", (self.mid,))
-        self.wb.coordinator_failed(self.agent, task, details={'service': 'local', 'code': 'unknown_outcome'})
+        result = self.wb.coordinator_failed(self.agent, task, details={'service': 'local', 'code': 'unknown_outcome'})
+        self.assertIsNone(result)
+        self.assertIsNone(self.wb.detection_recovery_work(self.agent))
+        with self.wb.store.read_transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_meeting' AND id=?", (self.mid,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_detection_task'").fetchone()[0],
+                0,
+            )
 
     def test_rollback_export_pauses_old_runtime_and_keeps_original_untouched(self):
         from tools.prepare_detection_rollback import prepare_rollback

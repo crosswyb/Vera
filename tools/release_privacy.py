@@ -48,6 +48,7 @@ SECRET_PATTERNS = (
     re.compile(r"-----BEGIN PGP (?:PRIVATE) KEY BLOCK-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
 )
+_COMBINED_SECRET_PATTERN = re.compile("|".join(f"(?:{p.pattern})" for p in SECRET_PATTERNS))
 SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(?:[A-Z0-9]+_)*(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|secret)"
     r"[\"']?\s*[:=]\s*[\"']([^\"'\r\n]{8,})[\"']"
@@ -167,10 +168,11 @@ class _Audit:
             if any(self.home_user.encode(encoding) in data for encoding in ("utf-8", "utf-16-le", "utf-16-be")):
                 self.add("local_user_identifier", location)
         synthetic = self.source and _synthetic_source(location)
-        for pattern in SECRET_PATTERNS:
-            for match in pattern.finditer(text):
-                if not (synthetic and _synthetic_value(match.group())):
-                    self.add("credential_pattern", location)
+        if _COMBINED_SECRET_PATTERN.search(text):
+            for pattern in SECRET_PATTERNS:
+                for match in pattern.finditer(text):
+                    if not (synthetic and _synthetic_value(match.group())):
+                        self.add("credential_pattern", location)
         for match in SECRET_ASSIGNMENT.finditer(text):
             value = match.group(1)
             if (not _placeholder_value(value) and not (synthetic and _synthetic_value(value))
@@ -396,11 +398,30 @@ def _identity_ok(name: str, email: str) -> bool:
             or bool(re.fullmatch(r"[A-Za-z0-9+_.-]+@users\.noreply\.github\.com", email)))
 
 
-def _history(root: Path, ref: str, audit: _Audit) -> None:
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _history(root: Path, ref: str, audit: _Audit, *, since_ref: str | None = None) -> None:
     try:
         # Resolve first so an argument cannot be interpreted as an option.
         revision = _git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
-        records = _git(root, "log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00", revision).split(b"\x00")
+        verified_since: str | None = None
+        if since_ref:
+            try:
+                candidate = _git(root, "rev-parse", "--verify", "--end-of-options", f"{since_ref}^{{commit}}").decode().strip()
+                if candidate and _is_ancestor(root, candidate, revision):
+                    verified_since = candidate
+            except (OSError, subprocess.SubprocessError):
+                verified_since = None
+        log_range = f"{verified_since}..{revision}" if verified_since else revision
+        records = _git(root, "log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00", log_range).split(b"\x00")
         reachable = set()
         for offset in range(0, len(records) - 6, 6):
             commit, author, author_email, committer, committer_email, message = [value.decode("utf-8", errors="replace") for value in records[offset:offset + 6]]
@@ -410,20 +431,47 @@ def _history(root: Path, ref: str, audit: _Audit) -> None:
                 if not _identity_ok(name, email):
                     audit.add("git_identity", f"git:{commit[:12]}:{kind}")
             audit.scan_text(message.encode(), f"git:{commit[:12]}:message")
-        revisions = [revision]
+        revisions = [revision, f"^{verified_since}"] if verified_since else [revision]
+        tag_objects: set[bytes] = set()
         tags = _git(root, "for-each-ref", "--format=%(objecttype)%00%(objectname)%00%(*objectname)%00%(taggername)%00%(taggeremail)", "refs/tags")
         for line in tags.decode("utf-8", errors="replace").splitlines():
             kind, object_id, target, name, email = line.split("\x00", 4)
             if kind == "tag" and target in reachable:
                 revisions.append(object_id)
+                tag_objects.add(object_id.encode("ascii"))
                 if not _identity_ok(name, email.strip("<>")):
                     audit.add("git_identity", f"git:{object_id[:12]}:tagger")
         objects = _git(root, "-c", "core.quotepath=false", "rev-list", "--objects", *revisions).splitlines()
+        # Commits and root trees never carry a path; only blobs and annotated tags are scanned.
+        candidates = []
+        for entry in objects:
+            object_id, _, raw_path = entry.partition(b" ")
+            if raw_path or object_id in tag_objects:
+                candidates.append((object_id, raw_path))
+        if not candidates:
+            return
+        with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch-check=%(objecttype)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as checker:
+            assert checker.stdin is not None and checker.stdout is not None
+            types_out, _ = checker.communicate(b"".join(oid + b"\n" for oid, _ in candidates))
+            if checker.returncode != 0:
+                raise ValueError("git type check failed")
+        type_lines = types_out.splitlines()
+        if len(type_lines) != len(candidates):
+            raise ValueError("unreadable git object types")
+        if any(kind not in (b"blob", b"tag", b"tree", b"commit") for kind in type_lines):
+            raise ValueError("unreadable git object type")
+        to_scan = [
+            (oid, raw_path)
+            for (oid, raw_path), kind in zip(candidates, type_lines)
+            if kind in (b"blob", b"tag")
+        ]
+        if not to_scan:
+            return
         with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             assert process.stdin is not None and process.stdout is not None
-            for entry in objects:
-                object_id, _, raw_path = entry.partition(b" ")
+            for object_id, raw_path in to_scan:
                 process.stdin.write(object_id + b"\n")
                 process.stdin.flush()
                 header = process.stdout.readline().split()
@@ -446,6 +494,7 @@ def _history(root: Path, ref: str, audit: _Audit) -> None:
 
 
 def audit_source(root: str | Path, history_ref: str | None = None, *,
+                 since_ref: str | None = None,
                  private_terms: tuple[str, ...] = ()) -> list[dict[str, str]]:
     """Check tracked working-tree files and, when requested, reachable history."""
     root = Path(root)
@@ -465,7 +514,7 @@ def audit_source(root: str | Path, history_ref: str | None = None, *,
             elif path.is_file():
                 audit.scan_bytes(path.read_bytes(), location, third_party=_third_party(location))
         if history_ref is not None:
-            _history(root, history_ref, audit)
+            _history(root, history_ref, audit, since_ref=since_ref)
     except (OSError, subprocess.SubprocessError):
         audit.add("git_audit_failed", "git:source")
     return audit.findings
@@ -521,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path)
     parser.add_argument("--git-ref", help="Also scan history reachable from this commit or tag (normally HEAD).")
+    parser.add_argument("--since-ref", help="Optional verified ancestor ref; when valid, scan only commits/objects in <since-ref>..<git-ref> while still scanning 100%% of the tracked working tree. Falls back to full history if not an ancestor.")
     parser.add_argument("--app", type=Path)
     parser.add_argument("--archive", action="append", default=[], type=Path)
     parser.add_argument("--output", type=Path, help="Write the sanitized JSON report to this file as well.")
@@ -530,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide --source-root, --app or --archive")
     if arguments.git_ref and not arguments.source_root:
         parser.error("--git-ref requires --source-root")
+    if arguments.since_ref and not arguments.git_ref:
+        parser.error("--since-ref requires --git-ref")
     default_terms_path = Path.home() / ".config" / "vera" / "release-private-terms.txt"
     terms_path = (arguments.private_terms_file or os.environ.get("VERA_PRIVATE_TERMS_FILE")
                   or (default_terms_path if default_terms_path.is_file() else None))
@@ -541,7 +593,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     findings = []
     if arguments.source_root:
-        findings.extend(audit_source(arguments.source_root, arguments.git_ref, private_terms=private_terms))
+        findings.extend(audit_source(
+            arguments.source_root,
+            arguments.git_ref,
+            since_ref=arguments.since_ref,
+            private_terms=private_terms,
+        ))
     if arguments.app:
         findings.extend(audit_bundle(arguments.app, private_terms=private_terms))
     for archive in arguments.archive:

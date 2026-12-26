@@ -1549,9 +1549,10 @@ def local_save_failure():
 
 class WorkbenchRuntime:
 
-    def __init__(self, workbench, model=None, researcher=None):
+    def __init__(self, workbench, model=None, researcher=None, *, error_backoff_seconds=1.0):
         self.wb = workbench
         self.stop_event = threading.Event()
+        self.error_backoff_seconds = error_backoff_seconds
         self.model = model
         self.researcher = researcher
         self.demo_researcher = DemoResearcher()
@@ -2183,13 +2184,13 @@ class WorkbenchRuntime:
                 # persisted and no paid operation is automatically retried.
                 self.last_error = type(exc).__name__
                 idle_wait = 0.25
-                self.stop_event.wait(1)
+                self.stop_event.wait(self.error_backoff_seconds)
                 continue
             except Exception as exc:
                 self.last_error = type(exc).__name__
                 LOGGER.warning("Workbench runtime loop recovered from %s", self.last_error)
                 idle_wait = 0.25
-                self.stop_event.wait(1)
+                self.stop_event.wait(self.error_backoff_seconds)
                 continue
             if busy or pending:
                 idle_wait = 0.25

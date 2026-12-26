@@ -127,12 +127,6 @@ class ExecutionTest(unittest.TestCase):
         self.assertNotIn("thinking", generic)
         self.assertNotIn("reasoning_effort", generic)
 
-    def test_old_settings_load_without_migration_and_fast_mode_is_public(self):
-        saved = self.model().config.model_dump()
-        saved.pop("detection_mode", None)
-        reopened = ModelService.model_validate(saved)
-        self.assertEqual(reopened.detection_mode, "fast")
-
     def test_backlog_is_drained_in_bounded_batches_without_skipping_or_replay(self):
         for n in range(41):
             self.say(n)

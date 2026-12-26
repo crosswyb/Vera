@@ -7,38 +7,82 @@ made the model return empty actions for nearly every batch of a real meeting
 
 import unittest
 
-from live.workbench_runtime import COORDINATOR_SYSTEM
+from live.detection import quote_options
+from live.workbench_runtime import COORDINATOR_SYSTEM, TextModel
 
 
 class CoordinatorPromptTest(unittest.TestCase):
-    def test_inferred_public_questions_are_still_requested_without_explicit_delegation(self):
-        self.assertIn("没人说“查一下”时，只在讨论正围绕某个判断展开", COORDINATOR_SYSTEM)
-        self.assertIn("讨论发生在内部项目或客户业务背景下也照此判断", COORDINATOR_SYSTEM)
-        self.assertIn("同一段讨论里相近角度的问题合并为一题", COORDINATOR_SYSTEM)
-
     def test_only_facts_held_by_attendees_are_excluded(self):
-        self.assertIn("只有答案完全掌握在现场人员手中的事项不建题", COORDINATOR_SYSTEM)
-        self.assertNotIn("不创建公开查证题", COORDINATOR_SYSTEM)
-        self.assertNotIn("疑问句数量", COORDINATOR_SYSTEM)
-
-    def test_reworded_topics_are_matched_against_existing_questions(self):
-        self.assertIn("只是换了措辞或说法时视为已有问题", COORDINATOR_SYSTEM)
-
-    def test_long_meetings_keep_every_question_visible_to_the_coordinator(self):
-        from live.workbench_runtime import TextModel
-        seen = {}
+        captured = {}
         model = TextModel.__new__(TextModel)
-        def call(system, content, **kwargs):
-            seen.update(content)
-            return {'actions': []}
-        model.call = call
-        questions = [{"id": f"q{n}", "title": f"问题{n}", "version": 1, "state": "completed",
-                      "public_query": "q", "source_refs": []} for n in range(80)]
-        model.decisions({"meeting": {"id": "m", "coordinator_cursor": 0}, "cursor": 1, "segments": [], "questions": questions})
-        listed = seen["existing_questions"]
-        self.assertEqual([q["id"] for q in listed], [q["id"] for q in questions])
-        self.assertNotIn("public_query", listed[0])
-        self.assertIn("public_query", listed[-1])
+
+        work = {
+            "meeting": {"id": "m-coord-breadth", "coordinator_cursor": 0},
+            "cursor": 2,
+            "questions": [],
+            "segments": [
+                {
+                    "id": "s1",
+                    "revision": 1,
+                    "event_seq": 1,
+                    "is_new": True,
+                    "text": "我们内部项目准备上 Redis Cluster，它单分片默认支持多少个哈希槽？",
+                },
+                {
+                    "id": "s2",
+                    "revision": 1,
+                    "event_seq": 2,
+                    "is_new": True,
+                    "text": "另外明天下午两点谁来主持内部周会？",
+                },
+            ],
+        }
+        opts = quote_options(work["segments"], work["meeting"]["coordinator_cursor"])
+        public_quote_id = next(o["id"] for o in opts if "Redis Cluster" in o["quote"])
+        internal_quote_id = next(o["id"] for o in opts if "内部周会" in o["quote"])
+
+        def fake_call(system, content, **kwargs):
+            captured["system"] = system
+            captured["content"] = content
+            captured["kwargs"] = kwargs
+            return {
+                "actions": [
+                    {
+                        "kind": "create_question",
+                        "title": "Redis Cluster 默认支持多少个哈希槽",
+                        "evidence_need": "public",
+                        "external_fact": "Redis Cluster 哈希槽总数规格",
+                        "public_query": "Redis Cluster hash slots count official docs",
+                        "grounding_quote_id": public_quote_id,
+                        "source_refs": [{"segment_id": "s1", "revision": 1}],
+                    },
+                    {
+                        "kind": "create_question",
+                        "title": "明天下午内部周会由谁主持",
+                        "evidence_need": "internal",
+                        "external_fact": "",
+                        "public_query": "should be cleared for internal",
+                        "grounding_quote_id": internal_quote_id,
+                        "source_refs": [{"segment_id": "s2", "revision": 1}],
+                    },
+                ]
+            }
+
+        model.call = fake_call
+        batch = model.decisions(work)
+
+        self.assertTrue(captured["system"].startswith(COORDINATOR_SYSTEM))
+        self.assertEqual(len(captured["content"]["recent_segments"]), 2)
+        self.assertTrue(captured["kwargs"]["detection"])
+        self.assertEqual(batch.failures, [])
+        self.assertEqual(len(batch.actions), 2)
+
+        public_action = next(a for a in batch.actions if a.evidence_need == "public")
+        internal_action = next(a for a in batch.actions if a.evidence_need == "internal")
+        self.assertEqual(public_action.public_query, "Redis Cluster hash slots count official docs")
+        self.assertEqual(public_action.source_refs[0].segment_id, "s1")
+        self.assertEqual(internal_action.public_query, "")
+        self.assertEqual(internal_action.source_refs[0].segment_id, "s2")
 
 
 if __name__ == "__main__":

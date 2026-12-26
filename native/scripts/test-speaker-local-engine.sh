@@ -7,27 +7,23 @@ set -euo pipefail
 #    verified model cache directory is passed as $1 (e.g. contains ls-eend-coreml & speaker-diarization-coreml).
 
 root="${0:A:h:h}"
+source "$root/scripts/_smoke_cache.sh"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-local-engine.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 
 # 1. Swift manifest + matcher smoke via SwiftPM release/debug build artifacts
 swift build --package-path "$root" --product SpeakerWorker >/dev/null
 
-# Compile AudioCore module + SpeakerMatcher + Smoke directly to verify clean linkage without lab flags
-audio_sources=("$root"/Sources/AudioCore/*.swift)
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -emit-module -emit-library -module-name AudioCore \
-  -o "$tmp/libAudioCore.dylib" \
-  -emit-module-path "$tmp/AudioCore.swiftmodule" \
-  "${audio_sources[@]}"
+# Reuse shared AudioCore dylib + SpeakerVault/SpeakerMatcher objects from smoke-cache
+vera_ensure_audiocore "$root"
+vera_ensure_speaker_vault_obj "$root"
+vera_ensure_speaker_matcher_obj "$root" ""
 
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
-  "$root/Sources/DesktopHost/SpeakerVault.swift" \
-  "$root/Sources/DesktopHost/SpeakerMatcher.swift" \
-  "$root/scripts/SpeakerLocalEngineSmoke.swift" \
-  -o "$tmp/engine-smoke"
-"$tmp/engine-smoke"
+vera_build_cached_bin "SpeakerLocalEngineSmoke" 1 "" "" \
+  --objs "$VERA_SPEAKER_VAULT_OBJ" "$VERA_SPEAKER_MATCHER_OBJ" \
+  --compile "$root/scripts/SpeakerLocalEngineSmoke.swift" \
+  --peers "$root/Sources/DesktopHost/SpeakerVault.swift" "$root/Sources/DesktopHost/SpeakerMatcher.swift"
+"$VERA_CACHED_BIN"
 
 # 1b. Two-binary cross-signature non-interactive ACL check:
 # Prove an untrusted foreign V1 file keychain fails closed immediately (<3s, zero SecurityAgent hang)
@@ -201,14 +197,20 @@ struct ForeignMigrator {
     }
 }
 EOF
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  "$root/Sources/DesktopHost/SpeakerVault.swift" "$tmp/ForeignWriter.swift" -o "$tmp/foreign-writer"
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  "$root/Sources/DesktopHost/SpeakerVault.swift" "$tmp/ForeignMigrator.swift" -o "$tmp/foreign-migrator"
-codesign --force --sign - --identifier com.zsjh.smoke.foreignwriter "$tmp/foreign-writer" >/dev/null 2>&1
-codesign --force --sign - --identifier com.zsjh.smoke.migrator "$tmp/foreign-migrator" >/dev/null 2>&1
-"$tmp/foreign-writer" "$tmp/untrusted-v1"
-"$tmp/foreign-migrator" "$tmp/untrusted-v1"
+vera_build_cached_bin "ForeignWriter" 0 "" "com.zsjh.smoke.foreignwriter" \
+  --objs "$VERA_SPEAKER_VAULT_OBJ" \
+  --compile "$tmp/ForeignWriter.swift" \
+  --peers "$root/Sources/DesktopHost/SpeakerVault.swift"
+foreign_writer_bin="$VERA_CACHED_BIN"
+
+vera_build_cached_bin "ForeignMigrator" 0 "" "com.zsjh.smoke.migrator" \
+  --objs "$VERA_SPEAKER_VAULT_OBJ" \
+  --compile "$tmp/ForeignMigrator.swift" \
+  --peers "$root/Sources/DesktopHost/SpeakerVault.swift"
+foreign_migrator_bin="$VERA_CACHED_BIN"
+
+"$foreign_writer_bin" "$tmp/untrusted-v1"
+"$foreign_migrator_bin" "$tmp/untrusted-v1"
 
 # 1c. SpeakerTemplateStore missing-.domain rollback & key-preservation probe (real production coordinator)
 cat "$root/Sources/DesktopHost/SpeakerLocalCoordinator.swift" > "$tmp/TemplateStoreProbe.swift"
@@ -358,20 +360,17 @@ struct TemplateStoreRollbackProbe {
 EOF
 mkdir -p "$tmp/rollback-probe"
 chmod 0700 "$tmp/rollback-probe"
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
-  "$root/Sources/DesktopHost/SpeakerVault.swift" \
-  "$root/Sources/DesktopHost/SpeakerMatcher.swift" \
-  "$tmp/TemplateStoreProbe.swift" \
-  -o "$tmp/template-store-probe"
-"$tmp/template-store-probe" "$tmp/rollback-probe"
+vera_build_cached_bin "TemplateStoreProbe" 1 "" "" \
+  --objs "$VERA_SPEAKER_VAULT_OBJ" "$VERA_SPEAKER_MATCHER_OBJ" \
+  --compile "$tmp/TemplateStoreProbe.swift" \
+  --peers "$root/Sources/DesktopHost/SpeakerVault.swift" "$root/Sources/DesktopHost/SpeakerMatcher.swift"
+"$VERA_CACHED_BIN" "$tmp/rollback-probe"
 
 # 1d. Model-free online clusterer, single-cluster guard, 64-slot compaction, & seam-taper unit smoke
 cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmokeUnit.swift"
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
-  "$tmp/WindowSmokeUnit.swift" -o "$tmp/window-smoke-unit"
-"$tmp/window-smoke-unit"
+vera_build_cached_bin "WindowSmokeUnit" 1 "" "" \
+  --compile "$tmp/WindowSmokeUnit.swift"
+"$VERA_CACHED_BIN"
 
 model_cache="${1:-}"
 require_models="${2:-}"
@@ -403,10 +402,9 @@ chmod -R go-w "$models_dir"
 
 # Use the production ring and deterministic masks so overlap cannot mask a gap.
 cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmoke.swift"
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
-  "$tmp/WindowSmoke.swift" -o "$tmp/window-smoke"
-"$tmp/window-smoke" "$models_dir"
+vera_build_cached_bin "WindowSmokeUnit" 1 "" "" \
+  --compile "$tmp/WindowSmoke.swift"
+"$VERA_CACHED_BIN" "$models_dir"
 
 # 3. Synthesize 2-speaker Chinese PCM WAV + AAC M4A clips using macOS `say` (zero real user audio)
 say -v "Tingting (中文（中国大陆）)" "今天我们重点复盘一下第一季度的核心交付进度和风险清单，请各位先看大盘数据。" -o "$tmp/s1a.aiff"

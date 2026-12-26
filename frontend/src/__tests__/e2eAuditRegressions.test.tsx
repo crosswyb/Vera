@@ -3,12 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { App } from '../App'
 import { ClaimAuditPane } from '../components/meeting/ClaimAuditPane'
 import { DossierPane } from '../components/meeting/DossierPane'
-import { QuestionsPane } from '../components/meeting/QuestionsPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
-import { describeUpdateStatus } from '../components/settings/GeneralSettingsTab'
-import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
-import { ImportAudioDialog } from '../components/dialogs/MeetingDialogs'
-import { QuestionDialog } from '../components/dialogs/ContentDialogs'
 import type { EvidenceContext } from '../components/meeting/questionPresentation'
 import type { ClaimAuditDocument, MeetingRecord, QuestionRecord } from '../lib/types'
 
@@ -204,168 +199,63 @@ describe('E2E visual & ordering regression fixes', () => {
     expect(screen.queryByText(truncatedPoint)).toBeNull()
   })
 
-  it('scrolls rerun confirmation alertdialog into view, keeps dismissed buttons opaque, and restores prototype cleanly', async () => {
-    const originalDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
-    const scrollIntoViewMock = vi.fn()
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-      configurable: true,
-      writable: true,
-      value: scrollIntoViewMock,
-    })
-
-    try {
-      const doc: ClaimAuditDocument = {
-        meeting_id: 'm-reg',
-        generation: 1,
-        state: 'completed',
-        basis_stale: false,
-        unresolved_p0_count: 0,
-        p0_count: 1,
-        p1_count: 0,
-        items: [
-          {
-            id: 'item-1',
-            tier: 'P0',
-            route: 'internal',
-            disposition: 'dismissed',
-            origins: ['numeric_conflict'],
-            title: '待核实口径条目',
-            impact: '可能影响决策',
-            needed_evidence: '原始记录',
-            source_refs: [
-              {
-                segment_id: 'f1',
-                revision: 1,
-                audio_start_ms: 0,
-                quote: '合成测试关联原话',
-              },
-            ],
-          },
-        ],
-      }
-
-      render(
-        <ClaimAuditPane
-          meeting={makeMeeting({ state: 'ended', data_scope: 'synthetic', permissions: { model: true, search: false, auto_search: false } })}
-          capabilities={{ model_enabled: true }}
-          doc={doc}
-          loading={false}
-          error={null}
-          hasTranscript={true}
-          onRunAudit={async () => {}}
-          onItemAction={async () => {}}
-          onPromoteItem={() => {}}
-          onInspectSource={() => {}}
-          onSelectQuestion={() => {}}
-          onRetryLoad={() => {}}
-        />,
-      )
-
-      const card = screen.getByTestId('claim-audit-card-item-1')
-      expect(card.className).not.toContain('opacity-65')
-
-      fireEvent.click(screen.getByRole('button', { name: '重新审校' }))
-      await waitFor(() => expect(screen.getByRole('alertdialog', { name: '确认替换已有风险审校' })).toBeTruthy())
-      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
-    } finally {
-      if (originalDescriptor) {
-        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalDescriptor)
-      } else {
-        delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView
-      }
-    }
-  })
-
-  it('keeps question card title full-width without text-balance and avoids break-all on consent URLs', () => {
-    const q: QuestionRecord = {
-      id: 'q-width',
+  it('keeps dismissed card actions interactive and requires rerun confirmation when only dismissed items exist', async () => {
+    const onItemAction = vi.fn().mockResolvedValue(undefined)
+    const onRunAudit = vi.fn().mockResolvedValue(undefined)
+    const doc: ClaimAuditDocument = {
       meeting_id: 'm-reg',
-      title: '这是一个较长的合成问题标题用于检验卡片宽度与自然换行行为',
-      state: 'completed',
-      version: 1,
       generation: 1,
-      created_at: 1797750000,
-      updated_at: 1797750010,
-      source_refs: [],
-    }
-    render(
-      <QuestionsPane
-        questions={[q]}
-        meetingId="m-reg"
-        selectedQuestionId={null}
-        filter="all"
-        isEnded={true}
-        effectiveTheme="light"
-        onFilterChange={() => {}}
-        onSelectQuestion={() => {}}
-        onAddQuestion={() => {}}
-      />,
-    )
-    const titleEl = screen.getByText(q.title)
-    expect(titleEl.className).not.toContain('text-balance')
-
-    cleanup()
-
-    render(
-      <ImportAudioDialog
-        open={true}
-        effectiveTheme="light"
-        onOpenChange={() => {}}
-        settings={null}
-        recipient={{ name: 'Synthetic Model', base_url: 'https://model.invalid/v1', recipient_id: 'm1' }}
-        searchRecipient={{ name: 'Synthetic Search', base_url: 'https://search.invalid/v1/tools/search', recipient_id: 's1' }}
-        nativeAvailable={true}
-        nativeState={null}
-        onImport={async () => {}}
-      />,
-    )
-    const dest = screen.getByText(/公开检索词接收方：Synthetic Search/)
-    expect(dest.className).not.toContain('break-all')
-    expect(dest.className).toContain('break-words')
-  })
-
-  it('stacks Feishu delivery label, cleans up latest-build punctuation, and pads promote quotes', async () => {
-    expect(describeUpdateStatus({ currentBuild: 79 })).toBe('当前已是最新版本（build 79）')
-
-    const api = vi.fn().mockImplementation((path: string) => {
-      if (path.includes('status')) {
-        return Promise.resolve({ authorized: true, cli_available: true, user_name: '测试成员' })
-      }
-      if (path.includes('pending')) {
-        return Promise.resolve({ items: [], total: 0, limit: 20, offset: 0 })
-      }
-      return Promise.resolve({
-        settings: { enabled: true, delivery: 'folder', folder_token: 'fld_1', folder_name: '测试目录' },
-        jobs: [],
-      })
-    })
-    render(<FeishuSettingsTab api={api} />)
-    const deliveryLabel = await screen.findByText('接收方式')
-    expect(deliveryLabel.tagName).toBe('LABEL')
-    expect(deliveryLabel.className).toContain('block')
-    await waitFor(() => expect(api).toHaveBeenCalled())
-
-    cleanup()
-
-    render(
-      <QuestionDialog
-        open={true}
-        prefill=""
-        editingQuestion={null}
-        onOpenChange={() => {}}
-        onSubmit={async () => {}}
-        auditPromoteContext={{
-          itemId: 'item-1',
-          generation: 1,
-          initialTitle: '测试查证问题',
+      state: 'completed',
+      basis_stale: false,
+      unresolved_p0_count: 0,
+      p0_count: 1,
+      p1_count: 0,
+      items: [
+        {
+          id: 'item-1',
+          tier: 'P0',
           route: 'internal',
-          sourceRefs: [{ segment_id: 'f1', revision: 1, quote: '合成关联原话摘录内容' }],
-        }}
+          disposition: 'dismissed',
+          origins: ['numeric_conflict'],
+          title: '待核实口径条目',
+          impact: '可能影响决策',
+          needed_evidence: '原始记录',
+          source_refs: [
+            {
+              segment_id: 'f1',
+              revision: 1,
+              audio_start_ms: 0,
+              quote: '合成测试关联原话',
+            },
+          ],
+        },
+      ],
+    }
+
+    render(
+      <ClaimAuditPane
+        meeting={makeMeeting({ state: 'ended', data_scope: 'synthetic', permissions: { model: true, search: false, auto_search: false } })}
+        capabilities={{ model_enabled: true }}
+        doc={doc}
+        loading={false}
+        error={null}
+        hasTranscript={true}
+        onRunAudit={onRunAudit}
+        onItemAction={onItemAction}
+        onPromoteItem={() => {}}
+        onInspectSource={() => {}}
+        onSelectQuestion={() => {}}
+        onRetryLoad={() => {}}
       />,
     )
-    const quoteEl = screen.getByText('合成关联原话摘录内容')
-    expect(quoteEl.className).toContain('leading-[20px]')
-    expect(quoteEl.parentElement?.className).toContain('pb-1.5')
+
+    expect(screen.queryByRole('button', { name: '忽略' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '已核对' }))
+    await waitFor(() => expect(onItemAction).toHaveBeenCalledWith(doc.items[0], 'ack'))
+
+    fireEvent.click(screen.getByRole('button', { name: '重新审校' }))
+    expect(onRunAudit).not.toHaveBeenCalled()
+    expect(screen.getByRole('alertdialog', { name: '确认替换已有风险审校' })).toBeTruthy()
   })
 
   it('shows basis_stale immediately, blocks stale export on detail 500, and recovers with fresh quote on retry', async () => {
