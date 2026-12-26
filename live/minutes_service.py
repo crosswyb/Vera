@@ -326,76 +326,157 @@ _VERIFIED_CLM_KNOWN_KEYS = frozenset((
 _VERIFIED_BRIEF_KNOWN_KEYS = frozenset(("short_answer", "caveat", "key_points"))
 _VERIFIED_KP_KNOWN_KEYS = frozenset(("text", "kind", "claim_indices"))
 _VERIFIED_HISTORY_KNOWN_KEYS = frozenset(("version", "title", "state", "result", "updated_at", "stage"))
+_VERIFIED_Q_CHECKED_KEYS = frozenset((
+    "result", "source_refs", "transcript_dependencies", "anchor_ref", "history",
+))
+_VERIFIED_RES_CHECKED_KEYS = frozenset((
+    "sources", "claims", "brief", "uncertainty", "meeting_evidence",
+))
+_CONTAINERS = (dict, list, tuple)
 _RETRIEVED_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+")
 _UNSAFE_URL_CHAR_RE = re.compile(r"[\s\x00-\x1f]")
 
 
-def _result_has_local_material(result, has_local_material):
-    if type(result) is not dict:
-        return isinstance(result, (list, tuple)) and has_local_material(result)
-    if not (result.keys() <= _VERIFIED_RES_KNOWN_KEYS):
-        return has_local_material(result)
-    for src in result.get("sources") or ():
-        if type(src) is not dict or not (src.keys() <= _VERIFIED_SRC_KNOWN_KEYS):
-            if has_local_material(src):
-                return True
-    for clm in result.get("claims") or ():
-        if type(clm) is not dict or not (clm.keys() <= _VERIFIED_CLM_KNOWN_KEYS):
-            if has_local_material(clm):
-                return True
-    brief = result.get("brief")
-    if brief is not None:
-        if type(brief) is not dict or not (brief.keys() <= _VERIFIED_BRIEF_KNOWN_KEYS):
-            if has_local_material(brief):
-                return True
-        else:
-            for kp in brief.get("key_points") or ():
-                if (
-                    type(kp) is not dict
-                    or not (kp.keys() <= _VERIFIED_KP_KNOWN_KEYS)
-                    or kp.get("kind") in _LOCAL_MATERIAL_BAD_KINDS
-                ):
-                    if has_local_material(kp):
-                        return True
-    uncertainty = result.get("uncertainty")
-    if uncertainty and any(type(u) is not str for u in uncertainty):
-        if has_local_material(uncertainty):
+def _ref_has_local_material(ref, has_local_material):
+    if type(ref) is not dict or not (ref.keys() <= _VERIFIED_REF_KNOWN_KEYS):
+        return isinstance(ref, _CONTAINERS) and has_local_material(ref)
+    for v in ref.values():
+        if isinstance(v, _CONTAINERS) and has_local_material(v):
             return True
     return False
 
 
+def _refs_have_local_material(refs, has_local_material):
+    if refs is None:
+        return False
+    if type(refs) is not list and type(refs) is not tuple:
+        return isinstance(refs, _CONTAINERS) and has_local_material(refs)
+    for ref in refs:
+        if _ref_has_local_material(ref, has_local_material):
+            return True
+    return False
+
+
+def _result_has_local_material(result, has_local_material):
+    if type(result) is not dict:
+        return isinstance(result, _CONTAINERS) and has_local_material(result)
+    if not (result.keys() <= _VERIFIED_RES_KNOWN_KEYS):
+        return has_local_material(result)
+    me = result.get("meeting_evidence")
+    if me is not None and isinstance(me, _CONTAINERS) and (me or type(me) not in _CONTAINERS):
+        if has_local_material(me):
+            return True
+    sources = result.get("sources")
+    if sources is not None:
+        if type(sources) is not list and type(sources) is not tuple:
+            if isinstance(sources, _CONTAINERS) and has_local_material(sources):
+                return True
+        else:
+            for src in sources:
+                if type(src) is not dict or not (src.keys() <= _VERIFIED_SRC_KNOWN_KEYS):
+                    if has_local_material(src):
+                        return True
+                else:
+                    for v in src.values():
+                        if isinstance(v, _CONTAINERS) and has_local_material(v):
+                            return True
+    claims = result.get("claims")
+    if claims is not None:
+        if type(claims) is not list and type(claims) is not tuple:
+            if isinstance(claims, _CONTAINERS) and has_local_material(claims):
+                return True
+        else:
+            for clm in claims:
+                if type(clm) is not dict or not (clm.keys() <= _VERIFIED_CLM_KNOWN_KEYS):
+                    if has_local_material(clm):
+                        return True
+                else:
+                    for v in clm.values():
+                        if isinstance(v, _CONTAINERS) and has_local_material(v):
+                            return True
+    brief = result.get("brief")
+    if brief is not None:
+        if type(brief) is not dict or not (brief.keys() <= _VERIFIED_BRIEF_KNOWN_KEYS):
+            if isinstance(brief, _CONTAINERS) and has_local_material(brief):
+                return True
+        else:
+            for bk, bv in brief.items():
+                if bk == "key_points":
+                    if bv is not None:
+                        if type(bv) is not list and type(bv) is not tuple:
+                            if isinstance(bv, _CONTAINERS) and has_local_material(bv):
+                                return True
+                        else:
+                            for kp in bv:
+                                if (
+                                    type(kp) is not dict
+                                    or not (kp.keys() <= _VERIFIED_KP_KNOWN_KEYS)
+                                    or kp.get("kind") in _LOCAL_MATERIAL_BAD_KINDS
+                                ):
+                                    if has_local_material(kp):
+                                        return True
+                                else:
+                                    for kv in kp.values():
+                                        if type(kv) is list:
+                                            for item in kv:
+                                                if isinstance(item, _CONTAINERS) and has_local_material(item):
+                                                    return True
+                                        elif isinstance(kv, _CONTAINERS) and has_local_material(kv):
+                                            return True
+                elif isinstance(bv, _CONTAINERS) and has_local_material(bv):
+                    return True
+    uncertainty = result.get("uncertainty")
+    if uncertainty is not None:
+        if type(uncertainty) is not list and type(uncertainty) is not tuple:
+            if isinstance(uncertainty, _CONTAINERS) and has_local_material(uncertainty):
+                return True
+        else:
+            for u in uncertainty:
+                if isinstance(u, _CONTAINERS) and has_local_material(u):
+                    return True
+    for k, v in result.items():
+        if k not in _VERIFIED_RES_CHECKED_KEYS and isinstance(v, _CONTAINERS):
+            if has_local_material(v):
+                return True
+    return False
+
+
 def _question_has_local_material(q, has_local_material):
-    """Shallow/direct local-material check with exact fallback on unexpected keys."""
+    """Shallow/direct local-material check with exact fallback on unexpected keys or containers."""
+    if type(q) is not dict:
+        return isinstance(q, _CONTAINERS) and has_local_material(q)
     if not (q.keys() <= _VERIFIED_Q_KNOWN_KEYS):
         if not q.keys().isdisjoint(_LOCAL_MATERIAL_NON_KIND_KEYS) or q.get("kind") in _LOCAL_MATERIAL_BAD_KINDS:
-            if has_local_material(q):
-                return True
-        for k in q.keys() - _VERIFIED_Q_KNOWN_KEYS:
-            v = q[k]
-            if isinstance(v, (dict, list, tuple)) and has_local_material(v):
-                return True
+            return has_local_material(q)
     result = q.get("result")
     if result is not None and _result_has_local_material(result, has_local_material):
         return True
-    for ref in q.get("source_refs") or ():
-        if type(ref) is not dict or not (ref.keys() <= _VERIFIED_REF_KNOWN_KEYS):
-            if has_local_material(ref):
-                return True
-    for dep in q.get("transcript_dependencies") or ():
-        if type(dep) is not dict or not (dep.keys() <= _VERIFIED_REF_KNOWN_KEYS):
-            if has_local_material(dep):
-                return True
+    if _refs_have_local_material(q.get("source_refs"), has_local_material):
+        return True
+    if _refs_have_local_material(q.get("transcript_dependencies"), has_local_material):
+        return True
     anchor = q.get("anchor_ref")
-    if anchor is not None and (type(anchor) is not dict or not (anchor.keys() <= _VERIFIED_REF_KNOWN_KEYS)):
-        if has_local_material(anchor):
-            return True
+    if anchor is not None and _ref_has_local_material(anchor, has_local_material):
+        return True
     history = q.get("history")
-    if history:
-        for item in history:
-            if type(item) is not dict or not (item.keys() <= _VERIFIED_HISTORY_KNOWN_KEYS):
-                if has_local_material(item):
-                    return True
-            elif item.get("result") is not None and _result_has_local_material(item["result"], has_local_material):
+    if history is not None:
+        if type(history) is not list and type(history) is not tuple:
+            if isinstance(history, _CONTAINERS) and has_local_material(history):
+                return True
+        else:
+            for item in history:
+                if type(item) is not dict or not (item.keys() <= _VERIFIED_HISTORY_KNOWN_KEYS):
+                    if has_local_material(item):
+                        return True
+                else:
+                    if item.get("result") is not None and _result_has_local_material(item["result"], has_local_material):
+                        return True
+                    for hk, hv in item.items():
+                        if hk != "result" and isinstance(hv, _CONTAINERS) and has_local_material(hv):
+                            return True
+    for k, v in q.items():
+        if k not in _VERIFIED_Q_CHECKED_KEYS and isinstance(v, _CONTAINERS):
+            if has_local_material(v):
                 return True
     return False
 
@@ -2422,7 +2503,7 @@ def finish(wb, actor, work, result):
         )
     wb.publish_index(m["id"])
     if hasattr(wb, "_notify_work"):
-        wb._notify_work()
+        wb._notify_work("learning")
     return owner  # Caller releases the provider lock before optional local archive I/O.
 
 

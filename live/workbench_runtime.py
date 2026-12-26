@@ -1598,6 +1598,7 @@ class WorkbenchRuntime:
         self.learning_job = None
         self.refiner_job = None
         self.next_learning_check = 0
+        self.next_refiner_check = 0
         # Keep the task identity until its local outcome has been recorded.
         # A done Future can still contain a failed SQLite write.
         self.worker_tasks = {}
@@ -1612,10 +1613,19 @@ class WorkbenchRuntime:
         if hasattr(workbench, "on_work_available"):
             workbench.on_work_available = self.notify
 
-    def notify(self):
-        self.next_audio_check = 0
-        self.next_reading_check = 0
-        self.next_learning_check = 0
+    def notify(self, *, reset_throttles=False, scopes=()):
+        if reset_throttles:
+            self.next_audio_check = 0
+            self.next_reading_check = 0
+            self.next_learning_check = 0
+        elif scopes:
+            scope_set = (scopes,) if isinstance(scopes, str) else scopes
+            if "audio" in scope_set:
+                self.next_audio_check = 0
+            if "reading" in scope_set:
+                self.next_reading_check = 0
+            if "learning" in scope_set:
+                self.next_learning_check = 0
         self.wake_event.set()
 
     @classmethod
@@ -1675,7 +1685,7 @@ class WorkbenchRuntime:
             self.model, self.researcher = services
             self.wb.capabilities.update(caps)
             self.retire_configuration(previous, services)
-        self.notify()
+        self.notify(scopes=("learning",))
 
     def start(self, *, maintain_attachment_index=False):
         self.lock.acquire(timeout=0)
@@ -1737,6 +1747,14 @@ class WorkbenchRuntime:
                 return recipient["recipient_id"] if recipient is not None else ""
         return self.wb.meeting_ask.current_recipient()["recipient_id"]
 
+    def _run_learning(self, actor, work, service):
+        advanced = self._learn(actor, work, service)
+        if advanced is True:
+            self.next_learning_check = 0
+        else:
+            self.next_learning_check = max(self.next_learning_check, time.monotonic() + 1)
+        return advanced
+
     def _tick_learning(self):
         if (self.stop_event.is_set() or not isinstance(self.model, TextModel)
                 or not hasattr(self.wb, "meeting_ask") or time.monotonic() < self.next_learning_check
@@ -1750,9 +1768,8 @@ class WorkbenchRuntime:
             for actor in self.principals():
                 work = self.wb.business_memory.claim(actor, recipient)
                 if work:
-                    self.learning_job = self._submit_worker(self.learning_pool, "learning", self._learn,
+                    self.learning_job = self._submit_worker(self.learning_pool, "learning", self._run_learning,
                                                             actor, work, service)
-                    self.next_learning_check = 0
                     return True
         return False
 
@@ -1952,7 +1969,7 @@ class WorkbenchRuntime:
                                               memory_phase="collect" if collection_counts is not None else None,
                                               usage_stage="learning_collect", **callbacks)
         except LearningPaused:
-            return
+            return False
         except RequestOutcomeUnknown:
             error = "outcome_unknown"
         except (ValueError, ValidationError) as exc:
@@ -1968,8 +1985,9 @@ class WorkbenchRuntime:
         except (LiveError, OSError, RuntimeError, requests.RequestException):
             error = "request_failed"
         with self.wb.provider_settings.lock:
-            memory.finish(actor, work, self._recipient_for(service), entries=entries, reviewed=reviewed, error=error,
-                          issues=issues, collection_counts=collection_counts, review_repair=review_repair)
+            return bool(memory.finish(actor, work, self._recipient_for(service), entries=entries, reviewed=reviewed,
+                                      error=error, issues=issues, collection_counts=collection_counts,
+                                      review_repair=review_repair))
 
     def _with_memory(self, actor, work, service, texts, *, detection=False):
         if not isinstance(service, TextModel) or not hasattr(self.wb, "meeting_ask"):
@@ -2015,6 +2033,22 @@ class WorkbenchRuntime:
         if self._recipient_for(service) != work["memory_recipient"]:
             raise MemoryContextChanged()
 
+    def _run_audio_archive(self, _actor, work, _service):
+        ok = self.wb.archive_recording(work["meeting_id"], work["recording_id"])
+        if ok is not False:
+            self.next_audio_check = 0
+        else:
+            self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+        return ok
+
+    def _run_audio_merge(self, _actor, work, _service):
+        ok = self.wb.merge_meeting_audio(work["meeting_id"])
+        if ok is not False:
+            self.next_audio_check = 0
+        else:
+            self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+        return ok
+
     def _tick(self):
         if self.stop_event.is_set():
             return False
@@ -2030,12 +2064,11 @@ class WorkbenchRuntime:
                 self.audio_job = self._submit_worker(
                     self.audio_pool,
                     "audio_archive",
-                    lambda _a, w, _s: self.wb.archive_recording(w["meeting_id"], w["recording_id"]),
+                    self._run_audio_archive,
                     None,
                     {"meeting_id": track[0], "recording_id": track[1]},
                     None,
                 )
-                self.next_audio_check = 0
                 submitted = True
             else:
                 merge_mid = self.wb.next_audio_merge()
@@ -2043,12 +2076,11 @@ class WorkbenchRuntime:
                     self.audio_job = self._submit_worker(
                         self.audio_pool,
                         "audio_merge",
-                        lambda _a, w, _s: self.wb.merge_meeting_audio(w["meeting_id"]),
+                        self._run_audio_merge,
                         None,
                         {"meeting_id": merge_mid},
                         None,
                     )
-                    self.next_audio_check = 0
                     submitted = True
         self.research_jobs = {job for job in self.research_jobs if not job.done()}
         active_research_leases = {
@@ -2088,7 +2120,8 @@ class WorkbenchRuntime:
                 if work:
                     self.detection_recovery_job = self._submit_worker(self.detection_recovery_pool, "coordinator", self._coordinate, actor, work, self.model)
                     submitted = True
-            if self.model is not None and (self.refiner_job is None or self.refiner_job.done()):
+            if (self.model is not None and time.monotonic() >= self.next_refiner_check
+                    and (self.refiner_job is None or self.refiner_job.done())):
                 work = self.wb.refiner_work(actor)
                 if work:
                     self.refiner_job = self._submit_worker(self.refiner_pool, "refiner", self._refine_transcript, actor, work, self.model)
@@ -2146,6 +2179,12 @@ class WorkbenchRuntime:
                 continue
             reaped = True
             if future.cancelled() or future.exception() is not None:
+                if kind == "learning":
+                    self.next_learning_check = max(self.next_learning_check, time.monotonic() + 1)
+                elif kind in {"audio_archive", "audio_merge"}:
+                    self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+                elif kind == "refiner":
+                    self.next_refiner_check = max(self.next_refiner_check, time.monotonic() + self.error_backoff_seconds)
                 # Never replay a paid operation whose final persistence failed.
                 # The existing version/lease fences preserve newer/successful work.
                 details = local_save_failure()

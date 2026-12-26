@@ -1,9 +1,11 @@
 """50WH Round-5 regression, bit-exact parity, and 4-harsh-condition tests for:
-1. WorkbenchRuntime.notify() throttle reset, _tick_learning() reset, install_configuration() & wb.permissions() wakeups
-2. Bounded catch-up queues: Workbench.refiner_work() & Workbench.coordinator_work() (with upper time bound on distinct_utterances)
+1. WorkbenchRuntime.notify() scoped throttle reset, no live-meeting throttle collapse, no failing-worker busy-spin,
+   _tick_learning() success-only reset, install_configuration() & wb.permissions() wakeups
+2. Bounded catch-up queues: Workbench.refiner_work() (including >32-segment 15s burst pending_refinement hold)
+   & Workbench.coordinator_work() (with upper time bound on distinct_utterances)
 3. BusinessMemory hotpaths: _review_segments() filter order & pre-indexed cues, wb_bm_seg_epoch O(1) view/stats cache,
    pre-serialized UTF-8 JSON bytes on GET /live/v2/settings/business-memory, single-_view() mutation routes, and backfill IN prefetch
-4. minutes_service.verified_cards() shallow/direct local-material check with exact fallback parity
+4. minutes_service.verified_cards() shallow/direct local-material check with exact fallback parity (including history meeting_evidence)
 
 100% synthetic anonymized fixtures; never touches real user directories or keychains.
 """
@@ -130,14 +132,16 @@ def _reference_review_segments(bm, ordered, candidate, revisions):
 
 class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
     # ------------------------------------------------------------------
-    # 1. WorkbenchRuntime scheduler wakeup + throttle reset + idle backoff
+    # 1. WorkbenchRuntime scheduler wakeup + scoped throttle reset + no busy-spin
     # ------------------------------------------------------------------
-    def test_runtime_notify_clears_throttles_and_preserves_idle_backoff(self):
+    def test_runtime_scoped_notify_preserves_throttles_and_wakes_explicit_scopes(self):
         with tempfile.TemporaryDirectory(prefix="vera-r5-rt-") as tmp:
             root = Path(tmp)
             store = LiveStore(root / "state.sqlite3")
             wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
-            store.seed(fixture=True)
+            seed = store.seed(fixture=True)
+            owner = store.authenticate(seed["members"][0]["token"])
+            active_m = wb.create(owner, NewMeeting(title="防节流坍塌测试会", data_scope="synthetic"))
             from live.meeting_ask import MeetingAsk
             ps = ProviderSettings(root / "providers.json")
             wb.provider_settings = ps
@@ -153,21 +157,23 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             reading_hit = threading.Event()
             learning_hit = threading.Event()
             armed = [False]
-            learn_calls = [0]
+            counts = {"audio": 0, "reading": 0, "learning": 0}
 
             def fake_audio():
                 if armed[0]:
+                    counts["audio"] += 1
                     audio_hit.set()
                 return None
 
             def fake_reading():
                 if armed[0]:
+                    counts["reading"] += 1
                     reading_hit.set()
                 return False
 
             def fake_claim(_actor, _rec):
                 if armed[0]:
-                    learn_calls[0] += 1
+                    counts["learning"] += 1
                     learning_hit.set()
                 return None
 
@@ -185,21 +191,72 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 self.assertGreater(rt.next_reading_check, now_mono)
                 self.assertGreater(rt.next_learning_check, now_mono)
 
-                # notify() must reset all three throttles and dispatch immediately (<250ms, well below 1.7s-3.8s)
+                # Generic notify() and repeated transcript.final utterances MUST NOT collapse 1s/3s throttles!
+                rt.next_audio_check = time.monotonic() + 3.0
+                rt.next_reading_check = time.monotonic() + 1.0
+                rt.next_learning_check = time.monotonic() + 1.0
+                saved_audio = rt.next_audio_check
+                saved_reading = rt.next_reading_check
+                saved_learning = rt.next_learning_check
                 armed[0] = True
-                t0 = time.perf_counter()
                 rt.notify()
+                for i in range(5):
+                    wb.utterance(owner, active_m["id"], Utterance(segment_id=f"live-{i}", text=f"实时发言第{i}句。"))
+                time.sleep(0.25)
+                self.assertEqual(rt.next_audio_check, saved_audio, "transcript.final/notify collapsed next_audio_check")
+                self.assertEqual(rt.next_reading_check, saved_reading, "transcript.final/notify collapsed next_reading_check")
+                self.assertEqual(rt.next_learning_check, saved_learning, "transcript.final/notify collapsed next_learning_check")
+                self.assertEqual(counts, {"audio": 0, "reading": 0, "learning": 0})
+
+                # Scoped notify(scopes=("audio",)) resets ONLY audio and wakes promptly
+                audio_hit.clear()
+                t0 = time.perf_counter()
+                rt.notify(scopes=("audio",))
                 self.assertTrue(audio_hit.wait(timeout=0.5), "audio did not wake promptly")
+                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertEqual(counts["reading"], 0)
+                self.assertEqual(counts["learning"], 0)
+
+                # Scoped notify(scopes=("reading",)) resets ONLY reading and wakes promptly
+                rt.next_audio_check = time.monotonic() + 3.0
+                rt.next_learning_check = time.monotonic() + 1.0
+                reading_hit.clear()
+                t0 = time.perf_counter()
+                rt.notify(scopes=("reading",))
                 self.assertTrue(reading_hit.wait(timeout=0.5), "reading did not wake promptly")
+                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertEqual(counts["learning"], 0)
+
+                # Scoped notify(scopes=("learning",)) resets ONLY learning and wakes promptly
+                rt.next_audio_check = time.monotonic() + 3.0
+                rt.next_reading_check = time.monotonic() + 1.0
+                learning_hit.clear()
+                t0 = time.perf_counter()
+                rt.notify(scopes=("learning",))
                 self.assertTrue(learning_hit.wait(timeout=0.5), "learning did not wake promptly")
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertLess(time.perf_counter() - t0, 0.2)
+
+                # Explicit reset_throttles=True resets all three and dispatches immediately
+                rt.next_audio_check = time.monotonic() + 3.0
+                rt.next_reading_check = time.monotonic() + 1.0
+                rt.next_learning_check = time.monotonic() + 1.0
+                audio_hit.clear()
+                reading_hit.clear()
+                learning_hit.clear()
+                t0 = time.perf_counter()
+                rt.notify(reset_throttles=True)
+                self.assertTrue(audio_hit.wait(timeout=0.5))
+                self.assertTrue(reading_hit.wait(timeout=0.5))
+                self.assertTrue(learning_hit.wait(timeout=0.5))
+                self.assertLess(time.perf_counter() - t0, 0.2)
 
                 # Without further notify(), idle loop must back off (no busy-spin)
                 armed[0] = False
+                wb.control(owner, active_m["id"], "end")
                 ticks = [0]
                 orig_tick = rt.tick
                 rt.tick = lambda: (ticks.__setitem__(0, ticks[0] + 1), orig_tick())[1]
-                time.sleep(0.1)
+                time.sleep(0.15)
                 before_ticks = ticks[0]
                 time.sleep(1.2)
                 self.assertLessEqual(ticks[0] - before_ticks, 4, "runtime loop busy-spun while idle")
@@ -207,7 +264,87 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 rt.close()
                 store.close()
 
-    def test_tick_learning_clears_next_learning_check_on_claim_and_install_config_wakes(self):
+    def test_failing_workers_do_not_busy_spin_and_explicit_callers_wake_scopes(self):
+        with tempfile.TemporaryDirectory(prefix="vera-r5-nospin-") as tmp:
+            root = Path(tmp)
+            store = LiveStore(root / "state.sqlite3")
+            wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
+            seed = store.seed(fixture=True)
+            owner = store.authenticate(seed["members"][0]["token"])
+            m = wb.create(owner, NewMeeting(title="失败防空转测试会", data_scope="synthetic"))
+            wb.utterance(owner, m["id"], Utterance(segment_id="s1", text="用于验证失败任务不空转。"))
+            wb.control(owner, m["id"], "end")
+
+            from live.meeting_ask import MeetingAsk
+            ps = ProviderSettings(root / "providers.json")
+            wb.provider_settings = ps
+            wb.meeting_ask = MeetingAsk(wb, ps)
+            rt = WorkbenchRuntime(wb)
+            dummy_model = object.__new__(TextModel)
+            dummy_model.config = ps.current.model
+            dummy_model.close = lambda: None
+            rt.model = dummy_model
+            rt._recipient_for = lambda _svc, **_kw: "synth-rec"
+
+            # (a) Learning worker returning False (error) must NOT clear next_learning_check or busy-spin
+            learn_attempts = [0]
+            learn_started = threading.Event()
+
+            def always_claim(_actor, _rec):
+                learn_attempts[0] += 1
+                learn_started.set()
+                return {"meeting_id": m["id"], "recipient_id": "synth-rec", "before": [], "segments": [], "after": []}
+
+            wb.business_memory.claim = always_claim
+            wb.business_memory.finish = lambda *_a, **_kw: False
+            rt._learn = lambda *_a: False
+            wb.next_audio_archive = lambda: None
+            wb.next_audio_merge = lambda: None
+
+            rt.start()
+            try:
+                self.assertTrue(learn_started.wait(timeout=0.5))
+                time.sleep(0.45)
+                self.assertEqual(learn_attempts[0], 1, f"failing learning worker busy-spun ({learn_attempts[0]} claims)")
+                self.assertGreater(rt.next_learning_check, time.monotonic())
+
+                # (b) Learning worker raising RuntimeError without advancing cursor must NOT busy-spin
+                learn_attempts[0] = 0
+                learn_started.clear()
+
+                def crashing_learn(*_args):
+                    raise RuntimeError("synthetic worker crash without advancing cursor")
+
+                rt._learn = crashing_learn
+                rt.notify(scopes=("learning",))
+                self.assertTrue(learn_started.wait(timeout=0.5))
+                time.sleep(0.45)
+                self.assertEqual(learn_attempts[0], 1, f"crashing learning worker busy-spun ({learn_attempts[0]} claims)")
+                self.assertGreater(rt.next_learning_check, time.monotonic())
+
+                # (c) Audio archive worker raising RuntimeError without changing archive_state must NOT busy-spin
+                wb.business_memory.claim = lambda *_a: None
+                audio_attempts = [0]
+                audio_started = threading.Event()
+
+                def always_audio():
+                    audio_attempts[0] += 1
+                    audio_started.set()
+                    return (m["id"], "ep1:microphone")
+
+                wb.next_audio_archive = always_audio
+                wb.archive_recording = lambda *_a: (_ for _ in ()).throw(RuntimeError("synthetic audio crash"))
+                rt._fail_unhandled_audio_archive = lambda *_a: None  # Simulate cursor/state not advancing
+                rt.notify(scopes=("audio",))
+                self.assertTrue(audio_started.wait(timeout=0.5))
+                time.sleep(0.45)
+                self.assertEqual(audio_attempts[0], 1, f"crashing audio worker busy-spun ({audio_attempts[0]} runs)")
+                self.assertGreater(rt.next_audio_check, time.monotonic())
+            finally:
+                rt.close()
+                store.close()
+
+    def test_tick_learning_clears_next_learning_check_only_on_success_and_explicit_wakes(self):
         with tempfile.TemporaryDirectory(prefix="vera-r5-learn-cfg-") as tmp:
             root = Path(tmp)
             store = LiveStore(root / "state.sqlite3")
@@ -221,6 +358,7 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             rt = WorkbenchRuntime(wb)
             cfg_woke = threading.Event()
             perm_woke = threading.Event()
+            learn_woke = threading.Event()
             mode = ["idle"]
 
             def spy_summary(_actor):
@@ -240,12 +378,18 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 # Let idle_wait back off well past 1.0s
                 time.sleep(1.2)
 
-                # install_configuration() must wake immediately
+                # install_configuration() must wake immediately and reset learning throttle (not audio/reading)
+                rt.next_audio_check = time.monotonic() + 3.0
+                rt.next_reading_check = time.monotonic() + 1.0
+                rt.next_learning_check = time.monotonic() + 1.0
+                saved_audio, saved_reading = rt.next_audio_check, rt.next_reading_check
                 mode[0] = "cfg"
                 t0 = time.perf_counter()
                 rt.install_configuration((object(), None), {"model_enabled": True})
                 self.assertTrue(cfg_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertLess(time.perf_counter() - t0, 0.2)
+                self.assertEqual(rt.next_audio_check, saved_audio)
+                self.assertEqual(rt.next_reading_check, saved_reading)
 
                 # Let idle_wait back off again, then permissions() must wake immediately
                 mode[0] = "idle"
@@ -254,26 +398,73 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 t0 = time.perf_counter()
                 wb.permissions(owner, m["id"], MeetingPermissions(model=True, search=False, auto_search=False))
                 self.assertTrue(perm_woke.wait(timeout=0.5))
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertLess(time.perf_counter() - t0, 0.2)
 
-                # Verify _tick_learning() clears next_learning_check when claiming work
+                # Verify explicit business_memory configure/backfill/control_learning wake learning immediately
                 from live.meeting_ask import MeetingAsk
                 ps = ProviderSettings(root / "providers.json")
                 wb.provider_settings = ps
                 wb.meeting_ask = MeetingAsk(wb, ps)
+                rec_id = wb.meeting_ask.current_recipient()["recipient_id"]
                 dummy_model = object.__new__(TextModel)
                 dummy_model.config = ps.current.model
                 dummy_model.close = lambda: None
                 rt.model = dummy_model
-                rt._recipient_for = lambda _svc, **_kw: "synth-rec"
-                rt.next_learning_check = 0
-                rt._learn = lambda *_args: None
-                wb.business_memory.claim = lambda _a, _r: {"meeting_id": m["id"], "recipient_id": "synth-rec", "before": [], "segments": [], "after": []}
-                self.assertTrue(rt._tick_learning())
-                self.assertEqual(rt.next_learning_check, 0)
-                rt.learning_job.result(timeout=5)
+                rt._recipient_for = lambda _svc, **_kw: rec_id
+
+                def spy_claim(_a, _r):
+                    if mode[0] == "learn":
+                        learn_woke.set()
+                    return None
+
+                wb.business_memory.claim = spy_claim
+                mode[0] = "learn"
+                rt.next_learning_check = time.monotonic() + 10.0
+                t0 = time.perf_counter()
+                wb.business_memory.configure(owner, rec_id, True, realtime=True, history=True, artifact_contract=1)
+                self.assertTrue(learn_woke.wait(timeout=0.5))
+                self.assertLess(time.perf_counter() - t0, 0.2)
+
+                learn_woke.clear()
+                rt.next_learning_check = time.monotonic() + 10.0
+                t0 = time.perf_counter()
+                wb.business_memory.backfill(owner, rec_id, [m["id"]])
+                self.assertTrue(learn_woke.wait(timeout=0.5))
+                self.assertLess(time.perf_counter() - t0, 0.2)
+
+                wb.business_memory.control_learning(owner, rec_id, "pause")
+                learn_woke.clear()
+                rt.next_learning_check = time.monotonic() + 10.0
+                t0 = time.perf_counter()
+                wb.business_memory.control_learning(owner, rec_id, "resume")
+                self.assertTrue(learn_woke.wait(timeout=0.5))
+                self.assertLess(time.perf_counter() - t0, 0.2)
             finally:
                 rt.close()
+
+            # Direct unit check: _tick_learning() clears next_learning_check ONLY after _learn returns True (not on submit or False)
+            rt2 = WorkbenchRuntime(wb)
+            try:
+                rt2.model = dummy_model
+                rt2._recipient_for = lambda _svc, **_kw: rec_id
+                gate = threading.Event()
+                wb.business_memory.claim = lambda _a, _r: {"meeting_id": m["id"], "recipient_id": rec_id, "before": [], "segments": [], "after": []}
+                rt2._learn = lambda *_args: (gate.wait(timeout=2), True)[1]
+                rt2.next_learning_check = 0
+                self.assertTrue(rt2._tick_learning())
+                self.assertGreater(rt2.next_learning_check, time.monotonic(), "must not zero next_learning_check before success")
+                gate.set()
+                self.assertTrue(rt2.learning_job.result(timeout=5))
+                self.assertEqual(rt2.next_learning_check, 0, "must clear next_learning_check after successful advance")
+
+                # On error (False), next_learning_check stays throttled in the future
+                rt2._learn = lambda *_args: False
+                rt2.next_learning_check = 0
+                self.assertTrue(rt2._tick_learning())
+                self.assertFalse(rt2.learning_job.result(timeout=5))
+                self.assertGreater(rt2.next_learning_check, time.monotonic())
+            finally:
+                rt2.close()
                 store.close()
 
     # ------------------------------------------------------------------
@@ -354,13 +545,29 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 store._put(db, "wb_segment", f"{mid}:seg-0200", tail_seg)
             self.assertIsNone(wb.refiner_work(agent))
 
-            # Clear fresh pending_refinement -> refiner_work drains all 180 eligible segments in exact 3-item batches
+            # 2a-bis. >32 fresh segments arriving within 15s MUST NOT miss a <15s pending_refinement segment beyond tail-32!
+            fresh_base = time.time() - 4.0
             with store.transaction() as db:
                 tail_seg = store._get(db, "wb_segment", f"{mid}:seg-0200")
                 tail_seg.pop("asr_state", None)
-                tail_seg["received_at"] = now + 20.0
-                tail_seg["first_received_at"] = now + 20.0
                 store._put(db, "wb_segment", f"{mid}:seg-0200", tail_seg)
+                for j in range(156, 201):
+                    s_row = store._get(db, "wb_segment", f"{mid}:seg-{j:04d}")
+                    s_row["received_at"] = fresh_base + (j - 156) * 0.05
+                    s_row["first_received_at"] = s_row["received_at"]
+                    if j == 158:  # 42 segments behind tail -> outside first 32-row page
+                        s_row["asr_state"] = "pending_refinement"
+                    store._put(db, "wb_segment", f"{mid}:seg-{j:04d}", s_row)
+            self.assertIsNone(wb.refiner_work(agent))
+
+            # Clear fresh pending_refinement & restore timestamps -> refiner_work drains all 180 eligible segments
+            with store.transaction() as db:
+                for j in range(156, 201):
+                    s_row = store._get(db, "wb_segment", f"{mid}:seg-{j:04d}")
+                    s_row.pop("asr_state", None)
+                    s_row["received_at"] = now + j * 0.1
+                    s_row["first_received_at"] = now + j * 0.1
+                    store._put(db, "wb_segment", f"{mid}:seg-{j:04d}", s_row)
 
             seen_refiner = []
             while True:
@@ -648,15 +855,45 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             {**base, "id": "t-kp-vault", "result": {**base["result"], "brief": {**base["result"]["brief"], "key_points": [{"kind": "vault_derived"}]}}},
             {**base, "id": "t-ref-doc", "source_refs": [{"segment_id": "s1", "revision": 1, "anchor_kind": "document"}]},
             {**base, "id": "t-hist-vault", "history": [{"version": 1, "result": {"vault_lineage": {"block_id": "b1"}}}]},
+            # Re-verified question: top-level meeting_evidence cleared, history[0]["result"]["meeting_evidence"] tainted!
+            {
+                **base,
+                "id": "t-hist-me-vault",
+                "result": {**base["result"], "meeting_evidence": []},
+                "history": [{"version": 1, "result": {"meeting_evidence": [{"vault_id": "v-hist-1"}]}}],
+            },
+            {
+                **base,
+                "id": "t-hist-me-refdoc",
+                "result": {**base["result"], "meeting_evidence": None},
+                "history": [{"version": 1, "result": {"meeting_evidence": [{"doc_id": "local-hist-2"}]}}],
+            },
+            # Adversarial nested containers inside whitelisted keys
+            {**base, "id": "t-q-whitelisted-dict", "error": {"vault_id": "v-err"}},
+            {**base, "id": "t-res-whitelisted-dict", "result": {**base["result"], "answer": {"vault_lineage": {}}}},
+            {**base, "id": "t-res-sources-dict", "result": {**base["result"], "sources": {"k": {"vault_id": "v-src-dict"}}}},
+            {**base, "id": "t-src-nested-val", "result": {**base["result"], "sources": [{**base["result"]["sources"][0], "text": {"doc_id": "ref-nested"}}]}},
+            {**base, "id": "t-clm-nested-val", "result": {**base["result"], "claims": [{**base["result"]["claims"][0], "quote": {"local_material_only": True}}]}},
+            {**base, "id": "t-brief-nested-val", "result": {**base["result"], "brief": {**base["result"]["brief"], "short_answer": {"vault_context": {}}}}},
+            {**base, "id": "t-kp-claim-idx-dict", "result": {**base["result"], "brief": {**base["result"]["brief"], "key_points": [{"text": "要点", "kind": "fact", "claim_indices": [0, {"vault_id": "v-kp"}]}]}}},
+            {**base, "id": "t-hist-whitelisted-title", "history": [{"version": 1, "title": {"reference_documents": ["secret.md"]}, "result": None}]},
+            {**base, "id": "t-ref-nested-source", "source_refs": [{"segment_id": "s1", "revision": 1, "source": {"vault_id": "v-ref"}}]},
             {**base, "id": "t-unsafe-url", "result": {**base["result"], "sources": [{**base["result"]["sources"][0], "url": "https://example.org/bad\nurl"}]}},
         ]
+        direct_only_traps = [
+            {**base, "id": "t-ref-nested-quote", "source_refs": [{"segment_id": "s1", "revision": 1, "quote": {"vault_id": "v-ref"}}]},
+            {**base, "id": "t-source-refs-dict", "source_refs": {"a": {"vault_id": "v-refs-dict"}}},
+        ]
         # Verify exact parity between _question_has_local_material and has_local_material on every case
-        for case in (base, *traps):
+        for case in (base, *traps, *direct_only_traps):
+            expected = has_local_material(case)
             self.assertEqual(
                 _question_has_local_material(case, has_local_material),
-                has_local_material(case),
+                expected,
                 f"mismatch on {case['id']}",
             )
+            if case["id"] in {"t-hist-me-vault", "t-hist-me-refdoc"}:
+                self.assertTrue(expected, f"{case['id']} must be flagged as local material")
 
         class _App:
             def _items(self, *_args):
@@ -754,12 +991,13 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 time.sleep(0.12)  # Simulated slow upstream LLM latency
                 if len(job_times) >= 2:
                     second_done.set()
+                return True
 
             bm.claim = slow_claim
             rt._learn = slow_learn
             rt.start()
             try:
-                rt.notify()
+                rt.notify(scopes=("learning",))
                 self.assertTrue(second_done.wait(timeout=1.5), "back-to-back slow learning jobs stalled on throttle")
                 # Gap between job 1 and job 2 must be ~0.12s (LLM latency), NOT >= 1.0s throttle!
                 self.assertLess(job_times[1] - job_times[0], 0.6)

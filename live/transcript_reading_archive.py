@@ -518,7 +518,7 @@ class TranscriptReadingArchive:
             self._event(db, meeting, "transcript_reading.retry", {})
             self._save(db, meeting)
         self.publish_transcript_reading(mid)
-        self._notify_work()
+        self._notify_work("reading")
         with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})

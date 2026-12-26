@@ -386,11 +386,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._save(db, m)
         self._cleanup_empty_legacy_temp_registry(configured_root)
 
-    def _notify_work(self):
+    def _notify_work(self, *scopes):
         callback = getattr(self, "on_work_available", None)
         if callable(callback):
             try:
-                callback()
+                if scopes:
+                    try:
+                        callback(scopes=scopes)
+                    except TypeError:
+                        callback()
+                else:
+                    callback()
             except Exception:
                 pass
 
@@ -949,6 +955,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._end_attempt(db, m, "failed", "context_changed")
             if m["title"] != title:
                 invalidate_reading(m, source_changed=False)
+                reading_invalidated = bool(m.get("transcript_reading"))
+            else:
+                reading_invalidated = False
             m.update(title=title, renamed_at=time.time())
             if summary.get("error") == "context_changed" and not (summary.get("has_result") or summary.get("result")):
                 from live.meeting_archive import final_segments, render_summary
@@ -958,7 +967,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         # Keep the directory stable: recordings and in-flight tasks own its path.
         self.publish_index(mid)
-        self._notify_work()
+        self._notify_work("reading") if reading_invalidated else self._notify_work()
         return self._redact_meeting_for_role(m, "owner")
 
     def _deletion_directory(self, db, meeting):
@@ -2240,7 +2249,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
             if old_model != new_model:
                 self.business_memory.invalidate_source(db, m)
-        self._notify_work()
+        self._notify_work("learning")
         return m
 
     def utterance(self, principal, mid, value):
@@ -2669,7 +2678,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if is_transcript and (value.type != "transcript.interim" or interim_ack is not None):
             self._notify_work()
         elif (value.type == "audio.status" and value.state == "stopped") or (value.type == "audio.recording" and m["state"] == "ended"):
-            self._notify_work()
+            if value.type == "audio.recording" and m["state"] == "ended" and m.get("transcript_reading"):
+                self._notify_work("audio", "reading")
+            else:
+                self._notify_work("audio")
         return event
 
     def _refs(self, db, m, refs):
@@ -2917,10 +2929,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 "apply_terms_to_summary": bool(q.get("summary_term_correction")),
             })
             self._save(db, m)
-            if m["state"] == "ended" and stored_meeting_evidence:
+            refreshed_learning = bool(m["state"] == "ended" and stored_meeting_evidence)
+            if refreshed_learning:
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
-        self._notify_work()
+        self._notify_work("learning") if refreshed_learning else self._notify_work()
         return self._redact_question_for_role(q, actor["role"])
 
     def action(self, principal, qid, value):
@@ -2978,10 +2991,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 event_payload["summary_term_correction_cleared"] = True
             self._event(db, m, "question." + value.action, event_payload)
             self._save(db, m)
-            if (m["state"] == "ended" and was_completed and q["state"] != "completed"
-                    and (q.get("result") or {}).get("meeting_evidence")):
+            refreshed_learning = bool(
+                m["state"] == "ended" and was_completed and q["state"] != "completed"
+                and (q.get("result") or {}).get("meeting_evidence")
+            )
+            if refreshed_learning:
                 self.business_memory.refresh_learning_sources(db, m)
-        self._notify_work()
+        self._notify_work("learning") if refreshed_learning else self._notify_work()
         return self._redact_question_for_role(q, actor["role"])
 
     def control(self, principal, mid, action):
@@ -3053,7 +3069,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         if action == "end":
             result = self.archive_meeting(mid, trigger_claim_audit=True)
-            self._notify_work()
+            self._notify_work("audio", "reading", "learning")
             return self._redact_meeting_for_role(result, actor["role"])
         if action in {"resume_research", "retry_coordinator"}:
             self._notify_work()
@@ -3621,11 +3637,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 **self._diag_attempt_fields(q["version"], q["generation"]),
             })
             self._save(db, m)
-            if m["state"] == "ended" and q["state"] == "completed" and not q.get("memory_used") and refs:
+            refreshed_learning = bool(m["state"] == "ended" and q["state"] == "completed" and not q.get("memory_used") and refs)
+            if refreshed_learning:
                 self.business_memory.refresh_learning_sources(db, m)
         self._clear_ephemeral_question(q["id"])
         self.publish(did)
-        self._notify_work()
+        self._notify_work("learning") if refreshed_learning else self._notify_work()
         return q
 
     def _release_stale_running_lease(self, db, m, q, *, allow_requeue=False, terminal_code="outcome_unknown", details=None):
@@ -4657,25 +4674,38 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if last_seen_seq == cursor and not batch:
                     continue
                 if not has_pending_refinement and not exhausted:
-                    for (raw_tail,) in db.execute(
-                        """SELECT s.data FROM (
-                               SELECT id FROM wb_segment_meta
-                               WHERE meeting_id=? AND type='transcript.final'
-                                 AND transcript_disputed=0 AND event_seq>?
-                               ORDER BY event_seq DESC LIMIT 32
-                           ) AS tail
-                           JOIN records AS s ON s.kind='wb_segment' AND s.id=tail.id
-                           WHERE json_extract(s.data,'$.asr_state')='pending_refinement'""",
-                        (m["id"], last_seen_seq),
-                    ):
-                        s_tail = json.loads(raw_tail)
-                        if (
-                            now_refiner_ts
-                            - min(s_tail.get("first_received_at", s_tail.get("received_at", 0)), s_tail.get("received_at", 0))
-                            < 15.0
-                        ):
-                            has_pending_refinement = True
+                    tail_upper_seq = 1 << 62
+                    while True:
+                        tail_rows = db.execute(
+                            """SELECT tail.event_seq,
+                                      json_extract(s.data,'$.asr_state'),
+                                      json_extract(s.data,'$.received_at'),
+                                      json_extract(s.data,'$.first_received_at')
+                               FROM (
+                                   SELECT id, event_seq FROM wb_segment_meta
+                                   WHERE meeting_id=? AND type='transcript.final'
+                                     AND transcript_disputed=0 AND event_seq>? AND event_seq<?
+                                   ORDER BY event_seq DESC LIMIT 32
+                               ) AS tail
+                               JOIN records AS s ON s.kind='wb_segment' AND s.id=tail.id
+                               ORDER BY tail.event_seq DESC""",
+                            (m["id"], last_seen_seq, tail_upper_seq),
+                        ).fetchall()
+                        if not tail_rows:
                             break
+                        for _seq, asr_state, recv_at, first_recv_at in tail_rows:
+                            if asr_state == "pending_refinement":
+                                recv_ts = recv_at or 0
+                                first_ts = recv_ts if first_recv_at is None else first_recv_at
+                                if now_refiner_ts - min(first_ts, recv_ts) < 15.0:
+                                    has_pending_refinement = True
+                                    break
+                        if has_pending_refinement or len(tail_rows) < 32:
+                            break
+                        oldest_seq, _, oldest_recv, _ = tail_rows[-1]
+                        if now_refiner_ts - (oldest_recv or 0) >= 20.0 or oldest_seq >= tail_upper_seq:
+                            break
+                        tail_upper_seq = oldest_seq
                 if has_pending_refinement:
                     continue
                 if not batch:

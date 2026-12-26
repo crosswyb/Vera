@@ -988,6 +988,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             result["archive_pending"] = True
         if self.publish_index(mid) == "save_failed":
             result["archive_pending"] = True
+        self._notify_work("learning")
         return result
 
     def start_recording(self, principal, mid, value):
@@ -1229,7 +1230,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid, reading_refresh=deferred_import)
         if named := getattr(self, "speaker_named_reading", None):
             named.sweep(mid)
-        self._notify_work()
+        notify_scopes = []
+        if m["state"] == "ended":
+            notify_scopes.extend(("audio", "learning"))
+        if (m.get("transcript_reading") or {}).get("state") == "pending":
+            notify_scopes.append("reading")
+        self._notify_work(*notify_scopes)
         return m
 
     def _summary_term_corrections(self, db, meeting, segments, *, questions=None):
@@ -1641,6 +1647,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if result is not None:
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
+        if result is not None:
+            self._notify_work("learning")
 
     def retry_summary(self, principal, mid, *, regenerate=False, v2=False):
         with self.store.transaction() as db:
@@ -1791,14 +1799,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             self._save(db, m)
         if pending_minutes:
             if wake_recordings:
-                self._notify_work()
+                self._notify_work("audio")
             saved = self._complete_revision_export(mid)
             self.publish_index(mid)
             require(saved, "修订已保存，纪要文件暂未写入，请检查本机目录后重试", 409)
             with self.store.read_transaction() as db:
                 return self._meeting(db, principal, mid)
         archived = self.archive_meeting(mid)
-        self._notify_work()
+        self._notify_work("audio", "reading")
         return archived
 
     def request_merged_audio(self, principal, mid):
@@ -1817,7 +1825,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             merged["state"] = "pending"
             m["merged_audio"] = merged
             self._save(db, m)
-        self._notify_work()
+        self._notify_work("audio")
         return merged
 
     def _flush_pending_transcript_archive(self, mid, *, force_reading=False):
