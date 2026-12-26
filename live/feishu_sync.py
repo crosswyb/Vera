@@ -502,6 +502,8 @@ class FeishuSync:
             'wb_feishu_dispatch',
             'wb_feishu_versions',
             'idx_feishu_job_proj_created',
+            'idx_feishu_job_mtg_pending',
+            'idx_feishu_job_awaiting',
             'idx_feishu_receipt_proj_del',
             'idx_feishu_receipt_exp',
         )
@@ -511,7 +513,9 @@ class FeishuSync:
                 for row in db.execute(
                     """SELECT name FROM sqlite_master WHERE type='index'
                        AND name IN ('wb_feishu_dispatch','wb_feishu_versions',
-                                    'idx_feishu_job_proj_created','idx_feishu_receipt_proj_del',
+                                    'idx_feishu_job_proj_created',
+                                    'idx_feishu_job_mtg_pending','idx_feishu_job_awaiting',
+                                    'idx_feishu_receipt_proj_del',
                                     'idx_feishu_receipt_exp')"""
                 )
             }
@@ -526,6 +530,10 @@ class FeishuSync:
                     db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
                 if "idx_feishu_job_proj_created" not in existing:
                     db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                if "idx_feishu_job_mtg_pending" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_mtg_pending ON records(json_extract(data,'$.meeting_id'), json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state') IN ('awaiting','unknown')")
+                if "idx_feishu_job_awaiting" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_awaiting ON records(json_extract(data,'$.project_id'), coalesce(json_extract(data,'$.created_at'), 0) DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='awaiting'")
                 if "idx_feishu_receipt_proj_del" not in existing:
                     db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
                 if "idx_feishu_receipt_exp" not in existing:

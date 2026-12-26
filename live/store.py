@@ -17,6 +17,7 @@ import unicodedata
 import uuid
 import weakref
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 from filelock import FileLock
@@ -132,6 +133,12 @@ WB_SEG_REORDERED_WHERE = (
     " AND (json_extract(data,'$.event_seq') IS NULL"
     "      OR json_extract(data,'$.transcript_order') != json_extract(data,'$.event_seq'))"
 )
+# File timestamps may reorder an otherwise live meeting, even when the file
+# segment is outside the current page of event-sequence metadata.
+WB_SEG_FILE_ORDER_WHERE = (
+    "kind='wb_segment' AND json_extract(data,'$.type')='transcript.final'"
+    " AND json_extract(data,'$.source')='file' AND json_extract(data,'$.audio_start_ms') IS NOT NULL"
+)
 WB_MEETING_NESTED_PATH_WHERE = (
     "kind='wb_meeting' AND ("
     "instr(coalesce(json_extract(data,'$.directory'),''), '/') > 0"
@@ -196,9 +203,17 @@ WB_OBS_ART_KNOW_SOURCES_WHERE = (
     "kind='wb_obsidian_artifact'"
     " AND json_type(data,'$.knowledge_sources')='array'"
 )
+WB_OBS_ART_SERIES_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.series') IS NOT NULL"
+)
 WB_OBS_BIND_REUSABLE_WHERE = (
     "kind='wb_obsidian_binding'"
     " AND json_extract(data,'$.scope')='reusable'"
+)
+WB_OBS_REL_SOURCE_MID_WHERE = (
+    "kind='wb_obsidian_binding'"
+    " AND json_extract(data,'$.source_mid') IS NOT NULL"
 )
 WB_SPK_OWNER_REC_WHERE = (
     "kind IN ('wb_speaker_profile','wb_speaker_profile_sample',"
@@ -568,6 +583,8 @@ class LiveStore:
                     "idx_records_meeting_id", "idx_records_project_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_events_speech_diag", "idx_events_interim",
+                    "idx_events_non_interim_id", "idx_events_final_seg", "idx_events_prunable",
+                    "idx_events_file_watermark", "idx_wb_seg_file_order",
                     "idx_records_seg_disputed", "idx_wb_seg_relisten_support", "idx_wb_seg_manual_corr",
                     "idx_wb_m_audio_digest",
                     "idx_wb_m_summary_state_v2", "idx_wb_m_audit_state_v2", "idx_wb_m_coord_state_v2",
@@ -577,12 +594,14 @@ class LiveStore:
                     "idx_wb_seg_dual_pass",
                     "wb_feishu_dispatch", "wb_feishu_versions",
                     "idx_feishu_job_proj_created", "idx_feishu_receipt_proj_del", "idx_feishu_receipt_exp",
+                    "idx_feishu_job_mtg_pending", "idx_feishu_job_awaiting",
                     "idx_spk_analysis_job_id", "idx_wb_local_material_mid_created",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                     "idx_wb_ask_turn_single_mid", "idx_wb_ask_turn_multi_or_legacy", "idx_wb_ask_turn_active_artifact",
                     "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
+                    "idx_wb_obs_art_series", "idx_wb_obs_rel_source_mid",
                     "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
                     "idx_wb_spk_ev_hist_active", "idx_wb_spk_ev_link_person",
                     "idx_obs_binding_source_binding",
@@ -614,6 +633,15 @@ class LiveStore:
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_id ON events(meeting, json_extract(data, '$.id')) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_final_seg ON events(meeting, json_extract(data, '$.actor_ref'), json_extract(data, '$.payload.segment_id'), seq) WHERE json_extract(data, '$.type')='transcript.final'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_prunable ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') IN ('audio.level', 'coordinator.processed', 'transcript.retracted')")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_events_file_watermark ON events(
+                    meeting, json_extract(data,'$.payload.capture_epoch'), json_extract(data,'$.payload.stream_id'),
+                    CAST(json_extract(data,'$.payload.seq') AS INTEGER))
+                    WHERE substr(json_extract(data,'$.payload.stream_id'),1,5)='file-'""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_file_order
+                    ON records(id) WHERE {WB_SEG_FILE_ORDER_WHERE}""")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state_v2 ON records(json_extract(data,'$.summary.state'), id) WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state_v2 ON records(json_extract(data,'$.claim_audit.state'), id) WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state_v2 ON records(json_extract(data,'$.coordinator_state'), id) WHERE {WB_MEETING_COORD_ACTIVE_WHERE}")
@@ -691,9 +719,15 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
                     ON records(json_extract(data,'$.project_id'), id)
                     WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_series
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), json_extract(data,'$.series'))
+                    WHERE {WB_OBS_ART_SERIES_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
                     ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
                     WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_rel_source_mid
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.source_mid'))
+                    WHERE {WB_OBS_REL_SOURCE_MID_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
                     ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
                     WHERE {WB_SPK_OWNER_REC_WHERE}""")
@@ -707,6 +741,8 @@ class LiveStore:
                     ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
                     WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_mtg_pending ON records(json_extract(data,'$.meeting_id'), json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state') IN ('awaiting','unknown')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_awaiting ON records(json_extract(data,'$.project_id'), coalesce(json_extract(data,'$.created_at'), 0) DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='awaiting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
@@ -822,6 +858,41 @@ class LiveStore:
             END""",
     }
 
+    @staticmethod
+    @cache
+    def _segment_write_triggers():
+        seg_mid_expr = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END)"
+        s_meta_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
+                VALUES (NEW.id, {seg_mid_expr}, json_extract(NEW.data,'$.event_seq'),
+                        json_extract(NEW.data,'$.type'), CASE WHEN json_extract(NEW.data,'$.transcript_disputed') THEN 1 ELSE 0 END,
+                        length(coalesce(json_extract(NEW.data,'$.text'),'')))
+                ON CONFLICT(id) DO UPDATE SET
+                    meeting_id=excluded.meeting_id, event_seq=excluded.event_seq, type=excluded.type,
+                    transcript_disputed=excluded.transcript_disputed, text_len=excluded.text_len;"""
+        s_fts_dirty = """INSERT INTO wb_segment_fts_state(id, dirty)
+                SELECT NEW.id, 1 WHERE json_extract(NEW.data,'$.type')='transcript.final'
+                ON CONFLICT(id) DO UPDATE SET dirty=1;"""
+        insert = (
+            "CREATE TRIGGER trg_wb_seg_meta_ins_v5 AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN "
+            f"{s_meta_upsert} {s_fts_dirty} END"
+        )
+        update = f"""CREATE TRIGGER trg_wb_seg_meta_upd_v5 AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
+                DELETE FROM wb_segment_meta WHERE id=OLD.id AND OLD.id!=NEW.id;
+                DELETE FROM wb_segment_fts WHERE OLD.id!=NEW.id AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
+                DELETE FROM wb_segment_fts_state WHERE id=OLD.id AND OLD.id!=NEW.id;
+                {s_meta_upsert}
+                DELETE FROM wb_segment_fts
+                WHERE json_extract(OLD.data,'$.type')='transcript.final'
+                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
+                  AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=NEW.id);
+                DELETE FROM wb_segment_fts_state
+                WHERE json_extract(OLD.data,'$.type')='transcript.final'
+                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
+                  AND id=NEW.id;
+                {s_fts_dirty}
+            END"""
+        return {"trg_wb_seg_meta_ins_v5": insert, "trg_wb_seg_meta_upd_v5": update}
+
     @classmethod
     def meta_index_trusted(cls, db, kind, *, existing_triggers=None, existing_tables=None, meeting_id=None):
         """Check projection prerequisites. Equal counts cannot establish ownership."""
@@ -844,6 +915,15 @@ class LiveStore:
             }
         if not (expected_trgs <= existing_triggers) or bool(legacy_trgs & existing_triggers):
             return False
+        if kind == "wb_segment":
+            writers = cls._segment_write_triggers()
+            current = db.execute(
+                """SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+                   AND sql IN (?,?,?)""",
+                (*writers.values(), cls.WB_META_DELETE_TRIGGERS["trg_wb_seg_meta_del_v5"]),
+            ).fetchone()[0]
+            if current != 3:
+                return False
         if meeting_id is not None:
             # Both counts are indexed by meeting. Avoid scanning unrelated
             # projects on each delete, including in the ordinary healthy case.
@@ -936,8 +1016,15 @@ class LiveStore:
         for _, exp_trgs, leg_trgs in LiveStore.WB_META_INDEX_SPECS.values():
             expected_triggers |= exp_trgs
             legacy_triggers |= leg_trgs
-        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-        triggers_rebuilt = force_rebuild or not expected_triggers <= existing_triggers or bool(legacy_triggers & existing_triggers)
+        definitions = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'"))
+        existing_triggers = definitions.keys()
+        triggers_rebuilt = (
+            force_rebuild
+            or not expected_triggers <= existing_triggers
+            or bool(legacy_triggers & existing_triggers)
+            or not LiveStore._segment_write_triggers().items() <= definitions.items()
+            or not LiveStore.WB_META_DELETE_TRIGGERS.items() <= definitions.items()
+        )
         if triggers_rebuilt:
             for name in sorted((legacy_triggers | expected_triggers) & existing_triggers):
                 db.execute(f"DROP TRIGGER IF EXISTS {name}")
@@ -966,36 +1053,8 @@ class LiveStore:
             db.execute(f"CREATE TRIGGER trg_wb_d_meta_ins_v2 AFTER INSERT ON records WHEN NEW.kind='wb_document' BEGIN {d_upsert} END")
             db.execute(f"CREATE TRIGGER trg_wb_d_meta_upd_v2 AFTER UPDATE ON records WHEN NEW.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id AND OLD.id!=NEW.id; {d_upsert} END")
 
-            seg_mid_expr = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END)"
-            s_meta_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
-                VALUES (NEW.id, {seg_mid_expr}, json_extract(NEW.data,'$.event_seq'),
-                        json_extract(NEW.data,'$.type'), CASE WHEN json_extract(NEW.data,'$.transcript_disputed') THEN 1 ELSE 0 END,
-                        length(coalesce(json_extract(NEW.data,'$.text'),'')))
-                ON CONFLICT(id) DO UPDATE SET
-                    meeting_id=excluded.meeting_id, event_seq=excluded.event_seq, type=excluded.type,
-                    transcript_disputed=excluded.transcript_disputed, text_len=excluded.text_len;"""
-            s_fts_dirty = """INSERT INTO wb_segment_fts_state(id, dirty)
-                SELECT NEW.id, 1 WHERE json_extract(NEW.data,'$.type')='transcript.final'
-                ON CONFLICT(id) DO UPDATE SET dirty=1;"""
-            db.execute(
-                f"CREATE TRIGGER trg_wb_seg_meta_ins_v5 AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN "
-                f"{s_meta_upsert} {s_fts_dirty} END"
-            )
-            db.execute(f"""CREATE TRIGGER trg_wb_seg_meta_upd_v5 AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
-                DELETE FROM wb_segment_meta WHERE id=OLD.id AND OLD.id!=NEW.id;
-                DELETE FROM wb_segment_fts WHERE OLD.id!=NEW.id AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
-                DELETE FROM wb_segment_fts_state WHERE id=OLD.id AND OLD.id!=NEW.id;
-                {s_meta_upsert}
-                DELETE FROM wb_segment_fts
-                WHERE json_extract(OLD.data,'$.type')='transcript.final'
-                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
-                  AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=NEW.id);
-                DELETE FROM wb_segment_fts_state
-                WHERE json_extract(OLD.data,'$.type')='transcript.final'
-                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
-                  AND id=NEW.id;
-                {s_fts_dirty}
-            END""")
+            for sql in LiveStore._segment_write_triggers().values():
+                db.execute(sql)
             for sql in LiveStore.WB_META_DELETE_TRIGGERS.values():
                 db.execute(sql)
             db.execute("""CREATE TRIGGER trg_wb_auth_meta_ins AFTER INSERT ON records
@@ -1045,26 +1104,29 @@ class LiveStore:
         LiveStore.sync_dirty_segment_fts(db)
         LiveStore._init_speaker_dep_seq(db)
 
-    @staticmethod
-    def _init_speaker_dep_seq(db):
+    @classmethod
+    def _init_speaker_dep_seq(cls, db):
         db.execute("CREATE TABLE IF NOT EXISTS wb_speaker_dep_seq(scope TEXT PRIMARY KEY, seq INTEGER NOT NULL)")
-        expected = {f"trg_wb_spk_dep_{op}_v2" for op in ("ins", "upd", "del")}
+        expected = cls._speaker_dep_triggers()
         prior = {f"trg_wb_spk_dep_{kind}_{op}_v1"
                  for kind in ("seg", "spk") for op in ("ins", "upd", "del")}
-        existing = {
-            r[0] for r in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'trg_wb_spk_dep_*'"
-            )
-        }
-        if expected <= existing and not existing & prior:
+        existing = dict(db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'trg_wb_spk_dep_*'"
+        ))
+        if expected.items() <= existing.items() and not existing.keys() & prior:
             return
-        for name in sorted(existing & (prior | expected)):
+        for name in sorted(existing.keys() & (prior | expected.keys())):
             db.execute(f"DROP TRIGGER IF EXISTS {name}")
         # Changes made while a trigger was absent cannot be reconstructed from
         # the counters. Invalidate all pre-existing named-reading fingerprints.
         db.execute("""INSERT INTO wb_speaker_dep_seq(scope,seq) VALUES('person:all',1)
                       ON CONFLICT(scope) DO UPDATE SET seq=seq+1""")
+        for sql in expected.values():
+            db.execute(sql)
 
+    @staticmethod
+    @cache
+    def _speaker_dep_triggers():
         def scope(side):
             # Match final_segments and the attribution readers: canonical keys
             # take precedence over redundant fields written by older versions.
@@ -1083,18 +1145,35 @@ class LiveStore:
         # A single trigger per operation keeps unrelated records off these
         # write paths. Moving a record invalidates both scopes, exactly once.
         new, old = scope("NEW"), scope("OLD")
+        definitions = {}
         for op, action, expr in (("ins", "INSERT", new), ("del", "DELETE", old)):
-            db.execute(f"""CREATE TRIGGER trg_wb_spk_dep_{op}_v2 AFTER {action} ON records
+            name = f"trg_wb_spk_dep_{op}_v2"
+            definitions[name] = f"""CREATE TRIGGER {name} AFTER {action} ON records
                 WHEN ({expr}) IS NOT NULL BEGIN
                     INSERT INTO wb_speaker_dep_seq(scope, seq) VALUES ({expr}, 1)
                     ON CONFLICT(scope) DO UPDATE SET seq=seq+1;
-                END""")
-        db.execute(f"""CREATE TRIGGER trg_wb_spk_dep_upd_v2 AFTER UPDATE ON records
+                END"""
+        definitions["trg_wb_spk_dep_upd_v2"] = f"""CREATE TRIGGER trg_wb_spk_dep_upd_v2 AFTER UPDATE ON records
             WHEN ({new}) IS NOT NULL OR ({old}) IS NOT NULL BEGIN
                 INSERT INTO wb_speaker_dep_seq(scope, seq)
                 SELECT key, 1 FROM (SELECT {new} AS key UNION SELECT {old}) WHERE key IS NOT NULL
                 ON CONFLICT(scope) DO UPDATE SET seq=seq+1;
-            END""")
+            END"""
+        return definitions
+
+    @classmethod
+    def speaker_dep_seq(cls, db, scope):
+        """A sequence is trustworthy only while all three writers implement its contract."""
+        try:
+            row = db.execute(
+                """SELECT COALESCE((SELECT seq FROM wb_speaker_dep_seq WHERE scope=?), 0)
+                   WHERE (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+                          AND sql IN (?,?,?))=3""",
+                (scope, *cls._speaker_dep_triggers().values()),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row and type(row[0]) is int else None
 
     @staticmethod
     def sync_dirty_segment_fts(db):
@@ -1308,6 +1387,21 @@ class LiveStore:
             if changed:
                 self.bump_write_version(external=True)
             return self.write_version
+
+    def committed_dep_seq(self, scope):
+        """Read committed wb_speaker_dep_seq and linearized external_version from the probe connection."""
+        with self._version_probe_lock:
+            self.sync_external_version()
+            if self._probe_conn is None or self._last_probe_dv is None:
+                return None
+            try:
+                row = self._probe_conn.execute(
+                    "SELECT seq FROM wb_speaker_dep_seq WHERE scope=?",
+                    (scope,),
+                ).fetchone()
+                return (int(row[0]) if row is not None else 0), self.external_version
+            except sqlite3.Error:
+                return None
 
     def bump_write_version(self, *, external=False):
         with self._version_lock:
@@ -1971,13 +2065,30 @@ class LiveStore:
 
     def _evidence(self, db, m, refs):
         for ref in refs:
-            row = db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=?", (m["id"], ref)).fetchone()
+            row = db.execute(
+                "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=? "
+                "AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')",
+                (m["id"], ref),
+            ).fetchone()
+            if row is None:
+                # Error-path fallback preserves exact 400 error wording when a caller cites
+                # an interim or audio.level event instead of a nonexistent event id.
+                row = db.execute(
+                    "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=?",
+                    (m["id"], ref),
+                ).fetchone()
             require(row, "引用的证据不属于此会议", 400)
             event = json.loads(row[0])
             require(event["type"] in {"transcript.final", "research.result"}, "引用不是最终发言或研究结果", 400)
             require(not event["payload"].get("redacted"), "引用的来源已按保存期限删除", 409)
             if event["type"] == "transcript.final":
-                newer = db.execute("SELECT 1 FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type')='transcript.final' AND json_extract(data,'$.actor_ref')=? AND json_extract(data,'$.payload.segment_id')=? LIMIT 1", (m["id"], event["seq"], event["actor_ref"], event["payload"]["segment_id"])).fetchone()
+                newer = db.execute(
+                    "SELECT 1 FROM events WHERE meeting=? AND seq>? "
+                    "AND json_extract(data, '$.type')='transcript.final' "
+                    "AND json_extract(data, '$.actor_ref')=? "
+                    "AND json_extract(data, '$.payload.segment_id')=? LIMIT 1",
+                    (m["id"], event["seq"], event["actor_ref"], event["payload"]["segment_id"]),
+                ).fetchone()
                 require(not newer, "引用的发言已被更正", 409)
             else:
                 require(event["payload"].get("state") == "completed", "引用的研究结果已过期", 409)

@@ -41,6 +41,8 @@ from live.store import (
     JSON_IDENTIFIER_CANDIDATE,
     LiveError,
     WB_OBS_ART_KNOW_SOURCES_WHERE,
+    WB_OBS_ART_SERIES_WHERE,
+    WB_OBS_REL_SOURCE_MID_WHERE,
     database_files_signature,
     require,
     safe_json_instr_needle,
@@ -311,6 +313,135 @@ class _ArtifactSuppressionCache:
             self._total_bytes = 0
 
 
+class _VeraIdFolderIndex:
+    """Per-root incremental stamp cache of frontmatter vera_id values."""
+
+    __slots__ = ("lock", "stamps", "dev_ino", "ids_by_path", "paths_by_id")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stamps = {}
+        self.dev_ino = {}
+        self.ids_by_path = {}
+        self.paths_by_id = {}
+
+    def _remove(self, path):
+        self.stamps.pop(path, None)
+        self.dev_ino.pop(path, None)
+        old_ids = self.ids_by_path.pop(path, None)
+        if old_ids:
+            for vid in old_ids:
+                bucket = self.paths_by_id.get(vid)
+                if bucket is not None:
+                    bucket.discard(path)
+                    if not bucket:
+                        self.paths_by_id.pop(vid, None)
+
+    def _put(self, path, stamp, dev_ino, ids):
+        self._remove(path)
+        self.stamps[path] = stamp
+        self.dev_ino[path] = dev_ino
+        if ids:
+            self.ids_by_path[path] = ids
+            for vid in ids:
+                bucket = self.paths_by_id.get(vid)
+                if bucket is None:
+                    self.paths_by_id[vid] = {path}
+                else:
+                    bucket.add(path)
+
+
+class _VeraIdHeaderCache:
+    """Bounded LRU cache reusing VaultFS.scan_entity_headers incremental stat verification."""
+
+    _APFS_RACY_NS = 10_000_000       # 10 ms on high-res birthtime FS (e.g. macOS APFS)
+    _COARSE_RACY_NS = 2_000_000_000  # 2 s on coarse-tick FS (Linux jiffy / FAT / exFAT / NFS / SMB)
+
+    def __init__(self, *, maxsize=16, clock_ns=time.time_ns):
+        self.lock = threading.Lock()
+        self.items = collections.OrderedDict()
+        self.maxsize = maxsize
+        self._clock_ns = clock_ns
+
+    @classmethod
+    def _is_racy_stamp(cls, stamp, scan_start_ns, scan_end_ns):
+        if stamp is None:
+            return True
+        mtime_ns, ctime_ns, born = stamp[3], stamp[4], stamp[5]
+        if mtime_ns == 0:
+            return True
+        latest_ns = mtime_ns if mtime_ns >= ctime_ns else ctime_ns
+        if born is not None and (mtime_ns % 1_000_000) != 0 and (ctime_ns % 1_000_000) != 0:
+            tick_ns = cls._APFS_RACY_NS
+        else:
+            tick_ns = cls._COARSE_RACY_NS
+        return (scan_start_ns - tick_ns) <= latest_ns <= (scan_end_ns + tick_ns)
+
+    def drop(self, vault_id):
+        with self.lock:
+            for key in [k for k in self.items if k[0] == vault_id]:
+                self.items.pop(key, None)
+
+    def clear(self):
+        with self.lock:
+            self.items.clear()
+
+    def has_duplicate(self, fs, vault_id, existing_roots, receipt_path, identity, target_id):
+        if not existing_roots:
+            return False
+        key = (vault_id, str(fs.root), tuple(fs.identity), tuple(existing_roots))
+        with self.lock:
+            entry = self.items.get(key)
+            if entry is None:
+                entry = _VeraIdFolderIndex()
+                self.items[key] = entry
+                while len(self.items) > self.maxsize:
+                    self.items.popitem(last=False)
+            else:
+                self.items.move_to_end(key)
+        with entry.lock:
+            scan_start_ns = self._clock_ns()
+            try:
+                seen_valid, updated, _dirs, _root_dev_ino, _all = fs.scan_entity_headers(
+                    existing_roots, entry.stamps if entry.stamps else None
+                )
+            except (OSError, LiveError):
+                entry.stamps.clear()
+                entry.dev_ino.clear()
+                entry.ids_by_path.clear()
+                entry.paths_by_id.clear()
+                with self.lock:
+                    if self.items.get(key) is entry:
+                        self.items.pop(key, None)
+                raise
+            scan_end_ns = self._clock_ns()
+            gone = entry.stamps.keys() - seen_valid
+            for path in gone:
+                entry._remove(path)
+            unstable_dup = False
+            for path, stamp, raw, seal in updated:
+                ids = frozenset(frontmatter_all_vera_ids(raw))
+                dev_ino = list(seal[:2])
+                if stamp is None or self._is_racy_stamp(stamp, scan_start_ns, scan_end_ns):
+                    entry._remove(path)
+                    if path != receipt_path and dev_ino != identity and target_id in ids:
+                        unstable_dup = True
+                else:
+                    entry._put(path, stamp, dev_ino, ids)
+            if unstable_dup:
+                return True
+            matches = entry.paths_by_id.get(target_id)
+            if not matches:
+                return False
+            for other_path in matches:
+                if other_path == receipt_path:
+                    continue
+                if entry.dev_ino.get(other_path) == identity:
+                    continue
+                return True
+            return False
+
+
 class VaultService:
     def __init__(self, wb, project_minutes):
         self.wb, self.store, self.minutes = wb, wb.store, project_minutes
@@ -325,6 +456,7 @@ class VaultService:
         self.audio = AudioOutput(self)
         self.indexes = IndexPool()
         self.entity_indexes = EntityIndexPool()
+        self._vera_id_cache = _VeraIdHeaderCache()
         self._knowledge_active_cache = _KnowledgeActiveCache()
         self._artifact_suppression_cache = _ArtifactSuppressionCache()
         cache_ref = weakref.ref(self._knowledge_active_cache)
@@ -348,6 +480,7 @@ class VaultService:
         self.index_monitor.close()
         self.indexes.close()
         self.entity_indexes.close()
+        self._vera_id_cache.clear()
         self._knowledge_active_cache.clear()
         self._artifact_suppression_cache.clear()
 
@@ -412,6 +545,7 @@ class VaultService:
         if reconnect is not None:
             self.indexes.drop(result["id"])
             self.entity_indexes.drop(result["id"])
+            self._vera_id_cache.drop(result["id"])
             self._knowledge_active_cache.clear()
             self._artifact_suppression_cache.clear()
             self.shares.forget(result["id"])
@@ -617,6 +751,7 @@ class VaultService:
         result = self._configure(principal, vid, value, disconnect=disconnect)
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
+        self._vera_id_cache.drop(vid)
         self._knowledge_active_cache.clear()
         self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
@@ -854,8 +989,9 @@ class VaultService:
                 (kind, project_id, mid),
             )
         db.execute(
-            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.source_mid')=?",
-            (REL, project_id, mid),
+            f"DELETE FROM records WHERE {WB_OBS_REL_SOURCE_MID_WHERE} "
+            "AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.source_mid')=?",
+            (project_id, mid),
         )
         # Invalidate composite receipts containing this origin, without writing to the user vault.
         # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
@@ -895,6 +1031,7 @@ class VaultService:
             )
         self.indexes.drop(vid)
         self.entity_indexes.drop(vid)
+        self._vera_id_cache.drop(vid)
         self._knowledge_active_cache.clear()
         self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
@@ -1360,21 +1497,53 @@ class VaultService:
                     existing_roots.append(root)
             except (OSError, LiveError):
                 continue
-        for other_path, other_stamp in fs.walk_md_stamps(existing_roots):
-            if other_path == receipt["path"]:
-                continue
-            try:
-                if list(other_stamp[:2]) == identity:
-                    continue
-                hdr = fs.read_header(other_path)
-            except (OSError, LiveError):
-                continue
-            require(
-                receipt["id"] not in frontmatter_all_vera_ids(hdr),
-                "检测到重复页标识，请先清理副本后手动重连",
-                409,
-            )
+        cache = getattr(self, "_vera_id_cache", None)
+        if cache is None:
+            cache = _VeraIdHeaderCache()
+            self._vera_id_cache = cache
+        require(
+            not cache.has_duplicate(
+                fs, v["id"], existing_roots, receipt["path"], identity, receipt["id"]
+            ),
+            "检测到重复页标识，请先清理副本后手动重连",
+            409,
+        )
         return True, content
+
+    @staticmethod
+    def _export_knowledge_rows(db, p, vid, mid, series):
+        # Use UNION ALL + Python dedup by record id so SQLite's MERGE (UNION)
+        # sort-order heuristic never derails either branch off its target index.
+        rows = db.execute(
+            "SELECT id, data FROM records WHERE kind='wb_obsidian_artifact' "
+            "AND json_extract(data,'$.meeting_id')=? "
+            "AND json_extract(data,'$.project_id')=? "
+            "AND json_extract(data,'$.owner')=? "
+            "AND json_extract(data,'$.vault_id')=? "
+            "UNION ALL "
+            f"SELECT id, data FROM records WHERE {WB_OBS_ART_SERIES_WHERE} "
+            "AND json_extract(data,'$.project_id')=? "
+            "AND json_extract(data,'$.owner')=? "
+            "AND json_extract(data,'$.vault_id')=? "
+            "AND json_extract(data,'$.series')=?",
+            (
+                mid,
+                p["project_id"],
+                p["id"],
+                vid,
+                p["project_id"],
+                p["id"],
+                vid,
+                series,
+            ),
+        ).fetchall()
+        out, seen = [], set()
+        for row_id, raw in rows:
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            out.append(json.loads(raw))
+        return out
 
     def _export_one(
         self,
@@ -1419,17 +1588,7 @@ class VaultService:
                 409,
             )
             if kind == "knowledge":
-                rows = [
-                    json.loads(row[0])
-                    for row in db.execute(
-                        "SELECT data FROM records WHERE kind=? "
-                        "AND json_extract(data,'$.project_id')=? "
-                        "AND json_extract(data,'$.owner')=? "
-                        "AND json_extract(data,'$.vault_id')=? "
-                        "AND (json_extract(data, '$.meeting_id')=? OR json_extract(data,'$.series')=?)",
-                        (ART, p["project_id"], p["id"], vid, mid, series),
-                    )
-                ]
+                rows = self._export_knowledge_rows(db, p, vid, mid, series)
             else:
                 rows = scoped(db, ART, p, vid, meeting_id=mid)
             same = sorted(

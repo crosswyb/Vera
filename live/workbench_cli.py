@@ -384,7 +384,10 @@ def _ended_prunable_event_rowids(db):
     total_bytes = 0
     for mid in ended_mids:
         for rid, length in db.execute(
-            "SELECT rowid, LENGTH(data) FROM events WHERE meeting=? AND json_extract(data,'$.type')='audio.level'",
+            """SELECT rowid, LENGTH(data) FROM events
+               WHERE meeting=?
+                 AND json_extract(data, '$.type') IN ('audio.level', 'coordinator.processed', 'transcript.retracted')
+                 AND json_extract(data, '$.type')='audio.level'""",
             (mid,),
         ):
             rowids.append(rid)
@@ -399,7 +402,9 @@ def _ended_prunable_event_rowids(db):
             for rid, length in db.execute(
                 """SELECT rowid, LENGTH(data) FROM events
                    WHERE meeting=? AND seq<?
-                   AND json_extract(data,'$.type') IN ('coordinator.processed','transcript.retracted')""",
+                     AND json_extract(data, '$.type') IN ('audio.level', 'coordinator.processed', 'transcript.retracted')
+                     AND json_extract(data, '$.type') IN ('coordinator.processed', 'transcript.retracted')
+                     AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')""",
                 (mid, cutoff[0]),
             ):
                 rowids.append(rid)
