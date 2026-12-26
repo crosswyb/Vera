@@ -29,6 +29,21 @@ function citationTitle(cit: AskCitation, fallback: string): string {
   return cit.title || cit.meeting_title || cit.label || fallback
 }
 
+// A session's origin is immutable. Newer turns record a separate user choice.
+// '' selects all meetings. null means we cannot safely infer that choice.
+function savedScope(session: AskSessionDetail): string | null {
+  if (session.pending_answer) return null
+  const turn = session.turns?.at(-1)
+  // Revising evidence retains the meeting. Deleting it redacts the ID, even
+  // though scope_explicit can still be true. Never interpret that as "all".
+  if (turn?.status === 'forgotten' || turn?.state === 'forgotten') return turn.meeting_id || null
+  if (turn?.scope_explicit === true) return turn.meeting_id === null ? '' : turn.meeting_id || null
+  // Legacy implicit turns follow the session origin, not an earlier turn.
+  return session.meeting_id || turn?.meeting_id || (session.meeting_id === null ? '' : null)
+}
+
+const PRE_SESSION_DRAFT = 'draft:new'
+
 function citationQuote(cit: AskCitation): string {
   return cit.text || cit.quote || ''
 }
@@ -120,7 +135,7 @@ interface VeraChatComposerProps {
   statusMsg: string
   statusIsError: boolean
   meetings: MeetingRecord[]
-  scopeMeetingId: string
+  scopeMeetingId: string | null
   scopeMeeting: MeetingRecord | null
   models: AskModelProfile[]
   selectedModelId: string
@@ -156,6 +171,7 @@ const VeraChatComposer = React.memo(
     // Keep unsent text local to this mounted view, including the pre-session draft.
     const [drafts, setDrafts] = useState(() => new Map<string | null, string>())
     const draft = drafts.get(sessionId) ?? ''
+    const scopeUnavailable = scopeMeetingId !== '' && !scopeMeeting
     const writeDraft = useCallback((id: string | null, value: string, onlyIfEmpty = false) => {
       setDrafts((previous) => {
         const current = previous.get(id) ?? ''
@@ -240,7 +256,7 @@ const VeraChatComposer = React.memo(
     const handleSubmit = async (e?: React.FormEvent) => {
       e?.preventDefault()
       const question = draftRef.current.trim()
-      if (!question || busy || submittingRef.current?.sessionId === sessionId) return
+      if (!question || busy || scopeUnavailable || submittingRef.current?.sessionId === sessionId) return
       const attempt = { sessionId }
       submittingRef.current = attempt
       writeDraft(sessionId, '')
@@ -290,6 +306,7 @@ const VeraChatComposer = React.memo(
                 <button
                   id="ask-scope-button"
                   type="button"
+                  disabled={busy}
                   aria-expanded={scopeOpen}
                   onClick={() => {
                     setScopeOpen((v) => !v)
@@ -298,7 +315,7 @@ const VeraChatComposer = React.memo(
                   className="mac-btn-secondary !h-[32px] !px-3 text-[12.5px]"
                 >
                   <span className="max-w-[180px] truncate">
-                    {scopeMeeting ? scopeMeeting.title : '全部会议'}
+                    {scopeUnavailable ? '请选择范围' : scopeMeeting?.title ?? '全部会议'}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)]" />
                 </button>
@@ -323,7 +340,7 @@ const VeraChatComposer = React.memo(
                           setScopeOpen(false)
                         }}
                         className={`w-full mb-0.5 text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
-                          !scopeMeetingId
+                          scopeMeetingId === ''
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                             : 'hover:bg-[var(--hover)]'
                         }`}
@@ -434,7 +451,7 @@ const VeraChatComposer = React.memo(
                 )}
               </div>
 
-              {scopeMeetingId && onOpenManualQuestion && (
+              {scopeMeetingId && scopeMeeting && onOpenManualQuestion && (
                 <button
                   type="button"
                   onClick={() => onOpenManualQuestion(scopeMeetingId, draft.trim())}
@@ -447,7 +464,7 @@ const VeraChatComposer = React.memo(
 
             <button
               type="submit"
-              disabled={busy || !draft.trim()}
+              disabled={busy || scopeUnavailable || !draft.trim()}
               className="mac-btn-primary"
             >
               <Send className="w-3.5 h-3.5" />
@@ -887,11 +904,32 @@ export function VeraChatView({
   const effectiveEntryMeetingId = meetingEntryId || null
   const initialScope = effectiveEntryMeetingId || initialMeetingId || ''
   const [sessionsOpen, setSessionsOpen] = useState(true)
-  const [sessions, setSessions] = useState<AskSessionSummary[]>([])
+  const [history, setHistory] = useState<AskSessionSummary[]>([])
+  const [draftIds, setDraftIds] = useState<Array<string | null>>([])
+  const localScopes = useRef(new Map<string | null, string | null>())
+  const sessions = useMemo(() => {
+    if (!draftIds.length) return history
+    // The API intentionally omits sessions with no saved turns. Only add
+    // local handles to the virtualized rail, never the unsent question text.
+    const listed = new Set(history.map(item => item.session_id))
+    const drafts = draftIds
+      .filter(id => id === null || !listed.has(id))
+      .map((id, i) => ({ session_id: id ?? PRE_SESSION_DRAFT, title: `未发送草稿 ${i + 1}` }))
+    return [...drafts, ...history]
+  }, [draftIds, history])
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(initialSessionId ?? null)
   const [sessionOriginMeetingId, setSessionOriginMeetingId] = useState<string | null>(initialScope || null)
   const [turns, setTurns] = useState<AskTurn[]>([])
-  const [scopeMeetingId, setScopeMeetingId] = useState<string>(initialScope)
+  const [scopeMeetingId, setScopeMeetingId] = useState<string | null>(initialSessionId ? null : initialScope)
+  const scopeMeeting = useMemo(
+    () => meetings.find((m) => m.id === scopeMeetingId) ?? null,
+    [meetings, scopeMeetingId],
+  )
+  const scopeUnavailable = scopeMeetingId !== '' && !scopeMeeting
+  const selectScope = useCallback((id: string) => {
+    localScopes.current.set(currentSessionId, id)
+    setScopeMeetingId(id)
+  }, [currentSessionId])
 
   const [models, setModels] = useState<AskModelProfile[]>([])
   const [selectedModelId, setSelectedModelId] = useState<string>('')
@@ -902,7 +940,7 @@ export function VeraChatView({
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
   const [recoveredAnswer, setRecoveredAnswer] = useState<(AskPendingAnswer & { sessionId: string }) | null>(null)
   const [busy, setBusy] = useState(false)
-  const [speakerTransient,setSpeakerTransient]=useState<{sid:string;scope:string;stamp:string;turn:AskTurn}|null>(null)
+  const [speakerTransient,setSpeakerTransient]=useState<{sid:string;scope:string|null;stamp:string;turn:AskTurn}|null>(null)
   const privacyEpoch=useRef(0),verifiedPrivate=useRef(false)
   const clearPrivate=()=>{privacyEpoch.current++;verifiedPrivate.current=false;setSpeakerTransient(null)}
   const privateLease=useSpeakerLease(api,!!speakerTransient)
@@ -993,6 +1031,18 @@ export function VeraChatView({
     setBusy(next)
   }
 
+  // Keep typing isolated in the composer. Snapshot only the presence and
+  // scope of an unsent draft when leaving its session.
+  const rememberDraft = () => {
+    const hasDraft = !!composerRef.current?.getDraft().trim()
+    if (hasDraft) localScopes.current.set(currentSessionId, scopeMeetingId)
+    else if (currentSessionId === null) localScopes.current.delete(null)
+    setDraftIds(ids => {
+      if (hasDraft === ids.includes(currentSessionId)) return ids
+      return hasDraft ? [...ids, currentSessionId] : ids.filter(id => id !== currentSessionId)
+    })
+  }
+
   const upsertTurn = (turn: AskTurn) => {
     setTurns((prev) => {
       const idx = prev.findIndex((t) => t.turn_id === turn.turn_id)
@@ -1021,7 +1071,7 @@ export function VeraChatView({
     } else if (fallbackTurn) {
       upsertTurn(fallbackTurn)
     }
-    setSessions(listRes.sessions ?? [])
+    setHistory(listRes.sessions ?? [])
   }
 
   const confirmDisplay = async (sid: string, turnId: string, seq: number, question?: string) => {
@@ -1040,6 +1090,10 @@ export function VeraChatView({
       question: displayed.question || question,
     }
     // Commit confirmed answer immediately before refreshing history so a transient GET error never loses it.
+    if (scopeMeetingIdRef.current === null) {
+      localScopes.current.delete(sid)
+      setScopeMeetingId(savedScope({ session_id: sid, meeting_id: sessionOriginMeetingId, turns: [normalized] }))
+    }
     upsertTurn(normalized)
     try {
       await syncSessionAndList(sid, seq, normalized)
@@ -1054,23 +1108,37 @@ export function VeraChatView({
     )
     if (!mountedRef.current || requestSeqRef.current !== seq) return
     // A draft started during cold loading belongs to a fresh conversation.
-    if (autoOpen && composerRef.current?.getDraft()) return
+    if (autoOpen && (composerRef.current?.getDraft() || localScopes.current.has(null))) return
+    if (data.session_id !== sid) throw new Error('会话已变化，请重新打开。')
     setCurrentSessionId(data.session_id)
     setSessionOriginMeetingId(data.meeting_id ?? null)
     setTurns(data.turns ?? [])
     setRecoveredAnswer(data.pending_answer ? { ...data.pending_answer, sessionId: sid } : null)
-    setScopeMeetingId(data.meeting_id || '')
+    const local = localScopes.current.get(sid)
+    const saved = savedScope(data)
+    // A cached "all" must not override a missing meeting or pending turn.
+    const staleAll = local === '' && saved !== '' && !meetings.some(m => m.id === saved)
+    setScopeMeetingId(local === undefined || staleAll ? saved : local)
   }
 
   const openSession = async (sid: string, fromRoute = false) => {
     clearPrivate()
     if (busyRef.current && !fromRoute) return
+    rememberDraft()
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
     setPendingQuestion(null)
     setStatus('')
     setBusyState(true)
     try {
+      if (sid === PRE_SESSION_DRAFT) {
+        setCurrentSessionId(null)
+        setSessionOriginMeetingId(null)
+        setScopeMeetingId(localScopes.current.get(null) ?? null)
+        setRecoveredAnswer(null)
+        setTurns([])
+        return
+      }
       await loadSessionWithSeq(sid, seq)
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
@@ -1114,7 +1182,7 @@ export function VeraChatView({
       ])
       if (!mountedRef.current) return
       const list = sessRes.sessions ?? []
-      setSessions(list)
+      setHistory(list)
       const profiles = modelRes.profiles ?? []
       setModels(profiles)
       setSelectedModelId((prev) => {
@@ -1269,13 +1337,16 @@ export function VeraChatView({
   }, [])
 
   const createSessionForScope = async (seq: number): Promise<string | null> => {
+    // New is always available. Creating an empty session sends no question
+    // and must not silently authorize "all" for an unresolved scope.
+    const creationScope = scopeUnavailable ? '' : scopeMeetingId ?? ''
     // Only bind meeting_entry=True when explicitly entered from a meeting detail view.
     // Global Vera view must always use /live/v2/ask/session so history exclusion & approval boundaries hold.
-    const useMeetingEntry = Boolean(effectiveEntryMeetingId && scopeMeetingId === effectiveEntryMeetingId)
+    const useMeetingEntry = Boolean(effectiveEntryMeetingId && creationScope === effectiveEntryMeetingId)
     const route = useMeetingEntry
-      ? `/live/v2/meetings/${encodeURIComponent(scopeMeetingId)}/ask/workspace-session`
+      ? `/live/v2/meetings/${encodeURIComponent(creationScope)}/ask/workspace-session`
       : '/live/v2/ask/session'
-    const body = useMeetingEntry ? {} : scopeMeetingId ? { meeting_id: scopeMeetingId } : {}
+    const body = useMeetingEntry ? {} : creationScope ? { meeting_id: creationScope } : {}
     const created = await apiRef.current<{ session_id: string }>(route, {
       method: 'POST',
       body,
@@ -1284,11 +1355,13 @@ export function VeraChatView({
     setCurrentSessionId(created.session_id)
     requestSessionLocate(created.session_id)
     setRecoveredAnswer(null)
-    setSessionOriginMeetingId(scopeMeetingId || null)
+    setSessionOriginMeetingId(creationScope || null)
+    if (scopeUnavailable) setScopeMeetingId(null)
     return created.session_id
   }
 
   const handleNewSession = async () => {
+    rememberDraft()
     clearPrivate()
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
@@ -1300,7 +1373,7 @@ export function VeraChatView({
       if (!sid || !mountedRef.current || requestSeqRef.current !== seq) return
       setTurns([])
       const listRes = await apiRef.current<{ sessions?: AskSessionSummary[] }>('/live/v2/ask/sessions')
-      if (mountedRef.current && requestSeqRef.current === seq) setSessions(listRes.sessions ?? [])
+      if (mountedRef.current && requestSeqRef.current === seq) setHistory(listRes.sessions ?? [])
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
         setStatus(err instanceof Error ? err.message : '新建会话失败', true)
@@ -1323,15 +1396,19 @@ export function VeraChatView({
         body: {},
       })
       composerRef.current?.clearDraft(currentSessionId)
+      localScopes.current.delete(currentSessionId)
+      setDraftIds(ids => ids.filter(id => id !== currentSessionId))
       if (!mountedRef.current || requestSeqRef.current !== seq) return
       setCurrentSessionId(null)
+      const preSessionScope = localScopes.current.get(null)
+      setScopeMeetingId(preSessionScope === undefined ? scopeMeetingId : preSessionScope)
       setRecoveredAnswer(null)
       setSessionOriginMeetingId(null)
       setTurns([])
       const listRes = await apiRef.current<{ sessions?: AskSessionSummary[] }>('/live/v2/ask/sessions')
       if (mountedRef.current && requestSeqRef.current === seq) {
         const list = listRes.sessions ?? []
-        setSessions(list)
+        setHistory(list)
         if (list[0]) {
           requestSessionLocate(list[0].session_id)
           await loadSessionWithSeq(list[0].session_id, seq)
@@ -1361,6 +1438,8 @@ export function VeraChatView({
     setBusyState(true)
     setStatus('')
     if (opts.questionText) {
+      localScopes.current.delete(currentSessionId)
+      setDraftIds(ids => ids.includes(currentSessionId) ? ids.filter(id => id !== currentSessionId) : ids)
       clearPrivate()
       // Starting a new question supersedes any unresolved choose/approve turn on the backend.
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
@@ -1500,11 +1579,6 @@ export function VeraChatView({
     [isSessionItemVisible, requestSessionLocate],
   )
 
-  const scopeMeeting = useMemo(
-    () => meetings.find((m) => m.id === scopeMeetingId) ?? null,
-    [meetings, scopeMeetingId],
-  )
-
   const activeSpeakerTurn =
     speakerTransient &&
     speakerTransient.sid === currentSessionId &&
@@ -1570,7 +1644,7 @@ export function VeraChatView({
                     >
                       <VeraSessionItem
                         session={s}
-                        active={s.session_id === currentSessionId}
+                        active={s.session_id === (currentSessionId ?? PRE_SESSION_DRAFT)}
                         busy={busy}
                         onSelect={handleSelectSession}
                       />
@@ -1619,7 +1693,7 @@ export function VeraChatView({
                 Vera 对话
               </h1>
               <p className="text-[12px] text-[var(--muted)] truncate">
-                范围：{scopeMeeting ? scopeMeeting.title : '全部会议与已授权记忆'}
+                范围：{scopeUnavailable ? '请重新选择范围' : scopeMeeting?.title ?? '全部会议与已授权记忆'}
               </p>
             </div>
           </div>
@@ -1645,7 +1719,7 @@ export function VeraChatView({
             )}
           </div>
         </header>
-        {allowLocalVault&&<LocalVaultLookup key={(currentSessionId??"new")+":"+scopeMeetingId+":"+vaultTurn} api={api} purpose="ask" meetingId={scopeMeetingId||undefined} getInitialQuery={()=>composerRef.current?.getDraft()??''}/>}
+        {allowLocalVault&&!scopeUnavailable&&<LocalVaultLookup key={(currentSessionId??"new")+":"+scopeMeetingId+":"+vaultTurn} api={api} purpose="ask" meetingId={scopeMeetingId||undefined} getInitialQuery={()=>composerRef.current?.getDraft()??''}/>}
 
         {/* Conversation stream */}
         <div
@@ -1706,7 +1780,7 @@ export function VeraChatView({
                       interactiveBusy={interactiveBusy}
                       currentSessionId={currentSessionId}
                       sessionOriginMeetingId={sessionOriginMeetingId}
-                      scopeMeetingId={scopeMeetingId}
+                      scopeMeetingId={scopeMeetingId ?? ''}
                       onFollowupAction={handleFollowupAction}
                       onCitationClick={handleCitationClick}
                       onOpenAnswerFeedback={handleAnswerFeedback}
@@ -1751,7 +1825,7 @@ export function VeraChatView({
           models={models}
           selectedModelId={selectedModelId}
           selectedEffort={selectedEffort}
-          onSelectScope={setScopeMeetingId}
+          onSelectScope={selectScope}
           onSelectModel={setSelectedModelId}
           onSelectEffort={setSelectedEffort}
           onSubmitQuestion={handleSubmitQuestion}
