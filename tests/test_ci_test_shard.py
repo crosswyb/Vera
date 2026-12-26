@@ -74,6 +74,7 @@ class CiTestShardTests(unittest.TestCase):
             "native_speaker_matcher", "native_speaker_local_engine",
             "native_speaker_vault_receipts", "native_speaker_archive_range",
             "native_speaker_qa_vault_inventory", "native_speaker_cleanup_only",
+            "native_speaker_r5_parallel_offline",
             "native_speaker_live_selection",
             "native_capture_finish_recovery", "native_release_check", "native_update_install",
         }
@@ -148,7 +149,7 @@ class CiTestShardTests(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertEqual(res["status"], "failed")
-            self.assertEqual(len(res["checks"]), 14)
+            self.assertEqual(len(res["checks"]), 15)
             self.assertEqual([c["name"] for c in res["failed_checks"]], ["native_release_check"])
             self.assertTrue((Path(tmp) / "native_release_check.log").is_file())
 
@@ -156,7 +157,7 @@ class CiTestShardTests(unittest.TestCase):
             required = ci_test_shard.run_native_smokes(
                 runner=fake_runner, require_speaker_models=True, speaker_model_dir="fixture",
             )
-            self.assertEqual(len(required["checks"]), 15)
+            self.assertEqual(len(required["checks"]), 16)
             self.assertEqual(required["checks"][1]["name"], "native_speaker_real_coreml_required")
             self.assertLess(events.index(("end", "native_speaker_local_engine")),
                             events.index(("start", "native_speaker_real_coreml_required")))

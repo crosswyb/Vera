@@ -158,7 +158,9 @@ struct NativePerfR5SpeakerParallelMmapSmoke {
             processed += 1
             let invN = 1.0 / Float(processed)
             for b in 0..<23 {
-                let val = log10(max(bandEnergies[b], 1e-10))
+                let rawEnergy = bandEnergies[b]
+                let safeEnergy: Float = rawEnergy.isFinite ? Float.maximum(rawEnergy, 1e-10) : 1e-10
+                let val = log10(safeEnergy)
                 mean[b] += (val - mean[b]) * invN
                 mels.append(val - mean[b])
             }
@@ -196,6 +198,8 @@ struct NativePerfR5SpeakerParallelMmapSmoke {
         try require(sliceClamped == Array(synthetic[(3_500 * 16)..<64_000]), "mmap EOF clamp mismatch")
         try require(mapped.readWindow(startMS: 4_000, endMS: 4_500).isEmpty, "Out-of-range read must return empty")
         try require(mapped.readWindow(startMS: 2_000, endMS: 1_000).isEmpty, "Inverted range must return empty")
+        try require(mapped.readWindow(startMS: 0, endMS: Int.max) == synthetic, "Int.max endMS must clamp cleanly without overflow")
+        try require(mapped.readWindow(startMS: Int.max - 1, endMS: Int.max).isEmpty, "Extreme startMS must return empty without overflow")
         mapped.close()
         mapped.close() // idempotent close
 
@@ -417,6 +421,36 @@ struct NativePerfR5SpeakerParallelMmapSmoke {
         }
         let maxLiveParityDiff = zip(liveMels, batchMels.prefix(liveFrames * 23)).map { abs($0 - $1) }.max() ?? 0
         try require(maxLiveParityDiff <= 1e-4, "Online single-frame vs batched parity drift: \(maxLiveParityDiff)")
+
+        // Regression test: NaN (and +Inf) PCM sample in frame 0 must NEVER poison causal CMVN mean[0..<23]
+        // or subsequent frames, and must match pre-PR scalar log10(max(x, 1e-10)) == -10.0 parity!
+        let nanFrames = 32
+        var nanPCM = Array(audio8k.prefix(nanFrames * 80 + 200))
+        nanPCM[10] = .nan // strictly inside frame 0 [0..<200], before frame 1 [80..<280]
+        let refNan = referenceLSEENDMels(pcm: nanPCM, pcmHead: 0, frameCount: nanFrames)
+        var nanMean = [Float](repeating: 0, count: 23)
+        var nanProcessed = 0
+        var nanMels: [Float] = []
+        melDSP.appendMelFrames(fromPCM: nanPCM, pcmHead: 0, frameCount: nanFrames,
+                               mean: &nanMean, processedMels: &nanProcessed, into: &nanMels)
+        try require(nanProcessed == nanFrames && nanMels.count == nanFrames * 23, "NaN regression frame count mismatch")
+        try require(nanMean.allSatisfy(\.isFinite), "NaN in frame 0 poisoned causal CMVN mean: \(nanMean)")
+        try require(nanMels.allSatisfy(\.isFinite), "NaN in frame 0 produced non-finite mel features")
+        try require(nanMels.prefix(23).allSatisfy { $0 == 0.0 }, "Frame 0 NaN CMVN output must be 0.0 (val - mean == -10 - (-10))")
+        let maxNanMelDiff = zip(nanMels, refNan.mels).map { abs($0 - $1) }.max() ?? 0
+        let maxNanMeanDiff = zip(nanMean, refNan.mean).map { abs($0 - $1) }.max() ?? 0
+        try require(maxNanMelDiff <= 2e-3 && maxNanMeanDiff <= 2e-3,
+                    "NaN regression parity drift vs scalar max(x, 1e-10): mel=\(maxNanMelDiff) mean=\(maxNanMeanDiff)")
+
+        var infPCM = Array(audio8k.prefix(8 * 80 + 200))
+        infPCM[10] = .infinity
+        var infMean = [Float](repeating: 0, count: 23)
+        var infProcessed = 0
+        var infMels: [Float] = []
+        melDSP.appendMelFrames(fromPCM: infPCM, pcmHead: 0, frameCount: 8,
+                               mean: &infMean, processedMels: &infProcessed, into: &infMels)
+        try require(infMean.allSatisfy(\.isFinite) && infMels.allSatisfy(\.isFinite),
+                    "Infinity in frame 0 must not poison causal CMVN mean or emitted mels")
 
         // 100-run concurrent cross-thread determinism check (0-ULP bit-exact across 100 parallel runs!)
         let detFrames = 400

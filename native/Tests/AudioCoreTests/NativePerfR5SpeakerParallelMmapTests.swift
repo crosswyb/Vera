@@ -28,8 +28,11 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
         let templatePath = root.appendingPathComponent("vera-pcm16k-XXXXXX").path
         var tmpl = Array(templatePath.utf8CString)
         let fd = Darwin.mkstemp(&tmpl)
-        XCTAssertGreaterThanOrEqual(fd, 0)
-        let createdPath = String(cString: tmpl)
+        guard fd >= 0 else {
+            XCTFail("Darwin.mkstemp failed: errno=\(errno)")
+            return
+        }
+        let createdPath = String(decoding: tmpl.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
         XCTAssertEqual(Darwin.fchmod(fd, 0o600), 0)
         XCTAssertEqual(Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC), 0)
         XCTAssertEqual(Darwin.unlink(createdPath), 0)
@@ -37,14 +40,22 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
         // File must NOT exist on disk even while fd is open and written to.
         XCTAssertTrue(try fm.contentsOfDirectory(atPath: root.path).isEmpty)
 
-        let payload: [Float] = (0..<32_000).map { Float(sin(Double($0) * 0.03) * 0.3) }
+        let payload: [Float] = (0..<32_000).map { (i: Int) -> Float in
+            Float(sin(Double(i) * 0.03) * 0.3)
+        }
         let byteLen = payload.count * MemoryLayout<Float>.size
         payload.withUnsafeBytes { raw in
             var rem = byteLen
             var cur = raw.baseAddress!
             while rem > 0 {
                 let n = Darwin.write(fd, cur, rem)
-                XCTAssertGreaterThan(n, 0)
+                if n < 0 && errno == EINTR {
+                    continue
+                }
+                if n <= 0 {
+                    XCTFail("Darwin.write failed: n=\(n), errno=\(errno)")
+                    break
+                }
                 rem -= n
                 cur = cur.advanced(by: n)
             }
@@ -53,8 +64,11 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
 
         let mapped = Darwin.mmap(nil, byteLen, PROT_READ, MAP_PRIVATE, fd, 0)
         Darwin.close(fd)
-        XCTAssertNotEqual(mapped, MAP_FAILED)
-        let ptr = mapped!.assumingMemoryBound(to: Float.self)
+        guard let mapped, mapped != MAP_FAILED else {
+            XCTFail("Darwin.mmap failed: errno=\(errno)")
+            return
+        }
+        let ptr = mapped.assumingMemoryBound(to: Float.self)
         let readBack = Array(UnsafeBufferPointer(start: ptr, count: payload.count))
         XCTAssertEqual(readBack, payload)
         XCTAssertEqual(Darwin.munmap(mapped, byteLen), 0)
@@ -62,14 +76,35 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
     }
 
     func testAlignedRealFFTAndBatchedGemmCrossThreadDeterminism() throws {
-        func allocAligned(_ count: Int) -> UnsafeMutablePointer<Float> {
+        @Sendable func allocAligned(_ count: Int) -> UnsafeMutablePointer<Float> {
             var raw: UnsafeMutableRawPointer? = nil
             XCTAssertEqual(posix_memalign(&raw, 128, count * MemoryLayout<Float>.stride), 0)
             memset(raw!, 0, count * MemoryLayout<Float>.stride)
             return raw!.assumingMemoryBound(to: Float.self)
         }
 
-        let audio8k: [Float] = (0..<40_000).map { i in
+        final class ResultsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [[Float]]
+
+            init(count: Int) {
+                self.storage = Array(repeating: [], count: count)
+            }
+
+            func set(_ idx: Int, _ value: [Float]) {
+                lock.lock()
+                storage[idx] = value
+                lock.unlock()
+            }
+
+            func get(_ idx: Int) -> [Float] {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage[idx]
+            }
+        }
+
+        let audio8k: [Float] = (0..<40_000).map { (i: Int) -> Float in
             let t = Double(i) / 8_000.0
             return Float(0.2 * sin(2 * .pi * 190 * t) + 0.12 * sin(2 * .pi * 720 * t) + 0.08 * cos(2 * .pi * 1850 * t))
         }
@@ -88,13 +123,9 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
                 filterFlat[i * strideK + bin] = Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
             }
         }
+        let frozenFilter = filterFlat
 
-        let results = UnsafeMutablePointer<[Float]>.allocate(capacity: 100)
-        results.initialize(repeating: [], count: 100)
-        defer {
-            results.deinitialize(count: 100)
-            results.deallocate()
-        }
+        let results = ResultsBox(count: 100)
 
         DispatchQueue.concurrentPerform(iterations: 100) { runIdx in
             let fft = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))!
@@ -102,7 +133,7 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
             let winPtr = allocAligned(200); defer { free(winPtr) }
             for n in 0..<200 { winPtr[n] = 0.5 - 0.5 * cos(2 * Float.pi * Float(n) / 200) }
             let filtPtr = allocAligned(23 * strideK); defer { free(filtPtr) }
-            filterFlat.withUnsafeBufferPointer { _ = memcpy(filtPtr, $0.baseAddress!, 23 * strideK * 4) }
+            frozenFilter.withUnsafeBufferPointer { _ = memcpy(filtPtr, $0.baseAddress!, 23 * strideK * 4) }
             let wndPtr = allocAligned(200); defer { free(wndPtr) }
             let rPtr = allocAligned(512); defer { free(rPtr) }
             let iPtr = allocAligned(512); defer { free(iPtr) }
@@ -135,19 +166,19 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
             vDSP_vthr(melPtr, 1, &floorVal, melPtr, 1, vDSP_Length(total))
             var cnt = Int32(total)
             vvlog10f(melPtr, melPtr, &cnt)
-            results[runIdx] = Array(UnsafeBufferPointer(start: melPtr, count: total))
+            results.set(runIdx, Array(UnsafeBufferPointer(start: melPtr, count: total)))
         }
 
-        let baseline = results[0]
+        let baseline = results.get(0)
         XCTAssertEqual(baseline.count, frameCount * 23)
         XCTAssertTrue(baseline.allSatisfy(\.isFinite))
         for i in 1..<100 {
-            XCTAssertEqual(results[i], baseline, "0-ULP cross-thread jitter at iteration \(i)")
+            XCTAssertEqual(results.get(i), baseline, "0-ULP cross-thread jitter at iteration \(i)")
         }
     }
 
     func testVectorizedDecimationAndRMSParity() {
-        let samples: [Float] = (0..<32_000).map { i in
+        let samples: [Float] = (0..<32_000).map { (i: Int) -> Float in
             let t = Double(i) / 16_000.0
             return Float(0.25 * sin(2 * .pi * 240 * t) + 0.1 * cos(2 * .pi * 920 * t))
         }
@@ -160,7 +191,10 @@ final class NativePerfR5SpeakerParallelMmapTests: XCTestCase {
             }
             initCount = n
         }
-        let scalar = (0..<n).map { 0.5 * (samples[2 * $0] + samples[2 * $0 + 1]) }
+        var scalar = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            scalar[i] = 0.5 * (samples[2 * i] + samples[2 * i + 1])
+        }
         XCTAssertEqual(fast, scalar)
 
         // vDSP_rmsqv 10ms frame RMS vs scalar Double

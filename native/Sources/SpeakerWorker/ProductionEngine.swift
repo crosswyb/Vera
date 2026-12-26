@@ -400,8 +400,11 @@ final class AnonymousMappedPCM16k {
 
     func readWindow(startMS: Int, endMS: Int) -> [Float] {
         guard let raw = mappedBase, endMS > startMS, startMS >= 0 else { return [] }
-        let wantStart = Int64(startMS) * 16
-        let wantEnd = Int64(endMS) * 16
+        let start64 = Int64(startMS)
+        guard start64 <= sampleCount / 16 else { return [] }
+        let wantStart = start64 * 16
+        let (rawEnd, endOverflow) = Int64(endMS).multipliedReportingOverflow(by: 16)
+        let wantEnd = endOverflow ? sampleCount : rawEnd
         let availStart = max(Int64(0), wantStart)
         let availEnd = min(sampleCount, wantEnd)
         guard availEnd > availStart else { return [] }
@@ -434,7 +437,7 @@ final class AnonymousPCM16kWriter {
         let opened = Darwin.mkstemp(&tmpl)
         guard opened >= 0 else { return nil }
         // Enforce 0600 permissions + FD_CLOEXEC and IMMEDIATELY unlink so zero files ever remain on disk.
-        let createdPath = String(cString: tmpl)
+        let createdPath = String(decoding: tmpl.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
         let chmodRC = Darwin.fchmod(opened, 0o600)
         _ = Darwin.fcntl(opened, F_SETFD, FD_CLOEXEC)
         let unlinkRC = Darwin.unlink(createdPath)
@@ -448,8 +451,8 @@ final class AnonymousPCM16kWriter {
 
     func append(_ samples: UnsafeBufferPointer<Float>) {
         guard isActive, !samples.isEmpty, let base = samples.baseAddress else { return }
-        let byteCount = Int64(samples.count) * Int64(MemoryLayout<Float>.size)
-        if writtenBytes + byteCount > maxBytes {
+        let (byteCount, byteOverflow) = Int64(samples.count).multipliedReportingOverflow(by: Int64(MemoryLayout<Float>.size))
+        if byteOverflow || byteCount > maxBytes - writtenBytes {
             abort()
             return
         }
@@ -1215,6 +1218,15 @@ final class LSEENDMelDSP {
         into mels: inout [Float]
     ) {
         guard frameCount > 0 else { return }
+        precondition(pcmHead >= 0, "LSEENDMelDSP.appendMelFrames: negative pcmHead \(pcmHead)")
+        precondition(mean.count >= 23, "LSEENDMelDSP.appendMelFrames: mean.count (\(mean.count)) < 23")
+        let (hopSpan, hopOverflow) = (frameCount - 1).multipliedReportingOverflow(by: 80)
+        let (neededFromHead, frameOverflow) = hopSpan.addingReportingOverflow(200)
+        let (requiredEnd, endOverflow) = pcmHead.addingReportingOverflow(neededFromHead)
+        precondition(
+            !hopOverflow && !frameOverflow && !endOverflow && requiredEnd <= pcm.count,
+            "LSEENDMelDSP.appendMelFrames: pcm bounds exceeded (pcmHead=\(pcmHead), frameCount=\(frameCount), pcm.count=\(pcm.count))"
+        )
         let oldCount = mels.count
         mels.append(contentsOf: repeatElement(Float(0), count: frameCount * 23))
 
@@ -1287,7 +1299,8 @@ final class LSEENDMelDSP {
                             let rowIn = melPtr.advanced(by: t * 23)
                             let rowOut = mOutBase.advanced(by: (done + t) * 23)
                             for bandIdx in 0..<23 {
-                                let val = rowIn[bandIdx]
+                                let rawVal = rowIn[bandIdx]
+                                let val: Float = rawVal.isFinite ? rawVal : -10.0
                                 let updated = meanPtr[bandIdx] + (val - meanPtr[bandIdx]) * invN
                                 meanPtr[bandIdx] = updated
                                 rowOut[bandIdx] = val - updated
