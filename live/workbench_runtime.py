@@ -180,6 +180,18 @@ MODEL_SLOTS = threading.BoundedSemaphore(3)
 # Acquire this before the shared semaphore so waiting background threads never
 # hold the remaining slot. Total model HTTP concurrency remains at most three.
 BACKGROUND_MODEL_SLOTS = threading.BoundedSemaphore(2)
+# Post-meeting summary fan-out (v1 map-reduce and v2 minutes pipeline) runs one
+# meeting at a time on summary_pool(1). Bounding it in its own semaphore keeps
+# realtime detection/ask slots untouched while unlocking multi-worker throughput.
+from live.minutes_pipeline import (
+    DEFAULT_RATE_LIMIT_BASE_DELAY as _MINUTES_RATE_LIMIT_BASE_DELAY,
+    DEFAULT_RATE_LIMIT_MAX_RETRIES as _MINUTES_RATE_LIMIT_MAX_RETRIES,
+    _RateLimitGate,
+    _StageCancelled,
+    parallel_map_ordered,
+    resolve_max_workers as _resolve_minutes_max_workers,
+)
+SUMMARY_MODEL_SLOTS = threading.BoundedSemaphore(max(8, _resolve_minutes_max_workers()))
 COORDINATOR_DETAILED_QUESTIONS = 50
 LOGGER = logging.getLogger(__name__)
 REVIEW_REPAIR_FIELDS = {
@@ -666,10 +678,12 @@ class TextModel:
         endpoint = self.config.base_url
         if progress:
             progress("model_queued", {})
-        with (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS), MODEL_SLOTS:
+        is_summary = system.startswith(SUMMARY_ROLE)
+        slot_ctx = SUMMARY_MODEL_SLOTS if is_summary else (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS)
+        shared_ctx = nullcontext() if is_summary else MODEL_SLOTS
+        with slot_ctx, shared_ctx:
             if before_request:
                 preflight(before_request)
-            is_summary = system.startswith(SUMMARY_ROLE)
             payload = self.config.payload(system, content, summary=is_summary,
                                           detection=detection, routing=routing, memory_phase=memory_phase,
                                           audit=audit)
@@ -1480,6 +1494,22 @@ class TextModel:
         if batch:
             batches.append(batch)
 
+        workers = _resolve_minutes_max_workers(work.get("max_workers"))
+        cancel_event = threading.Event()
+        external_cancel = work.get("cancel_event")
+        gate = (
+            _RateLimitGate(
+                workers,
+                base_delay=work.get("rate_limit_base_delay", _MINUTES_RATE_LIMIT_BASE_DELAY),
+                max_retries=work.get("rate_limit_max_retries", _MINUTES_RATE_LIMIT_MAX_RETRIES),
+            )
+            if workers > 1 and len(batches) > 1
+            else None
+        )
+
+        def _is_cancelled():
+            return cancel_event.is_set() or (external_cancel is not None and external_cancel.is_set())
+
         def summarize_part(system, content, allowed_ids, *, phase="extract"):
             def validate(draft):
                 result = draft.model_dump()
@@ -1504,12 +1534,22 @@ class TextModel:
                     ],
                 }
             system, content = with_preferences(system, content)
-            if on_phase:
-                on_phase(phase, correction=False)
-            return self._structured(system, content, MeetingSummaryDraft, validate,
-                                    conversation_id=work["meeting"].get("id"),
-                                    on_correction=(lambda: on_phase(phase, correction=True)) if on_phase else None,
-                                    usage_stage=f"summary_{phase}", **callbacks)
+
+            def _invoke():
+                if _is_cancelled():
+                    raise _StageCancelled()
+                if on_phase:
+                    on_phase(phase, correction=False)
+                return self._structured(system, content, MeetingSummaryDraft, validate,
+                                        conversation_id=work["meeting"].get("id"),
+                                        on_correction=(lambda: on_phase(phase, correction=True)) if on_phase else None,
+                                        usage_stage=f"summary_{phase}", **callbacks)
+
+            if _is_cancelled():
+                raise _StageCancelled()
+            if gate is not None:
+                return gate.run(_invoke, _is_cancelled, external_cancel=external_cancel)
+            return _invoke()
 
         def review(group):
             cited = {ref for note in group for section in SUMMARY_SECTIONS
@@ -1520,8 +1560,8 @@ class TextModel:
                     {"evidence_id": ref, "text": evidence[ref]["quote"]} for ref in sorted(visible)]}, visible,
                 phase="review")
 
-        notes = []
-        for batch_index, batch in enumerate(batches, 1):
+        def _map_batch(batch_pair):
+            batch_index, batch = batch_pair
             ids_by_segment = {}
             for ref in batch:
                 source = evidence[ref]
@@ -1537,14 +1577,39 @@ class TextModel:
             if follow_ups:
                 content["follow_up_candidates"] = follow_ups
                 content["instruction"] = "按原话核对待办候选，有依据的行动写入actions，保留时间和条件。"
-            notes.append(summarize_part(SUMMARY_SYSTEM, content, set(batch), phase="extract"))
+            return summarize_part(SUMMARY_SYSTEM, content, set(batch), phase="extract")
+
+        notes = parallel_map_ordered(
+            list(enumerate(batches, 1)),
+            _map_batch,
+            max_workers=workers,
+            cancel_event=cancel_event,
+            external_cancel=external_cancel,
+            gate=gate,
+            thread_name_prefix="vera-sum-map",
+        )
         if len(notes) == 1:
             notes = [review(notes)]
         while len(notes) > 1:
-            reduced = []
-            for start in range(0, len(notes), 4):
-                group = notes[start:start + 4]
-                reduced.append(group[0] if len(group) == 1 else review(group))
+            groups = [notes[start:start + 4] for start in range(0, len(notes), 4)]
+            reduced = [None] * len(groups)
+            review_jobs = []
+            for group_idx, group in enumerate(groups):
+                if len(group) == 1:
+                    reduced[group_idx] = group[0]
+                else:
+                    review_jobs.append((group_idx, group))
+            reviewed_groups = parallel_map_ordered(
+                [group for _, group in review_jobs],
+                review,
+                max_workers=workers,
+                cancel_event=cancel_event,
+                external_cancel=external_cancel,
+                gate=gate,
+                thread_name_prefix="vera-sum-reduce",
+            )
+            for (group_idx, _group), reduced_note in zip(review_jobs, reviewed_groups, strict=True):
+                reduced[group_idx] = reduced_note
             notes = reduced
         draft = notes[0]
         result = {"overview": draft["overview"]}
@@ -2461,21 +2526,44 @@ class WorkbenchRuntime:
             return
         try:
             service = model or self.model
-            summary_ctx = {"phase": None, "correction": False}
+            summary_ctx = threading.local()
+            in_flight_dispatches = 0
 
             def set_phase(phase, *, correction=False):
-                summary_ctx["phase"] = phase
-                summary_ctx["correction"] = bool(correction)
+                summary_ctx.phase = phase
+                summary_ctx.correction = bool(correction)
 
             def authorize(dispatch=None):
+                nonlocal in_flight_dispatches
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)
-                    if dispatch:
+                    if dispatch == "unknown":
+                        in_flight_dispatches += 1
+                        try:
+                            self.wb.check_summary_work(
+                                actor, work, dispatch=dispatch,
+                                model=getattr(getattr(service, "config", None), "provider", None),
+                                request_phase=getattr(summary_ctx, "phase", None),
+                                is_correction=bool(getattr(summary_ctx, "correction", False)),
+                            )
+                        except BaseException:
+                            in_flight_dispatches = max(0, in_flight_dispatches - 1)
+                            raise
+                    elif dispatch == "dispatched":
+                        in_flight_dispatches = max(0, in_flight_dispatches - 1)
                         self.wb.check_summary_work(
                             actor, work, dispatch=dispatch,
                             model=getattr(getattr(service, "config", None), "provider", None),
-                            request_phase=summary_ctx["phase"],
-                            is_correction=summary_ctx["correction"],
+                            request_phase=getattr(summary_ctx, "phase", None),
+                            is_correction=bool(getattr(summary_ctx, "correction", False)),
+                            still_in_flight=in_flight_dispatches > 0,
+                        )
+                    elif dispatch:
+                        self.wb.check_summary_work(
+                            actor, work, dispatch=dispatch,
+                            model=getattr(getattr(service, "config", None), "provider", None),
+                            request_phase=getattr(summary_ctx, "phase", None),
+                            is_correction=bool(getattr(summary_ctx, "correction", False)),
                         )
                     else:
                         self.wb.check_summary_work(actor, work)
@@ -2485,7 +2573,8 @@ class WorkbenchRuntime:
             guarded = {**work, "before_request": authorize,
                        "before_dispatch": lambda: authorize("unknown"),
                        "on_response": lambda: authorize("dispatched"),
-                       "on_phase": set_phase}
+                       "on_phase": set_phase,
+                       "cancel_event": self.stop_event}
             # A run may contain several paid requests. Losing any response does
             # not prove that this request or an earlier batch was never processed.
             # Without a resumable checkpoint, only an owner may start a new run.

@@ -1540,7 +1540,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         return None
 
     def check_summary_work(self, principal, work, *, dispatch=None, model=None,
-                           request_phase=None, is_correction=None):
+                           request_phase=None, is_correction=None, still_in_flight=False):
         """Recheck immediately before every outbound summary request."""
         is_v2 = bool(work.get("minutes_v2_requested"))
         ctx = self.store.transaction() if dispatch else self.store.read_transaction(fenced=is_v2)
@@ -1580,7 +1580,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         attempt["is_correction"] = is_correction
                     else:
                         attempt.pop("is_correction", None)
-                attempt["dispatch"] = dispatch
+                    attempt["dispatch"] = "unknown"
+                elif not still_in_flight:
+                    attempt["dispatch"] = dispatch
                 self._summary_event(db, m, "request")
                 self._save(db, m)
 

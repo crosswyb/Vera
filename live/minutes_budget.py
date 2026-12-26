@@ -5,6 +5,7 @@ import json
 import re
 import errno
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from decimal import Decimal
@@ -254,13 +255,14 @@ class Meter:
     def __init__(self, wb, actor, work):
         self.wb, self.actor, self.work = wb, actor, work
         self.p, self.mid = work["meeting"]["project_id"], work["meeting"]["id"]
+        self._lock = threading.Lock()
 
     def reserve(self, model, payload):
         # No request body, key, prompt, file path, or URL goes in the cost ledger.
         bound_in = len(json.dumps(payload, ensure_ascii=False).encode("utf8")) + 256
         bound_out = payload[model.output_token_parameter]
         p, mid = self.p, self.mid
-        with self.wb.store.transaction() as db:
+        with self._lock, self.wb.store.transaction() as db:
             check_current(self.wb.store, db)
             m = self.wb._meeting(db, self.actor, mid, True)
             self.wb.store._acl(db, self.actor, p, {"agent"})
@@ -301,7 +303,7 @@ class Meter:
             return rid, rate
 
     def unused(self, ticket):
-        with self.wb.store.transaction() as db:
+        with self._lock, self.wb.store.transaction() as db:
             check_current(self.wb.store, db)
             db.execute(
                 "DELETE FROM wb_minutes_charge WHERE project=? AND mid=? AND id=?",
@@ -314,7 +316,7 @@ class Meter:
             type(u) is int and type(v) is int and 0 <= u < 2**31 and 0 <= v < 2**31
         ):
             return
-        with self.wb.store.transaction() as db:
+        with self._lock, self.wb.store.transaction() as db:
             check_current(self.wb.store, db)
             # Deletion during flight never recreates a charge or a meeting.
             db.execute(

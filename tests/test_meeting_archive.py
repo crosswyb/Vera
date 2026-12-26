@@ -555,8 +555,9 @@ class MeetingArchiveTest(unittest.TestCase):
         with patch.object(TextModel, "call", side_effect=response) as call:
             result = TextModel(None).summarize({"meeting": {"title": "长会议"}, "segments": segments})
         self.assertEqual(call.call_count, 7)
-        self.assertEqual([row["evidence_id"] for row in seen], list(range(1, len(seen) + 1)))
-        self.assertEqual("".join(row["text"] for row in seen), "".join(s["text"] for s in segments))
+        ordered_seen = sorted(seen, key=lambda row: row["evidence_id"])
+        self.assertEqual([row["evidence_id"] for row in ordered_seen], list(range(1, len(ordered_seen) + 1)))
+        self.assertEqual("".join(row["text"] for row in ordered_seen), "".join(s["text"] for s in segments))
         self.assertEqual([item["source_refs"] for item in result["topics"]],
                          [[{"segment_id": f"s{index}", "revision": 1, "quote": segments[index]["text"][:160]}]
                           for index in (0, 4, 8, 12)])
