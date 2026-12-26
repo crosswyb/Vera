@@ -70,7 +70,7 @@ class W04FinishedMemoryReuseTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         server.calls, server.payloads = [], []
         server.on_call = on_call or (lambda prompt: {"card_ids": [1]})
-        Thread(target=server.serve_forever, daemon=True).start()
+        Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         return server, name
 
     def switch_to_receiver(self, server, name):
@@ -999,7 +999,7 @@ struct W04DesktopEnvProbeMain {
         self.addCleanup(receiver.shutdown)
         receiver.calls, receiver.payloads = [], []
         receiver.on_call = lambda prompt: {"card_ids": [1, 2]}
-        Thread(target=receiver.serve_forever, daemon=True).start()
+        Thread(target=receiver.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
         with tempfile.TemporaryDirectory(prefix="vera-t046-") as temp_root:
             root = Path(temp_root)

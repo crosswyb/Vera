@@ -27,7 +27,7 @@ class BusinessMemoryRuntimeTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.provider = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.provider.calls, self.provider.on_call = [], self.reply
-        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+        threading.Thread(target=self.provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.provider.server_close)
         self.addCleanup(self.provider.shutdown)
         self.enterContext(patch.dict(os.environ, {

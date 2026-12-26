@@ -68,7 +68,7 @@ class MinutesBudget(TestCase):
                 s.wfile.write(raw)
 
         http = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
-        t = Thread(target=http.serve_forever, daemon=True)
+        t = Thread(target=http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
