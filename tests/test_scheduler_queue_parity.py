@@ -76,6 +76,28 @@ class LiveQueueBoundaries(unittest.TestCase):
         row = self.store._get(db, "wb_segment", key)
         self.store._put(db, "wb_segment", key, {**row, **changes})
 
+    def test_malformed_card_does_not_block_other_hints_or_their_recheck(self):
+        with self.store.read_transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", self.mid)
+            valid = dict(id="q", meeting_id=self.mid, project_id=meeting["project_id"],
+                         state="completed", evidence_need="public", detection_context="meeting",
+                         answer_context="no_memory", version=1, generation=1, title="合成公开问题",
+                         source_refs=[{"segment_id": "seg-1", "revision": 1}],
+                         result={"evidence_status": "supported", "brief": {"short_answer": "已核实"}})
+            for field in [
+                {"result": ["legacy"]},
+                {"result": {"evidence_status": "supported", "brief": ["legacy"]}},
+                {"transcript_dependencies": 42},
+                {"source_refs": [{"segment_id": ["seg-1"], "revision": 1}]},
+            ]:
+                with self.subTest(field=field):
+                    questions = [dict(valid, id="malformed", **field), valid]
+                    segments = self.wb._fetch_summary_hint_segments(db, meeting, questions)
+                    hints = self.wb._summary_card_hints(db, meeting, segments, questions=questions)
+                    self.assertEqual(hints["summary_card_inputs"], {"q": [1, 1]})
+                    with patch.object(self.wb, "_items", return_value=questions):
+                        self.assertTrue(self.wb._summary_card_hints_current(db, meeting, hints))
+
     def test_refiner_waits_for_pending_segment_between_first_batch_and_tail(self):
         with self.store.transaction() as db:
             self.update_segment(db, 47, asr_state="pending_refinement")

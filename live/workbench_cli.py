@@ -10,6 +10,7 @@ import re
 import resource
 import secrets
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -18,6 +19,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -91,7 +93,22 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
     keep_alive_timeout = 15.0
+    request_timeout = 30.0
     keep_alive_max_requests = 1000
+    _drain_timeout = 0.01
+    _drain_max_bytes = 65536
+
+    def _effective_keep_alive_timeout(self) -> float:
+        override = getattr(self.server, "keep_alive_timeout", None)
+        return self.keep_alive_timeout if override is None else float(override)
+
+    def _effective_request_timeout(self) -> float:
+        override = getattr(self.server, "request_timeout", None)
+        return self.request_timeout if override is None else float(override)
+
+    def handle_expect_100(self) -> bool:
+        # Defer 100-continue until Content-Length framing is validated in run_wsgi().
+        return True
 
     def handle(self) -> None:
         self.close_connection = True
@@ -112,18 +129,28 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
                 raise
 
     def _handle_one_loopback_request(self) -> None:
+        with self.server._state_lock:
+            if self.server._closing:
+                self.close_connection = True
+                return
+            self.server._idle_sockets.add(self.connection)
         try:
-            self.connection.settimeout(self.keep_alive_timeout)
+            self.connection.settimeout(self._effective_keep_alive_timeout())
             self.raw_requestline = self.rfile.readline(65537)
         except (TimeoutError, socket.timeout, ConnectionError, OSError):
             self.close_connection = True
             return
         finally:
+            with self.server._state_lock:
+                self.server._idle_sockets.discard(self.connection)
             try:
-                self.connection.settimeout(None)
+                self.connection.settimeout(self._effective_request_timeout())
             except OSError:
                 pass
 
+        if self.server._closing:
+            self.close_connection = True
+            return
         if len(self.raw_requestline) > 65536:
             self.requestline = ""
             self.request_version = ""
@@ -137,30 +164,97 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
         if not self.parse_request():
             self.close_connection = True
             return
+        if self.server._closing:
+            self.close_connection = True
+            return
         self._requests_handled += 1
         self.run_wsgi()
         self.wfile.flush()
 
     def _bounded_body_stream(self) -> _BoundedRequestStream | None:
+        cl_values = self.headers.get_all("Content-Length") or []
+        if cl_values:
+            if len(cl_values) != 1:
+                raise ValueError("multiple Content-Length headers")
+            raw_len = cl_values[0].strip()
+            if not (raw_len.isascii() and raw_len.isdigit()):
+                raise ValueError(f"invalid Content-Length: {raw_len!r}")
+            length = int(raw_len)
+        else:
+            length = 0
         if self.headers.get("Transfer-Encoding"):
             return None
-        cl_values = self.headers.get_all("Content-Length") or []
-        if not cl_values:
-            return _BoundedRequestStream(self.rfile, 0)
-        if len(cl_values) != 1:
-            return None
-        raw_len = cl_values[0].strip()
-        if not raw_len.isdigit():
-            return None
-        return _BoundedRequestStream(self.rfile, int(raw_len))
+        return _BoundedRequestStream(self.rfile, length)
+
+    def _drain_unread_before_close(self, *, max_bytes: int | None = None) -> None:
+        if self.server._closing:
+            return
+        budget = self._drain_max_bytes if max_bytes is None else min(self._drain_max_bytes, max_bytes)
+        if budget <= 0:
+            return
+        sock = self.connection
+        try:
+            self.wfile.flush()
+        except OSError:
+            return
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            prev_timeout = sock.gettimeout()
+        except OSError:
+            return
+        selector = selectors.DefaultSelector()
+        try:
+            sock.settimeout(0.0)
+            selector.register(sock, selectors.EVENT_READ)
+            total = 0
+            idle_timeout = self._drain_timeout
+            deadline = time.monotonic() + (idle_timeout * 5.0)
+            while total < budget and not self.server._closing:
+                remaining_wall = deadline - time.monotonic()
+                if remaining_wall <= 0:
+                    break
+                if not selector.select(timeout=min(idle_timeout, remaining_wall)):
+                    break
+                while total < budget and not self.server._closing:
+                    try:
+                        chunk = sock.recv(min(8192, budget - total))
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    total += len(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            selector.close()
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
+                pass
 
     def run_wsgi(self) -> None:
-        if self.headers.get("Expect", "").lower().strip(" \t") == "100-continue":
+        try:
+            bounded = self._bounded_body_stream()
+        except ValueError:
+            self.close_connection = True
+            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            self.wfile.flush()
+            self._drain_unread_before_close()
+            return
+
+        if (
+            self.headers.get("Expect", "").lower().strip(" \t") == "100-continue"
+            and self.request_version >= "HTTP/1.1"
+        ):
             self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
             self.wfile.flush()
 
         self.environ = environ = self.make_environ()
-        bounded = self._bounded_body_stream()
         if bounded is not None:
             # Werkzeug must enforce the declared length. Marking a fixed-size
             # upload as input_terminated would let an early EOF count as success.
@@ -171,12 +265,14 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
         status_sent: str | None = None
         headers_sent: list[tuple[str, str]] | None = None
         chunk_response = False
+        dropped = False
 
         def write(data: bytes) -> None:
             nonlocal status_sent, headers_sent, chunk_response
             assert status_set is not None, "write() before start_response"
             assert headers_set is not None, "write() before start_response"
             if status_sent is None:
+                self.server._begin_reply(self.connection)
                 status_sent = status_set
                 headers_sent = headers_set
                 try:
@@ -218,7 +314,10 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
                         self.send_header("Connection", "keep-alive")
                     if "keep-alive" not in header_keys:
                         remaining_reqs = max(1, self.keep_alive_max_requests - self._requests_handled)
-                        self.send_header("Keep-Alive", f"timeout={int(self.keep_alive_timeout)}, max={remaining_reqs}")
+                        self.send_header(
+                            "Keep-Alive",
+                            f"timeout={int(self._effective_keep_alive_timeout())}, max={remaining_reqs}",
+                        )
                 else:
                     self.close_connection = True
                     if "connection" not in header_keys:
@@ -268,10 +367,14 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
         try:
             execute(self.server.app)
         except (ConnectionError, TimeoutError, socket.timeout) as exc:
+            dropped = True
             self.close_connection = True
             self.connection_dropped(exc, environ)
         except Exception as exc:
             self.close_connection = True
+            if self.server._closing and isinstance(exc, OSError):
+                dropped = True
+                return
             if self.server.passthrough_errors:
                 raise
             try:
@@ -285,18 +388,35 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
 
             msg = DebugTraceback(exc).render_traceback_text()
             self.server.log("error", f"Error on request:\n{msg}")
+        finally:
+            if status_sent is not None:
+                self.server._end_reply(self.connection)
+            if (
+                self.close_connection
+                and not dropped
+                and (bounded is None or bounded.remaining > 0)
+                and not self.server._closing
+            ):
+                self._drain_unread_before_close(
+                    max_bytes=None if bounded is None else bounded.remaining
+                )
 
 
 class LoopbackWSGIServer(ThreadedWSGIServer):
     """Loopback-only WSGI server with HTTP/1.1 keep-alive, TCP_NODELAY, and bounded thread pool."""
 
     max_workers = 32
+    shutdown_reply_timeout = 0.25
 
-    def __init__(self, host, port, app, handler=None, **kwargs):
+    def __init__(self, host, port, app, handler=None, *, request_timeout=None, keep_alive_timeout=None, **kwargs):
         self._closing = False
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.Condition(threading.Lock())
         self._keep_alive_limit = max(1, self.max_workers // 2)
-        self._connections: set[socket.socket] = set()
+        self._idle_sockets: set[socket.socket] = set()
+        self._active_sockets: set[socket.socket] = set()
+        self._replying_sockets: set[socket.socket] = set()
+        self.request_timeout = None if request_timeout is None else float(request_timeout)
+        self.keep_alive_timeout = None if keep_alive_timeout is None else float(keep_alive_timeout)
         self._pool = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="vera-loopback-http",
@@ -311,42 +431,66 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
 
     def _can_keep_alive(self) -> bool:
         with self._state_lock:
-            return not self._closing and len(self._connections) <= self._keep_alive_limit
+            return not self._closing and self._active_workers <= self._keep_alive_limit
+
+    @property
+    def _active_workers(self) -> int:
+        return len(self._active_sockets)
+
+    def _begin_reply(self, sock):
+        with self._state_lock:
+            if self._closing:
+                # A save already in progress may only now be ready to reply.
+                sock.settimeout(min(sock.gettimeout() or self.shutdown_reply_timeout, self.shutdown_reply_timeout))
+            else:
+                self._replying_sockets.add(sock)
+
+    def _end_reply(self, sock):
+        with self._state_lock:
+            self._replying_sockets.discard(sock)
+            if self._closing:
+                self._state_lock.notify_all()
 
     def _stop_reading_requests(self) -> None:
         # A worker can be waiting for a request line, headers, or the body.
         # Leave the write side open so completed requests can still reply.
         with self._state_lock:
             self._closing = True
-            sockets = tuple(self._connections)
-        for sock in sockets:
+            sockets = [(sock, sock in self._idle_sockets) for sock in self._active_sockets]
+        for sock, idle in sockets:
             try:
-                sock.shutdown(socket.SHUT_RD)
+                sock.shutdown(socket.SHUT_RDWR if idle else socket.SHUT_RD)
             except OSError:
                 pass
 
     def process_request(self, request, client_address):
         with self._state_lock:
-            if self._closing:
-                self.shutdown_request(request)
-                return
-            self._connections.add(request)
+            closing = self._closing
+            if not closing:
+                self._active_sockets.add(request)
+        if closing:
+            self.shutdown_request(request)
+            return
         try:
             self._pool.submit(self.process_request_thread, request, client_address)
         except RuntimeError:
             with self._state_lock:
-                self._connections.discard(request)
+                self._active_sockets.discard(request)
             self.shutdown_request(request)
 
     def process_request_thread(self, request, client_address):
         try:
+            if self._closing:
+                return
             self.finish_request(request, client_address)
         except Exception:
-            self.handle_error(request, client_address)
+            if not self._closing:
+                self.handle_error(request, client_address)
         finally:
-            self.shutdown_request(request)
             with self._state_lock:
-                self._connections.discard(request)
+                self._idle_sockets.discard(request)
+                self._active_sockets.discard(request)
+            self.shutdown_request(request)
 
     def shutdown(self):
         self._stop_reading_requests()
@@ -355,11 +499,21 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
     def server_close(self):
         self._stop_reading_requests()
         BaseWSGIServer.server_close(self)
+        # A client that stopped reading can leave sendall blocked for the
+        # normal request timeout. Bound only replies, never application work.
+        with self._state_lock:
+            self._state_lock.wait_for(lambda: not self._replying_sockets, self.shutdown_reply_timeout)
+            blocked = tuple(self._replying_sockets)
+        for sock in blocked:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
         self._pool.shutdown(wait=True)
 
 
-def make_loopback_server(port, app):
-    return LoopbackWSGIServer("127.0.0.1", port, app)
+def make_loopback_server(port, app, **kwargs):
+    return LoopbackWSGIServer("127.0.0.1", port, app, **kwargs)
 
 
 def _resolve_env_path(names, default):

@@ -345,12 +345,22 @@ def verified_cards(wb, db, m, segments):
         ):
             continue
         basis = q.get("source_refs", [])
-        if not basis or not _summary_refs_current(
-            [*basis, *q.get("transcript_dependencies", [])], current
+        dependencies = q.get("transcript_dependencies", [])
+        if (
+            not basis
+            or not isinstance(basis, (list, tuple))
+            or not isinstance(dependencies, (list, tuple))
+            or not _summary_refs_current([*basis, *dependencies], current)
         ):
             continue
         result = q.get("result") or {}
         if not isinstance(result, dict) or result.get("meeting_evidence"):
+            continue
+        sources = result.get("sources", [])
+        brief = result.get("brief") or {}
+        if not isinstance(brief, dict) or not isinstance(sources, (list, tuple)):
+            continue
+        if not all(isinstance(source, dict) for source in sources):
             continue
         if _question_has_local_material(q, has_local_material):
             continue
@@ -380,7 +390,7 @@ def verified_cards(wb, db, m, segments):
             continue
 
         links = []
-        for a in result.get("sources", []):
+        for a in sources:
             if a.get("read_status") != "read" or not a.get("content_hash"):
                 continue
             raw_url = a.get("url") or ""
@@ -404,7 +414,6 @@ def verified_cards(wb, db, m, segments):
                     "retrieved_at": date,
                 }
             )
-        brief = result.get("brief") or {}
         supported = bool(links and result.get("evidence_status") == "supported")
         fields = {
             "question": q.get("title", ""),
@@ -2343,7 +2352,7 @@ def finish(wb, actor, work, result):
         )
     wb.publish_index(m["id"])
     if hasattr(wb, "_notify_work"):
-        wb._notify_work()
+        wb._notify_work("learning")
     return owner  # Caller releases the provider lock before optional local archive I/O.
 
 

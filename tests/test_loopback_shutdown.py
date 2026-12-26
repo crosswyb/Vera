@@ -1,6 +1,7 @@
 """The native host can quit during a save, including on a reused connection."""
 
 import json
+import socket
 import threading
 import unittest
 from http.client import HTTPConnection
@@ -15,6 +16,7 @@ class LoopbackShutdownTests(unittest.TestCase):
         self.reading = threading.Event()
         self.processing = threading.Event()
         self.finish = threading.Event()
+        self.writing = threading.Event()
         app = Flask(__name__)
         app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
@@ -25,6 +27,16 @@ class LoopbackShutdownTests(unittest.TestCase):
             self.processing.set()
             self.finish.wait(5)
             return note
+
+        @app.get("/download")
+        def download():
+            request.environ["werkzeug.socket"].setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+            def blocks():
+                self.writing.set()
+                yield b"x" * (1024 * 1024)
+
+            return app.response_class(blocks(), content_type="application/octet-stream")
 
         self.server = make_loopback_server(0, app)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
@@ -73,3 +85,14 @@ class LoopbackShutdownTests(unittest.TestCase):
         self.assertEqual(json.loads(response.read()), json.loads(self.payload))
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
+
+    def test_shutdown_does_not_wait_for_a_client_that_stopped_reading(self):
+        self.client.connect()
+        self.client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        self.client.request("GET", "/download")
+        self.assertTrue(self.writing.wait(2))
+        with self.client.getresponse() as response:
+            self.assertEqual(response.status, 200)
+            self.server.shutdown()
+            self.thread.join(1)
+            self.assertFalse(self.thread.is_alive(), "shutdown waited for a blocked response")

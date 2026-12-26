@@ -282,10 +282,12 @@ def validate_summary(result, segments):
 
 
 def _summary_refs_current(refs, segments):
-    return bool(refs) and all(
-        (segment := segments.get(ref.get("segment_id"))) is not None
+    return isinstance(refs, (list, tuple)) and bool(refs) and all(
+        isinstance(ref, dict)
+        and isinstance(ref.get("segment_id"), str)
+        and (segment := segments.get(ref["segment_id"])) is not None
         and segment["revision"] == ref.get("revision")
-        and (not ref.get("quote") or ref["quote"] in segment["text"])
+        and (ref.get("quote") is None or (isinstance(ref["quote"], str) and ref["quote"] in segment["text"]))
         for ref in refs
     )
 
@@ -860,8 +862,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if question.get("basis_stale") or question.get("memory_used"):
                 continue
             answer = question.get("result") or {}
+            if not isinstance(answer, dict):
+                continue
             refs = answer.get("meeting_evidence") or []
-            if not all(ref.get("quote") for ref in refs) or not _summary_refs_current(refs, current):
+            if not _summary_refs_current(refs, current) or not all(ref.get("quote") for ref in refs):
                 continue
             # A meeting-learning grant covers these original transcript
             # excerpts. A research result's remote sources and generated
@@ -988,6 +992,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             result["archive_pending"] = True
         if self.publish_index(mid) == "save_failed":
             result["archive_pending"] = True
+        self._notify_work("learning")
         return result
 
     def start_recording(self, principal, mid, value):
@@ -1229,7 +1234,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid, reading_refresh=deferred_import)
         if named := getattr(self, "speaker_named_reading", None):
             named.sweep(mid)
-        self._notify_work()
+        notify_scopes = []
+        if m["state"] == "ended":
+            notify_scopes.extend(("audio", "learning"))
+        if (m.get("transcript_reading") or {}).get("state") == "pending":
+            notify_scopes.append("reading")
+        self._notify_work(*notify_scopes)
         return m
 
     def _summary_term_corrections(self, db, meeting, segments, *, questions=None):
@@ -1282,17 +1292,22 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     or question.get("answer_context") != "no_memory"
                     or question.get("memory_used") or has_local_material(question)):
                 continue
-            basis = [*question.get("source_refs", []), *question.get("transcript_dependencies", [])]
-            if not _summary_refs_current(basis, current):
+            refs = question.get("source_refs", [])
+            dependencies = question.get("transcript_dependencies", [])
+            if not isinstance(refs, (list, tuple)) or not isinstance(dependencies, (list, tuple)):
+                continue
+            if not _summary_refs_current([*refs, *dependencies], current):
                 continue
             result = question.get("result") or {}
+            if not isinstance(result, dict):
+                continue
             contributed = False
             if (len(references) < 12 and question.get("evidence_need") == "public"
                     and result.get("evidence_status") == "supported" and not result.get("meeting_evidence")):
                 brief = result.get("brief") or {}
-                short_answer = (brief.get("short_answer") or "").strip()
-                if short_answer:
-                    references.append({"question": question["title"][:80], "verified_brief": short_answer[:160]})
+                short_answer = brief.get("short_answer") if isinstance(brief, dict) else None
+                if isinstance(short_answer, str) and short_answer.strip():
+                    references.append({"question": question["title"][:80], "verified_brief": short_answer.strip()[:160]})
                     contributed = True
             if result.get("meeting_resolution") == "follow_up":
                 refs = result.get("meeting_evidence") or []
@@ -1313,12 +1328,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         for q in questions:
             if q.get("project_id") != pid or q.get("meeting_id") != mid or q.get("basis_stale"):
                 continue
-            for ref in (*q.get("source_refs", ()), *q.get("transcript_dependencies", ())):
-                if isinstance(ref, dict) and ref.get("segment_id"):
-                    needed_ids.add(ref["segment_id"])
-            for ref in ((q.get("result") or {}).get("meeting_evidence") or ()):
-                if isinstance(ref, dict) and ref.get("segment_id"):
-                    needed_ids.add(ref["segment_id"])
+            result = q.get("result")
+            evidence = result.get("meeting_evidence") if isinstance(result, dict) else None
+            for refs in (q.get("source_refs"), q.get("transcript_dependencies"), evidence):
+                if not isinstance(refs, (list, tuple)):
+                    continue
+                for ref in refs:
+                    if isinstance(ref, dict) and isinstance(ref.get("segment_id"), str) and ref["segment_id"]:
+                        needed_ids.add(ref["segment_id"])
         if not needed_ids:
             return []
         keys = sorted(f"{mid}:{sid}" for sid in needed_ids)
@@ -1641,6 +1658,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if result is not None:
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
+        if result is not None:
+            self._notify_work("learning")
 
     def retry_summary(self, principal, mid, *, regenerate=False, v2=False):
         with self.store.transaction() as db:
@@ -1791,14 +1810,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             self._save(db, m)
         if pending_minutes:
             if wake_recordings:
-                self._notify_work()
+                self._notify_work("audio")
             saved = self._complete_revision_export(mid)
             self.publish_index(mid)
             require(saved, "修订已保存，纪要文件暂未写入，请检查本机目录后重试", 409)
             with self.store.read_transaction() as db:
                 return self._meeting(db, principal, mid)
         archived = self.archive_meeting(mid)
-        self._notify_work()
+        self._notify_work("audio", "reading")
         return archived
 
     def request_merged_audio(self, principal, mid):
@@ -1817,7 +1836,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             merged["state"] = "pending"
             m["merged_audio"] = merged
             self._save(db, m)
-        self._notify_work()
+        self._notify_work("audio")
         return merged
 
     def _flush_pending_transcript_archive(self, mid, *, force_reading=False):

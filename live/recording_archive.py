@@ -412,12 +412,13 @@ class RecordingArchive:
                 r.update(archive_state='saved')
                 self._save(db, m)
             self.publish_index(mid)
+            return True
         except (AudioCodecError, OSError, LiveError) as err:
             with self.store.transaction() as db:
                 try:
                     m, r = self._archive_track(db, mid, rid)
                 except LiveError:  # The user deleted the meeting while the encoder was running.
-                    return
+                    return False
                 after_commit = r['archive_state'] == 'cleanup'
                 error_code = _archive_error_code(err)
                 r.update(archive_state='cleanup_failed' if after_commit else 'failed',
@@ -434,6 +435,7 @@ class RecordingArchive:
                 self._event(db, m, 'recording.archive_failed', {'recording_id': rid, 'code': error_code})
                 self._save(db, m)
             self.publish_index(mid)
+            return False
 
     def _verified_track_receipt(self, db, meeting, row, stage, checked, dst, staged_id):
         if (checked is None or not hasattr(checked, 'frames') or row.get('state') != 'saved'
@@ -611,6 +613,7 @@ class RecordingArchive:
 
     def merge_meeting_audio(self, mid):
         stage = None
+        succeeded = False
         try:
             with self.store.transaction() as db:
                 m = self.store._get(db, 'wb_meeting', mid)
@@ -741,16 +744,17 @@ class RecordingArchive:
                 self._event(db, m, 'recording.merged', {'epoch_count': prepared['epoch_count'],
                                                         'duration_ms': prepared['duration_ms']})
                 self._save(db, m)
+            succeeded = True
         except (AudioCodecError, OSError, LiveError) as err:
             with self.store.transaction() as db:
                 try:
                     m = self.store._get(db, 'wb_meeting', mid)
                 except LiveError:
-                    return
+                    return False
                 merged = dict(m.get('merged_audio') or {})
                 if (m['state'] != 'ended' or merged.get('state') not in {'pending', 'merging'}
                         or (stage is not None and merged.get('stage') not in (None, stage))):
-                    return
+                    return False
                 if not merged.get('prepared'):
                     try:
                         clean_audio_stage(self.writer_for(m), merged, key='stage')
@@ -766,3 +770,4 @@ class RecordingArchive:
                 self._event(db, m, 'recording.merge_failed', {'error': merged['error']})
                 self._save(db, m)
         self.finalize_merged_audio(mid)
+        return succeeded
