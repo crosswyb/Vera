@@ -128,6 +128,15 @@ public struct LSEENDState: Equatable, Sendable {
             }
         }
     }
+
+    internal func validateCounts() {
+        precondition(encRetKV.count == Self.encRetKVCount, "LSEENDState.encRetKV count \(encRetKV.count) != \(Self.encRetKVCount)")
+        precondition(encRetScale.count == Self.encRetScaleCount, "LSEENDState.encRetScale count \(encRetScale.count) != \(Self.encRetScaleCount)")
+        precondition(encConvCache.count == Self.encConvCacheCount, "LSEENDState.encConvCache count \(encConvCache.count) != \(Self.encConvCacheCount)")
+        precondition(topBuffer.count == Self.topBufferCount, "LSEENDState.topBuffer count \(topBuffer.count) != \(Self.topBufferCount)")
+        precondition(decRetKV.count == Self.decRetKVCount, "LSEENDState.decRetKV count \(decRetKV.count) != \(Self.decRetKVCount)")
+        precondition(decRetScale.count == Self.decRetScaleCount, "LSEENDState.decRetScale count \(decRetScale.count) != \(Self.decRetScaleCount)")
+    }
 }
 
 // MARK: - Runner Protocol
@@ -244,14 +253,15 @@ public struct LSEENDWeightPack: Sendable {
         let offset: UInt64
     }
 
-    /// Securely reads and validates a regular file without symlink following, checking owner, permissions,
-    /// link count, exact expected byte size, and SHA-256 digest when provided.
+    /// Securely reads and validates a regular file via an already-verified directory FD without symlink following,
+    /// checking owner, permissions, link count, exact expected byte size, and SHA-256 digest when provided.
     private static func readVerifiedFile(
-        at url: URL,
+        dirFD: Int32,
+        relativePath: String,
         label: String,
         expectedSizeAndSHA: (Int64, String)?
     ) throws -> Data {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let fd = openat(dirFD, relativePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             throw LSEENDNativeError.invalidBundle("cannot open \(label) (errno=\(errno))")
         }
@@ -362,16 +372,17 @@ public struct LSEENDWeightPack: Sendable {
         return UInt64(littleEndian: v)
     }
 
-    /// Securely mmaps a verified regular file read-only without symlink following, verifies exact byte size
-    /// and single-pass SHA-256 directly over clean file-backed pages (0 bytes dirty heap), invokes `body`,
-    /// and unmaps immediately.
+    /// Securely mmaps a verified regular file read-only via an already-verified directory FD without symlink following,
+    /// verifies exact byte size and single-pass SHA-256 directly over clean file-backed pages (0 bytes dirty heap),
+    /// invokes `body`, and unmaps immediately.
     private static func withVerifiedMappedFile<R>(
-        at url: URL,
+        dirFD: Int32,
+        relativePath: String,
         label: String,
         expectedSizeAndSHA: (Int64, String)?,
         _ body: (UnsafeRawBufferPointer) throws -> R
     ) throws -> R {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let fd = openat(dirFD, relativePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             throw LSEENDNativeError.invalidBundle("cannot open \(label) (errno=\(errno))")
         }
@@ -463,6 +474,11 @@ public struct LSEENDWeightPack: Sendable {
                 "\(name) dataOff \(dataOff) != blobOff+64 (\(entry.offset + 64))"
             )
         }
+        guard dataOff % 4 == 0 else {
+            throw LSEENDNativeError.invalidBlobHeader(
+                "\(name) dataOff \(dataOff) is not 4-byte aligned for Float32"
+            )
+        }
         guard dataOff <= totalLen, totalLen - dataOff >= sizeBytes else {
             throw LSEENDNativeError.outOfBounds(
                 "\(name) payload [\(dataOff), \(dataOff + sizeBytes)) exceeds weight.bin (\(totalLen))"
@@ -547,30 +563,46 @@ public struct LSEENDWeightPack: Sendable {
     /// Loads and verifies `ls_eend_dih3_step.mlmodelc` using zero-copy read-only `mmap` + single-pass SHA-256,
     /// parsing all 201 FP32 BLOBFILE tensors directly into packed arrays with minimal peak memory footprint.
     public static func load(fromBundle bundleURL: URL, verifyManifest: Bool = true) throws -> LSEENDWeightPack {
+        guard bundleURL.pathExtension == "mlmodelc" else {
+            throw LSEENDNativeError.invalidBundle("bundle directory must have .mlmodelc extension")
+        }
+        let dirFD = open(bundleURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw LSEENDNativeError.invalidBundle("cannot open bundle directory (errno=\(errno))")
+        }
+        defer { close(dirFD) }
+
         var rootSt = stat()
-        guard bundleURL.pathExtension == "mlmodelc",
-              lstat(bundleURL.path, &rootSt) == 0,
+        guard fstat(dirFD, &rootSt) == 0,
               (rootSt.st_mode & S_IFMT) == S_IFDIR,
               rootSt.st_uid == geteuid(),
               (rootSt.st_mode & 0o022) == 0 else {
             throw LSEENDNativeError.invalidBundle("bundle directory missing or unsafe permissions")
         }
 
-        let weightsDirURL = bundleURL.appendingPathComponent("weights", isDirectory: true)
+        let weightsDirFD = openat(dirFD, "weights", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard weightsDirFD >= 0 else {
+            throw LSEENDNativeError.invalidBundle("cannot open weights directory (errno=\(errno))")
+        }
+        defer { close(weightsDirFD) }
+
         var wDirSt = stat()
-        guard lstat(weightsDirURL.path, &wDirSt) == 0,
+        guard fstat(weightsDirFD, &wDirSt) == 0,
               (wDirSt.st_mode & S_IFMT) == S_IFDIR,
               wDirSt.st_uid == geteuid(),
               (wDirSt.st_mode & 0o022) == 0 else {
             throw LSEENDNativeError.invalidBundle("weights directory missing or unsafe permissions")
         }
 
-        let milURL = bundleURL.appendingPathComponent("model.mil")
-        let binURL = weightsDirURL.appendingPathComponent("weight.bin")
         let milExpected = verifyManifest ? SpeakerModelManifest.lseendFiles["model.mil"] : nil
         let binExpected = verifyManifest ? SpeakerModelManifest.lseendFiles["weights/weight.bin"] : nil
 
-        let milData = try readVerifiedFile(at: milURL, label: "model.mil", expectedSizeAndSHA: milExpected)
+        let milData = try readVerifiedFile(
+            dirFD: dirFD,
+            relativePath: "model.mil",
+            label: "model.mil",
+            expectedSizeAndSHA: milExpected
+        )
         guard let milText = String(data: milData, encoding: .utf8) else {
             throw LSEENDNativeError.invalidBundle("model.mil is not valid UTF-8")
         }
@@ -582,7 +614,12 @@ public struct LSEENDWeightPack: Sendable {
             )
         }
 
-        return try withVerifiedMappedFile(at: binURL, label: "weights/weight.bin", expectedSizeAndSHA: binExpected) { weightBytes in
+        return try withVerifiedMappedFile(
+            dirFD: weightsDirFD,
+            relativePath: "weight.bin",
+            label: "weights/weight.bin",
+            expectedSizeAndSHA: binExpected
+        ) { weightBytes in
             guard weightBytes.count >= 64, let base = weightBytes.baseAddress else {
                 throw LSEENDNativeError.invalidBlobHeader("weight.bin smaller than 64-byte file header")
             }
@@ -1144,12 +1181,19 @@ public final class LSEENDMelFrontend {
     }
 
     public func appendZeroPCMAndCompute(zeroCount: Int, exactNewFrames: Int) {
+        precondition(zeroCount >= 0, "appendZeroPCMAndCompute: zeroCount (\(zeroCount)) must be >= 0")
+        precondition(exactNewFrames >= 0, "appendZeroPCMAndCompute: exactNewFrames (\(exactNewFrames)) must be >= 0")
         if zeroCount > 0 {
             pcm.append(contentsOf: repeatElement(Float(0), count: zeroCount))
         }
-        if exactNewFrames > 0 {
-            computeBatchedMelFrames(count: exactNewFrames)
-        }
+        guard exactNewFrames > 0 else { return }
+        let avail = pcm.count - pcmHead
+        let maxCompletable = avail >= Self.frameLength ? ((avail - Self.frameLength) / Self.frameHop + 1) : 0
+        precondition(
+            exactNewFrames <= maxCompletable,
+            "appendZeroPCMAndCompute: exactNewFrames (\(exactNewFrames)) exceeds available PCM capacity (\(maxCompletable))"
+        )
+        computeBatchedMelFrames(count: exactNewFrames)
     }
 
     private func computeBatchedMelFrames(count totalNewFrames: Int) {
@@ -1476,6 +1520,7 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
     }
 
     public func restoreState(_ snapshot: LSEENDState) {
+        snapshot.validateCounts()
         stEncRetKV = snapshot.encRetKV
         stEncRetScale = snapshot.encRetScale
         stEncConvCache = snapshot.encConvCache
@@ -1525,6 +1570,16 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
         )
     }
 
+    /// Enforces thread-local single-threaded BLAS inside `DispatchQueue.concurrentPerform` worker threads
+    /// (per macOS `vecLib/Headers/thread_api.h`, `BLASSetThreading` is thread-local) and restores prior state.
+    @inline(__always)
+    private static func withSingleThreadedBLAS<R>(_ body: () -> R) -> R {
+        let prev = BLASGetThreading()
+        _ = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED)
+        defer { _ = BLASSetThreading(prev) }
+        return body()
+    }
+
     /// Evenly partitions rows `0..<m` across `workerCount` P-cores when problem size justifies fan-out.
     private func parallelGemmNT(
         m: Int, n: Int, k: Int,
@@ -1539,16 +1594,18 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
         }
         let workers = min(workerCount, m)
         DispatchQueue.concurrentPerform(iterations: workers) { wIdx in
-            let rLo = (m * wIdx) / workers
-            let rHi = (m * (wIdx + 1)) / workers
-            let rows = rHi - rLo
-            guard rows > 0 else { return }
-            Self.gemmNT(
-                m: rows, n: n, k: k,
-                a: a.advanced(by: rLo * lda), lda: lda,
-                b: b, ldb: ldb,
-                c: c.advanced(by: rLo * ldc), ldc: ldc
-            )
+            Self.withSingleThreadedBLAS {
+                let rLo = (m * wIdx) / workers
+                let rHi = (m * (wIdx + 1)) / workers
+                let rows = rHi - rLo
+                guard rows > 0 else { return }
+                Self.gemmNT(
+                    m: rows, n: n, k: k,
+                    a: a.advanced(by: rLo * lda), lda: lda,
+                    b: b, ldb: ldb,
+                    c: c.advanced(by: rLo * ldc), ldc: ldc
+                )
+            }
         }
     }
 
@@ -1571,13 +1628,15 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
         }
         let workers = min(workerCount, rows)
         DispatchQueue.concurrentPerform(iterations: workers) { wIdx in
-            let rLo = (rows * wIdx) / workers
-            let rHi = (rows * (wIdx + 1)) / workers
-            let m = rHi - rLo
-            guard m > 0 else { return }
-            let off = rLo * d
-            Self.gemmNT(m: m, n: d, k: d, a: src.advanced(by: off), lda: d, b: weight, ldb: d, c: tmp.advanced(by: off), ldc: d)
-            Self.fusedResidualBiasPostLN256(res: res.advanced(by: off), sub: tmp.advanced(by: off), subBias: bias, gamma: gamma, beta: beta, rows: m)
+            Self.withSingleThreadedBLAS {
+                let rLo = (rows * wIdx) / workers
+                let rHi = (rows * (wIdx + 1)) / workers
+                let m = rHi - rLo
+                guard m > 0 else { return }
+                let off = rLo * d
+                Self.gemmNT(m: m, n: d, k: d, a: src.advanced(by: off), lda: d, b: weight, ldb: d, c: tmp.advanced(by: off), ldc: d)
+                Self.fusedResidualBiasPostLN256(res: res.advanced(by: off), sub: tmp.advanced(by: off), subBias: bias, gamma: gamma, beta: beta, rows: m)
+            }
         }
     }
 
@@ -2083,9 +2142,11 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
                                             processRange(0, rows, workerIdx: 0)
                                         } else {
                                             DispatchQueue.concurrentPerform(iterations: useWorkers) { wIdx in
-                                                let rLo = (rows * wIdx) / useWorkers
-                                                let rHi = (rows * (wIdx + 1)) / useWorkers
-                                                if rLo < rHi { processRange(rLo, rHi, workerIdx: wIdx) }
+                                                Self.withSingleThreadedBLAS {
+                                                    let rLo = (rows * wIdx) / useWorkers
+                                                    let rHi = (rows * (wIdx + 1)) / useWorkers
+                                                    if rLo < rHi { processRange(rLo, rHi, workerIdx: wIdx) }
+                                                }
                                             }
                                         }
                                     }
@@ -2104,15 +2165,6 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
         decodeFlags: ArraySlice<Bool>,
         logitsOut: UnsafeMutablePointer<Float>
     ) {
-        let prevThreading = (workerCount > 1 && T >= 16) ? BLASGetThreading() : nil
-        if prevThreading != nil {
-            _ = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED)
-        }
-        defer {
-            if let prev = prevThreading {
-                _ = BLASSetThreading(prev)
-            }
-        }
         let d = LSEENDConstants.hiddenDim
         let hd = LSEENDConstants.headDim
 
@@ -2188,17 +2240,19 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
                                         if T >= 32 && workerCount >= 2 {
                                             let wCnt = min(workerCount, LSEENDConstants.numHeads)
                                             DispatchQueue.concurrentPerform(iterations: wCnt) { wIdx in
-                                                var h = wIdx
-                                                while h < LSEENDConstants.numHeads {
-                                                    Self.runRetentionStream(
-                                                        qkvgBase: qkvgPtr, qkvgBias: qbPtr, qkvgRowStride: 4 * d,
-                                                        outBase: subPtr, outRowStride: d, headOffset: h * hd,
-                                                        steps: T,
-                                                        kvState: kvBase.advanced(by: h * hd * hd),
-                                                        scaleState: scBase.advanced(by: h),
-                                                        scratch: self.workerScratches.advanced(by: wIdx)
-                                                    )
-                                                    h += wCnt
+                                                Self.withSingleThreadedBLAS {
+                                                    var h = wIdx
+                                                    while h < LSEENDConstants.numHeads {
+                                                        Self.runRetentionStream(
+                                                            qkvgBase: qkvgPtr, qkvgBias: qbPtr, qkvgRowStride: 4 * d,
+                                                            outBase: subPtr, outRowStride: d, headOffset: h * hd,
+                                                            steps: T,
+                                                            kvState: kvBase.advanced(by: h * hd * hd),
+                                                            scaleState: scBase.advanced(by: h),
+                                                            scratch: self.workerScratches.advanced(by: wIdx)
+                                                        )
+                                                        h += wCnt
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -2533,23 +2587,25 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
                                     if Td >= 4 && workerCount > 1 {
                                         let wCnt = min(workerCount, totalStreams)
                                         DispatchQueue.concurrentPerform(iterations: wCnt) { wIdx in
-                                            var st = wIdx
-                                            while st < totalStreams {
-                                                let s = st / LSEENDConstants.numHeads
-                                                let h = st % LSEENDConstants.numHeads
-                                                Self.runRetentionStream(
-                                                    qkvgBase: qkvgPtr.advanced(by: s * 4 * d),
-                                                    qkvgBias: qbPtr,
-                                                    qkvgRowStride: qkvgStride,
-                                                    outBase: subPtr.advanced(by: s * d),
-                                                    outRowStride: outStride,
-                                                    headOffset: h * hd,
-                                                    steps: Td,
-                                                    kvState: layerKVBase.advanced(by: st * hd * hd),
-                                                    scaleState: layerScBase.advanced(by: st),
-                                                    scratch: self.workerScratches.advanced(by: wIdx)
-                                                )
-                                                st += wCnt
+                                            Self.withSingleThreadedBLAS {
+                                                var st = wIdx
+                                                while st < totalStreams {
+                                                    let s = st / LSEENDConstants.numHeads
+                                                    let h = st % LSEENDConstants.numHeads
+                                                    Self.runRetentionStream(
+                                                        qkvgBase: qkvgPtr.advanced(by: s * 4 * d),
+                                                        qkvgBias: qbPtr,
+                                                        qkvgRowStride: qkvgStride,
+                                                        outBase: subPtr.advanced(by: s * d),
+                                                        outRowStride: outStride,
+                                                        headOffset: h * hd,
+                                                        steps: Td,
+                                                        kvState: layerKVBase.advanced(by: st * hd * hd),
+                                                        scaleState: layerScBase.advanced(by: st),
+                                                        scratch: self.workerScratches.advanced(by: wIdx)
+                                                    )
+                                                    st += wCnt
+                                                }
                                             }
                                         }
                                     } else {
@@ -2689,9 +2745,11 @@ public final class AccelerateLSEENDRunner: LSEENDRunner {
                             } else {
                                 let perW = (Td + useWorkers - 1) / useWorkers
                                 DispatchQueue.concurrentPerform(iterations: useWorkers) { wIdx in
-                                    let lo = wIdx * perW
-                                    let hi = min(Td, lo + perW)
-                                    if lo < hi { runAttn2Range(lo, hi, workerIdx: wIdx) }
+                                    Self.withSingleThreadedBLAS {
+                                        let lo = wIdx * perW
+                                        let hi = min(Td, lo + perW)
+                                        if lo < hi { runAttn2Range(lo, hi, workerIdx: wIdx) }
+                                    }
                                 }
                             }
                         }
@@ -3271,6 +3329,7 @@ public final class MetalLSEENDRunner: LSEENDRunner {
     }
 
     // 12. Bias + ReLU (FP32 in-place, and fused FP32 -> FP16 for metal_fp16)
+    // Preserve NaN/Inf instead of letting IEEE maxNum/clamp silently swallow non-finite values.
     kernel void bias_relu(
         device float* data [[buffer(0)]],
         device const float* bias [[buffer(1)]],
@@ -3279,7 +3338,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         uint gid [[thread_position_in_grid]]
     ) {
         if (gid >= count) return;
-        data[gid] = max(data[gid] + bias[gid % dim], 0.0f);
+        float raw = data[gid] + bias[gid % dim];
+        data[gid] = isnan(raw) ? raw : max(raw, 0.0f);
     }
 
     kernel void bias_relu_to_f16(
@@ -3291,8 +3351,13 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         uint gid [[thread_position_in_grid]]
     ) {
         if (gid >= count) return;
-        float v = max(src[gid] + bias[gid % dim], 0.0f);
-        dst[gid] = half(clamp(v, -65504.0f, 65504.0f));
+        float raw = src[gid] + bias[gid % dim];
+        if (!isfinite(raw)) {
+            dst[gid] = half(raw);
+        } else {
+            float v = max(raw, 0.0f);
+            dst[gid] = half(clamp(v, -65504.0f, 65504.0f));
+        }
     }
 
     kernel void cast_f32_to_f16(
@@ -3302,7 +3367,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         uint gid [[thread_position_in_grid]]
     ) {
         if (gid >= count) return;
-        dst[gid] = half(clamp(src[gid], -65504.0f, 65504.0f));
+        float v = src[gid];
+        dst[gid] = isfinite(v) ? half(clamp(v, -65504.0f, 65504.0f)) : half(v);
     }
 
     // 13. Attractor L2Norm(floor=1e-4) + dot(x_19, attractor) -> logitsOut[decIdx[d]*12 + s]
@@ -3438,6 +3504,28 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         self.pCastF32ToF16 = try Self.makePipeline(device, library: library, name: "cast_f32_to_f16")
         self.pAttractorLogits = try Self.makePipeline(device, library: library, name: "attractor_logits")
         self.pTopFinalizeIm2Col = try Self.makePipeline(device, library: library, name: "top_buf_finalize_im2col")
+
+        // Validate SIMD-group execution width == 32 for all 5 SIMD-reduction kernels and threadgroup capacity >= 256
+        // for fused_retention_fp32 so non-compliant GPUs fall back cleanly to Accelerate CPU.
+        let simd32Pipelines: [(String, MTLComputePipelineState)] = [
+            ("add_bias_layernorm", self.pAddBiasLN),
+            ("fused_retention_fp32", self.pFusedRetention),
+            ("top_l2_norm", self.pTopL2Norm),
+            ("residual_bias_post_ln", self.pResBiasPostLN),
+            ("attractor_logits", self.pAttractorLogits),
+        ]
+        for (name, p) in simd32Pipelines {
+            guard p.threadExecutionWidth == 32 else {
+                throw LSEENDNativeError.metalUnavailable(
+                    "pipeline \(name) threadExecutionWidth=\(p.threadExecutionWidth) != 32"
+                )
+            }
+        }
+        guard self.pFusedRetention.maxTotalThreadsPerThreadgroup >= 256 else {
+            throw LSEENDNativeError.metalUnavailable(
+                "pipeline fused_retention_fp32 maxTotalThreadsPerThreadgroup=\(self.pFusedRetention.maxTotalThreadsPerThreadgroup) < 256"
+            )
+        }
 
         // Pad encInWeight from [256, 345] to [256, 352] (64-byte aligned for MPS FP32 & FP16).
         let d = LSEENDConstants.hiddenDim
@@ -3576,12 +3664,20 @@ public final class MetalLSEENDRunner: LSEENDRunner {
     }
 
     public func restoreState(_ snapshot: LSEENDState) {
+        snapshot.validateCounts()
         snapshot.encRetKV.withUnsafeBytes { _ = memcpy(stEncRetKV.contents(), $0.baseAddress!, LSEENDState.encRetKVCount * 4) }
         snapshot.encRetScale.withUnsafeBytes { _ = memcpy(stEncRetScale.contents(), $0.baseAddress!, LSEENDState.encRetScaleCount * 4) }
         snapshot.encConvCache.withUnsafeBytes { _ = memcpy(stEncConvCache.contents(), $0.baseAddress!, LSEENDState.encConvCacheCount * 4) }
         snapshot.topBuffer.withUnsafeBytes { _ = memcpy(stTopBuffer.contents(), $0.baseAddress!, LSEENDState.topBufferCount * 4) }
         snapshot.decRetKV.withUnsafeBytes { _ = memcpy(stDecRetKV.contents(), $0.baseAddress!, LSEENDState.decRetKVCount * 4) }
         snapshot.decRetScale.withUnsafeBytes { _ = memcpy(stDecRetScale.contents(), $0.baseAddress!, LSEENDState.decRetScaleCount * 4) }
+    }
+
+    private func requireEncoder(_ cmdBuf: MTLCommandBuffer, _ stage: String) throws -> MTLComputeCommandEncoder {
+        guard let enc = cmdBuf.makeComputeCommandEncoder() else {
+            throw LSEENDNativeError.metalUnavailable("makeComputeCommandEncoder returned nil at stage \(stage)")
+        }
+        return enc
     }
 
     private func getGEMM(m: Int, n: Int, k: Int) -> MPSMatrixMultiplication {
@@ -3610,7 +3706,7 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         aAlreadyHalf: Bool = false,
         bWeight: MTLBuffer,
         cFP32: MTLBuffer
-    ) {
+    ) throws {
         let op = getGEMM(m: m, n: n, k: k)
         let outDesc = MPSMatrixDescriptor(rows: m, columns: n, rowBytes: n * 4, dataType: .float32)
         let cMat = MPSMatrix(buffer: cFP32, descriptor: outDesc)
@@ -3628,17 +3724,16 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         case .fp16WithFP32State:
             let halfBuf = bufHalfAct!
             if !aAlreadyHalf {
-                if let enc = commandBuffer.makeComputeCommandEncoder() {
-                    enc.setComputePipelineState(pCastF32ToF16)
-                    enc.setBuffer(aFP32, offset: 0, index: 0)
-                    enc.setBuffer(halfBuf, offset: 0, index: 1)
-                    var count = UInt32(m * k)
-                    enc.setBytes(&count, length: 4, index: 2)
-                    let tg = MTLSize(width: 256, height: 1, depth: 1)
-                    let grid = MTLSize(width: (m * k + 255) / 256, height: 1, depth: 1)
-                    enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
-                    enc.endEncoding()
-                }
+                let enc = try requireEncoder(commandBuffer, "cast_f32_to_f16")
+                enc.setComputePipelineState(pCastF32ToF16)
+                enc.setBuffer(aFP32, offset: 0, index: 0)
+                enc.setBuffer(halfBuf, offset: 0, index: 1)
+                var count = UInt32(m * k)
+                enc.setBytes(&count, length: 4, index: 2)
+                let tg = MTLSize(width: 256, height: 1, depth: 1)
+                let grid = MTLSize(width: (m * k + 255) / 256, height: 1, depth: 1)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding()
             }
             let aDesc = MPSMatrixDescriptor(rows: m, columns: k, rowBytes: k * 2, dataType: .float16)
             let bDesc = MPSMatrixDescriptor(rows: n, columns: k, rowBytes: k * 2, dataType: .float16)
@@ -3660,8 +3755,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         beta: MTLBuffer,
         dst: MTLBuffer,
         rows: Int
-    ) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+    ) throws {
+        let enc = try requireEncoder(commandBuffer, "add_bias_layernorm")
         enc.setComputePipelineState(pAddBiasLN)
         enc.setBuffer(src, offset: 0, index: 0)
         enc.setBuffer(preBias, offset: 0, index: 1)
@@ -3681,8 +3776,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         bias: MTLBuffer,
         rows: Int,
         scale: Float
-    ) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+    ) throws {
+        let enc = try requireEncoder(commandBuffer, "residual_scaled_bias")
         let count = rows * LSEENDConstants.hiddenDim
         enc.setComputePipelineState(pResScaledBias)
         enc.setBuffer(res, offset: 0, index: 0)
@@ -3702,8 +3797,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         bias: MTLBuffer,
         rows: Int,
         dim: Int
-    ) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+    ) throws {
+        let enc = try requireEncoder(commandBuffer, "bias_silu")
         let count = rows * dim
         enc.setComputePipelineState(pBiasSiLU)
         enc.setBuffer(data, offset: 0, index: 0)
@@ -3724,8 +3819,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         gamma: MTLBuffer,
         beta: MTLBuffer,
         rows: Int
-    ) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+    ) throws {
+        let enc = try requireEncoder(commandBuffer, "residual_bias_post_ln")
         enc.setComputePipelineState(pResBiasPostLN)
         enc.setBuffer(res, offset: 0, index: 0)
         enc.setBuffer(sub, offset: 0, index: 1)
@@ -3742,33 +3837,37 @@ public final class MetalLSEENDRunner: LSEENDRunner {
             throw LSEENDNativeError.invalidInput("features/decodeFlags shorter than steps=\(steps)")
         }
         var outLogits = [Float](repeating: 0, count: steps * LSEENDConstants.numSlots)
-        var stepOffset = 0
-        while stepOffset < steps {
-            let chunk = min(maxBatchSize, steps - stepOffset)
-            let preState = (precision == .fp16WithFP32State) ? snapshotState() : nil
-            try autoreleasepool {
-                try features.withUnsafeBufferPointer { fBuf in
-                    try outLogits.withUnsafeMutableBufferPointer { oBuf in
-                        let fPtr = fBuf.baseAddress!.advanced(by: stepOffset * LSEENDConstants.inputDim)
-                        let oPtr = oBuf.baseAddress!.advanced(by: stepOffset * LSEENDConstants.numSlots)
-                        let flagsSlice = decodeFlags[stepOffset..<(stepOffset + chunk)]
-                        try runSingleChunkGPU(featuresPtr: fPtr, steps: chunk, decodeFlags: flagsSlice, logitsOut: oPtr)
+        let preBatchState = snapshotState()
+        do {
+            var stepOffset = 0
+            while stepOffset < steps {
+                let chunk = min(maxBatchSize, steps - stepOffset)
+                try autoreleasepool {
+                    try features.withUnsafeBufferPointer { fBuf in
+                        try outLogits.withUnsafeMutableBufferPointer { oBuf in
+                            let fPtr = fBuf.baseAddress!.advanced(by: stepOffset * LSEENDConstants.inputDim)
+                            let oPtr = oBuf.baseAddress!.advanced(by: stepOffset * LSEENDConstants.numSlots)
+                            let flagsSlice = decodeFlags[stepOffset..<(stepOffset + chunk)]
+                            try runSingleChunkGPU(featuresPtr: fPtr, steps: chunk, decodeFlags: flagsSlice, logitsOut: oPtr)
+                        }
                     }
                 }
-            }
-            if let preState {
                 let base = stepOffset * LSEENDConstants.numSlots
                 let count = chunk * LSEENDConstants.numSlots
                 for i in 0..<count {
                     if !outLogits[base + i].isFinite {
-                        restoreState(preState)
-                        throw LSEENDNativeError.nonFiniteOutput("metal_fp16 produced non-finite logit at step \(stepOffset + i / 12)")
+                        throw LSEENDNativeError.nonFiniteOutput(
+                            "metal (\(precision.rawValue)) produced non-finite logit at step \(stepOffset + i / LSEENDConstants.numSlots)"
+                        )
                     }
                 }
+                stepOffset += chunk
             }
-            stepOffset += chunk
+            return outLogits
+        } catch {
+            restoreState(preBatchState)
+            throw error
         }
-        return outLogits
     }
 
     private func runSingleChunkGPU(
@@ -3814,8 +3913,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
         }
 
         // 1. Input Projection + Input LayerNorm
-        encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: padIn, aFP32: bufFeatures, bWeight: wEncInWeight, cFP32: bufEncSub)
-        encodeAddBiasLN(
+        try encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: padIn, aFP32: bufFeatures, bWeight: wEncInWeight, cFP32: bufEncSub)
+        try encodeAddBiasLN(
             commandBuffer: cmdBuf, src: bufEncSub, preBias: wEncInBias, hasBias: true,
             gamma: wEncInLnW, beta: wEncInLnB, dst: bufEncX, rows: T
         )
@@ -3825,16 +3924,17 @@ public final class MetalLSEENDRunner: LSEENDRunner {
             let layer = wEncLayers[l]
 
             // 2a. FFN1
-            encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.ffn1LnB, hasBias: false, gamma: layer.ffn1LnW, beta: layer.ffn1LnB, dst: bufEncLN, rows: T)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: LSEENDConstants.encFFNDim, k: d, aFP32: bufEncLN, bWeight: layer.ffn1W1, cFP32: bufBig1)
-            encodeBiasSiLU(commandBuffer: cmdBuf, data: bufBig1, bias: layer.ffn1B1, rows: T, dim: LSEENDConstants.encFFNDim)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: LSEENDConstants.encFFNDim, aFP32: bufBig1, bWeight: layer.ffn1W2, cFP32: bufEncSub)
-            encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.ffn1B2, rows: T, scale: 0.5)
+            try encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.ffn1LnB, hasBias: false, gamma: layer.ffn1LnW, beta: layer.ffn1LnB, dst: bufEncLN, rows: T)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: LSEENDConstants.encFFNDim, k: d, aFP32: bufEncLN, bWeight: layer.ffn1W1, cFP32: bufBig1)
+            try encodeBiasSiLU(commandBuffer: cmdBuf, data: bufBig1, bias: layer.ffn1B1, rows: T, dim: LSEENDConstants.encFFNDim)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: LSEENDConstants.encFFNDim, aFP32: bufBig1, bWeight: layer.ffn1W2, cFP32: bufEncSub)
+            try encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.ffn1B2, rows: T, scale: 0.5)
 
             // 2b. Retention
-            encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.retLnB, hasBias: false, gamma: layer.retLnW, beta: layer.retLnB, dst: bufEncLN, rows: T)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: 4 * d, k: d, aFP32: bufEncLN, bWeight: layer.retQKVGWeight, cFP32: bufBig1)
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            try encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.retLnB, hasBias: false, gamma: layer.retLnW, beta: layer.retLnB, dst: bufEncLN, rows: T)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: 4 * d, k: d, aFP32: bufEncLN, bWeight: layer.retQKVGWeight, cFP32: bufBig1)
+            do {
+                let enc = try requireEncoder(cmdBuf, "enc_fused_retention")
                 enc.setComputePipelineState(pFusedRetention)
                 enc.setBuffer(bufBig1, offset: 0, index: 0)
                 enc.setBuffer(layer.retQKVGBias, offset: 0, index: 1)
@@ -3848,14 +3948,15 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                 enc.dispatchThreadgroups(MTLSize(width: LSEENDConstants.numHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 enc.endEncoding()
             }
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: d, aFP32: bufEncSub, bWeight: layer.retOutW, cFP32: bufEncLN)
-            encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncLN, bias: layer.retOutB, rows: T, scale: 1.0)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: d, aFP32: bufEncSub, bWeight: layer.retOutW, cFP32: bufEncLN)
+            try encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncLN, bias: layer.retOutB, rows: T, scale: 1.0)
 
             // 2c. Causal Conv
-            encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.convLnB, hasBias: false, gamma: layer.convLnW, beta: layer.convLnB, dst: bufEncLN, rows: T)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: 2 * d, k: d, aFP32: bufEncLN, bWeight: layer.convPW1W, cFP32: bufBig1)
+            try encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.convLnB, hasBias: false, gamma: layer.convLnW, beta: layer.convLnB, dst: bufEncLN, rows: T)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: 2 * d, k: d, aFP32: bufEncLN, bWeight: layer.convPW1W, cFP32: bufBig1)
             let cacheByteOff = l * LSEENDConstants.convCacheLen * d * 4
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            do {
+                let enc = try requireEncoder(cmdBuf, "conv_glu_append")
                 let totalIn = (LSEENDConstants.convCacheLen + T) * d
                 enc.setComputePipelineState(pConvGLUAppend)
                 enc.setBuffer(bufBig1, offset: 0, index: 0)
@@ -3867,7 +3968,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                 enc.dispatchThreadgroups(MTLSize(width: (totalIn + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 enc.endEncoding()
             }
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            do {
+                let enc = try requireEncoder(cmdBuf, "conv_dw16_silu")
                 let totalOut = max(LSEENDConstants.convCacheLen, T) * d
                 enc.setComputePipelineState(pConvDW16SiLU)
                 enc.setBuffer(bufEncDWIn, offset: 0, index: 0)
@@ -3880,22 +3982,23 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                 enc.dispatchThreadgroups(MTLSize(width: (totalOut + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 enc.endEncoding()
             }
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: d, aFP32: bufEncLN, bWeight: layer.convPW2W, cFP32: bufEncSub)
-            encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.convPW2B, rows: T, scale: 1.0)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: d, aFP32: bufEncLN, bWeight: layer.convPW2W, cFP32: bufEncSub)
+            try encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.convPW2B, rows: T, scale: 1.0)
 
             // 2d. FFN2
-            encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.ffn2LnB, hasBias: false, gamma: layer.ffn2LnW, beta: layer.ffn2LnB, dst: bufEncLN, rows: T)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: LSEENDConstants.encFFNDim, k: d, aFP32: bufEncLN, bWeight: layer.ffn2W1, cFP32: bufBig1)
-            encodeBiasSiLU(commandBuffer: cmdBuf, data: bufBig1, bias: layer.ffn2B1, rows: T, dim: LSEENDConstants.encFFNDim)
-            encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: LSEENDConstants.encFFNDim, aFP32: bufBig1, bWeight: layer.ffn2W2, cFP32: bufEncSub)
-            encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.ffn2B2, rows: T, scale: 0.5)
+            try encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.ffn2LnB, hasBias: false, gamma: layer.ffn2LnW, beta: layer.ffn2LnB, dst: bufEncLN, rows: T)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: LSEENDConstants.encFFNDim, k: d, aFP32: bufEncLN, bWeight: layer.ffn2W1, cFP32: bufBig1)
+            try encodeBiasSiLU(commandBuffer: cmdBuf, data: bufBig1, bias: layer.ffn2B1, rows: T, dim: LSEENDConstants.encFFNDim)
+            try encodeGEMM(commandBuffer: cmdBuf, m: T, n: d, k: LSEENDConstants.encFFNDim, aFP32: bufBig1, bWeight: layer.ffn2W2, cFP32: bufEncSub)
+            try encodeResScaledBias(commandBuffer: cmdBuf, res: bufEncX, sub: bufEncSub, bias: layer.ffn2B2, rows: T, scale: 0.5)
 
             // 2e. Final LN
-            encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.finalLnB, hasBias: false, gamma: layer.finalLnW, beta: layer.finalLnB, dst: bufEncX, rows: T)
+            try encodeAddBiasLN(commandBuffer: cmdBuf, src: bufEncX, preBias: layer.finalLnB, hasBias: false, gamma: layer.finalLnW, beta: layer.finalLnB, dst: bufEncX, rows: T)
         }
 
         // 3. Top Buffer Update + im2col
-        if let enc = cmdBuf.makeComputeCommandEncoder() {
+        do {
+            let enc = try requireEncoder(cmdBuf, "top_buf_and_im2col")
             let total = (LSEENDConstants.topWindow + T) * d
             enc.setComputePipelineState(pTopBufIm2Col)
             enc.setBuffer(bufEncX, offset: 0, index: 0)
@@ -3906,7 +4009,8 @@ public final class MetalLSEENDRunner: LSEENDRunner {
             enc.dispatchThreadgroups(MTLSize(width: (total + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.endEncoding()
         }
-        if let enc = cmdBuf.makeComputeCommandEncoder() {
+        do {
+            let enc = try requireEncoder(cmdBuf, "top_buf_finalize_im2col")
             let total = max(LSEENDConstants.topWindow * d, Td * LSEENDConstants.topFlatDim)
             enc.setComputePipelineState(pTopFinalizeIm2Col)
             enc.setBuffer(bufTopHist, offset: 0, index: 0)
@@ -3925,8 +4029,9 @@ public final class MetalLSEENDRunner: LSEENDRunner {
             let decRows = Td * slots
 
             // 4. Top CNN + L2Norm -> bufX19[Td, 256]
-            encodeGEMM(commandBuffer: cmdBuf, m: Td, n: d, k: LSEENDConstants.topFlatDim, aFP32: bufBig1, bWeight: wTopCnnWFlat, cFP32: bufX19)
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            try encodeGEMM(commandBuffer: cmdBuf, m: Td, n: d, k: LSEENDConstants.topFlatDim, aFP32: bufBig1, bWeight: wTopCnnWFlat, cFP32: bufX19)
+            do {
+                let enc = try requireEncoder(cmdBuf, "top_l2_norm")
                 enc.setComputePipelineState(pTopL2Norm)
                 enc.setBuffer(bufX19, offset: 0, index: 0)
                 enc.setBuffer(wTopCnnB, offset: 0, index: 1)
@@ -3935,8 +4040,9 @@ public final class MetalLSEENDRunner: LSEENDRunner {
             }
 
             // 5. Factorized Slot Convert -> bufDecX[Td * 12, 256]
-            encodeGEMM(commandBuffer: cmdBuf, m: Td, n: d, k: d, aFP32: bufX19, bWeight: wDecConvertWLeft, cFP32: bufEncSub)
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            try encodeGEMM(commandBuffer: cmdBuf, m: Td, n: d, k: d, aFP32: bufX19, bWeight: wDecConvertWLeft, cFP32: bufEncSub)
+            do {
+                let enc = try requireEncoder(cmdBuf, "dec_convert_broadcast")
                 let total = decRows * d
                 enc.setComputePipelineState(pDecConvertAdd)
                 enc.setBuffer(bufEncSub, offset: 0, index: 0)
@@ -3954,8 +4060,9 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                 let streams = slots * LSEENDConstants.numHeads // 48
 
                 // 6a. Temporal Retention (48 streams in FP32) -> Wo -> Post-LN norm11
-                encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: 4 * d, k: d, aFP32: bufDecX, bWeight: layer.retQKVGWeight, cFP32: bufBig1)
-                if let enc = cmdBuf.makeComputeCommandEncoder() {
+                try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: 4 * d, k: d, aFP32: bufDecX, bWeight: layer.retQKVGWeight, cFP32: bufBig1)
+                do {
+                    let enc = try requireEncoder(cmdBuf, "dec_fused_retention")
                     enc.setComputePipelineState(pFusedRetention)
                     enc.setBuffer(bufBig1, offset: 0, index: 0)
                     enc.setBuffer(layer.retQKVGBias, offset: 0, index: 1)
@@ -3969,12 +4076,13 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                     enc.dispatchThreadgroups(MTLSize(width: streams, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                     enc.endEncoding()
                 }
-                encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: d, aFP32: bufDecSub, bWeight: layer.retOutW, cFP32: bufBig1)
-                encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufBig1, subBias: layer.retOutB, gamma: layer.norm11W, beta: layer.norm11B, rows: decRows)
+                try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: d, aFP32: bufDecSub, bWeight: layer.retOutW, cFP32: bufBig1)
+                try encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufBig1, subBias: layer.retOutB, gamma: layer.norm11W, beta: layer.norm11B, rows: decRows)
 
                 // 6b. Cross-Speaker Self-Attention across 12 slots -> Wo -> Post-LN norm21
-                encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: 3 * d, k: d, aFP32: bufDecX, bWeight: layer.attn2QKVWeight, cFP32: bufBig1)
-                if let enc = cmdBuf.makeComputeCommandEncoder() {
+                try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: 3 * d, k: d, aFP32: bufDecX, bWeight: layer.attn2QKVWeight, cFP32: bufBig1)
+                do {
+                    let enc = try requireEncoder(cmdBuf, "decoder_attn2_fp32")
                     enc.setComputePipelineState(pDecAttn2)
                     enc.setBuffer(bufBig1, offset: 0, index: 0)
                     enc.setBuffer(layer.attn2QKVBias, offset: 0, index: 1)
@@ -3982,15 +4090,16 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                     enc.dispatchThreadgroups(MTLSize(width: Td * LSEENDConstants.numHeads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
                     enc.endEncoding()
                 }
-                encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: d, aFP32: bufDecSub, bWeight: layer.attn2OutW, cFP32: bufBig1)
-                encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufBig1, subBias: layer.attn2OutB, gamma: layer.norm21W, beta: layer.norm21B, rows: decRows)
+                try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: d, aFP32: bufDecSub, bWeight: layer.attn2OutW, cFP32: bufBig1)
+                try encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufBig1, subBias: layer.attn2OutB, gamma: layer.norm21W, beta: layer.norm21B, rows: decRows)
 
                 // 6c. Decoder FFN (256 -> 2048 -> ReLU -> 256) + Post-LN norm22
-                encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: LSEENDConstants.decFFNDim, k: d, aFP32: bufDecX, bWeight: layer.ffnW1, cFP32: bufBig1)
+                try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: LSEENDConstants.decFFNDim, k: d, aFP32: bufDecX, bWeight: layer.ffnW1, cFP32: bufBig1)
                 let ffnCount = decRows * LSEENDConstants.decFFNDim
                 switch precision {
                 case .fp32:
-                    if let enc = cmdBuf.makeComputeCommandEncoder() {
+                    do {
+                        let enc = try requireEncoder(cmdBuf, "bias_relu")
                         enc.setComputePipelineState(pBiasReLU)
                         enc.setBuffer(bufBig1, offset: 0, index: 0)
                         enc.setBuffer(layer.ffnB1, offset: 0, index: 1)
@@ -4001,9 +4110,10 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                         enc.dispatchThreadgroups(MTLSize(width: (ffnCount + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         enc.endEncoding()
                     }
-                    encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: LSEENDConstants.decFFNDim, aFP32: bufBig1, bWeight: layer.ffnW2, cFP32: bufDecSub)
+                    try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: LSEENDConstants.decFFNDim, aFP32: bufBig1, bWeight: layer.ffnW2, cFP32: bufDecSub)
                 case .fp16WithFP32State:
-                    if let enc = cmdBuf.makeComputeCommandEncoder() {
+                    do {
+                        let enc = try requireEncoder(cmdBuf, "bias_relu_to_f16")
                         enc.setComputePipelineState(pBiasReLUToF16)
                         enc.setBuffer(bufBig1, offset: 0, index: 0)
                         enc.setBuffer(layer.ffnB1, offset: 0, index: 1)
@@ -4015,13 +4125,14 @@ public final class MetalLSEENDRunner: LSEENDRunner {
                         enc.dispatchThreadgroups(MTLSize(width: (ffnCount + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         enc.endEncoding()
                     }
-                    encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: LSEENDConstants.decFFNDim, aFP32: bufBig1, aAlreadyHalf: true, bWeight: layer.ffnW2, cFP32: bufDecSub)
+                    try encodeGEMM(commandBuffer: cmdBuf, m: decRows, n: d, k: LSEENDConstants.decFFNDim, aFP32: bufBig1, aAlreadyHalf: true, bWeight: layer.ffnW2, cFP32: bufDecSub)
                 }
-                encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufDecSub, subBias: layer.ffnB2, gamma: layer.norm22W, beta: layer.norm22B, rows: decRows)
+                try encodeResBiasPostLN(commandBuffer: cmdBuf, res: bufDecX, sub: bufDecSub, subBias: layer.ffnB2, gamma: layer.norm22W, beta: layer.norm22B, rows: decRows)
             }
 
             // 7. Attractor L2Norm + Logits
-            if let enc = cmdBuf.makeComputeCommandEncoder() {
+            do {
+                let enc = try requireEncoder(cmdBuf, "attractor_logits")
                 enc.setComputePipelineState(pAttractorLogits)
                 enc.setBuffer(bufDecX, offset: 0, index: 0)
                 enc.setBuffer(bufX19, offset: 0, index: 1)
@@ -4034,8 +4145,10 @@ public final class MetalLSEENDRunner: LSEENDRunner {
 
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
-        if let err = cmdBuf.error {
-            throw LSEENDNativeError.metalUnavailable("Metal command buffer failed: \(err)")
+        if cmdBuf.status != .completed || cmdBuf.error != nil {
+            throw LSEENDNativeError.metalUnavailable(
+                "Metal command buffer failed (status=\(cmdBuf.status.rawValue), error=\(String(describing: cmdBuf.error)))"
+            )
         }
         memcpy(logitsOut, bufLogits.contents(), T * slots * 4)
     }

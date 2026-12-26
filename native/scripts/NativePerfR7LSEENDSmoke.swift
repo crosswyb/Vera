@@ -156,9 +156,46 @@ struct NativePerfR7LSEENDSmoke {
         return nil
     }
 
+    static func runMetalFactory(
+        precision: LSEENDMetalPrecision,
+        _ factory: () throws -> MetalLSEENDRunner
+    ) throws -> MetalLSEENDRunner? {
+        do {
+            return try factory()
+        } catch LSEENDNativeError.metalUnavailable(let reason) {
+            print("  [SKIP-METAL] \(precision.rawValue) unavailable (\(reason)); gating Metal sub-check.")
+            return nil
+        }
+    }
+
+    static func tryMakeMetalRunner(
+        weights: LSEENDWeightPack,
+        maxBatchSize: Int,
+        precision: LSEENDMetalPrecision
+    ) throws -> MetalLSEENDRunner? {
+        try runMetalFactory(precision: precision) {
+            try MetalLSEENDRunner(weights: weights, maxBatchSize: maxBatchSize, precision: precision)
+        }
+    }
+
     static func main() throws {
         let runBench = CommandLine.arguments.contains("--bench")
         let weights = LSEENDWeightPack.makeSynthetic(seed: 0xAA11_BB22)
+
+        // 0. Verify tryMakeMetalRunner / runMetalFactory headless-VM gating semantics
+        let gatedNil = try runMetalFactory(precision: .fp32) {
+            throw LSEENDNativeError.metalUnavailable("simulated headless VM")
+        }
+        try require(gatedNil == nil, "runMetalFactory must return nil on .metalUnavailable")
+        var rethrewNonMetal = false
+        do {
+            _ = try runMetalFactory(precision: .fp32) {
+                throw LSEENDNativeError.invalidInput("non-metal error")
+            }
+        } catch LSEENDNativeError.invalidInput {
+            rethrewNonMetal = true
+        }
+        try require(rethrewNonMetal, "runMetalFactory must re-throw non-metal errors")
 
         // 1. Synthetic step-by-step vs chunked CPU & Metal parity
         let totalSteps = 45
@@ -178,19 +215,31 @@ struct NativePerfR7LSEENDSmoke {
             try require(d < 1e-4, "Accelerate chunkSize=\(cs) maxAbs=\(d)")
             try require(maxAbsDiff(refState.decRetKV, r.snapshotState().decRetKV) < 1e-4, "state decRetKV mismatch")
         }
-        let m32 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 64, precision: .fp32)
-        let m32Out = try m32.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
-        let m32Diff = maxAbsDiff(refLogits, m32Out)
-        try require(m32Diff < 1e-4, "Metal FP32 synthetic maxAbs=\(m32Diff)")
-        let m16 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 64, precision: .fp16WithFP32State)
-        let m16Out = try m16.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
-        try require(m16Out.allSatisfy(\.isFinite) && maxAbsDiff(refLogits, m16Out) < 5e-2, "Metal FP16 synthetic mismatch")
-        print(String(format: "[1/5] Synthetic parity PASS (MetalFP32=%.2e, MetalFP16=%.2e)", m32Diff, maxAbsDiff(refLogits, m16Out)))
+        let m32 = try tryMakeMetalRunner(weights: weights, maxBatchSize: 64, precision: .fp32)
+        var m32Note = "SKIP"
+        if let m32 {
+            let m32Out = try m32.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
+            let m32Diff = maxAbsDiff(refLogits, m32Out)
+            try require(m32Diff < 1e-4, "Metal FP32 synthetic maxAbs=\(m32Diff)")
+            m32Note = String(format: "%.2e", m32Diff)
+        }
+        let m16 = try tryMakeMetalRunner(weights: weights, maxBatchSize: 64, precision: .fp16WithFP32State)
+        var m16Note = "SKIP"
+        if let m16 {
+            let m16Out = try m16.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
+            let m16Diff = maxAbsDiff(refLogits, m16Out)
+            try require(m16Out.allSatisfy(\.isFinite) && m16Diff < 5e-2, "Metal FP16 synthetic mismatch")
+            m16Note = String(format: "%.2e", m16Diff)
+        }
+        print("[1/5] Synthetic parity PASS (MetalFP32=\(m32Note), MetalFP16=\(m16Note))")
 
-        // 2. Warmup skip + snapshot/restore rollback + reset
-        for (label, runner) in [("CPU", AccelerateLSEENDRunner(weights: weights, maxBatchSize: 32) as any LSEENDRunner),
-                                ("MetalFP32", m32 as any LSEENDRunner),
-                                ("MetalFP16", m16 as any LSEENDRunner)] {
+        // 2. Warmup skip + snapshot/restore rollback + reset + multi-chunk atomic rollback
+        var runners: [(String, any LSEENDRunner)] = [
+            ("CPU", AccelerateLSEENDRunner(weights: weights, maxBatchSize: 32)),
+        ]
+        if let m32 { runners.append(("MetalFP32", m32)) }
+        if let m16 { runners.append(("MetalFP16", m16)) }
+        for (label, runner) in runners {
             runner.reset()
             let wOut = try runner.stepBatch(features: Array(features[0..<(9 * 345)]), steps: 9, decodeFlags: [Bool](repeating: false, count: 9))
             try require(wOut.allSatisfy { $0 == 0 }, "\(label) warmup logits non-zero")
@@ -205,9 +254,40 @@ struct NativePerfR7LSEENDSmoke {
             let afterTail = try runner.stepBatch(features: tailF, steps: 21, decodeFlags: tailD)
             try require(baseTail == afterTail, "\(label) snapshot/restore not bit-exact")
         }
-        print("[2/5] Warmup skip + snapshot/restore + reset PASS")
 
-        // 3. Synthetic MIL parser + 0xDEADBEEF header validation + tamper/symlink rejection
+        // Multi-chunk (steps > maxBatchSize) atomic rollback on Metal .fp32 and .fp16WithFP32State
+        for prec in [LSEENDMetalPrecision.fp32, .fp16WithFP32State] {
+            if let r = try tryMakeMetalRunner(weights: weights, maxBatchSize: 8, precision: prec),
+               let ctrl = try tryMakeMetalRunner(weights: weights, maxBatchSize: 8, precision: prec) {
+                let initF = makeFeatures(steps: 10, seed: 0x1010)
+                let initD = (0..<10).map { $0 >= 4 }
+                _ = try r.stepBatch(features: initF, steps: 10, decodeFlags: initD)
+                let preBatch = r.snapshotState()
+                try require(!preBatch.decRetKV.allSatisfy { $0 == 0 }, "\(prec.rawValue) preBatch must be non-zero")
+                ctrl.restoreState(preBatch)
+
+                var poisonF = makeFeatures(steps: 20, seed: 0x2020)
+                poisonF[10 * LSEENDConstants.inputDim] = Float.nan // chunk 1 (steps 8..<16), after valid chunk 0 (0..<8)
+                let poisonD = [Bool](repeating: true, count: 20)
+                var caughtNonFinite = false
+                do {
+                    _ = try r.stepBatch(features: poisonF, steps: 20, decodeFlags: poisonD)
+                } catch LSEENDNativeError.nonFiniteOutput {
+                    caughtNonFinite = true
+                }
+                try require(caughtNonFinite, "\(prec.rawValue) multi-chunk NaN must throw .nonFiniteOutput")
+                try require(r.snapshotState() == preBatch, "\(prec.rawValue) multi-chunk failure must atomically restore preBatchState bit-for-bit")
+
+                let followF = makeFeatures(steps: 8, seed: 0x3030)
+                let followD = [Bool](repeating: true, count: 8)
+                let afterOut = try r.stepBatch(features: followF, steps: 8, decodeFlags: followD)
+                let ctrlOut = try ctrl.stepBatch(features: followF, steps: 8, decodeFlags: followD)
+                try require(afterOut == ctrlOut, "\(prec.rawValue) post-rollback output must match untouched control bit-for-bit")
+            }
+        }
+        print("[2/5] Warmup skip + snapshot/restore + multi-chunk atomic rollback + reset PASS")
+
+        // 3. Synthetic MIL parser + 0xDEADBEEF header validation + misalignment + tamper/symlink rejection
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vera-r7-smoke-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let synBundle = root.appendingPathComponent("ls_eend_dih3_step.mlmodelc", isDirectory: true)
@@ -217,6 +297,45 @@ struct NativePerfR7LSEENDSmoke {
         var rejectedManifest = false
         do { _ = try LSEENDWeightPack.load(fromBundle: synBundle, verifyManifest: true) } catch LSEENDNativeError.checksumMismatch { rejectedManifest = true }
         try require(rejectedManifest, "manifest SHA-256 must reject synthetic bundle")
+
+        // Misaligned dataOff % 4 != 0 must cleanly throw .invalidBlobHeader (no crash)
+        let misBundle = root.appendingPathComponent("misaligned.mlmodelc", isDirectory: true)
+        try FileManager.default.copyItem(at: synBundle, to: misBundle)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: misBundle.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: misBundle.appendingPathComponent("weights").path)
+        let misBinURL = misBundle.appendingPathComponent("weights/weight.bin")
+        var misBin = try Data(contentsOf: misBinURL)
+        let alignPad = (6 - (misBin.count % 4)) % 4
+        if alignPad > 0 { misBin.append(Data(count: alignPad)) }
+        let misOff = misBin.count
+        try require(misOff % 4 == 2, "misOff must be misaligned mod 4")
+        let firstTensorBytes = LSEENDConstants.hiddenDim * LSEENDConstants.inputDim * 4
+        var misHdr = Data(count: 64)
+        misHdr.withUnsafeMutableBytes { hRaw in
+            let base = hRaw.baseAddress!
+            var sentinelLE = UInt32(0xDEADBEEF).littleEndian
+            var dtypeLE = UInt32(2).littleEndian
+            var sizeLE = UInt64(firstTensorBytes).littleEndian
+            var dataOffLE = UInt64(misOff + 64).littleEndian
+            memcpy(base, &sentinelLE, 4)
+            memcpy(base.advanced(by: 4), &dtypeLE, 4)
+            memcpy(base.advanced(by: 8), &sizeLE, 8)
+            memcpy(base.advanced(by: 16), &dataOffLE, 8)
+        }
+        misBin.append(misHdr)
+        misBin.append(Data(count: firstTensorBytes))
+        try misBin.write(to: misBinURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: misBinURL.path)
+        let misMilURL = misBundle.appendingPathComponent("model.mil")
+        let origMil = try String(contentsOf: misMilURL, encoding: .utf8)
+        let patchedMil = origMil.replacingOccurrences(of: "offset = uint64(64)", with: "offset = uint64(\(misOff))")
+        try require(patchedMil != origMil, "failed to patch first tensor offset in model.mil")
+        try Data(patchedMil.utf8).write(to: misMilURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: misMilURL.path)
+        var rejectedMisaligned = false
+        do { _ = try LSEENDWeightPack.load(fromBundle: misBundle, verifyManifest: false) } catch LSEENDNativeError.invalidBlobHeader { rejectedMisaligned = true }
+        try require(rejectedMisaligned, "misaligned dataOff % 4 != 0 must throw .invalidBlobHeader")
+
         let binURL = synBundle.appendingPathComponent("weights/weight.bin")
         var rawBin = try Data(contentsOf: binURL)
         rawBin[64] ^= 0xFF
@@ -224,7 +343,7 @@ struct NativePerfR7LSEENDSmoke {
         var rejectedSentinel = false
         do { _ = try LSEENDWeightPack.load(fromBundle: synBundle, verifyManifest: false) } catch LSEENDNativeError.invalidBlobHeader { rejectedSentinel = true }
         try require(rejectedSentinel, "corrupted 0xDEADBEEF sentinel must be rejected")
-        print("[3/5] MIL parser + 0xDEADBEEF header + SHA-256 tamper rejection PASS")
+        print("[3/5] MIL parser + 0xDEADBEEF header + alignment + SHA-256 tamper rejection PASS")
 
         // 4. Fast 8kHz Mel DSP parity vs legacy complex FFT + 4 harsh conditions
         let pcm30 = makeSpeech8k(seconds: 30.0)
@@ -248,17 +367,30 @@ struct NativePerfR7LSEENDSmoke {
         let hCPU = AccelerateLSEENDRunner(weights: weights, maxBatchSize: 16)
         hCPU.restoreState(huge)
         let hCPUOut = try hCPU.stepBatch(features: stepF, steps: 16, decodeFlags: stepD)
-        m32.restoreState(huge)
-        let hM32Out = try m32.stepBatch(features: stepF, steps: 16, decodeFlags: stepD)
-        m16.restoreState(huge)
-        let hM16Out = try m16.stepBatch(features: stepF, steps: 16, decodeFlags: stepD)
-        try require(hCPUOut.allSatisfy(\.isFinite) && hM32Out.allSatisfy(\.isFinite) && hM16Out.allSatisfy(\.isFinite), "2h >65504 state produced non-finite")
-        try require(maxAbsDiff(hCPUOut, hM32Out) < 5e-4, "2h >65504 CPU vs MetalFP32 diverged")
+        try require(hCPUOut.allSatisfy(\.isFinite), "2h >65504 CPU produced non-finite")
+        if let m32 {
+            m32.restoreState(huge)
+            let hM32Out = try m32.stepBatch(features: stepF, steps: 16, decodeFlags: stepD)
+            try require(hM32Out.allSatisfy(\.isFinite), "2h >65504 MetalFP32 produced non-finite")
+            try require(maxAbsDiff(hCPUOut, hM32Out) < 5e-4, "2h >65504 CPU vs MetalFP32 diverged")
+        }
+        if let m16 {
+            m16.restoreState(huge)
+            let hM16Out = try m16.stepBatch(features: stepF, steps: 16, decodeFlags: stepD)
+            try require(hM16Out.allSatisfy(\.isFinite), "2h >65504 MetalFP16 produced non-finite")
+        }
         // Harsh 2: 1-worker constrained + Harsh 3: adversarial clipping/silence + Harsh 4: env parse
         let advClip = (0..<(16 * 345)).map { ($0 % 2 == 0) ? Float(10.0) : Float(-10.0) }
-        m32.reset(); m16.reset()
-        try require(try m32.stepBatch(features: advClip, steps: 16, decodeFlags: stepD).allSatisfy(\.isFinite), "MetalFP32 clipping non-finite")
-        try require(try m16.stepBatch(features: advClip, steps: 16, decodeFlags: stepD).allSatisfy(\.isFinite), "MetalFP16 clipping non-finite")
+        hCPU.reset()
+        try require(try hCPU.stepBatch(features: advClip, steps: 16, decodeFlags: stepD).allSatisfy(\.isFinite), "CPU clipping non-finite")
+        if let m32 {
+            m32.reset()
+            try require(try m32.stepBatch(features: advClip, steps: 16, decodeFlags: stepD).allSatisfy(\.isFinite), "MetalFP32 clipping non-finite")
+        }
+        if let m16 {
+            m16.reset()
+            try require(try m16.stepBatch(features: advClip, steps: 16, decodeFlags: stepD).allSatisfy(\.isFinite), "MetalFP16 clipping non-finite")
+        }
         try require(LSEENDBackendPreference.fromEnvironment(["VERA_LSEEND_BACKEND": "metal_fp16"]) == .metalFP16, "env parse")
         print(String(format: "[4/5] Fast Mel DSP (maxAbs=%.2e) + 4 Harsh Conditions PASS", melDiff))
 
@@ -344,41 +476,49 @@ struct NativePerfR7LSEENDSmoke {
         let cpuMax = maxAbsDiff(cmlLogits, cpuL)
         let cpuMD = maskDiffs(cmlLogits, cpuL)
 
-        let rm32 = try MetalLSEENDRunner(weights: realWeights, maxBatchSize: 256, precision: .fp32)
-        _ = try rm32.stepBatch(features: Array(realFeats[0..<(10 * 345)]), steps: 10, decodeFlags: Array(realFlags[0..<10]))
-        rm32.reset()
-        let tM32 = DispatchTime.now().uptimeNanoseconds
-        let m32L = try rm32.stepBatch(features: realFeats, steps: nSteps, decodeFlags: realFlags)
-        let m32_1k = Double(DispatchTime.now().uptimeNanoseconds - tM32) / 1_000_000_000.0
-        let m32Max = maxAbsDiff(cmlLogits, m32L)
-        let m32MD = maskDiffs(cmlLogits, m32L)
+        let rm32 = try tryMakeMetalRunner(weights: realWeights, maxBatchSize: 256, precision: .fp32)
+        var m32Line = "  Metal Full-FP32      : SKIP (Metal unavailable)"
+        if let rm32 {
+            _ = try rm32.stepBatch(features: Array(realFeats[0..<(10 * 345)]), steps: 10, decodeFlags: Array(realFlags[0..<10]))
+            rm32.reset()
+            let tM32 = DispatchTime.now().uptimeNanoseconds
+            let m32L = try rm32.stepBatch(features: realFeats, steps: nSteps, decodeFlags: realFlags)
+            let m32_1k = Double(DispatchTime.now().uptimeNanoseconds - tM32) / 1_000_000_000.0
+            let m32Max = maxAbsDiff(cmlLogits, m32L)
+            let m32MD = maskDiffs(cmlLogits, m32L)
+            m32Line = String(format: "  Metal Full-FP32      : %.3fs/1k (%.1fx) | maxAbs=%.2e | maskDiffs=%d/9910", m32_1k, cml1k / m32_1k, m32Max, m32MD)
+            try require(m32Max < 1e-4 && m32MD == 0, "Metal Full-FP32 parity failed: maxAbs=\(m32Max), diffs=\(m32MD)")
+        }
 
-        let rm16 = try MetalLSEENDRunner(weights: realWeights, maxBatchSize: 256, precision: .fp16WithFP32State)
-        _ = try rm16.stepBatch(features: Array(realFeats[0..<(10 * 345)]), steps: 10, decodeFlags: Array(realFlags[0..<10]))
-        rm16.reset()
-        let tM16 = DispatchTime.now().uptimeNanoseconds
-        let m16L = try rm16.stepBatch(features: realFeats, steps: nSteps, decodeFlags: realFlags)
-        let m16_1k = Double(DispatchTime.now().uptimeNanoseconds - tM16) / 1_000_000_000.0
-        let m16Max = maxAbsDiff(cmlLogits, m16L)
-        let m16MD = maskDiffs(cmlLogits, m16L)
+        let rm16 = try tryMakeMetalRunner(weights: realWeights, maxBatchSize: 256, precision: .fp16WithFP32State)
+        var m16Line = "  Metal FP16+FP32State : SKIP (Metal unavailable)"
+        if let rm16 {
+            _ = try rm16.stepBatch(features: Array(realFeats[0..<(10 * 345)]), steps: 10, decodeFlags: Array(realFlags[0..<10]))
+            rm16.reset()
+            let tM16 = DispatchTime.now().uptimeNanoseconds
+            let m16L = try rm16.stepBatch(features: realFeats, steps: nSteps, decodeFlags: realFlags)
+            let m16_1k = Double(DispatchTime.now().uptimeNanoseconds - tM16) / 1_000_000_000.0
+            let m16Max = maxAbsDiff(cmlLogits, m16L)
+            let m16MD = maskDiffs(cmlLogits, m16L)
+            m16Line = String(format: "  Metal FP16+FP32State : %.3fs/1k (%.1fx) | maxAbs=%.2e | maskDiffs=%d/9910", m16_1k, cml1k / m16_1k, m16Max, m16MD)
+            try require(m16L.allSatisfy(\.isFinite), "Metal FP16 non-finite")
+        }
 
         print(String(format: """
         [5/5] Real Model 1,000-step Parity (load+SHA256=%.1fms):
           CoreML .cpuOnly      : %.3fs/1k (est 30m: %.2fs, 2h: %.2fs)
           Accelerate CPU FP32  : %.3fs/1k (%.1fx) | maxAbs=%.2e | maskDiffs=%d/9910
-          Metal Full-FP32      : %.3fs/1k (%.1fx) | maxAbs=%.2e | maskDiffs=%d/9910
-          Metal FP16+FP32State : %.3fs/1k (%.1fx) | maxAbs=%.2e | maskDiffs=%d/9910
+        %@
+        %@
         """,
             loadMS,
             cml1k, cml1k * 18, cml1k * 72,
             cpu1k, cml1k / cpu1k, cpuMax, cpuMD,
-            m32_1k, cml1k / m32_1k, m32Max, m32MD,
-            m16_1k, cml1k / m16_1k, m16Max, m16MD
+            m32Line,
+            m16Line
         ))
 
         try require(cpuMax < 1e-4 && cpuMD == 0, "Accelerate CPU parity failed: maxAbs=\(cpuMax), diffs=\(cpuMD)")
-        try require(m32Max < 1e-4 && m32MD == 0, "Metal Full-FP32 parity failed: maxAbs=\(m32Max), diffs=\(m32MD)")
-        try require(m16L.allSatisfy(\.isFinite), "Metal FP16 non-finite")
 
         if runBench {
             let b128 = Array(realFeats[0..<(128 * 345)])
@@ -393,28 +533,36 @@ struct NativePerfR7LSEENDSmoke {
             let cpu30 = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
 
             // 30m & 2h Metal FP32 (71 * 256 = 18,176; 282 * 256 = 72,192)
-            rm32.reset()
-            let t1 = DispatchTime.now().uptimeNanoseconds
-            var m32_30 = 0.0
-            for b in 0..<282 {
-                let o = try rm32.stepBatch(features: b256, steps: 256, decodeFlags: d256)
-                try require(o.allSatisfy(\.isFinite), "Metal FP32 non-finite at batch \(b)")
-                if b == 70 { m32_30 = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1e9 }
+            var m32BenchLine = "  Metal Full-FP32      : SKIP (Metal unavailable)"
+            if let rm32 {
+                rm32.reset()
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                var m32_30 = 0.0
+                for b in 0..<282 {
+                    let o = try rm32.stepBatch(features: b256, steps: 256, decodeFlags: d256)
+                    try require(o.allSatisfy(\.isFinite), "Metal FP32 non-finite at batch \(b)")
+                    if b == 70 { m32_30 = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1e9 }
+                }
+                let m32_2h = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1e9
+                let m32MaxKV = rm32.snapshotState().decRetKV.map(abs).max() ?? 0
+                m32BenchLine = String(format: "  Metal Full-FP32      : 30m=%.3fs | 2h=%.3fs | maxDecKV@2h=%.1f", m32_30, m32_2h, m32MaxKV)
             }
-            let m32_2h = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1e9
-            let m32MaxKV = rm32.snapshotState().decRetKV.map(abs).max() ?? 0
 
             // 30m & 2h Metal FP16+FP32State
-            rm16.reset()
-            let t2 = DispatchTime.now().uptimeNanoseconds
-            var m16_30 = 0.0
-            for b in 0..<282 {
-                let o = try rm16.stepBatch(features: b256, steps: 256, decodeFlags: d256)
-                try require(o.allSatisfy(\.isFinite), "Metal FP16 non-finite at batch \(b)")
-                if b == 70 { m16_30 = Double(DispatchTime.now().uptimeNanoseconds - t2) / 1e9 }
+            var m16BenchLine = "  Metal FP16+FP32State : SKIP (Metal unavailable)"
+            if let rm16 {
+                rm16.reset()
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                var m16_30 = 0.0
+                for b in 0..<282 {
+                    let o = try rm16.stepBatch(features: b256, steps: 256, decodeFlags: d256)
+                    try require(o.allSatisfy(\.isFinite), "Metal FP16 non-finite at batch \(b)")
+                    if b == 70 { m16_30 = Double(DispatchTime.now().uptimeNanoseconds - t2) / 1e9 }
+                }
+                let m16_2h = Double(DispatchTime.now().uptimeNanoseconds - t2) / 1e9
+                let m16MaxKV = rm16.snapshotState().decRetKV.map(abs).max() ?? 0
+                m16BenchLine = String(format: "  Metal FP16+FP32State : 30m=%.3fs | 2h=%.3fs | maxDecKV@2h=%.1f", m16_30, m16_2h, m16MaxKV)
             }
-            let m16_2h = Double(DispatchTime.now().uptimeNanoseconds - t2) / 1e9
-            let m16MaxKV = rm16.snapshotState().decRetKV.map(abs).max() ?? 0
 
             // Mel DSP 30m benchmark (180,000 frames = 1,800s)
             let chunk30s = makeSpeech8k(seconds: 30.0)
@@ -433,14 +581,14 @@ struct NativePerfR7LSEENDSmoke {
             print(String(format: """
             [BENCH-RELEASE] 30m (18k steps) & 2h (72k steps):
               Accelerate CPU FP32  : 30m=%.3fs (est 2h=%.2fs)
-              Metal Full-FP32      : 30m=%.3fs | 2h=%.3fs | maxDecKV@2h=%.1f
-              Metal FP16+FP32State : 30m=%.3fs | 2h=%.3fs | maxDecKV@2h=%.1f
+            %@
+            %@
               Mel DSP 30m (180k fr): legacy=%.1fms vs fast=%.1fms (%.2fx)
               Process footprint    : %.1f MB
             """,
                 cpu30, cpu30 * 4.0,
-                m32_30, m32_2h, m32MaxKV,
-                m16_30, m16_2h, m16MaxKV,
+                m32BenchLine,
+                m16BenchLine,
                 melLeg30m, melFast30m, melLeg30m / max(melFast30m, 1e-6),
                 physFootprintMB()
             ))

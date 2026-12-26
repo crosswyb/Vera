@@ -149,6 +149,28 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         return mels
     }
 
+    private static func runMetalFactory(
+        precision: LSEENDMetalPrecision,
+        _ factory: () throws -> MetalLSEENDRunner
+    ) throws -> MetalLSEENDRunner? {
+        do {
+            return try factory()
+        } catch LSEENDNativeError.metalUnavailable(let reason) {
+            print("[SKIP-METAL] \(precision.rawValue) unavailable (\(reason)); gating Metal sub-check.")
+            return nil
+        }
+    }
+
+    private static func tryMakeMetalRunner(
+        weights: LSEENDWeightPack,
+        maxBatchSize: Int,
+        precision: LSEENDMetalPrecision
+    ) throws -> MetalLSEENDRunner? {
+        try runMetalFactory(precision: precision) {
+            try MetalLSEENDRunner(weights: weights, maxBatchSize: maxBatchSize, precision: precision)
+        }
+    }
+
     // MARK: - 1. CI-Safe Synthetic Parity: Step-by-Step vs Chunked Accelerate vs Metal FP32/FP16
 
     func testSyntheticStepByStepVsChunkedAccelerateAndMetalParity() throws {
@@ -191,21 +213,23 @@ final class NativePerfR7LSEENDTests: XCTestCase {
             XCTAssertEqual(refState.decRetScale, st.decRetScale)
         }
 
-        // Verify Metal Full-FP32 (both T=1 and full batch T=45) against CPU ref
-        let metalFP32 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 64, precision: .fp32)
-        let metalLogits = try metalFP32.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
-        let metalDiff = Self.maxAbsDiff(refLogits, metalLogits)
-        XCTAssertLessThan(metalDiff, 1e-4, "Metal Full-FP32 diverged from CPU ref: maxAbs=\(metalDiff)")
-        let metalState = metalFP32.snapshotState()
-        XCTAssertLessThan(Self.maxAbsDiff(refState.encRetKV, metalState.encRetKV), 1e-4)
-        XCTAssertLessThan(Self.maxAbsDiff(refState.decRetKV, metalState.decRetKV), 1e-4)
+        // Verify Metal Full-FP32 (both T=1 and full batch T=45) against CPU ref (gated when Metal is unavailable)
+        if let metalFP32 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 64, precision: .fp32) {
+            let metalLogits = try metalFP32.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
+            let metalDiff = Self.maxAbsDiff(refLogits, metalLogits)
+            XCTAssertLessThan(metalDiff, 1e-4, "Metal Full-FP32 diverged from CPU ref: maxAbs=\(metalDiff)")
+            let metalState = metalFP32.snapshotState()
+            XCTAssertLessThan(Self.maxAbsDiff(refState.encRetKV, metalState.encRetKV), 1e-4)
+            XCTAssertLessThan(Self.maxAbsDiff(refState.decRetKV, metalState.decRetKV), 1e-4)
+        }
 
-        // Verify Metal FP16+FP32State against CPU ref (finite and tight tolerance)
-        let metalFP16 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 64, precision: .fp16WithFP32State)
-        let fp16Logits = try metalFP16.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
-        XCTAssertTrue(fp16Logits.allSatisfy(\.isFinite), "Metal FP16 outputs must be strictly finite")
-        let fp16Diff = Self.maxAbsDiff(refLogits, fp16Logits)
-        XCTAssertLessThan(fp16Diff, 5e-2, "Metal FP16+FP32State diverged excessively: maxAbs=\(fp16Diff)")
+        // Verify Metal FP16+FP32State against CPU ref (finite and tight tolerance, gated when Metal is unavailable)
+        if let metalFP16 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 64, precision: .fp16WithFP32State) {
+            let fp16Logits = try metalFP16.stepBatch(features: features, steps: totalSteps, decodeFlags: decodeFlags)
+            XCTAssertTrue(fp16Logits.allSatisfy(\.isFinite), "Metal FP16 outputs must be strictly finite")
+            let fp16Diff = Self.maxAbsDiff(refLogits, fp16Logits)
+            XCTAssertLessThan(fp16Diff, 5e-2, "Metal FP16+FP32State diverged excessively: maxAbs=\(fp16Diff)")
+        }
     }
 
     // MARK: - 2. CI-Safe Warmup Skip, Snapshot/Restore Rollback & Reset
@@ -214,11 +238,15 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         let weights = LSEENDWeightPack.makeSynthetic(seed: 0x2026_1226)
         let features = Self.makeSyntheticFeatures(steps: 30, seed: 0xABCD_EF01)
 
-        let runners: [(String, any LSEENDRunner)] = [
+        var runners: [(String, any LSEENDRunner)] = [
             ("Accelerate", AccelerateLSEENDRunner(weights: weights, maxBatchSize: 32)),
-            ("MetalFP32", try MetalLSEENDRunner(weights: weights, maxBatchSize: 32, precision: .fp32)),
-            ("MetalFP16", try MetalLSEENDRunner(weights: weights, maxBatchSize: 32, precision: .fp16WithFP32State)),
         ]
+        if let m32 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 32, precision: .fp32) {
+            runners.append(("MetalFP32", m32))
+        }
+        if let m16 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 32, precision: .fp16WithFP32State) {
+            runners.append(("MetalFP16", m16))
+        }
 
         for (label, runner) in runners {
             // 1. Warmup-only batch (all decode=false): decoder state MUST stay strictly zero!
@@ -331,7 +359,7 @@ final class NativePerfR7LSEENDTests: XCTestCase {
             }
         }
 
-        // 7. Symlinked weight.bin -> rejected via O_NOFOLLOW
+        // 7. Symlinked weight.bin -> rejected via openat(..., O_NOFOLLOW)
         let symBundle = try makeClone("symlink")
         let symBin = symBundle.appendingPathComponent("weights/weight.bin")
         try FileManager.default.removeItem(at: symBin)
@@ -340,6 +368,112 @@ final class NativePerfR7LSEENDTests: XCTestCase {
             guard case LSEENDNativeError.invalidBundle = err else {
                 return XCTFail("Expected invalidBundle for symlinked weight.bin, got \(err)")
             }
+        }
+
+        // 8. Symlinked weights directory -> rejected via openat(dirFD, "weights", O_DIRECTORY | O_NOFOLLOW)
+        let symDirBundle = try makeClone("symlink-weights-dir")
+        let symWeightsDir = symDirBundle.appendingPathComponent("weights")
+        try FileManager.default.removeItem(at: symWeightsDir)
+        try FileManager.default.createSymbolicLink(at: symWeightsDir, withDestinationURL: bundle.appendingPathComponent("weights"))
+        XCTAssertThrowsError(try LSEENDWeightPack.load(fromBundle: symDirBundle, verifyManifest: false)) { err in
+            guard case LSEENDNativeError.invalidBundle = err else {
+                return XCTFail("Expected invalidBundle for symlinked weights dir, got \(err)")
+            }
+        }
+
+        // 9. Misaligned dataOff % 4 != 0 -> cleanly throws .invalidBlobHeader (no unaligned Float32 UB/crash)
+        let misBundle = try makeClone("misaligned-offset")
+        let misBinURL = misBundle.appendingPathComponent("weights/weight.bin")
+        var misData = try Data(contentsOf: misBinURL)
+        let alignPad = (6 - (misData.count % 4)) % 4
+        if alignPad > 0 { misData.append(Data(count: alignPad)) }
+        let misOff = misData.count
+        XCTAssertEqual(misOff % 4, 2)
+        let firstTensorBytes = LSEENDConstants.hiddenDim * LSEENDConstants.inputDim * 4
+        var misHdr = Data(count: 64)
+        misHdr.withUnsafeMutableBytes { hRaw in
+            let base = hRaw.baseAddress!
+            var sentinelLE = UInt32(0xDEADBEEF).littleEndian
+            var dtypeLE = UInt32(2).littleEndian
+            var sizeLE = UInt64(firstTensorBytes).littleEndian
+            var dataOffLE = UInt64(misOff + 64).littleEndian
+            memcpy(base, &sentinelLE, 4)
+            memcpy(base.advanced(by: 4), &dtypeLE, 4)
+            memcpy(base.advanced(by: 8), &sizeLE, 8)
+            memcpy(base.advanced(by: 16), &dataOffLE, 8)
+        }
+        misData.append(misHdr)
+        misData.append(Data(count: firstTensorBytes))
+        try misData.write(to: misBinURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: misBinURL.path)
+        let misMilURL = misBundle.appendingPathComponent("model.mil")
+        let origMil = try String(contentsOf: misMilURL, encoding: .utf8)
+        let patchedMil = origMil.replacingOccurrences(of: "offset = uint64(64)", with: "offset = uint64(\(misOff))")
+        XCTAssertNotEqual(patchedMil, origMil)
+        try Data(patchedMil.utf8).write(to: misMilURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: misMilURL.path)
+        XCTAssertThrowsError(try LSEENDWeightPack.load(fromBundle: misBundle, verifyManifest: false)) { err in
+            guard case LSEENDNativeError.invalidBlobHeader = err else {
+                return XCTFail("Expected invalidBlobHeader for misaligned dataOff % 4 != 0, got \(err)")
+            }
+        }
+    }
+
+    // MARK: - 3b. CI-Safe Multi-Chunk Atomic Rollback & Headless-VM Metal Gating
+
+    func testMetalMultiChunkAtomicRollbackAndTryMakeGating() throws {
+        // Verify runMetalFactory gates ONLY .metalUnavailable and re-throws other errors.
+        let gatedNil = try Self.runMetalFactory(precision: .fp32) {
+            throw LSEENDNativeError.metalUnavailable("simulated headless VM")
+        }
+        XCTAssertNil(gatedNil)
+        XCTAssertThrowsError(
+            try Self.runMetalFactory(precision: .fp32) {
+                throw LSEENDNativeError.invalidInput("non-metal error")
+            }
+        ) { err in
+            guard case LSEENDNativeError.invalidInput = err else {
+                return XCTFail("Expected re-thrown .invalidInput, got \(err)")
+            }
+        }
+
+        let weights = LSEENDWeightPack.makeSynthetic(seed: 0x55AA_1234)
+        for precision in [LSEENDMetalPrecision.fp32, .fp16WithFP32State] {
+            guard let runner = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 8, precision: precision),
+                  let control = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 8, precision: precision) else {
+                continue
+            }
+            // Establish non-zero encoder/decoder/conv/top state prior to failing multi-chunk call.
+            let warmF = Self.makeSyntheticFeatures(steps: 10, seed: 0x1111)
+            let warmD = (0..<10).map { $0 >= 4 }
+            _ = try runner.stepBatch(features: warmF, steps: 10, decodeFlags: warmD)
+            let preBatchState = runner.snapshotState()
+            XCTAssertFalse(preBatchState.decRetKV.allSatisfy { $0 == 0 }, "\(precision.rawValue): expected non-zero preBatchState")
+            control.restoreState(preBatchState)
+
+            // Multi-chunk batch (20 steps = 8 + 8 + 4): chunk 0 succeeds, chunk 1 injects NaN.
+            var poisonedF = Self.makeSyntheticFeatures(steps: 20, seed: 0x2222)
+            poisonedF[10 * LSEENDConstants.inputDim] = Float.nan
+            let poisonedD = [Bool](repeating: true, count: 20)
+            XCTAssertThrowsError(try runner.stepBatch(features: poisonedF, steps: 20, decodeFlags: poisonedD)) { err in
+                guard case LSEENDNativeError.nonFiniteOutput = err else {
+                    return XCTFail("\(precision.rawValue): expected .nonFiniteOutput, got \(err)")
+                }
+            }
+
+            // State must be bit-exact equal to preBatchState (chunk 0 mutations atomically rolled back!).
+            XCTAssertEqual(
+                runner.snapshotState(),
+                preBatchState,
+                "\(precision.rawValue): multi-chunk failure must atomically restore preBatchState bit-for-bit"
+            )
+
+            // Subsequent valid batch must match untouched control runner bit-for-bit.
+            let followF = Self.makeSyntheticFeatures(steps: 8, seed: 0x3333)
+            let followD = [Bool](repeating: true, count: 8)
+            let resumedOut = try runner.stepBatch(features: followF, steps: 8, decodeFlags: followD)
+            let controlOut = try control.stepBatch(features: followF, steps: 8, decodeFlags: followD)
+            XCTAssertEqual(resumedOut, controlOut, "\(precision.rawValue): post-rollback continuation must match control")
         }
     }
 
@@ -412,17 +546,19 @@ final class NativePerfR7LSEENDTests: XCTestCase {
             XCTAssertTrue(cpuOut.allSatisfy(\.isFinite), "CPU non-finite at T=\(simulatedSteps)")
             XCTAssertTrue(cpu.snapshotState().decRetKV.allSatisfy(\.isFinite), "CPU decRetKV non-finite at T=\(simulatedSteps)")
 
-            let m32 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 16, precision: .fp32)
-            m32.restoreState(hugeState)
-            let m32Out = try m32.stepBatch(features: stepFeats, steps: 16, decodeFlags: flags)
-            XCTAssertTrue(m32Out.allSatisfy(\.isFinite), "Metal FP32 non-finite at T=\(simulatedSteps)")
-            XCTAssertLessThan(Self.maxAbsDiff(cpuOut, m32Out), 5e-4, "Metal FP32 diverged at T=\(simulatedSteps)")
+            if let m32 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 16, precision: .fp32) {
+                m32.restoreState(hugeState)
+                let m32Out = try m32.stepBatch(features: stepFeats, steps: 16, decodeFlags: flags)
+                XCTAssertTrue(m32Out.allSatisfy(\.isFinite), "Metal FP32 non-finite at T=\(simulatedSteps)")
+                XCTAssertLessThan(Self.maxAbsDiff(cpuOut, m32Out), 5e-4, "Metal FP32 diverged at T=\(simulatedSteps)")
+            }
 
-            let m16 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 16, precision: .fp16WithFP32State)
-            m16.restoreState(hugeState)
-            let m16Out = try m16.stepBatch(features: stepFeats, steps: 16, decodeFlags: flags)
-            XCTAssertTrue(m16Out.allSatisfy(\.isFinite), "Metal FP16+FP32State must stay finite even when decRetKV > 65504!")
-            XCTAssertGreaterThan(m16.snapshotState().decRetKV.map(abs).max() ?? 0, 65_504.0, "FP32 retention state must preserve >65504 values")
+            if let m16 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 16, precision: .fp16WithFP32State) {
+                m16.restoreState(hugeState)
+                let m16Out = try m16.stepBatch(features: stepFeats, steps: 16, decodeFlags: flags)
+                XCTAssertTrue(m16Out.allSatisfy(\.isFinite), "Metal FP16+FP32State must stay finite even when decRetKV > 65504!")
+                XCTAssertGreaterThan(m16.snapshotState().decRetKV.map(abs).max() ?? 0, 65_504.0, "FP32 retention state must preserve >65504 values")
+            }
         }
 
         // Also stress-test 18,000 steps (30m) of LSEENDMelFrontend in 25.6s chunks for zero NaN/Inf & bounded memory.
@@ -474,16 +610,22 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         ]
         let advFlags = (0..<16).map { $0 >= 9 }
         let advCPU = AccelerateLSEENDRunner(weights: weights, maxBatchSize: 16)
-        let advMetal32 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 16, precision: .fp32)
-        let advMetal16 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 16, precision: .fp16WithFP32State)
+        let advMetal32 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 16, precision: .fp32)
+        let advMetal16 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 16, precision: .fp16WithFP32State)
         for (name, feat) in adversarialCases {
-            advCPU.reset(); advMetal32.reset(); advMetal16.reset()
+            advCPU.reset()
             let cOut = try advCPU.stepBatch(features: feat, steps: 16, decodeFlags: advFlags)
-            let m32Out = try advMetal32.stepBatch(features: feat, steps: 16, decodeFlags: advFlags)
-            let m16Out = try advMetal16.stepBatch(features: feat, steps: 16, decodeFlags: advFlags)
             XCTAssertTrue(cOut.allSatisfy(\.isFinite), "CPU non-finite on adversarial \(name)")
-            XCTAssertTrue(m32Out.allSatisfy(\.isFinite), "Metal FP32 non-finite on adversarial \(name)")
-            XCTAssertTrue(m16Out.allSatisfy(\.isFinite), "Metal FP16 non-finite on adversarial \(name)")
+            if let advMetal32 {
+                advMetal32.reset()
+                let m32Out = try advMetal32.stepBatch(features: feat, steps: 16, decodeFlags: advFlags)
+                XCTAssertTrue(m32Out.allSatisfy(\.isFinite), "Metal FP32 non-finite on adversarial \(name)")
+            }
+            if let advMetal16 {
+                advMetal16.reset()
+                let m16Out = try advMetal16.stepBatch(features: feat, steps: 16, decodeFlags: advFlags)
+                XCTAssertTrue(m16Out.allSatisfy(\.isFinite), "Metal FP16 non-finite on adversarial \(name)")
+            }
         }
 
         // Harsh 4: Mid-Flight Cancel / State Rollback across warmup boundary + Env Preference Parsing
@@ -616,26 +758,39 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         let cpuMaxAbs = Self.maxAbsDiff(coreMLLogits, cpuLogits)
         let cpuMaskDiffs = countMaskDiffs(coreMLLogits, cpuLogits)
 
-        // 5. Metal Full-FP32 (T=256) parity + timing
-        let metal32 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 256, precision: .fp32)
-        // Warmup 1 tiny batch to exclude first-submission GPU shader compilation from steady-state timing
-        _ = try metal32.stepBatch(features: Array(features[0..<(10 * 345)]), steps: 10, decodeFlags: Array(decodeFlags[0..<10]))
-        metal32.reset()
-        let tM32_0 = DispatchTime.now().uptimeNanoseconds
-        let m32Logits = try metal32.stepBatch(features: features, steps: nSteps, decodeFlags: decodeFlags)
-        let m32_1kSec = Double(DispatchTime.now().uptimeNanoseconds - tM32_0) / 1_000_000_000.0
-        let m32MaxAbs = Self.maxAbsDiff(coreMLLogits, m32Logits)
-        let m32MaskDiffs = countMaskDiffs(coreMLLogits, m32Logits)
+        // 5. Metal Full-FP32 (T=256) parity + timing (gated when Metal is unavailable)
+        let metal32 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 256, precision: .fp32)
+        var m32_1kSec = 0.0
+        var m32MaxAbs: Float = 0
+        var m32MaskDiffs = 0
+        if let metal32 {
+            // Warmup 1 tiny batch to exclude first-submission GPU shader compilation from steady-state timing
+            _ = try metal32.stepBatch(features: Array(features[0..<(10 * 345)]), steps: 10, decodeFlags: Array(decodeFlags[0..<10]))
+            metal32.reset()
+            let tM32_0 = DispatchTime.now().uptimeNanoseconds
+            let m32Logits = try metal32.stepBatch(features: features, steps: nSteps, decodeFlags: decodeFlags)
+            m32_1kSec = Double(DispatchTime.now().uptimeNanoseconds - tM32_0) / 1_000_000_000.0
+            m32MaxAbs = Self.maxAbsDiff(coreMLLogits, m32Logits)
+            m32MaskDiffs = countMaskDiffs(coreMLLogits, m32Logits)
+            XCTAssertLessThan(m32MaxAbs, 1e-4, "Metal Full-FP32 vs CoreML maxAbs too high: \(m32MaxAbs)")
+            XCTAssertEqual(m32MaskDiffs, 0, "Metal Full-FP32 must have 0 / 9,910 mask diffs vs CoreML")
+        }
 
-        // 6. Metal FP16+FP32State (T=256) parity + timing
-        let metal16 = try MetalLSEENDRunner(weights: weights, maxBatchSize: 256, precision: .fp16WithFP32State)
-        _ = try metal16.stepBatch(features: Array(features[0..<(10 * 345)]), steps: 10, decodeFlags: Array(decodeFlags[0..<10]))
-        metal16.reset()
-        let tM16_0 = DispatchTime.now().uptimeNanoseconds
-        let m16Logits = try metal16.stepBatch(features: features, steps: nSteps, decodeFlags: decodeFlags)
-        let m16_1kSec = Double(DispatchTime.now().uptimeNanoseconds - tM16_0) / 1_000_000_000.0
-        let m16MaxAbs = Self.maxAbsDiff(coreMLLogits, m16Logits)
-        let m16MaskDiffs = countMaskDiffs(coreMLLogits, m16Logits)
+        // 6. Metal FP16+FP32State (T=256) parity + timing (gated when Metal is unavailable)
+        let metal16 = try Self.tryMakeMetalRunner(weights: weights, maxBatchSize: 256, precision: .fp16WithFP32State)
+        var m16_1kSec = 0.0
+        var m16MaxAbs: Float = 0
+        var m16MaskDiffs = 0
+        if let metal16 {
+            _ = try metal16.stepBatch(features: Array(features[0..<(10 * 345)]), steps: 10, decodeFlags: Array(decodeFlags[0..<10]))
+            metal16.reset()
+            let tM16_0 = DispatchTime.now().uptimeNanoseconds
+            let m16Logits = try metal16.stepBatch(features: features, steps: nSteps, decodeFlags: decodeFlags)
+            m16_1kSec = Double(DispatchTime.now().uptimeNanoseconds - tM16_0) / 1_000_000_000.0
+            m16MaxAbs = Self.maxAbsDiff(coreMLLogits, m16Logits)
+            m16MaskDiffs = countMaskDiffs(coreMLLogits, m16Logits)
+            XCTAssertTrue(m16Logits.allSatisfy(\.isFinite))
+        }
 
         // 7. 30m (18,000 steps) + 2h (72,000 steps) sustained real-weight stability & wall-clock benchmark
         let block256Feat = Array(features[0..<(256 * 345)])
@@ -652,43 +807,66 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         let cpu30mSec = Double(DispatchTime.now().uptimeNanoseconds - tCPU30_0) / 1_000_000_000.0
 
         // 30m & 2h Metal Full-FP32 (71 * 256 = 18,176 steps; 282 * 256 = 72,192 steps)
-        metal32.reset()
-        let tM32_30_0 = DispatchTime.now().uptimeNanoseconds
-        var m32Finite = true
-        for b in 0..<282 {
-            let out = try metal32.stepBatch(features: block256Feat, steps: 256, decodeFlags: block256Flags)
-            if b == 70 {
-                let m32_30m = Double(DispatchTime.now().uptimeNanoseconds - tM32_30_0) / 1_000_000_000.0
-                print(String(format: "[R7-BENCH] Metal-FP32 30m (18,176 steps): %.3fs", m32_30m))
+        var m32Line = "  Metal Full-FP32      : SKIP (Metal unavailable)"
+        if let metal32 {
+            metal32.reset()
+            let tM32_30_0 = DispatchTime.now().uptimeNanoseconds
+            var m32Finite = true
+            for b in 0..<282 {
+                let out = try metal32.stepBatch(features: block256Feat, steps: 256, decodeFlags: block256Flags)
+                if b == 70 {
+                    let m32_30m = Double(DispatchTime.now().uptimeNanoseconds - tM32_30_0) / 1_000_000_000.0
+                    print(String(format: "[R7-BENCH] Metal-FP32 30m (18,176 steps): %.3fs", m32_30m))
+                }
+                if !out.allSatisfy(\.isFinite) { m32Finite = false; break }
             }
-            if !out.allSatisfy(\.isFinite) { m32Finite = false; break }
+            let m32_2hSec = Double(DispatchTime.now().uptimeNanoseconds - tM32_30_0) / 1_000_000_000.0
+            let m32MaxDecKV2h = metal32.snapshotState().decRetKV.map(abs).max() ?? 0
+            XCTAssertTrue(m32Finite, "Metal Full-FP32 must remain finite across 72,000 steps (2h)")
+            m32Line = String(
+                format: "  Metal Full-FP32      : %.3fs (2h actual: %.2fs, %.1fx)  | maxAbs=%.2e | maskDiffs=%d/9910 | maxDecKV@2h=%.1f",
+                m32_1kSec, m32_2hSec, (coreML1kSec * 72.0) / max(m32_2hSec, 1e-6), m32MaxAbs, m32MaskDiffs, m32MaxDecKV2h
+            )
         }
-        let m32_2hSec = Double(DispatchTime.now().uptimeNanoseconds - tM32_30_0) / 1_000_000_000.0
-        let m32MaxDecKV2h = metal32.snapshotState().decRetKV.map(abs).max() ?? 0
 
         // 30m & 2h Metal FP16+FP32State + adversarial clipping
-        metal16.reset()
-        let tM16_30_0 = DispatchTime.now().uptimeNanoseconds
-        var m16Finite = true
-        for b in 0..<282 {
-            let out = try metal16.stepBatch(features: block256Feat, steps: 256, decodeFlags: block256Flags)
-            if b == 70 {
-                let m16_30m = Double(DispatchTime.now().uptimeNanoseconds - tM16_30_0) / 1_000_000_000.0
-                print(String(format: "[R7-BENCH] Metal-FP16+FP32State 30m (18,176 steps): %.3fs", m16_30m))
+        var m16Line = "  Metal FP16+FP32State : SKIP (Metal unavailable)"
+        if let metal16 {
+            metal16.reset()
+            let tM16_30_0 = DispatchTime.now().uptimeNanoseconds
+            var m16Finite = true
+            for b in 0..<282 {
+                let out = try metal16.stepBatch(features: block256Feat, steps: 256, decodeFlags: block256Flags)
+                if b == 70 {
+                    let m16_30m = Double(DispatchTime.now().uptimeNanoseconds - tM16_30_0) / 1_000_000_000.0
+                    print(String(format: "[R7-BENCH] Metal-FP16+FP32State 30m (18,176 steps): %.3fs", m16_30m))
+                }
+                if !out.allSatisfy(\.isFinite) { m16Finite = false; break }
             }
-            if !out.allSatisfy(\.isFinite) { m16Finite = false; break }
+            let m16_2hSec = Double(DispatchTime.now().uptimeNanoseconds - tM16_30_0) / 1_000_000_000.0
+            let m16MaxDecKV2h = metal16.snapshotState().decRetKV.map(abs).max() ?? 0
+            XCTAssertTrue(m16Finite, "Metal FP16+FP32State must remain finite across 72,000 steps (2h)")
+            m16Line = String(
+                format: "  Metal FP16+FP32State : %.3fs (2h actual: %.2fs, %.1fx)  | maxAbs=%.2e | maskDiffs=%d/9910 | maxDecKV@2h=%.1f",
+                m16_1kSec, m16_2hSec, (coreML1kSec * 72.0) / max(m16_2hSec, 1e-6), m16MaxAbs, m16MaskDiffs, m16MaxDecKV2h
+            )
         }
-        let m16_2hSec = Double(DispatchTime.now().uptimeNanoseconds - tM16_30_0) / 1_000_000_000.0
-        let m16MaxDecKV2h = metal16.snapshotState().decRetKV.map(abs).max() ?? 0
 
-        // Adversarial clipping audio on real weights (both Metal FP32 and FP16+FP32State)
+        // Adversarial clipping audio on real weights (CPU unconditional; Metal FP32 and FP16+FP32State gated)
         let clipFeats = (0..<(64 * 345)).map { ($0 % 2 == 0) ? Float(8.0) : Float(-8.0) }
         let clipFlags = [Bool](repeating: true, count: 64)
-        metal32.reset(); metal16.reset()
-        let clipM32 = try metal32.stepBatch(features: clipFeats, steps: 64, decodeFlags: clipFlags)
-        let clipM16 = try metal16.stepBatch(features: clipFeats, steps: 64, decodeFlags: clipFlags)
-        XCTAssertTrue(clipM32.allSatisfy(\.isFinite))
-        XCTAssertTrue(clipM16.allSatisfy(\.isFinite))
+        cpuRunner.reset()
+        XCTAssertTrue(try cpuRunner.stepBatch(features: clipFeats, steps: 64, decodeFlags: clipFlags).allSatisfy(\.isFinite))
+        if let metal32 {
+            metal32.reset()
+            let clipM32 = try metal32.stepBatch(features: clipFeats, steps: 64, decodeFlags: clipFlags)
+            XCTAssertTrue(clipM32.allSatisfy(\.isFinite))
+        }
+        if let metal16 {
+            metal16.reset()
+            let clipM16 = try metal16.stepBatch(features: clipFeats, steps: 64, decodeFlags: clipFlags)
+            XCTAssertTrue(clipM16.allSatisfy(\.isFinite))
+        }
 
         // 8. Mel DSP 30m benchmark (legacy complex FFT vs fast real FFT + AMX GEMM)
         let speech30s = Self.makeSyntheticSpeech8k(seconds: 30.0)
@@ -705,24 +883,19 @@ final class NativePerfR7LSEENDTests: XCTestCase {
         [R7-BENCH] 1,000-step Parity & Speed:
           CoreML .cpuOnly      : %.3fs (est 30m: %.2fs, 2h: %.2fs)
           Accelerate CPU FP32  : %.3fs (30m actual: %.2fs, %.1fx) | maxAbs=%.2e | maskDiffs=%d/9910
-          Metal Full-FP32      : %.3fs (2h actual: %.2fs, %.1fx)  | maxAbs=%.2e | maskDiffs=%d/9910 | maxDecKV@2h=%.1f
-          Metal FP16+FP32State : %.3fs (2h actual: %.2fs, %.1fx)  | maxAbs=%.2e | maskDiffs=%d/9910 | maxDecKV@2h=%.1f
+        %@
+        %@
         [R7-BENCH] Mel DSP (30s -> scaled 30m): legacy=%.1fms (%.0fms/30m) vs fast=%.1fms (%.0fms/30m) -> %.2fx
         """,
             loadMS, Self.currentPhysFootprintMB(),
             coreML1kSec, coreML1kSec * 18.0, coreML1kSec * 72.0,
             cpu1kSec, cpu30mSec, (coreML1kSec * 18.0) / max(cpu30mSec, 1e-6), cpuMaxAbs, cpuMaskDiffs,
-            m32_1kSec, m32_2hSec, (coreML1kSec * 72.0) / max(m32_2hSec, 1e-6), m32MaxAbs, m32MaskDiffs, m32MaxDecKV2h,
-            m16_1kSec, m16_2hSec, (coreML1kSec * 72.0) / max(m16_2hSec, 1e-6), m16MaxAbs, m16MaskDiffs, m16MaxDecKV2h,
+            m32Line,
+            m16Line,
             melLegacy30sMS, melLegacy30sMS * 60.0, melFast30sMS, melFast30sMS * 60.0, melLegacy30sMS / max(melFast30sMS, 1e-6)
         ))
 
         XCTAssertLessThan(cpuMaxAbs, 1e-4, "Accelerate CPU vs CoreML maxAbs too high: \(cpuMaxAbs)")
         XCTAssertEqual(cpuMaskDiffs, 0, "Accelerate CPU must have 0 / 9,910 mask diffs vs CoreML")
-        XCTAssertLessThan(m32MaxAbs, 1e-4, "Metal Full-FP32 vs CoreML maxAbs too high: \(m32MaxAbs)")
-        XCTAssertEqual(m32MaskDiffs, 0, "Metal Full-FP32 must have 0 / 9,910 mask diffs vs CoreML")
-        XCTAssertTrue(m32Finite, "Metal Full-FP32 must remain finite across 72,000 steps (2h)")
-        XCTAssertTrue(m16Finite, "Metal FP16+FP32State must remain finite across 72,000 steps (2h)")
-        XCTAssertTrue(m16Logits.allSatisfy(\.isFinite))
     }
 }

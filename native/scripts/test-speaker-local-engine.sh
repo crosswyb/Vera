@@ -637,7 +637,7 @@ try:
     expected = {"Embedding.mlmodelc"}
     if det_env.get("VERA_SPEAKER_COREML_FBANK") == "1":
         expected.add("FBank.mlmodelc")
-    if det_env.get("VERA_LSEEND_BACKEND") == "coreml":
+    if det_env.get("VERA_LSEEND_BACKEND", "").strip().lower() == "coreml":
         expected.add("ls_eend_dih3_step.mlmodelc")
     observed = set()
     for sd in slot_dirs:

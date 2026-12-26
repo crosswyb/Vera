@@ -1198,10 +1198,9 @@ private final class ProductionLSEEND {
             var masks: [UInt16] = []
             masks.reserveCapacity(totalSteps)
             var done = 0
-            let chunkCap = runner.maxBatchSize
             while done < totalSteps {
                 let activeRunner = self.nativeRunner ?? runner
-                let chunk = min(chunkCap, totalSteps - done)
+                let chunk = min(activeRunner.maxBatchSize, totalSteps - done)
                 let featCount = chunk * LSEENDConstants.inputDim
                 if batchFeaturesScratch.count < featCount {
                     batchFeaturesScratch = [Float](repeating: 0, count: featCount)
