@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -475,7 +476,14 @@ class VaultFS:
         return type(self).folder is VaultFS.folder and "folder" not in self.__dict__
 
     def _open_verified_root(self):
-        fd = os.open(self.root, DIR_FLAGS)
+        try:
+            fd = os.open(self.root, DIR_FLAGS)
+        except OSError as exc:
+            # A moved, removed or replaced vault has the same meaning on the
+            # scan path as on the watch path. Preserve transient I/O failures.
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            raise LiveError("库位置已变化，请重新选择", 409) from exc
         try:
             root_stat = os.fstat(fd)
             require(

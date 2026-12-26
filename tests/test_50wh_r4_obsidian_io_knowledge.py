@@ -501,6 +501,14 @@ class ObsidianR4IOEntitiesKnowledgeTests(unittest.TestCase):
             )
             vid = v["id"]
 
+            # Run the real fallback on this fully watchable vault, including
+            # platforms where the select module has no kqueue attribute.
+            with patch("live.obsidian_query.select") as unavailable:
+                unavailable.kqueue.side_effect = OSError(errno.EMFILE, "EMFILE")
+                fallback = vq.entities(owner, vid, "人名_03")
+                unavailable.kqueue.assert_called_once_with()
+            self.assertEqual(len(fallback["candidates"]), 1)
+
             # Warm -> hot hit
             r1 = vq.entities(owner, vid, "人名_03")
             self.assertEqual(len(r1["candidates"]), 1)
@@ -528,6 +536,12 @@ class ObsidianR4IOEntitiesKnowledgeTests(unittest.TestCase):
             with self.assertRaises(LiveError) as ctx:
                 vq.entities(owner, vid, "人名_01")
             self.assertEqual(ctx.exception.status, 409)
+            # A scan after eviction must report the same stale grant, even on
+            # a platform where the previous request used the hot watch.
+            svc.entity_indexes.drop(vid)
+            with self.assertRaises(LiveError) as cold:
+                vq.entities(owner, vid, "人名_01")
+            self.assertEqual(cold.exception.status, 409)
 
     # ------------------------------------------------------------------
     # Target 2: Knowledge.active() fenced cache across 150 meetings
@@ -1008,8 +1022,8 @@ class ObsidianR4IOEntitiesKnowledgeTests(unittest.TestCase):
             )
             vid = v["id"]
 
-            # Harsh B: Transient EMFILE on kqueue() falls back cleanly to stat re-verify!
-            with patch("live.obsidian_query.select.kqueue", side_effect=OSError(errno.EMFILE, "EMFILE")):
+            # Harsh B: A platform without kqueue must support the stat path.
+            with patch("live.obsidian_query.select", object()):
                 r_emfile = vq.entities(owner, vid, "并发词_05")
             self.assertEqual(len(r_emfile["candidates"]), 1)
             self.assertEqual(vq.entities(owner, vid, "外泄词")["candidates"], [])
