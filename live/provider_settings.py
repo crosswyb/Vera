@@ -390,6 +390,8 @@ class ProviderSettings:
         self.search_state_invalid = False
         self.search_addresses = {}
         self.search_state_path = self.path.with_name(self.path.name + ".search-state.json") if self.path else None
+        self._reset_placeholder_model = None
+        self._reset_model_warning = ""
         model_reset_on_load = False
         if self.path and (self.path.exists() or self.path.is_symlink()):
             try:
@@ -428,10 +430,11 @@ class ProviderSettings:
                     if "model" in bad_roots:
                         model_reset_on_load = True
                         patched_core["model"] = ModelService(enabled=False, api_key="").model_dump()
-                        warnings.append(
+                        self._reset_model_warning = (
                             "已保存的当前模型接口地址不符合安全规范，模型联网已关闭；"
                             "原音保留与语音设置未受影响，请核对模型地址后重新填写密钥。"
                         )
+                        warnings.append(self._reset_model_warning)
                     raw_search = core_raw.get("search")
                     if isinstance(raw_search, dict):
                         search_provider = str(raw_search.get("provider", "deepseek") or "deepseek").strip().lower()
@@ -460,6 +463,7 @@ class ProviderSettings:
                 self.path.chmod(0o600)
             except (OSError, ValueError, LiveError):
                 model_reset_on_load = False
+                self._reset_model_warning = ""
                 self.current = None
                 self.model_profiles = []
                 self.load_error = "已保存的服务设置无法读取，联网能力已关闭；请检查后重新保存。"
@@ -473,8 +477,22 @@ class ProviderSettings:
                 self.current = self.current.model_copy(update={
                     "model": self.current.model.model_copy(update={"enabled": False}),
                     "search": self.current.search.model_copy(update={"enabled": False})})
-        if not model_reset_on_load:
-            self.model_profiles = self._profiles_for(self.current.model)
+        if model_reset_on_load:
+            self._reset_placeholder_model = self.current.model
+        else:
+            # When an earlier non-model save persisted a disabled empty official
+            # placeholder while official DeepSeek backups still hold real keys,
+            # preserve those backup keys instead of broadcasting api_key="".
+            active = self.current.model
+            if (
+                not active.enabled
+                and not active.api_key
+                and active.official_deepseek()
+                and any(p.official_deepseek() and p.api_key for p in self.model_profiles)
+            ):
+                self._reset_placeholder_model = active
+            else:
+                self.model_profiles = self._profiles_for(active)
         if self.search_state_path and (self.search_state_path.exists() or self.search_state_path.is_symlink()):
             try:
                 self._check_file(self.search_state_path)
@@ -566,9 +584,17 @@ class ProviderSettings:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.path.exists() or self.path.is_symlink():
                 self._check_file()
-            profiles = self._profiles_for(candidate.model)
-            # The active model is already persisted by Services itself.
-            inactive = [p.model_dump() for p in profiles if p.profile_key() != candidate.model.profile_key()]
+            preserving_reset_placeholder = (
+                self._reset_placeholder_model is not None
+                and candidate.model is self._reset_placeholder_model
+            )
+            if preserving_reset_placeholder:
+                profiles = list(self.model_profiles)
+                inactive = [p.model_dump() for p in profiles]
+            else:
+                profiles = self._profiles_for(candidate.model)
+                # The active model is already persisted by Services itself.
+                inactive = [p.model_dump() for p in profiles if p.profile_key() != candidate.model.profile_key()]
             fields = candidate.model_dump()
             dashscope = fields["speech"]["providers"]["dashscope"]
             if not dashscope["vocabulary_binding"]:
@@ -594,7 +620,12 @@ class ProviderSettings:
             self.current = candidate
             self.model_profiles = profiles
             self.search_addresses[candidate.search.provider] = candidate.search.base_url
-            self.load_error = ""
+            if preserving_reset_placeholder:
+                self.load_error = self._reset_model_warning or self.load_error
+            else:
+                self._reset_placeholder_model = None
+                self._reset_model_warning = ""
+                self.load_error = ""
 
     @staticmethod
     def _atomic_write(path, encoded):

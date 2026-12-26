@@ -334,6 +334,83 @@ class AskPurgeIntegrity1226Test(unittest.TestCase):
         for erased in ("无匹配哨兵911", "排除哨兵912", mid_no_match, mid_excl):
             self.assertNotIn(erased, blob)
 
+    def test_7_use_available_partial_excluded_and_followup_topic_scrubbed_on_delete(self):
+        recipient = self.api("GET", "settings/memory/history")["recipient"]["recipient_id"]
+
+        # Sub-case 7A: single unapproved meeting -> approve -> use_available=True -> local turn -> delete_meeting
+        mid_unapproved = self.make_ended_meeting("霜降网关评审", "霜降网关限流最终定为两百。", seg_id="seg-ua")
+        self.api("PUT", f"settings/memory/history/{mid_unapproved}", {"allowed": False, "recipient_id": recipient})
+        sid_ua = self.api("POST", "ask/session", {}, status=201)["session_id"]
+        q_ua = "《霜降网关评审》霜降网关限流是多少？未授全剥哨兵931"
+        approve_ua = self.api("POST", "ask", {"session_id": sid_ua, "question": q_ua})
+        self.assertEqual(approve_ua["status"], "approve")
+        local_ua = self.api("POST", "ask", {
+            "session_id": sid_ua, "turn_id": approve_ua["turn_id"], "use_available": True,
+        })
+        self.assertEqual(local_ua["status"], "local")
+        self.wb.delete_meeting(self.owner, mid_unapproved, mid_unapproved)
+
+        # Sub-case 7B: multi-meeting (A approved + B unapproved) -> approve -> use_available=True -> display -> delete B
+        mid_ok = self.make_ended_meeting("谷雨一期评审", "谷雨网关超时最终定为三秒。", days=5, seg_id="seg-ok")
+        mid_pend = self.make_ended_meeting("谷雨二期评审", "谷雨网关超时最终定为五秒。", days=1, seg_id="seg-pend")
+        self.api("PUT", f"settings/memory/history/{mid_pend}", {"allowed": False, "recipient_id": recipient})
+        sid_part = self.api("POST", "ask/session", {}, status=201)["session_id"]
+        q_part = "对比各场会议中谷雨网关超时是怎么定的？半剥哨兵932"
+        approve_part = self.api("POST", "ask", {"session_id": sid_part, "question": q_part})
+        self.assertEqual(approve_part["status"], "approve")
+        self.assertTrue(approve_part.get("can_use_available"))
+        ans_part = self.api("POST", "ask", {
+            "session_id": sid_part, "turn_id": approve_part["turn_id"], "use_available": True,
+        })
+        self.assertEqual(ans_part["status"], "answered")
+        self.api("POST", "ask", {"session_id": sid_part, "turn_id": ans_part["turn_id"], "display": True})
+        self.wb.delete_meeting(self.owner, mid_pend, mid_pend)
+
+        # Sub-case 7C: multi-meeting (C approved + D excluded) -> answered from C -> display -> delete D
+        mid_c = self.make_ended_meeting("立冬一期评审", "立冬缓存分片最终定为四组。", days=5, seg_id="seg-mc")
+        mid_d = self.make_ended_meeting("立冬二期评审", "立冬缓存分片最终定为八组。", days=1, seg_id="seg-md")
+        self.api("PUT", f"settings/memory/history/{mid_d}", {"allowed": False, "excluded": True, "recipient_id": recipient})
+        sid_excl_mix = self.api("POST", "ask/session", {}, status=201)["session_id"]
+        q_excl_mix = "对比各场会议中立冬缓存分片是怎么定的？半排哨兵933"
+        ans_mix = self.api("POST", "ask", {"session_id": sid_excl_mix, "question": q_excl_mix})
+        self.assertEqual(ans_mix["status"], "answered")
+        self.api("POST", "ask", {"session_id": sid_excl_mix, "turn_id": ans_mix["turn_id"], "display": True})
+        self.wb.delete_meeting(self.owner, mid_d, mid_d)
+
+        # Sub-case 7D: disputed local turn -> exclude meeting -> followup inherits topic -> early local exit -> delete meeting
+        mid_disp = self.make_ended_meeting("小雪分歧评审", "小雪压测并发最终定为一千。", days=2, seg_id="seg-dp")
+        with self.store.transaction() as db:
+            seg = self.store._all_by_meeting(db, "wb_segment", mid_disp)[0]
+            seg["transcript_disputed"] = True
+            seg["relisten_alternative"] = "小雪压测并发最终定为两千。"
+            self.store._put(db, "wb_segment", f"{mid_disp}:{seg['id']}", seg)
+        sid_fu = self.api("POST", "ask/session", {}, status=201)["session_id"]
+        q_fu_1 = "《小雪分歧评审》小雪压测并发怎么定的？分歧追问哨兵934"
+        res_fu_1 = self.api("POST", "ask", {"session_id": sid_fu, "question": q_fu_1})
+        self.assertEqual(res_fu_1["status"], "local")
+        self.api("PUT", f"settings/memory/history/{mid_disp}", {"allowed": False, "excluded": True, "recipient_id": recipient})
+        res_fu_2 = self.api("POST", "ask", {"session_id": sid_fu, "question": "那谁来负责的？"})
+        self.assertEqual(res_fu_2["status"], "local")
+        self.wb.delete_meeting(self.owner, mid_disp, mid_disp)
+
+        sessions_by_id = {s["session_id"]: s["title"] for s in self.api("GET", "ask/sessions")["sessions"]}
+        for sid in (sid_ua, sid_part, sid_excl_mix, sid_fu):
+            self.assertEqual(sessions_by_id[sid], "问 Vera")
+        blob = self._all_records_blob()
+        for erased in (
+            "未授全剥哨兵931",
+            "半剥哨兵932",
+            "半排哨兵933",
+            "分歧追问哨兵934",
+            mid_unapproved,
+            mid_pend,
+            mid_d,
+            mid_disp,
+        ):
+            self.assertNotIn(erased, blob)
+        self.assertIn(mid_ok, blob)
+        self.assertIn(mid_c, blob)
+
 
 class ArtifactAskPurge1226Test(unittest.TestCase):
     setUp = quality.MemoryQualityRuntimeTest.setUp
@@ -558,6 +635,21 @@ class ProviderSettingsTolerance1226Test(unittest.TestCase):
         self.assertEqual(backups.get("deepseek-reasoner"), "sk-synthetic-official-reasoner-777777")
         self.assertIn("当前模型接口地址不符合安全规范", ps.load_error)
 
+        # Saving an unrelated settings page (archive/speech via model_copy) must keep backup keys and reset warning
+        archive_candidate = ps.current.model_copy(update={
+            "revision": ps.current.revision + 1,
+            "keep_original_caf": False,
+        })
+        ps.commit(archive_candidate)
+        self.assertIn("当前模型接口地址不符合安全规范", ps.load_error)
+        reloaded = ProviderSettings(self.settings_file)
+        self.assertFalse(reloaded.current.keep_original_caf)
+        self.assertTrue(reloaded.current.search.enabled)
+        self.assertEqual(reloaded.current.search.api_key, "tvly-synthetic-independent-555555")
+        reloaded_backups = {p.name: p.api_key for p in reloaded.model_profiles}
+        self.assertEqual(reloaded_backups.get("deepseek-flash"), "sk-synthetic-official-flash-666666")
+        self.assertEqual(reloaded_backups.get("deepseek-reasoner"), "sk-synthetic-official-reasoner-777777")
+
     def test_3_root_level_unknown_key_or_corrupted_non_model_fields_fail_closed(self):
         for bad_payload in (
             {"revision": 3, "keep_original_caf": "not-a-boolean", "model": {}, "search": {}},
@@ -590,7 +682,7 @@ class SourceReaderDedupAndQuery1226Test(unittest.TestCase):
                 "content": "",  # < 80 chars -> metadata_only, higher title authority score
             },
             {
-                "url": "https://openstd.samr.gov.cn/bzgk/gb/standardDetails?hcno=SYNTHETIC01&utm_source=repo",
+                "url": "https://openstd.samr.gov.cn/bzgk/gb/standardDetails?hcno=SYNTHETIC01&utm_source=repo&lang=zh",
                 "title": "标准正文页",
                 "content": body_text,  # >= 80 chars -> read_status == 'read'
             },
@@ -601,7 +693,7 @@ class SourceReaderDedupAndQuery1226Test(unittest.TestCase):
         )
 
         fake_search = MagicMock()
-        fake_search.deferred_content = False
+        fake_search.supports_deferred_fetch = False
         fake_search.supports_multi_query = False
         fake_search.search.return_value = raw_results
 

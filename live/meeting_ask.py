@@ -152,6 +152,7 @@ class AskTurn:
     scope_explicit: bool = False
     model_topic: str = ""
     source_ids: list = field(default_factory=list)
+    touched_meeting_ids: list = field(default_factory=list)
     authorized_sources: dict = field(default_factory=dict)
     pending_sources: set = field(default_factory=set)
     coverage: list = field(default_factory=list)
@@ -356,11 +357,22 @@ class MeetingAsk:
         return [json.loads(row[0]) for row in rows]
 
     @staticmethod
+    def _add_touched_meetings(turn: AskTurn, meeting_ids) -> None:
+        if not meeting_ids:
+            return
+        turn.touched_meeting_ids = list(
+            dict.fromkeys(
+                mid for mid in (*turn.touched_meeting_ids, *meeting_ids) if isinstance(mid, str) and mid
+            )
+        )
+
+    @staticmethod
     def _turn_meeting_ids_from_obj(turn: AskTurn) -> list[str]:
         candidates = [
             turn.scope,
             turn.source,
             *turn.source_ids,
+            *turn.touched_meeting_ids,
             *(turn.authorized_sources.keys() if isinstance(turn.authorized_sources, dict) else ()),
             *(
                 item.get("meeting_id")
@@ -497,6 +509,7 @@ class MeetingAsk:
         turn.citations, turn.coverage = saved["citations"], saved["coverage"]
         turn.authorized_sources = saved["authorized_sources"]
         turn.source_ids = list(turn.authorized_sources)
+        turn.touched_meeting_ids = self._turn_meeting_ids_from_record(saved)
         turn.provenance = {self._source_key(ref): ref for ref in saved["provenance"]}
         return turn
 
@@ -749,6 +762,7 @@ class MeetingAsk:
                         or turn.source == mid
                         or turn.scope == mid
                         or mid in turn.source_ids
+                        or mid in turn.touched_meeting_ids
                         or mid in turn.authorized_sources
                         or any(candidate.get("meeting_id") == mid for candidate in turn.candidates)
                         or any(citation.get("meeting_id") == mid for citation in turn.citations)
@@ -900,7 +914,7 @@ class MeetingAsk:
             turn.private_speaker_read = True
             turn.state,turn.answer,turn.answer_literals="local",answer,literals
             turn.source=turn.topic=turn.recipient=""
-            turn.citations,turn.coverage,turn.dependencies,turn.context,turn.source_ids=[],[],[],[],[]
+            turn.citations,turn.coverage,turn.dependencies,turn.context,turn.source_ids,turn.touched_meeting_ids=[],[],[],[],[],[]
             turn.authorized_sources,turn.provenance={},{}
             turn.pending_sources.clear()
             self._save_turn(db,principal,session,turn)
@@ -1159,8 +1173,11 @@ class MeetingAsk:
         history_followup = previous is not None and re.fullmatch(
             r"(?:那(?:么)?[，, ]*)?(?:上(?:一)?次|上一场)(?:是)?(?:怎么(?:定的|决定的|做的)|定了什么)[？?。]?",
             turn.question)
+        inherited_topic_mids = []
         if followup or history_followup:
             turn.topic = previous.topic or previous.question
+            inherited_topic_mids = self._turn_meeting_ids_from_obj(previous)
+            self._add_touched_meetings(turn, inherited_topic_mids)
         if followup and turn.replay and previous.replay_hints:
             with self.settings.lock, self.store.transaction() as db:
                 self._recall_aliases(db, principal, session, turn)
@@ -1169,10 +1186,14 @@ class MeetingAsk:
             if not followup:
                 previous = None
                 turn.topic = ""
+                if inherited_topic_mids:
+                    drop = set(inherited_topic_mids)
+                    turn.touched_meeting_ids = [mid for mid in turn.touched_meeting_ids if mid not in drop]
                 turn.replay_aliases = None
                 turn.replay_anchors = None
                 turn.replay_hints = {}
         if followup and previous.state == "local" and previous.source_ids:
+            self._add_touched_meetings(turn, previous.source_ids)
             if disputed := self._disputed_answer(principal, session, turn, previous.source_ids):
                 return disputed
             return self._local(principal, session, turn, "这段依据已更新，请带上议题重新提问。")
@@ -1272,6 +1293,7 @@ class MeetingAsk:
             return None
 
     def _prepare_global(self, principal, session, turn, source_ids, *, anchors=(), previous=None):
+        self._add_touched_meetings(turn, source_ids)
         with self.settings.lock, self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"owner"})
             aliases, memory_anchors = self._recall(db, principal, session, turn)
@@ -1312,6 +1334,7 @@ class MeetingAsk:
             turn.user_anchors = tuple(anchors)
             turn.memory_anchors = memory_anchors
             matched_mids = list(dict.fromkeys(ref["meeting_id"] for ref in citations if ref.get("meeting_id")))
+            self._add_touched_meetings(turn, matched_mids)
             turn.source_ids = list(matched_mids)
             turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
             for mid in turn.source_ids:
