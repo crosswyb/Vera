@@ -287,6 +287,31 @@ def require(condition, message="没有此操作的权限", status=403, **details
         raise LiveError(message, status, **details)
 
 
+class _PooledConnection(sqlite3.Connection):
+    """Only managed, current read snapshots may reuse a writer-local check."""
+
+    def idle_writer_confirms(self, check):
+        store = self.store_ref()
+        if store is None:
+            return False
+        tx = getattr(store._tx_local, "active", {}).get(self)
+        if not tx or not tx[0]:
+            return False
+        # Never wait for a busy writer or issue SQL while holding the pool lock.
+        with store._pool_lock:
+            writer = store._write_pool.pop() if store._write_pool else None
+        if writer is None:
+            return False
+        try:
+            current = os.stat(store._resolved_path)
+            return (writer.file_identity == self.file_identity == (current.st_dev, current.st_ino)
+                    and check(writer) and store.snapshot_external_version(self) is not None)
+        except (OSError, sqlite3.Error):
+            return False
+        finally:
+            store._release_conn(writer, write=True)
+
+
 class LiveStore:
     _instances = weakref.WeakSet()
     _instances_lock = threading.Lock()
@@ -1047,8 +1072,13 @@ class LiveStore:
                 isolation_level=None,
                 check_same_thread=False,
                 cached_statements=SQLITE_CACHED_STATEMENTS,
+                factory=_PooledConnection,
             )
         try:
+            if isinstance(db, _PooledConnection):
+                identity = os.stat(self._resolved_path)
+                db.file_identity = (identity.st_dev, identity.st_ino)
+                db.store_ref = weakref.ref(self)
             db.row_factory = sqlite3.Row
             db.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
             db.execute(f"PRAGMA mmap_size={self._sqlite_mmap_bytes()}")

@@ -582,6 +582,112 @@ class QueryPlanAndParityTests(unittest.TestCase):
         f0 = next(x for x in items if x["id"] == "f-000")
         self.assertEqual(f0["fields"]["due"], "周五")
 
+    def test_verified_passages_do_not_rescan_until_the_verified_rows_change(self):
+        mid = self.wb.create(self.owner, NewMeeting(title="资料核验", data_scope="synthetic"))["id"]
+        self.wb.local_materials.attach(self.owner, mid, "proof.md", "仅校验原始片段的全部字段。".encode())
+        with self.store.transaction() as db:
+            db.execute("UPDATE wb_local_passage_meta_dirty SET dirty=1")
+            refs_mod._ensure_passage_meta(db)
+            db.execute("ANALYZE")
+        with self.store.transaction() as db:
+            db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1")
+        with self.store.read_transaction() as db:
+            with patch.object(refs_mod, "_passage_meta_stats_match", wraps=refs_mod._passage_meta_stats_match) as scan:
+                self.assertTrue(_passage_meta_synced(db))
+                scan.assert_not_called()
+            self.assertTrue(_passage_meta_synced(db, meeting_id=mid))
+
+        # A pinned, inconsistent reader must not borrow a later writer's repair.
+        with self.store.transaction() as db:
+            db.execute("UPDATE wb_local_passage SET locator_label='不同位置'")
+        with self.store.read_transaction() as old:
+            self.assertFalse(_passage_meta_synced(old))
+            with self.store.transaction() as db:
+                refs_mod._ensure_passage_meta(db)
+            self.assertFalse(_passage_meta_synced(old))
+        with self.store.read_transaction() as current:
+            self.assertTrue(_passage_meta_synced(current))
+
+        # Same rowid, count and owners. Only the final text changes externally.
+        other = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            other.execute("UPDATE wb_local_passage SET text='来自另一连接的内容。'")
+        finally:
+            other.close()
+        with self.store.read_transaction() as current:
+            self.assertFalse(_passage_meta_synced(current))
+
+    def test_passage_proof_obeys_savepoint_rollback_and_replaced_tables(self):
+        store = LiveStore(self.root / "rollback.sqlite3")
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            db.execute("INSERT INTO wb_local_passage VALUES('m','d','c',0,'p','original')")
+            refs_mod._ensure_passage_meta(db)
+            db.execute("UPDATE wb_local_passage_meta SET text='stale'")
+            db.execute("SAVEPOINT attempt")
+            refs_mod._ensure_passage_meta(db)
+            db.execute("ROLLBACK TO attempt")
+            db.execute("RELEASE attempt")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with store.transaction() as db:
+                refs_mod._ensure_passage_meta(db)
+                raise RuntimeError("rollback")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+        with store.transaction() as db:
+            refs_mod._ensure_passage_meta(db)
+            db.execute("UPDATE wb_local_passage SET text='updated'")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+        with store.transaction() as db:
+            refs_mod._ensure_passage_meta(db)
+            # RENAME retargets temporary triggers without changing temp.schema_version.
+            db.execute("ALTER TABLE wb_local_passage_meta RENAME TO old_meta")
+            for index in refs_mod._PASSAGE_META_INDEXES:
+                db.execute(f"DROP INDEX {index}")
+            db.execute(refs_mod._PASSAGE_META_DDL)
+            db.execute(refs_mod._PASSAGE_META_IDX_CHUNK)
+            db.execute(refs_mod._PASSAGE_META_IDX_ORD)
+            db.execute("INSERT INTO wb_local_passage_meta VALUES(1,'m','d','c',0,'p','swapped')")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+        with store.transaction() as db:
+            refs_mod._ensure_passage_meta(db)
+            db.execute("UPDATE wb_local_passage_meta SET ordinal=1")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            with store.transaction() as db:
+                refs_mod._ensure_passage_meta(db)
+                # No UPDATE trigger fires for replacing a column via DDL.
+                db.execute("ALTER TABLE wb_local_passage_meta DROP COLUMN text")
+                db.execute("ALTER TABLE wb_local_passage_meta ADD COLUMN text TEXT NOT NULL DEFAULT 'changed'")
+            with store.read_transaction() as db:
+                self.assertFalse(_passage_meta_synced(db))
+
+    def test_passage_proof_can_fall_back_without_shadow_triggers(self):
+        store = LiveStore(self.root / "defensive.sqlite3")
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            if hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+            db.execute("INSERT INTO wb_local_passage VALUES('m','d','c',0,'p','original')")
+            refs_mod._ensure_passage_meta(db)
+            self.assertFalse(db.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name='wb_local_passage_content'"
+            ).fetchone())
+            with store.read_transaction() as reader:
+                # A reader must never wait on, or inspect, an uncommitted writer.
+                self.assertFalse(_passage_meta_synced(reader))
+        with store.read_transaction() as db:
+            self.assertTrue(_passage_meta_synced(db))
+        with store.transaction() as db:
+            db.execute("UPDATE wb_local_passage SET text='different'")
+        with store.read_transaction() as db:
+            self.assertFalse(_passage_meta_synced(db))
+
     def test_meeting_references_search_exact_parity_with_fts5_trigram(self):
         m = self.wb.create(self.owner, NewMeeting(title="资料检索等价性", data_scope="synthetic"))
         mid = m["id"]
