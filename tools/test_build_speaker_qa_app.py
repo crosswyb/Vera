@@ -10,23 +10,24 @@ import unittest
 from unittest.mock import patch
 import sys
 
-sys.path.insert(0,str(Path(__file__).resolve().parent))
-import build_speaker_qa_app as qa_builder
-from build_speaker_qa_app import (
-    ROOT_MARKER,
-    build_native_products,
-    build_workspace,
-    check_root,
-    clean_env,
-    copy_file_cow,
-    copy_tree_cow,
-    private_write,
-    qa_cache_root,
-    verify_model,
-    verify_enrollment,
-    verify_cases,
-    PINNED_ENROLLMENT,
-)
+with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
+    import build_speaker_qa_app as qa_builder
+    import speaker_qa_fixture
+    from build_speaker_qa_app import (
+        ROOT_MARKER,
+        build_native_products,
+        build_workspace,
+        check_root,
+        clean_env,
+        copy_file_cow,
+        copy_tree_cow,
+        private_write,
+        qa_cache_root,
+        verify_model,
+        verify_enrollment,
+        verify_cases,
+        PINNED_ENROLLMENT,
+    )
 
 
 @unittest.skipUnless(sys.platform=="darwin","QA workspace uses the macOS canonical /private/tmp")
@@ -89,7 +90,6 @@ class QARootTests(unittest.TestCase):
 
 
     def test_fixture_directory_regex_matches_builder_and_rejects_underscores(self):
-        import speaker_qa_fixture
         self.assertIsNotNone(speaker_qa_fixture.RUN_DIR.fullmatch("vera-speaker-app-qa-abcde12345"))
         self.assertIsNone(speaker_qa_fixture.RUN_DIR.fullmatch("vera-speaker-app-qa-bad_name"))
 
@@ -166,6 +166,67 @@ class QARootTests(unittest.TestCase):
             with patch.dict(os.environ, {"VERA_NO_QA_CACHE": "1"}):
                 self.assertIsNone(qa_cache_root(origin))
 
+    def test_qa_cache_never_follows_links_or_changes_external_permissions(self):
+        with TemporaryDirectory(prefix="vera-qa-links-") as tmp:
+            root = Path(tmp).resolve()
+            for component in ("native", "native/.build", str(qa_builder.QA_CACHE_REL)):
+                with self.subTest(component=component):
+                    origin = root / component.replace("/", "-")
+                    link = origin / component
+                    link.parent.mkdir(parents=True)
+                    outside = origin / "outside"
+                    outside.mkdir()
+                    outside.chmod(0o755)
+                    link.symlink_to(outside, target_is_directory=True)
+                    target = outside / qa_builder.QA_CACHE_REL.relative_to(component)
+                    target.mkdir(parents=True, exist_ok=True)
+                    marker = target / "untouched"
+                    marker.write_text("keep")
+                    with patch.object(qa_builder.shutil, "rmtree") as remove:
+                        self.assertIsNone(qa_cache_root(origin))
+                        self.assertIsNone(qa_cache_root(origin, clean=True))
+                        remove.assert_not_called()
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o755)
+                    self.assertEqual(marker.read_text(), "keep")
+
+    def test_clean_upgrades_legacy_cache_but_preserves_unrecognized_directory(self):
+        with TemporaryDirectory(prefix="vera-qa-legacy-") as tmp:
+            root = Path(tmp).resolve()
+            cache = root / qa_builder.QA_CACHE_REL
+            cache.mkdir(mode=0o700, parents=True)
+            unrelated = cache / "draft.txt"
+            unrelated.write_text("preserve")
+            self.assertIsNone(qa_cache_root(root, clean=True))
+            self.assertEqual(unrelated.read_text(), "preserve")
+            unrelated.rename(root / "draft.txt")
+            legacy = cache / "bins" / "old" / "DesktopHost"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("old build")
+            self.assertEqual(qa_cache_root(root), cache)
+            self.assertEqual(legacy.read_text(), "old build")
+            self.assertEqual(qa_cache_root(root, clean=True), cache)
+            self.assertFalse(legacy.exists())
+
+    def test_linked_cache_subdirectories_are_rejected_before_compiling(self):
+        with TemporaryDirectory(prefix="vera-qa-links-") as tmp:
+            root = Path(tmp).resolve()
+            outside = root / "external"
+            outside.mkdir(mode=0o700)
+            for subdir in ("bins", "scratch"):
+                with self.subTest(subdir=subdir):
+                    origin = root / subdir
+                    (origin / "native").mkdir(parents=True)
+                    cache = qa_cache_root(origin)
+                    link = cache / subdir
+                    link.symlink_to(outside, target_is_directory=True)
+                    with patch.object(qa_builder, "run", side_effect=AssertionError("unexpected build")) as compiler:
+                        with self.assertRaises(ValueError):
+                            build_native_products(root, root, ["VERA_SPEAKER_QA"], False, cache_root=cache)
+                    compiler.assert_not_called()
+                    self.assertEqual(list(outside.iterdir()), [])
+                    link.unlink()
+
     def test_build_native_products_caches_reuses_and_invalidates_safely(self):
         with TemporaryDirectory(prefix="vera-qa-native-cache-") as tmp:
             base = Path(tmp).resolve()
@@ -193,6 +254,25 @@ class QARootTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, stdout=str(bin_dir) + "\n")
                     swift_build_calls.append(cmd)
                     bin_dir.mkdir(parents=True, exist_ok=True)
+                    if len(swift_build_calls) == 1:
+                        # Neither another Swift writer nor --clean can enter this
+                        # profile while the compiler is publishing its products.
+                        subprocess.run(
+                            [sys.executable, "-c", """
+import fcntl, os, sys
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("cache directory was not locked")
+    finally:
+        os.close(fd)
+""", cache_root, scratch],
+                            check=True,
+                        )
                     product = cmd[cmd.index("--product") + 1]
                     out_bin = bin_dir / product
                     out_bin.write_bytes(f"binary-{product}-{len(swift_build_calls)}".encode("utf-8"))
@@ -225,9 +305,12 @@ class QARootTests(unittest.TestCase):
 
                 # 4. Modifying a Swift source file invalidates the binary cache.
                 main_swift.write_text("let version = 2\n", encoding="utf-8")
-                _, hit4 = build_native_products(src, build_root, ["VERA_SPEAKER_QA"], False, cache_root=cache_root)
+                built4, hit4 = build_native_products(src, build_root, ["VERA_SPEAKER_QA"], False, cache_root=cache_root)
                 self.assertFalse(hit4)
                 self.assertEqual(len(swift_build_calls), 3)
+                # A second candidate can finish while the first is still verifying the frontend.
+                self.assertEqual(built1["DesktopHost"].read_bytes(), b"binary-DesktopHost-1")
+                self.assertEqual(built4["DesktopHost"].read_bytes(), b"binary-DesktopHost-3")
 
                 # 5. Tampering with a cached binary fails SHA verification, rebuilds, and repairs cache.
                 built5_cached, hit5_before = build_native_products(src, build_root, ["VERA_SPEAKER_QA"], False, cache_root=cache_root)
@@ -246,6 +329,14 @@ class QARootTests(unittest.TestCase):
                 self.assertEqual(len(swift_build_calls), 5)
                 scratch6 = swift_build_calls[4][swift_build_calls[4].index("--scratch-path") + 1]
                 self.assertEqual(scratch6, str(build_root / "swift-build"))
+
+                staged, hit = build_native_products(
+                    src, build_root, ["VERA_SPEAKER_QA"], False, cache_root=cache_root, pin_for_staging=True
+                )
+                self.assertTrue(hit)
+                self.assertEqual(qa_cache_root(origin, clean=True), cache_root)
+                self.assertFalse(built5_cached["DesktopHost"].exists())
+                self.assertEqual(staged["DesktopHost"].read_bytes(), b"binary-DesktopHost-4")
 
 
 if __name__=="__main__": unittest.main()
