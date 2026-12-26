@@ -45,21 +45,37 @@ export const MaterialsView = memo(function MaterialsView({
 
   const q = searchQuery.trim().toLowerCase()
 
+  // Home sends meeting metadata once, separately from each document.
+  const { countsByMeeting, catalogMeetings, meetingById } = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of materials) {
+      counts.set(item.meeting_id, (counts.get(item.meeting_id) ?? 0) + 1)
+    }
+    const catalog: MeetingRecord[] = []
+    const byId = new Map<string, MeetingRecord>()
+    for (const meeting of meetings) {
+      byId.set(meeting.id, meeting)
+      if (counts.has(meeting.id)) catalog.push(meeting)
+    }
+    return { countsByMeeting: counts, catalogMeetings: catalog, meetingById: byId }
+  }, [meetings, materials])
+
   const filteredMaterials = useMemo(() => {
     const out: MaterialItem[] = []
     for (let i = 0; i < materials.length; i++) {
       const mat = materials[i]
       if (selectedMeetingId !== 'all' && mat.meeting_id !== selectedMeetingId) continue
-      if (meetingFilter === 'active' && mat.meeting_state !== 'active') continue
-      if (meetingFilter === 'ended' && mat.meeting_state !== 'ended') continue
-      if (meetingFilter === 'import' && mat.meeting_input_kind !== 'audio_file') continue
+      const meeting = meetingById.get(mat.meeting_id)
+      if (meetingFilter === 'active' && (meeting?.state ?? mat.meeting_state) !== 'active') continue
+      if (meetingFilter === 'ended' && (meeting?.state ?? mat.meeting_state) !== 'ended') continue
+      if (meetingFilter === 'import' && (meeting?.input_kind ?? mat.meeting_input_kind) !== 'audio_file') continue
       if (statusFilter === 'saved' && mat.state !== 'saved') continue
-      if (statusFilter === 'stale' && mat.state !== 'stale') continue
-      if (statusFilter === 'trouble' && !['failed', 'error', 'trouble'].includes(mat.state || '')) {
+      if (statusFilter === 'stale' && mat.state !== 'stale' && mat.basis_stale !== true) continue
+      if (statusFilter === 'trouble' && !['failed', 'error', 'trouble', 'save_failed', 'conflict'].includes(mat.state || '')) {
         continue
       }
       if (q) {
-        const hay = `${mat.title} ${mat.meeting_title || ''}`.toLowerCase()
+        const hay = `${mat.title} ${meeting?.title || mat.meeting_title || ''}`.toLowerCase()
         if (!hay.includes(q)) continue
       }
       out.push(mat)
@@ -70,7 +86,7 @@ export const MaterialsView = memo(function MaterialsView({
       return sortOrder === 'new' ? tb - ta : ta - tb
     })
     return out
-  }, [materials, selectedMeetingId, meetingFilter, statusFilter, q, sortOrder])
+  }, [materials, meetingById, selectedMeetingId, meetingFilter, statusFilter, q, sortOrder])
 
   const selectedMaterial = useMemo(
     () => filteredMaterials.find((m) => m.id === selectedMaterialId) ?? filteredMaterials[0] ?? null,
@@ -141,25 +157,6 @@ export const MaterialsView = memo(function MaterialsView({
       requestSeqRef.current += 1
     }
   }, [selectedMaterial?.id])
-
-  // Meetings that have materials + O(1) title lookup
-  const { countsByMeeting, catalogMeetings, meetingTitleById } = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (let i = 0; i < materials.length; i++) {
-      const mid = materials[i].meeting_id
-      counts.set(mid, (counts.get(mid) ?? 0) + 1)
-    }
-    const catalog: MeetingRecord[] = []
-    const titles = new Map<string, string>()
-    for (let i = 0; i < meetings.length; i++) {
-      const m = meetings[i]
-      titles.set(m.id, m.title)
-      if ((counts.get(m.id) ?? 0) > 0) {
-        catalog.push(m)
-      }
-    }
-    return { countsByMeeting: counts, catalogMeetings: catalog, meetingTitleById: titles }
-  }, [meetings, materials])
 
   const catalogVirtual = useVirtualWindow({
     count: catalogMeetings.length,
@@ -313,7 +310,7 @@ export const MaterialsView = memo(function MaterialsView({
                         {mat.title}
                       </div>
                       <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
-                        <span className="truncate">{mat.meeting_title || mat.meeting_id}</span>
+                        <span className="truncate">{meetingById.get(mat.meeting_id)?.title || mat.meeting_title || mat.meeting_id}</span>
                         <span className="mono-num shrink-0">
                           {formatTime(mat.updated_at ?? mat.created_at)}
                         </span>
@@ -342,7 +339,7 @@ export const MaterialsView = memo(function MaterialsView({
                     {selectedMaterial.title}
                   </h2>
                   <p className="text-[12px] text-[var(--muted)] truncate">
-                    {selectedMaterial.meeting_title || selectedMaterial.meeting_id} ·{' '}
+                    {meetingById.get(selectedMaterial.meeting_id)?.title || selectedMaterial.meeting_title || selectedMaterial.meeting_id} ·{' '}
                     {formatTime(selectedMaterial.updated_at ?? selectedMaterial.created_at, true)}
                   </p>
                 </div>
@@ -403,7 +400,7 @@ export const MaterialsView = memo(function MaterialsView({
                     literalText={[
                       selectedMaterial.title,
                       selectedMaterial.meeting_title,
-                      meetingTitleById.get(selectedMaterial.meeting_id),
+                      meetingById.get(selectedMaterial.meeting_id)?.title,
                     ]}
                   />
                 )}

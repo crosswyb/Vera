@@ -81,6 +81,7 @@ import {
   SPEECH_SOURCE_LABELS,
   summaryPresentation,
 } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 const AUDIO_IMPORT_STATE_LABELS: Record<string, string> = {
   processing: '正在转写',
@@ -244,7 +245,7 @@ export interface MeetingViewProps {
   layout: LayoutPreference
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   meetingTab: MeetingTabKey
   detailTab: DetailTabKey
   queueFilter: QueueFilterKind
@@ -354,6 +355,34 @@ export interface MeetingViewProps {
   onSearchFilterChange: (filter: SearchFilterKind) => void
   onLoadMoreSearch: () => void
   onCloseFullSearch: () => void
+}
+
+function MeetingDurationBadge({
+  meeting,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingRecord
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const effectiveNowMs = useLiveClockMs(meeting.state === 'active', nowMs)
+  const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, effectiveNowMs)
+  if (!durationInfo) return null
+  return (
+    <>
+      <span>·</span>
+      <span
+        id="meeting-duration"
+        data-live={durationInfo.live ? 'true' : 'false'}
+        className={`mono-num ${
+          durationInfo.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
+        }`}
+      >
+        {durationInfo.label}
+      </span>
+    </>
+  )
 }
 
 export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
@@ -623,7 +652,6 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         : interruptedBannerText
           ? '继续收听'
           : '开始收听'
-  const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
   const selectedQuestion = selectCurrentQuestionById(currentQuestions, selectedQuestionId, meeting.id)
   const selectedDoc: DocumentRecord | null = selectedQuestion?.artifact_id
     ? documents.find(d => d.id === selectedQuestion.artifact_id && d.meeting_id === meeting.id &&
@@ -810,20 +838,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
           <div className="flex items-center gap-2 text-[12px] text-[var(--muted)] flex-wrap">
             <span>创建于 {formatTime(meeting.created_at)}</span>
-            {durationInfo && (
-              <>
-                <span>·</span>
-                <span
-                  id="meeting-duration"
-                  data-live={durationInfo.live ? 'true' : 'false'}
-                  className={`mono-num ${
-                    durationInfo.live ? 'text-[var(--success)] font-medium' : 'text-[var(--body-ink)]'
-                  }`}
-                >
-                  {durationInfo.label}
-                </span>
-              </>
-            )}
+            <MeetingDurationBadge meeting={meeting} serverOffsetMs={serverOffsetMs} nowMs={nowMs} />
             {isAudioFileMeeting ? (
               <>
                 <span>·</span>

@@ -73,41 +73,33 @@ export function useVirtualWindow({
   )
   const [measureVersion, setMeasureVersion] = useState(0)
 
-  const sizeCacheRef = useRef<Map<string, number>>(new Map())
+  const sizeCache = useMemo(() => new Map<string, number>(), [resetKey])
   const scrollTopRef = useRef(0)
   const hasScrolledRef = useRef(false)
-  const prevResetKeyRef = useRef(resetKey)
   const pendingMeasureRef = useRef(false)
-
-  // Clear variable height cache & scroll state synchronously when resetKey changes
-  if (prevResetKeyRef.current !== resetKey) {
-    prevResetKeyRef.current = resetKey
-    sizeCacheRef.current.clear()
-    scrollTopRef.current = 0
-    hasScrolledRef.current = false
-  }
 
   const effectiveViewport =
     typeof viewportHeightOverride === 'number' && viewportHeightOverride > 0
       ? viewportHeightOverride
       : viewportHeight
   const isVirtualized = count > threshold && effectiveViewport > 0
+  const previous = useRef({ resetKey, pinnedIndex, effectiveViewport, count, isVirtualized })
+  const resetting = previous.current.resetKey !== resetKey
 
   // Compute prefix offsets for variable-size mode only once actual measurements exist (O(1) on mount)
   const offsets = useMemo(() => {
-    if (!isVirtualized || !measureVariable || sizeCacheRef.current.size === 0) return null
+    if (!isVirtualized || !measureVariable || sizeCache.size === 0) return null
     const arr = new Float64Array(count + 1)
-    const cache = sizeCacheRef.current
     let sum = 0
     for (let i = 0; i < count; i++) {
       arr[i] = sum
       const key = getItemKey ? getItemKey(i) : String(i)
-      sum += cache.get(key) ?? estimateSize
+      sum += sizeCache.get(key) ?? estimateSize
     }
     arr[count] = sum
     return arr
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isVirtualized, measureVariable, count, estimateSize, getItemKey, measureVersion, resetKey])
+  }, [isVirtualized, measureVariable, count, estimateSize, getItemKey, measureVersion, sizeCache])
 
   const totalHeight = useMemo(() => {
     if (!isVirtualized) return 0
@@ -139,12 +131,12 @@ export function useVirtualWindow({
       if (count <= threshold || vpHeight <= 0) return [0, count]
 
       const listOffset = listRef?.current ? listRef.current.offsetTop : 0
-      const relTop = Math.max(0, rawScrollTop - listOffset)
+      const relTop = Math.max(0, Math.min(rawScrollTop - listOffset, totalHeight - vpHeight))
 
       let start: number
       let end: number
 
-      if (!hasScrolledRef.current && initialAlign === 'bottom' && rawScrollTop === 0) {
+      if ((resetting || !hasScrolledRef.current) && initialAlign === 'bottom' && rawScrollTop === 0) {
         const visibleCount = Math.ceil(vpHeight / Math.max(16, estimateSize)) + overscan
         start = Math.max(0, count - visibleCount)
         end = count
@@ -170,7 +162,7 @@ export function useVirtualWindow({
 
       return [start, end]
     },
-    [count, threshold, listRef, initialAlign, estimateSize, overscan, offsets],
+    [count, threshold, listRef, initialAlign, estimateSize, overscan, offsets, totalHeight, resetting],
   )
 
   const [range, setRange] = useState<[number, number]>(() =>
@@ -179,32 +171,27 @@ export function useVirtualWindow({
   const rangeRef = useRef(range)
   rangeRef.current = range
 
-  // Keep range clamped and in sync when count / viewport / pinnedIndex / resetKey changes
-  const clampedRange = useMemo<[number, number]>(() => {
-    if (!isVirtualized) return [0, count]
-    if (count === 0) return [0, 0]
-    let [s, e] = range
-    if (s > count || e > count || s >= e) {
-      return computeRange(scrollTopRef.current, effectiveViewport, pinnedIndex)
-    }
-    if (pinnedIndex !== null && pinnedIndex >= 0 && pinnedIndex < count) {
-      if (pinnedIndex < s || pinnedIndex >= e) {
-        return computeRange(scrollTopRef.current, effectiveViewport, pinnedIndex)
-      }
-    }
-    // When aligned to bottom and not scrolled away, keep tail covered as new items append
-    if (!hasScrolledRef.current && initialAlign === 'bottom' && e < count) {
-      return computeRange(scrollTopRef.current, effectiveViewport, pinnedIndex)
-    }
-    return [s, e]
-  }, [isVirtualized, count, range, computeRange, effectiveViewport, pinnedIndex, initialAlign])
+  // Reveal a requested citation synchronously. Reapplying the same pin on every
+  // scroll would leave an empty viewport when the reader moves away from it.
+  const reveal = pinnedIndex !== null &&
+    (resetting || previous.current.pinnedIndex !== pinnedIndex || !previous.current.isVirtualized)
+  const resized = previous.current.effectiveViewport !== effectiveViewport ||
+    previous.current.count !== count || previous.current.isVirtualized !== isVirtualized
+  const clampedRange = resetting || resized || reveal
+    ? computeRange(resetting ? 0 : scrollTopRef.current, effectiveViewport, reveal ? pinnedIndex : null)
+    : range
 
-  // Sync range state when clampedRange diverges (e.g. resetKey change or count shrink)
   useLayoutEffect(() => {
+    if (resetting) {
+      scrollTopRef.current = 0
+      hasScrolledRef.current = false
+      if (scrollRef.current) scrollRef.current.scrollTop = 0
+    }
+    previous.current = { resetKey, pinnedIndex, effectiveViewport, count, isVirtualized }
     if (clampedRange[0] !== rangeRef.current[0] || clampedRange[1] !== rangeRef.current[1]) {
       setRange(clampedRange)
     }
-  }, [clampedRange])
+  }, [resetting, scrollRef, resetKey, pinnedIndex, effectiveViewport, count, isVirtualized, clampedRange])
 
   // Measure real container viewport height & observe resize
   useLayoutEffect(() => {
@@ -231,7 +218,7 @@ export function useVirtualWindow({
       return () => ro.disconnect()
     }
     return undefined
-  }, [scrollRef, viewportHeightOverride])
+  }, [scrollRef, viewportHeightOverride, resetKey])
 
   // Attach passive scroll listener
   useEffect(() => {
@@ -255,12 +242,12 @@ export function useVirtualWindow({
       if (!measureVariable || !el || !isVirtualized) return
       const h = el.offsetHeight || Math.round(el.getBoundingClientRect().height)
       if (h <= 0) return
-      const prev = sizeCacheRef.current.get(key)
+      const prev = sizeCache.get(key)
       if (prev !== undefined && Math.abs(prev - h) <= 1) return
-      if (sizeCacheRef.current.size > 16_000) {
-        sizeCacheRef.current.clear()
+      if (sizeCache.size > 16_000) {
+        sizeCache.clear()
       }
-      sizeCacheRef.current.set(key, h)
+      sizeCache.set(key, h)
       if (!pendingMeasureRef.current) {
         pendingMeasureRef.current = true
         queueMicrotask(() => {
@@ -269,7 +256,7 @@ export function useVirtualWindow({
         })
       }
     },
-    [measureVariable, isVirtualized],
+    [measureVariable, isVirtualized, sizeCache],
   )
 
   const scrollToIndex = useCallback(

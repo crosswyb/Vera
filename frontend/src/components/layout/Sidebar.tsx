@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import type { MeetingRecord, NativeState, RouteKind } from '../../lib/types'
 import { formatDurationCompactZh, meetingClock, meetingDurationInfo } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export interface SidebarProps {
   collapsed: boolean
@@ -26,7 +27,7 @@ export interface SidebarProps {
   recentIds: string[]
   nativeState: NativeState | null
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onNavigate: (route: RouteKind, meetingId?: string) => void
   onOpenNewMeeting: () => void
   onOpenImportAudio: () => void
@@ -124,6 +125,7 @@ export const Sidebar = memo(function Sidebar({
     return { liveMeeting: live, bgMeeting: bg, fallbackRecent: recent }
   }, [meetings, recentIds, nativeState?.meetingId, nativeState?.backgroundRecording?.meetingId])
 
+  const effectiveNowMs = useLiveClockMs(Boolean(liveMeeting), nowMs)
   const bgRec = nativeState?.backgroundRecording
   const showSeparateBgBanner = Boolean(
     bgRec &&
@@ -131,7 +133,7 @@ export const Sidebar = memo(function Sidebar({
       bgRec.meetingId !== liveMeeting?.id,
   )
 
-  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, nowMs) : null
+  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, effectiveNowMs) : null
   const isLiveSelected = Boolean(liveMeeting && route === 'meeting' && activeMeetingId === liveMeeting.id)
   const isCapturingLive = Boolean(
     liveMeeting &&
@@ -358,7 +360,7 @@ export const Sidebar = memo(function Sidebar({
             </div>
             <div className="space-y-0.5">
               {fallbackRecent.map((m) => {
-                const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+                const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
                 const compactDur = formatDurationCompactZh(dur?.seconds)
                 const isSelected = route === 'meeting' && activeMeetingId === m.id
                 return (
