@@ -16,8 +16,13 @@ import shutil
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+_INSPECT_WORKERS = 8
+_COREML_SCRATCH_RE = re.compile(r"vera-spk-coreml-[A-Za-z0-9_-]+")
+_REPO_GUARD_NAMES = frozenset({"HEAD", "objects", "refs", ".git"})
 
 
 @dataclass
@@ -138,6 +143,87 @@ def _is_path_inside(child: Path, parent: Path) -> bool:
         return False
 
 
+def _registered_worktree_paths(entries: list[dict[str, str | bool]]) -> set[Path]:
+    registered_paths: set[Path] = set()
+    for entry in entries:
+        wt_path = Path(str(entry["worktree"]))
+        registered_paths.add(wt_path.resolve() if wt_path.exists() else wt_path)
+    return registered_paths
+
+
+def _inspect_single_worktree(
+    entry: dict[str, str | bool],
+    main_dir: Path,
+    main_real: Path,
+    base_ref: str,
+    cwd_real: Path,
+) -> WorktreeItem:
+    raw_path = str(entry["worktree"])
+    wt_path = Path(raw_path)
+    wt_real = wt_path.resolve() if wt_path.exists() else wt_path
+
+    raw_branch = str(entry.get("branch", ""))
+    branch = raw_branch.removeprefix("refs/heads/") if raw_branch else "(detached)"
+    head = str(entry.get("HEAD", ""))
+
+    if wt_real == main_real:
+        return WorktreeItem(str(wt_real), branch, head, 0, "protected_main", "main repository")
+
+    if not wt_path.exists():
+        return WorktreeItem(raw_path, branch, head, 0, "prunable", "directory missing on disk")
+
+    size_kb = _dir_size_kb(wt_real)
+
+    if _is_path_inside(cwd_real, wt_real):
+        return WorktreeItem(str(wt_real), branch, head, size_kb, "protected_cwd", "current working directory")
+
+    counts = _git_status_counts(wt_real)
+    if counts is None:
+        return WorktreeItem(str(wt_real), branch, head, size_kb, "keep_error", "git status failed")
+
+    dirty_tracked, untracked = counts
+    if dirty_tracked > 0 or untracked > 0:
+        return WorktreeItem(
+            str(wt_real),
+            branch,
+            head,
+            size_kb,
+            "keep_dirty",
+            f"{dirty_tracked} modified, {untracked} untracked",
+            dirty_tracked=dirty_tracked,
+            untracked=untracked,
+        )
+
+    is_ancestor = _run_git(main_dir, "merge-base", "--is-ancestor", head, base_ref).returncode == 0
+    if is_ancestor:
+        return WorktreeItem(str(wt_real), branch, head, size_kb, "removable_merged", f"merged into {base_ref}")
+
+    ahead_res = _run_git(main_dir, "rev-list", "--count", f"{base_ref}..{head}")
+    ahead = int(ahead_res.stdout.strip()) if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit() else 1
+
+    cherry_res = _run_git(main_dir, "cherry", base_ref, head)
+    cherry_lines = [line for line in cherry_res.stdout.splitlines() if line.strip()]
+    if cherry_res.returncode == 0 and cherry_lines and all(line.startswith("-") for line in cherry_lines):
+        return WorktreeItem(
+            str(wt_real),
+            branch,
+            head,
+            size_kb,
+            "review_rebased",
+            f"{ahead} commit(s) appear cherry-picked/rebased into {base_ref}",
+            ahead=ahead,
+        )
+    return WorktreeItem(
+        str(wt_real),
+        branch,
+        head,
+        size_kb,
+        "keep_unmerged",
+        f"{ahead} unmerged commit(s) ahead of {base_ref}",
+        ahead=ahead,
+    )
+
+
 def inspect_worktrees(
     main_dir: Path,
     base_ref: str,
@@ -146,88 +232,26 @@ def inspect_worktrees(
     entries = parse_worktree_list(main_dir)
     main_real = main_dir.resolve()
     cwd_real = (cwd or Path.cwd()).resolve()
-    registered_paths: set[Path] = set()
-    items: list[WorktreeItem] = []
+    registered_paths = _registered_worktree_paths(entries)
 
-    for entry in entries:
-        raw_path = str(entry["worktree"])
-        wt_path = Path(raw_path)
+    def _sort_key(entry: dict[str, str | bool]) -> tuple[int, str]:
+        wt_path = Path(str(entry["worktree"]))
         wt_real = wt_path.resolve() if wt_path.exists() else wt_path
-        registered_paths.add(wt_real)
+        return (0 if wt_real == main_real else 1, str(wt_real))
 
-        raw_branch = str(entry.get("branch", ""))
-        branch = raw_branch.removeprefix("refs/heads/") if raw_branch else "(detached)"
-        head = str(entry.get("HEAD", ""))
+    ordered_entries = sorted(entries, key=_sort_key)
 
-        if wt_real == main_real:
-            items.append(WorktreeItem(str(wt_real), branch, head, 0, "protected_main", "main repository"))
-            continue
-
-        if not wt_path.exists():
-            items.append(WorktreeItem(raw_path, branch, head, 0, "prunable", "directory missing on disk"))
-            continue
-
-        size_kb = _dir_size_kb(wt_real)
-
-        if _is_path_inside(cwd_real, wt_real):
-            items.append(WorktreeItem(str(wt_real), branch, head, size_kb, "protected_cwd", "current working directory"))
-            continue
-
-        counts = _git_status_counts(wt_real)
-        if counts is None:
-            items.append(WorktreeItem(str(wt_real), branch, head, size_kb, "keep_error", "git status failed"))
-            continue
-
-        dirty_tracked, untracked = counts
-        if dirty_tracked > 0 or untracked > 0:
-            items.append(
-                WorktreeItem(
-                    str(wt_real),
-                    branch,
-                    head,
-                    size_kb,
-                    "keep_dirty",
-                    f"{dirty_tracked} modified, {untracked} untracked",
-                    dirty_tracked=dirty_tracked,
-                    untracked=untracked,
-                )
-            )
-            continue
-
-        is_ancestor = _run_git(main_dir, "merge-base", "--is-ancestor", head, base_ref).returncode == 0
-        if is_ancestor:
-            items.append(
-                WorktreeItem(str(wt_real), branch, head, size_kb, "removable_merged", f"merged into {base_ref}")
-            )
-            continue
-
-        ahead_res = _run_git(main_dir, "rev-list", "--count", f"{base_ref}..{head}")
-        ahead = int(ahead_res.stdout.strip()) if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit() else 1
-
-        cherry_res = _run_git(main_dir, "cherry", base_ref, head)
-        cherry_lines = [line for line in cherry_res.stdout.splitlines() if line.strip()]
-        if cherry_res.returncode == 0 and cherry_lines and all(line.startswith("-") for line in cherry_lines):
-            items.append(
-                WorktreeItem(
-                    str(wt_real),
-                    branch,
-                    head,
-                    size_kb,
-                    "review_rebased",
-                    f"{ahead} commit(s) appear cherry-picked/rebased into {base_ref}",
-                    ahead=ahead,
-                )
-            )
-        else:
-            items.append(
-                WorktreeItem(
-                    str(wt_real),
-                    branch,
-                    head,
-                    size_kb,
-                    "keep_unmerged",
-                    f"{ahead} unmerged commit(s) ahead of {base_ref}",
-                    ahead=ahead,
+    if len(ordered_entries) <= 1:
+        items = [
+            _inspect_single_worktree(entry, main_dir, main_real, base_ref, cwd_real)
+            for entry in ordered_entries
+        ]
+    else:
+        with ThreadPoolExecutor(max_workers=min(_INSPECT_WORKERS, len(ordered_entries))) as pool:
+            items = list(
+                pool.map(
+                    lambda entry: _inspect_single_worktree(entry, main_dir, main_real, base_ref, cwd_real),
+                    ordered_entries,
                 )
             )
 
@@ -236,22 +260,43 @@ def inspect_worktrees(
 
 def _repository_guard(root: Path, *, registered: bool = False) -> tuple[str, str] | None:
     """A clean status does not establish that local refs or stashes are backed up."""
-    def fail_scan(error: OSError) -> None:
-        raise error
-
+    root_str = str(root)
+    stack = [root_str]
+    special_names = _REPO_GUARD_NAMES
     try:
-        for dirpath, dirs, files in os.walk(root, followlinks=False, onerror=fail_scan):
-            current = Path(dirpath)
-            if "HEAD" in files and "objects" in dirs and "refs" in dirs:
-                return "protected_git", f"contains bare repository: {current}"
-            if ".git" in dirs or ".git" in files:
-                if registered and current == root:
-                    if ".git" in dirs:
-                        return "keep_error", "registered worktree metadata replaced"
-                    continue
-                if ".git" in files and _run_git(current, "rev-parse", "--git-dir").returncode:
-                    return "keep_error", f"unresolved git metadata: {current}"
-                return "protected_git", f"contains independent git metadata: {current}"
+        while stack:
+            dirpath = stack.pop()
+            found: dict[str, bool] | None = None
+            subdirs: list[str] = []
+
+            with os.scandir(dirpath) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name in special_names:
+                        if found is None:
+                            found = {}
+                        try:
+                            found[name] = entry.is_dir(follow_symlinks=True)
+                        except OSError:
+                            found[name] = False
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(entry.path)
+
+            if found is not None:
+                if found.get("HEAD") is False and found.get("objects") is True and found.get("refs") is True:
+                    return "protected_git", f"contains bare repository: {dirpath}"
+                git_is_dir = found.get(".git")
+                if git_is_dir is not None:
+                    if registered and dirpath == root_str:
+                        if git_is_dir:
+                            return "keep_error", "registered worktree metadata replaced"
+                    else:
+                        if not git_is_dir and _run_git(Path(dirpath), "rev-parse", "--git-dir").returncode:
+                            return "keep_error", f"unresolved git metadata: {dirpath}"
+                        return "protected_git", f"contains independent git metadata: {dirpath}"
+
+            if subdirs:
+                stack.extend(subdirs)
     except OSError as exc:
         return "keep_error", f"unable to inspect directory: {exc}"
     return None
@@ -274,10 +319,11 @@ def _speaker_worker_running() -> bool:
     return result.returncode == 0
 
 
-def _abandoned_coreml_scratch(path: Path) -> bool:
-    if not re.fullmatch(r"vera-spk-coreml-[A-Za-z0-9_-]+", path.name):
+def _abandoned_coreml_scratch(path: Path, *, speaker_worker_running: bool | None = None) -> bool:
+    if not _COREML_SCRATCH_RE.fullmatch(path.name):
         return False
-    if _speaker_worker_running():
+    running = _speaker_worker_running() if speaker_worker_running is None else speaker_worker_running
+    if running:
         return False
     try:
         root = path.lstat()
@@ -303,9 +349,9 @@ def _abandoned_coreml_scratch(path: Path) -> bool:
         return False
 
 
-def _abandoned_build(path: Path) -> bool:
+def _abandoned_build(path: Path, *, speaker_worker_running: bool | None = None) -> bool:
     """Only disposable Swift builds and orphaned CoreML worker scratch dirs opt in."""
-    if _abandoned_coreml_scratch(path):
+    if _abandoned_coreml_scratch(path, speaker_worker_running=speaker_worker_running):
         return True
     if not re.fullmatch(r"vera-speaker-worker-lab\.[a-zA-Z0-9]{8}", path.name):
         return False
@@ -337,37 +383,49 @@ def inspect_orphans(wt_root: Path, registered_paths: set[Path], cwd: Path | None
     if not wt_root.is_dir():
         return []
     cwd_real = (cwd or Path.cwd()).resolve()
-    items: list[DirItem] = []
+    sorted_registered = sorted(registered_paths)
+    ordered_slots: list[DirItem | Path] = []
+    candidates: list[tuple[int, Path]] = []
+
     for child in sorted(wt_root.iterdir()):
         if child.is_symlink():
-            items.append(DirItem(str(child), 0, "skipped_symlink", "symbolic link skipped under wt/"))
+            ordered_slots.append(DirItem(str(child), 0, "skipped_symlink", "symbolic link skipped under wt/"))
             continue
         if not child.is_dir():
             continue
         child_real = child.resolve()
         if child_real in registered_paths:
             continue
+        candidates.append((len(ordered_slots), child_real))
+        ordered_slots.append(child_real)
+
+    def _inspect_candidate(child_real: Path) -> DirItem:
         size_kb = _dir_size_kb(child_real)
         if _is_path_inside(cwd_real, child_real):
-            items.append(DirItem(str(child_real), size_kb, "protected_cwd", "current working directory"))
-            continue
-        nested_registered = [reg for reg in sorted(registered_paths) if _is_path_inside(reg, child_real)]
+            return DirItem(str(child_real), size_kb, "protected_cwd", "current working directory")
+        nested_registered = [reg for reg in sorted_registered if _is_path_inside(reg, child_real)]
         if nested_registered:
-            items.append(
-                DirItem(
-                    str(child_real),
-                    size_kb,
-                    "protected_ancestor",
-                    f"contains registered worktree: {nested_registered[0]}",
-                )
+            return DirItem(
+                str(child_real),
+                size_kb,
+                "protected_ancestor",
+                f"contains registered worktree: {nested_registered[0]}",
             )
-            continue
         guard = _repository_guard(child_real)
         if guard:
-            items.append(DirItem(str(child_real), size_kb, *guard))
-            continue
-        items.append(DirItem(str(child_real), size_kb, "orphan", "unregistered directory under wt/"))
-    return items
+            return DirItem(str(child_real), size_kb, *guard)
+        return DirItem(str(child_real), size_kb, "orphan", "unregistered directory under wt/")
+
+    if len(candidates) == 1:
+        slot_idx, child_real = candidates[0]
+        ordered_slots[slot_idx] = _inspect_candidate(child_real)
+    elif len(candidates) > 1:
+        with ThreadPoolExecutor(max_workers=min(_INSPECT_WORKERS, len(candidates))) as pool:
+            inspected = list(pool.map(_inspect_candidate, [child_real for _, child_real in candidates]))
+        for (slot_idx, _), item in zip(candidates, inspected):
+            ordered_slots[slot_idx] = item
+
+    return [item for item in ordered_slots if isinstance(item, DirItem)]
 
 
 def inspect_tmp_dirs(
@@ -387,40 +445,47 @@ def inspect_tmp_dirs(
         protected_all.append(main_dir.resolve())
     if registered_paths:
         protected_all.extend(p.resolve() for p in registered_paths)
-    items: list[DirItem] = []
-    for entry in sorted(p for p in tmp_root.iterdir() if p.name.startswith(prefix)):
+
+    entries = sorted(p for p in tmp_root.iterdir() if p.name.startswith(prefix))
+    if not entries:
+        return []
+
+    has_coreml_candidate = any(
+        _COREML_SCRATCH_RE.fullmatch(entry.name) and not entry.is_symlink()
+        for entry in entries
+    )
+    speaker_worker_running = _speaker_worker_running() if has_coreml_candidate else None
+
+    def _inspect_entry(entry: Path) -> DirItem:
         if entry.is_symlink():
-            items.append(DirItem(str(entry), 0, "skipped_symlink", f"symbolic link skipped in {tmp_root}"))
-            continue
+            return DirItem(str(entry), 0, "skipped_symlink", f"symbolic link skipped in {tmp_root}")
         entry_real = entry.resolve() if entry.exists() else entry
         size_kb = _dir_size_kb(entry_real)
         if entry.is_dir():
             if _is_path_inside(cwd_real, entry_real):
-                items.append(DirItem(str(entry_real), size_kb, "protected_cwd", "contains current working directory"))
-                continue
+                return DirItem(str(entry_real), size_kb, "protected_cwd", "contains current working directory")
             blocked = [
                 p for p in protected_all
                 if _is_path_inside(p, entry_real) or _is_path_inside(entry_real, p)
             ]
             if blocked:
-                items.append(
-                    DirItem(
-                        str(entry_real),
-                        size_kb,
-                        "protected_tmp",
-                        f"overlaps protected path: {blocked[0]}",
-                    )
+                return DirItem(
+                    str(entry_real),
+                    size_kb,
+                    "protected_tmp",
+                    f"overlaps protected path: {blocked[0]}",
                 )
-                continue
-        if not _abandoned_build(entry_real):
-            items.append(DirItem(str(entry_real), size_kb, "protected_tmp", "no verified abandoned build"))
-            continue
+        if not _abandoned_build(entry_real, speaker_worker_running=speaker_worker_running):
+            return DirItem(str(entry_real), size_kb, "protected_tmp", "no verified abandoned build")
         guard = _repository_guard(entry_real)
         if guard:
-            items.append(DirItem(str(entry_real), size_kb, *guard))
-            continue
-        items.append(DirItem(str(entry_real), size_kb, "tmp_removable", "abandoned Vera worker build"))
-    return items
+            return DirItem(str(entry_real), size_kb, *guard)
+        return DirItem(str(entry_real), size_kb, "tmp_removable", "abandoned Vera worker build")
+
+    if len(entries) == 1:
+        return [_inspect_entry(entries[0])]
+    with ThreadPoolExecutor(max_workers=min(_INSPECT_WORKERS, len(entries))) as pool:
+        return list(pool.map(_inspect_entry, entries))
 
 
 def _remove_worktree_safe(main_dir: Path, wt_path: Path) -> tuple[bool, str]:
@@ -530,49 +595,50 @@ def run_cleanup(
             else:
                 actions["errors"].append({"path": item.path, "error": msg})
 
-        # Re-read live worktree registration before deleting orphans or tmp paths.
-        _, fresh_registered = inspect_worktrees(main_dir, base_ref, cwd=cwd)
-        guard_paths = [main_real, *(p.resolve() for p in fresh_registered)]
+        if planned_orphans or planned_tmp:
+            # Re-read live worktree registration before deleting orphans or tmp paths.
+            fresh_registered = _registered_worktree_paths(parse_worktree_list(main_dir))
+            guard_paths = [main_real, *(p.resolve() for p in fresh_registered)]
 
-        def _guard_delete_target(target: Path, expected_parent: Path) -> str | None:
-            if target.is_symlink():
-                return "refused: target is a symbolic link"
-            if target.parent.resolve() != expected_parent:
-                return f"refused: target escaped expected root {expected_parent}"
-            target_real = target.resolve()
-            if _is_path_inside(cwd_real, target_real):
-                return f"refused: target contains current working directory {cwd_real}"
-            for protected in guard_paths:
-                if _is_path_inside(protected, target_real) or _is_path_inside(target_real, protected):
-                    return f"refused: target overlaps protected path {protected}"
-            guard = _repository_guard(target)
-            return guard[1] if guard else None
+            def _guard_delete_target(target: Path, expected_parent: Path) -> str | None:
+                if target.is_symlink():
+                    return "refused: target is a symbolic link"
+                if target.parent.resolve() != expected_parent:
+                    return f"refused: target escaped expected root {expected_parent}"
+                target_real = target.resolve()
+                if _is_path_inside(cwd_real, target_real):
+                    return f"refused: target contains current working directory {cwd_real}"
+                for protected in guard_paths:
+                    if _is_path_inside(protected, target_real) or _is_path_inside(target_real, protected):
+                        return f"refused: target overlaps protected path {protected}"
+                guard = _repository_guard(target)
+                return guard[1] if guard else None
 
-        for item in planned_orphans:
-            target = Path(item.path)
-            err = _guard_delete_target(target, wt_root_real)
-            if err:
-                actions["errors"].append({"path": item.path, "error": err})
-                continue
-            try:
-                shutil.rmtree(target)
-                actions["removed_orphans"].append(item.path)
-            except OSError as exc:
-                actions["errors"].append({"path": item.path, "error": str(exc)})
+            for item in planned_orphans:
+                target = Path(item.path)
+                err = _guard_delete_target(target, wt_root_real)
+                if err:
+                    actions["errors"].append({"path": item.path, "error": err})
+                    continue
+                try:
+                    shutil.rmtree(target)
+                    actions["removed_orphans"].append(item.path)
+                except OSError as exc:
+                    actions["errors"].append({"path": item.path, "error": str(exc)})
 
-        for item in planned_tmp:
-            target = Path(item.path)
-            err = _guard_delete_target(target, tmp_root_real)
-            if not err and not _abandoned_build(target):
-                err = "refused: abandoned build could not be verified"
-            if err:
-                actions["errors"].append({"path": item.path, "error": err})
-                continue
-            try:
-                shutil.rmtree(target)
-                actions["removed_tmp"].append(item.path)
-            except OSError as exc:
-                actions["errors"].append({"path": item.path, "error": str(exc)})
+            for item in planned_tmp:
+                target = Path(item.path)
+                err = _guard_delete_target(target, tmp_root_real)
+                if not err and not _abandoned_build(target):
+                    err = "refused: abandoned build could not be verified"
+                if err:
+                    actions["errors"].append({"path": item.path, "error": err})
+                    continue
+                try:
+                    shutil.rmtree(target)
+                    actions["removed_tmp"].append(item.path)
+                except OSError as exc:
+                    actions["errors"].append({"path": item.path, "error": str(exc)})
 
         _run_git(main_dir, "worktree", "prune")
         deleted_branches, _ = _delete_merged_branches(main_dir, base_ref)
