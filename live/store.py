@@ -189,9 +189,17 @@ WB_OBS_ART_KNOW_SOURCES_WHERE = (
     "kind='wb_obsidian_artifact'"
     " AND json_type(data,'$.knowledge_sources')='array'"
 )
+WB_OBS_ART_SERIES_WHERE = (
+    "kind='wb_obsidian_artifact'"
+    " AND json_extract(data,'$.series') IS NOT NULL"
+)
 WB_OBS_BIND_REUSABLE_WHERE = (
     "kind='wb_obsidian_binding'"
     " AND json_extract(data,'$.scope')='reusable'"
+)
+WB_OBS_REL_SOURCE_MID_WHERE = (
+    "kind='wb_obsidian_binding'"
+    " AND json_extract(data,'$.source_mid') IS NOT NULL"
 )
 WB_SPK_OWNER_REC_WHERE = (
     "kind IN ('wb_speaker_profile','wb_speaker_profile_sample',"
@@ -560,6 +568,7 @@ class LiveStore:
                     "idx_records_meeting_id", "idx_records_project_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_events_speech_diag", "idx_events_interim",
+                    "idx_events_non_interim_id", "idx_events_final_seg", "idx_events_prunable",
                     "idx_records_seg_disputed", "idx_wb_seg_relisten_support", "idx_wb_seg_manual_corr",
                     "idx_wb_m_audio_digest",
                     "idx_wb_m_summary_state_v2", "idx_wb_m_audit_state_v2", "idx_wb_m_coord_state_v2",
@@ -568,12 +577,14 @@ class LiveStore:
                     "idx_wb_seg_reordered_v2", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
                     "wb_feishu_dispatch", "wb_feishu_versions",
                     "idx_feishu_job_proj_created", "idx_feishu_receipt_proj_del", "idx_feishu_receipt_exp",
+                    "idx_feishu_job_mtg_pending", "idx_feishu_job_awaiting",
                     "idx_spk_analysis_job_id", "idx_wb_local_material_mid_created",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                     "idx_wb_ask_turn_single_mid", "idx_wb_ask_turn_multi_or_legacy", "idx_wb_ask_turn_active_artifact",
                     "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
+                    "idx_wb_obs_art_series", "idx_wb_obs_rel_source_mid",
                     "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
                     "idx_wb_spk_ev_hist_active", "idx_wb_spk_ev_link_person",
                     "idx_obs_binding_source_binding",
@@ -605,6 +616,9 @@ class LiveStore:
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_id ON events(meeting, json_extract(data, '$.id')) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_final_seg ON events(meeting, json_extract(data, '$.actor_ref'), json_extract(data, '$.payload.segment_id'), seq) WHERE json_extract(data, '$.type')='transcript.final'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_prunable ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') IN ('audio.level', 'coordinator.processed', 'transcript.retracted')")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state_v2 ON records(json_extract(data,'$.summary.state'), id) WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state_v2 ON records(json_extract(data,'$.claim_audit.state'), id) WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state_v2 ON records(json_extract(data,'$.coordinator_state'), id) WHERE {WB_MEETING_COORD_ACTIVE_WHERE}")
@@ -679,9 +693,15 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_know_sources
                     ON records(json_extract(data,'$.project_id'), id)
                     WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_art_series
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), json_extract(data,'$.series'))
+                    WHERE {WB_OBS_ART_SERIES_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_bind_reusable
                     ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner'), json_extract(data,'$.vault_id'), id)
                     WHERE {WB_OBS_BIND_REUSABLE_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_obs_rel_source_mid
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.source_mid'))
+                    WHERE {WB_OBS_REL_SOURCE_MID_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_owner_rec
                     ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), kind)
                     WHERE {WB_SPK_OWNER_REC_WHERE}""")
@@ -695,6 +715,8 @@ class LiveStore:
                     ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
                     WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_mtg_pending ON records(json_extract(data,'$.meeting_id'), json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state') IN ('awaiting','unknown')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_awaiting ON records(json_extract(data,'$.project_id'), coalesce(json_extract(data,'$.created_at'), 0) DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='awaiting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
@@ -1150,6 +1172,25 @@ class LiveStore:
             if changed:
                 self.bump_write_version(external=True)
             return self.write_version
+
+    def committed_dep_seq(self, scope):
+        """Read committed wb_speaker_dep_seq and linearized external_version from the probe connection."""
+        with self._version_probe_lock:
+            dv = self._read_probe_data_version()
+            changed = dv is None or dv != self._last_probe_dv
+            self._last_probe_dv = dv
+            if changed:
+                self.bump_write_version(external=True)
+            if self._probe_conn is None or dv is None:
+                return None
+            try:
+                row = self._probe_conn.execute(
+                    "SELECT seq FROM wb_speaker_dep_seq WHERE scope=?",
+                    (scope,),
+                ).fetchone()
+                return (int(row[0]) if row is not None else 0), self.external_version
+            except sqlite3.Error:
+                return None
 
     def bump_write_version(self, *, external=False):
         with self._version_lock:
@@ -1775,13 +1816,30 @@ class LiveStore:
 
     def _evidence(self, db, m, refs):
         for ref in refs:
-            row = db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=?", (m["id"], ref)).fetchone()
+            row = db.execute(
+                "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=? "
+                "AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')",
+                (m["id"], ref),
+            ).fetchone()
+            if row is None:
+                # Error-path fallback preserves exact 400 error wording when a caller cites
+                # an interim or audio.level event instead of a nonexistent event id.
+                row = db.execute(
+                    "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.id')=?",
+                    (m["id"], ref),
+                ).fetchone()
             require(row, "引用的证据不属于此会议", 400)
             event = json.loads(row[0])
             require(event["type"] in {"transcript.final", "research.result"}, "引用不是最终发言或研究结果", 400)
             require(not event["payload"].get("redacted"), "引用的来源已按保存期限删除", 409)
             if event["type"] == "transcript.final":
-                newer = db.execute("SELECT 1 FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type')='transcript.final' AND json_extract(data,'$.actor_ref')=? AND json_extract(data,'$.payload.segment_id')=? LIMIT 1", (m["id"], event["seq"], event["actor_ref"], event["payload"]["segment_id"])).fetchone()
+                newer = db.execute(
+                    "SELECT 1 FROM events WHERE meeting=? AND seq>? "
+                    "AND json_extract(data, '$.type')='transcript.final' "
+                    "AND json_extract(data, '$.actor_ref')=? "
+                    "AND json_extract(data, '$.payload.segment_id')=? LIMIT 1",
+                    (m["id"], event["seq"], event["actor_ref"], event["payload"]["segment_id"]),
+                ).fetchone()
                 require(not newer, "引用的发言已被更正", 409)
             else:
                 require(event["payload"].get("state") == "completed", "引用的研究结果已过期", 409)

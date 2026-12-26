@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import weakref
 from collections import Counter
 from contextlib import closing, nullcontext
 from datetime import date, datetime
@@ -29,7 +30,12 @@ from live.memory_learning_quality import (
 from live.memory_preferences import folded, mentions
 from live.memory_read_model import build_memory_overview
 from live.source_reader import relevance_terms
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_SEG_REORDERED_MID_EXPR,
+    WB_SEG_REORDERED_WHERE,
+    require,
+)
 from live.workbench_contracts import Contract
 
 
@@ -517,6 +523,20 @@ class BusinessMemory:
         self._view_cache = {}
         self._hotwords_cache_lock = threading.Lock()
         self._hotwords_cache = {}
+        self._ordered_cache_lock = threading.Lock()
+        self._ordered_cache = None
+        self._meta_rows_cache = None
+        bm_ref = weakref.ref(self)
+
+        def _clear_ordered_cache(external=False):
+            if external:
+                inst = bm_ref()
+                if inst is not None:
+                    with inst._ordered_cache_lock:
+                        inst._ordered_cache = None
+                        inst._meta_rows_cache = None
+
+        self.store.add_invalidation_listener(_clear_ordered_cache)
         with self.store.transaction() as db:
             existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             expected_indexes = {
@@ -886,6 +906,213 @@ class BusinessMemory:
             self._rebuild_seg_refs(db)
             found = _query()
         return found
+
+    def _seg_ref_entry_ids_read_safe(self, db, project, meeting_id, segment_ids=None):
+        """Query wb_business_memory_seg_ref safely in both write and read-only transactions.
+
+        Returns list[entry_id], or None if an empty legacy seg_ref table needs a full
+        rebuild while running on a read-only connection.
+        """
+        extra_dirty = []
+        dirty = db.execute("SELECT record_id FROM wb_business_memory_seg_ref_dirty").fetchall()
+
+        def _is_readonly():
+            try:
+                return bool(db.execute("PRAGMA query_only").fetchone()[0])
+            except sqlite3.Error:
+                return False
+
+        def _can_retry_ro(exc):
+            msg = str(exc).lower()
+            return "readonly" in msg or "not authorized" in msg
+
+        if dirty:
+            synced = False
+            if not _is_readonly():
+                try:
+                    self._sync_dirty_seg_refs(db)
+                    synced = True
+                except sqlite3.DatabaseError as exc:
+                    if not _can_retry_ro(exc):
+                        raise
+            if not synced:
+                prefix = project + ":"
+                for (record_id,) in dirty:
+                    if record_id.startswith(prefix):
+                        extra_dirty.append(record_id[len(prefix):])
+                    elif ":" not in record_id:
+                        extra_dirty.append(record_id)
+
+        def _query():
+            if segment_ids is None:
+                return [r[0] for r in db.execute(
+                    "SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=?",
+                    (project, meeting_id),
+                ).fetchall()]
+            sids = list(dict.fromkeys(segment_ids))
+            if not sids:
+                return []
+            res, seen = [], set()
+            for offset in range(0, len(sids), 400):
+                chunk = sids[offset:offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for (eid,) in db.execute(
+                    f"SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref "
+                    f"WHERE project=? AND meeting_id=? AND segment_id IN ({placeholders})",
+                    [project, meeting_id, *chunk],
+                ).fetchall():
+                    if eid not in seen:
+                        seen.add(eid)
+                        res.append(eid)
+            return res
+
+        found = _query()
+        if not found and not extra_dirty and self._needs_seg_ref_rebuild(db):
+            if _is_readonly():
+                return None
+            try:
+                self._rebuild_seg_refs(db)
+                found = _query()
+            except sqlite3.DatabaseError as exc:
+                if _can_retry_ro(exc):
+                    return None
+                raise
+        if extra_dirty:
+            seen = set(found)
+            for eid in extra_dirty:
+                if eid not in seen:
+                    seen.add(eid)
+                    found.append(eid)
+        return found
+
+    @staticmethod
+    def _read_active_entries_sorted(db, project, entry_ids, *, quality_view, corrected_only=False):
+        """Load active prefixed entries for entry_ids ordered by updated_at DESC, id ASC."""
+        if not entry_ids:
+            return []
+        unique_ids = list(dict.fromkeys(entry_ids))
+        keys = [_entry_key(project, eid) for eid in unique_ids]
+        loaded = []
+        for offset in range(0, len(keys), 400):
+            chunk = keys[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row_id, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_business_memory_entry' AND id IN ({placeholders})",
+                chunk,
+            ):
+                entry = json.loads(raw)
+                if entry.get("status") != "active":
+                    continue
+                if corrected_only and entry.get("origin") != "corrected":
+                    continue
+                if not quality_view and entry.get("origin") == "learned" and entry.get("quality_only"):
+                    continue
+                loaded.append((row_id, entry))
+        loaded.sort(key=lambda pair: (pair[1].get("updated_at") is None, -(pair[1].get("updated_at") or 0), pair[0]))
+        return [entry for _, entry in loaded]
+
+    @staticmethod
+    def _fetch_segments_by_ids(db, ids):
+        if not ids:
+            return []
+        raw_by_id = {}
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row_id, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ):
+                raw_by_id[row_id] = raw
+        return [json.loads(raw_by_id[rid]) for rid in ids if rid in raw_by_id]
+
+    @staticmethod
+    def _has_reordered_segments(db, mid):
+        try:
+            return db.execute(
+                f"""SELECT 1 FROM records INDEXED BY idx_wb_seg_reordered_v2
+                    WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=? LIMIT 1""",
+                (mid,),
+            ).fetchone() is not None
+        except sqlite3.OperationalError:
+            return True
+
+    def _can_use_seq_meta_order(self, db, mid, meeting=None):
+        if meeting is None:
+            meeting = self._read(db, "wb_meeting", mid)
+        if meeting is None or meeting.get("input_kind") == "audio_file":
+            return False
+        return not self._has_reordered_segments(db, mid)
+
+    def _ordered_cache_key(self, db, mid):
+        try:
+            dep_row = db.execute(
+                """SELECT COALESCE((SELECT seq FROM wb_speaker_dep_seq WHERE scope=?), 0)
+                   WHERE (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+                          AND name IN ('trg_wb_spk_dep_ins_v2','trg_wb_spk_dep_upd_v2','trg_wb_spk_dep_del_v2'))=3""",
+                (f"seg:{mid}",),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if dep_row is None:
+            return None
+        seg_seq = int(dep_row[0])
+        probe = self.store.committed_dep_seq(f"seg:{mid}")
+        if probe is None:
+            return None
+        committed_seq, ext_ver = probe
+        # Bypass cache if this transaction has uncommitted wb_segment mutations
+        # so rollback can never poison the cache with a recycled seg_seq.
+        if seg_seq != committed_seq:
+            return None
+        try:
+            st = os.stat(self.store.path)
+            stat_id = (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+        return (str(self.store.path), stat_id, mid, seg_seq, ext_ver)
+
+    def _ordered_segments(self, db, mid):
+        cache_key = self._ordered_cache_key(db, mid)
+        if cache_key is not None:
+            with self._ordered_cache_lock:
+                cached = self._ordered_cache
+                if cached is not None and cached[0] == cache_key:
+                    return cached[1]
+        lower, upper = mid + ":", mid + ";"
+        ordered = tuple(sorted(
+            (json.loads(row[0]) for row in db.execute(
+                """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                AND json_extract(data,'$.type')='transcript.final'
+                AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
+            key=self._discussion_position,
+        ))
+        if cache_key is not None:
+            with self._ordered_cache_lock:
+                self._ordered_cache = (cache_key, ordered)
+        return ordered
+
+    def _ordered_meta_rows(self, db, mid):
+        cache_key = self._ordered_cache_key(db, mid)
+        if cache_key is not None:
+            with self._ordered_cache_lock:
+                cached = self._meta_rows_cache
+                if cached is not None and cached[0] == cache_key:
+                    return cached[1]
+        lower, upper = mid + ":", mid + ";"
+        meta_rows = tuple(
+            db.execute(
+                """SELECT id, event_seq, text_len FROM wb_segment_meta
+                   WHERE meeting_id=? AND id>? AND id<?
+                     AND type='transcript.final' AND transcript_disputed=0
+                   ORDER BY event_seq ASC, id ASC""",
+                (mid, lower, upper),
+            ).fetchall()
+        )
+        if cache_key is not None:
+            with self._ordered_cache_lock:
+                self._meta_rows_cache = (cache_key, meta_rows)
+        return meta_rows
 
     @staticmethod
     def _read_entries(db, project, entry_ids):
@@ -2369,12 +2596,18 @@ class BusinessMemory:
                 lower, upper = mid + ":", mid + ";"
                 segment_limit = _TOPIC_BATCH_SEGMENTS if quality else _MAX_BATCH_SEGMENTS
                 char_limit = _TOPIC_SCAN_CHARS if quality else _MAX_INPUT_CHARS
-                rows = db.execute("""SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
-                    AND json_extract(data,'$.type')='transcript.final'
-                    AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)
-                    AND json_extract(data,'$.event_seq')>? ORDER BY json_extract(data,'$.event_seq') LIMIT ?""",
-                    (lower, upper, job["cursor"], segment_limit + _LEARNING_CONTEXT_SEGMENTS))
-                following = [json.loads(row[0]) for row in rows]
+                meta_ids = [
+                    row[0]
+                    for row in db.execute(
+                        """SELECT id FROM wb_segment_meta
+                           WHERE meeting_id=? AND id>? AND id<?
+                             AND type='transcript.final' AND transcript_disputed=0
+                             AND event_seq>?
+                           ORDER BY event_seq ASC, id ASC LIMIT ?""",
+                        (mid, lower, upper, job["cursor"], segment_limit + _LEARNING_CONTEXT_SEGMENTS),
+                    )
+                ]
+                following = self._fetch_segments_by_ids(db, meta_ids)
                 pending = {sid: segment for sid, revision in job.get("recheck", {}).items()
                            if (segment := self._segment(db, mid, sid)) and segment["revision"] == revision}
                 job["recheck"] = {sid: segment["revision"] for sid, segment in pending.items()}
@@ -2400,8 +2633,8 @@ class BusinessMemory:
                         job.update(status="done", lease="")
                         self.store._put(db, _JOB, key, job)
                     continue
-                previous = self._discussion_context(db, mid, following[0], before=True)
-                later = self._discussion_context(db, mid, following[len(batch) - 1], before=False)
+                previous = self._discussion_context(db, mid, following[0], before=True, meeting=meeting)
+                later = self._discussion_context(db, mid, following[len(batch) - 1], before=False, meeting=meeting)
                 next_id = len(batch) + 1
                 before = self._learning_context(previous, next_id)[::-1]
                 after = self._learning_context(later, next_id + len(before))
@@ -2434,19 +2667,130 @@ class BusinessMemory:
         return summary_hints[:20], verification_hints[:12]
 
     def _claim_direct(self, db, project, key, job, meeting, now, archive):
-        lower, upper = meeting["id"] + ":", meeting["id"] + ";"
-        ordered = sorted((json.loads(row[0]) for row in db.execute(
-            """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
-            AND json_extract(data,'$.type')='transcript.final'
-            AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
-            key=self._discussion_position)
+        mid = meeting["id"]
+        lower, upper = mid + ":", mid + ";"
         use_archive = bool(job.get("archive_version"))
         revisions = archive["manual_revisions"] if use_archive and archive else []
+
+        def _has_disputed():
+            return db.execute(
+                """SELECT 1 FROM wb_segment_meta
+                   WHERE meeting_id=? AND id>? AND id<?
+                     AND type='transcript.final' AND transcript_disputed=1 LIMIT 1""",
+                (mid, lower, upper),
+            ).fetchone() is not None
+
+        # Fast pagination via wb_segment_meta when event_seq order matches discussion order.
+        if self._can_use_seq_meta_order(db, mid, meeting):
+            meta_rows = self._ordered_meta_rows(db, mid)
+            if all(r[1] is not None for r in meta_rows):
+                if not meta_rows and not revisions:
+                    if _has_disputed():
+                        self._record_quality_failure(db, key, job, "evidence_unavailable", phase="direct_extract")
+                        return None
+                    job.update(direct_done=True, direct_results=[], direct_rejected=[])
+                    self._publish_direct(db, project, key, job, meeting)
+                    return None
+                if job.get("direct_done"):
+                    self._publish_direct(db, project, key, job, meeting)
+                    return None
+                summary_hints, verification_hints = self._direct_hints(archive, use_archive)
+                total_chars = sum(int(r[2] or 0) for r in meta_rows) + sum(len(r["text"]) for r in revisions)
+                if total_chars > DIRECT_MEETING_CHARS:
+                    ranges = job.get("chapter_ranges")
+                    if not ranges:
+                        ranges, start, size = [], 0, 0
+                        for idx, row in enumerate(meta_rows):
+                            length = int(row[2] or 0)
+                            if idx > start and size + length > CHAPTER_CHARS:
+                                ranges.append([start, idx])
+                                start, size = idx, 0
+                            size += length
+                        if start < len(meta_rows):
+                            ranges.append([start, len(meta_rows)])
+                        job["chapter_ranges"] = ranges
+                        job.setdefault("chapter_index", 0)
+                        job.setdefault("chapter_drafts", [])
+                    chapter_index = job.get("chapter_index", 0)
+                    if chapter_index < len(ranges):
+                        start, end = ranges[chapter_index]
+                        b_start = max(0, start - _LEARNING_CONTEXT_SEGMENTS)
+                        a_end = min(len(meta_rows), end + _LEARNING_CONTEXT_SEGMENTS)
+                        slice_ids = [r[0] for r in meta_rows[b_start:a_end]]
+                        loaded = self._fetch_segments_by_ids(db, slice_ids)
+                        if (
+                            len(loaded) == len(slice_ids)
+                            and not any(
+                                s.get("source") == "file" and s.get("audio_start_ms") is not None
+                                for s in loaded
+                            )
+                        ):
+                            before_raw = loaded[:start - b_start]
+                            chapter = loaded[start - b_start:end - b_start]
+                            after_raw = loaded[end - b_start:]
+                            segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
+                            next_id = len(segments) + 1
+                            before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
+                            after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
+                            job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
+                                       dispatched=False, deadline=now + _LEASE_SECONDS)
+                            self.store._put(db, _JOB, key, job)
+                            return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
+                                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                                    "before": before, "segments": segments, "after": after,
+                                    "chapter_index": chapter_index, "chapter_total": len(ranges),
+                                    "summary_hints": summary_hints,
+                                    "verification_hints": verification_hints if chapter_index == 0 else []}
+                    else:
+                        chapter_drafts = job.get("chapter_drafts", [])
+                        if not chapter_drafts and not revisions:
+                            job.update(direct_done=True, direct_results=[], direct_rejected=[])
+                            self._publish_direct(db, project, key, job, meeting)
+                            return None
+                        cited_ids = {sid for draft in chapter_drafts for sid in draft.get("segment_ids", ())}
+                        prefix_len = len(mid) + 1
+                        primary_pos = [i for i, r in enumerate(meta_rows) if r[0][prefix_len:] in cited_ids]
+                        neighbor_pos = sorted({
+                            j for i in primary_pos for j in range(max(0, i - 1), min(len(meta_rows), i + 2))
+                        })
+                        selected_indices = []
+                        used = sum(len(r["text"]) for r in revisions)
+                        for idx in [*primary_pos, *neighbor_pos]:
+                            if idx in selected_indices:
+                                continue
+                            length = int(meta_rows[idx][2] or 0)
+                            if used + length <= DIRECT_MEETING_CHARS:
+                                selected_indices.append(idx)
+                                used += length
+                        sorted_indices = sorted(selected_indices)
+                        sel_ids = [meta_rows[i][0] for i in sorted_indices]
+                        loaded = self._fetch_segments_by_ids(db, sel_ids)
+                        if (
+                            len(loaded) == len(sel_ids)
+                            and all(
+                                loaded[k].get("segment_id") == sel_ids[k][prefix_len:]
+                                and not (
+                                    loaded[k].get("source") == "file"
+                                    and loaded[k].get("audio_start_ms") is not None
+                                )
+                                for k in range(len(loaded))
+                            )
+                        ):
+                            segments = [{**seg, "id": n} for n, seg in enumerate(loaded, 1)]
+                            segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
+                                revisions, len(segments) + 1))
+                            job.update(status="running", leased_phase="chapter_reduce", lease=uuid4().hex,
+                                       dispatched=False, deadline=now + _LEASE_SECONDS)
+                            self.store._put(db, _JOB, key, job)
+                            return {"phase": "chapter_reduce", "meeting_id": mid, "recipient_id": job["recipient_id"],
+                                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                                    "before": [], "segments": segments, "after": [],
+                                    "summary_hints": summary_hints, "verification_hints": verification_hints,
+                                    "chapter_candidates": [d["draft"] for d in chapter_drafts[:24]]}
+
+        ordered = self._ordered_segments(db, mid)
         if not ordered and not revisions:
-            if db.execute(
-                    """SELECT 1 FROM records WHERE kind='wb_segment' AND id>? AND id<?
-                    AND json_extract(data,'$.type')='transcript.final'
-                    AND json_extract(data,'$.transcript_disputed')=1 LIMIT 1""", (lower, upper)).fetchone():
+            if _has_disputed():
                 self._record_quality_failure(db, key, job, "evidence_unavailable", phase="direct_extract")
                 return None
             job.update(direct_done=True, direct_results=[], direct_rejected=[])
@@ -2465,7 +2809,7 @@ class BusinessMemory:
             job.update(status="running", leased_phase="direct_extract", lease=uuid4().hex,
                        dispatched=False, deadline=now + _LEASE_SECONDS)
             self.store._put(db, _JOB, key, job)
-            return {"phase": "direct_extract", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+            return {"phase": "direct_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
                     "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
                     "before": [], "segments": segments, "after": [],
                     "summary_hints": summary_hints, "verification_hints": verification_hints}
@@ -2499,7 +2843,7 @@ class BusinessMemory:
             job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
                        dispatched=False, deadline=now + _LEASE_SECONDS)
             self.store._put(db, _JOB, key, job)
-            return {"phase": "chapter_extract", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+            return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
                     "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
                     "before": before, "segments": segments, "after": after,
                     "chapter_index": chapter_index, "chapter_total": len(ranges),
@@ -2530,7 +2874,7 @@ class BusinessMemory:
         job.update(status="running", leased_phase="chapter_reduce", lease=uuid4().hex,
                    dispatched=False, deadline=now + _LEASE_SECONDS)
         self.store._put(db, _JOB, key, job)
-        return {"phase": "chapter_reduce", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+        return {"phase": "chapter_reduce", "meeting_id": mid, "recipient_id": job["recipient_id"],
                 "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
                 "before": [], "segments": segments, "after": [],
                 "summary_hints": summary_hints, "verification_hints": verification_hints,
@@ -2719,7 +3063,7 @@ class BusinessMemory:
         for _, anchored in selected:
             for anchor in anchored:
                 for before in (True, False):
-                    for context in self._discussion_context(db, meeting["id"], anchor, before=before):
+                    for context in self._discussion_context(db, meeting["id"], anchor, before=before, meeting=meeting):
                         segment_id = context["segment_id"]
                         if segment_id not in catalog and length + len(context["text"]) <= _TOPIC_SCAN_CHARS:
                             catalog[segment_id] = context
@@ -2771,10 +3115,10 @@ class BusinessMemory:
             candidates = job["candidates"] = grouped
             job.update(topics_grouped=True, nomination_count=sum(len(topic["topic_hints"]) for topic in grouped))
         if not candidates and not job["total"] and db.execute(
-                """SELECT 1 FROM records WHERE kind='wb_segment' AND id>? AND id<?
-                AND json_extract(data,'$.type')='transcript.final'
-                AND json_extract(data,'$.transcript_disputed')=1 LIMIT 1""",
-                (meeting["id"] + ":", meeting["id"] + ";")).fetchone():
+                """SELECT 1 FROM wb_segment_meta
+                WHERE meeting_id=? AND id>? AND id<?
+                AND type='transcript.final' AND transcript_disputed=1 LIMIT 1""",
+                (meeting["id"], meeting["id"] + ":", meeting["id"] + ";")).fetchone():
             self._record_quality_failure(db, key, job, "evidence_unavailable", phase="collect")
             return None
         index = job.get("review_index", 0)
@@ -2785,12 +3129,7 @@ class BusinessMemory:
                 index += 1
                 continue
             if ordered is None:
-                lower, upper = meeting["id"] + ":", meeting["id"] + ";"
-                ordered = sorted((json.loads(row[0]) for row in db.execute(
-                    """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
-                    AND json_extract(data,'$.type')='transcript.final'
-                    AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
-                    key=self._discussion_position)
+                ordered = self._ordered_segments(db, meeting["id"])
             segments = self._review_segments(ordered, candidate, revisions)
             if segments:
                 job.update(status="running", leased_phase="review", lease=uuid4().hex, dispatched=False,
@@ -3265,18 +3604,45 @@ class BusinessMemory:
             order = segment.get("transcript_order", segment["event_seq"])
         return order, segment["event_seq"]
 
-    def _discussion_context(self, db, mid, anchor, *, before):
+    def _discussion_context(self, db, mid, anchor, *, before, meeting=None):
+        anchor_order, anchor_seq = self._discussion_position(anchor)
+        comparison, direction = ("<", "DESC") if before else (">", "ASC")
+        if (
+            anchor.get("source") != "file"
+            and anchor_seq is not None
+            and anchor_order == anchor_seq
+            and self._can_use_seq_meta_order(db, mid, meeting)
+        ):
+            meta_ids = [
+                row[0]
+                for row in db.execute(
+                    f"""SELECT id FROM wb_segment_meta
+                        WHERE meeting_id=? AND id>? AND id<?
+                          AND type='transcript.final' AND transcript_disputed=0
+                          AND event_seq {comparison} ?
+                        ORDER BY event_seq {direction}, id {direction} LIMIT ?""",
+                    (mid, mid + ":", mid + ";", anchor_seq, _LEARNING_CONTEXT_SEGMENTS),
+                )
+            ]
+            loaded = self._fetch_segments_by_ids(db, meta_ids)
+            if (
+                len(loaded) == len(meta_ids)
+                and not any(
+                    seg.get("source") == "file" and seg.get("audio_start_ms") is not None
+                    for seg in loaded
+                )
+            ):
+                return loaded
         order_sql = """coalesce(CASE WHEN json_extract(data,'$.source')='file'
                      THEN json_extract(data,'$.audio_start_ms') END,
                      json_extract(data,'$.transcript_order'), json_extract(data,'$.event_seq'))"""
         seq_sql = "json_extract(data,'$.event_seq')"
-        comparison, direction = ("<", "DESC") if before else (">", "ASC")
         rows = db.execute(f"""SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
             AND json_extract(data,'$.type')='transcript.final'
             AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)
             AND ({order_sql}, {seq_sql}) {comparison} (?, ?)
             ORDER BY {order_sql} {direction}, {seq_sql} {direction} LIMIT ?""",
-            (mid + ":", mid + ";", *self._discussion_position(anchor), _LEARNING_CONTEXT_SEGMENTS))
+            (mid + ":", mid + ";", anchor_order, anchor_seq, _LEARNING_CONTEXT_SEGMENTS))
         return [json.loads(row[0]) for row in rows]
 
     @staticmethod
@@ -4674,19 +5040,27 @@ class BusinessMemory:
             return []
         quality_view = self._quality_trial()
         today = _today()
-        sql_quality = (
-            "" if quality_view else
-            "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
-        )
-        rows = db.execute(f"""SELECT data FROM records
-            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
-              AND substr(id, 1, instr(id, ':') - 1)=?
-              {sql_quality}
-            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (project, _MAX_RECALL_CANDIDATES))
+        entry_ids = self._seg_ref_entry_ids_read_safe(db, project, meeting_id)
+        if entry_ids is not None:
+            entries = self._read_active_entries_sorted(db, project, entry_ids, quality_view=quality_view)
+        else:
+            sql_quality = (
+                "" if quality_view else
+                "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
+            )
+            entries = [
+                json.loads(row[0])
+                for row in db.execute(
+                    f"""SELECT data FROM records
+                        WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+                          AND substr(id, 1, instr(id, ':') - 1)=?
+                          {sql_quality}
+                        ORDER BY json_extract(data,'$.updated_at') DESC, id""",
+                    (project,),
+                )
+            ]
         candidates = []
-        for row in rows:
-            entry = json.loads(row[0])
+        for entry in entries:
             if (entry["meeting_id"] and entry["meeting_id"] != meeting_id
                     or entry["superseded_on"] and entry["superseded_on"] <= today):
                 continue
@@ -4736,20 +5110,43 @@ class BusinessMemory:
             return []
         quality_view = self._quality_trial()
         today = _today()
-        sql_quality = (
-            "" if quality_view else
-            "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
-        )
-        rows = db.execute(f"""SELECT data FROM records
-            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
-              AND substr(id, 1, instr(id, ':') - 1)=?
-              AND json_extract(data,'$.origin')='corrected'
-              {sql_quality}
-            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (project, _MAX_RECALL_CANDIDATES))
+        by_meeting = {}
+        for mid, sid in cited_by_key:
+            by_meeting.setdefault(mid, []).append(sid)
+        matched_ids, needs_fallback = [], False
+        seen_ids = set()
+        for mid, sids in by_meeting.items():
+            eids = self._seg_ref_entry_ids_read_safe(db, project, mid, sids)
+            if eids is None:
+                needs_fallback = True
+                break
+            for eid in eids:
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    matched_ids.append(eid)
+        if not needs_fallback:
+            entries = self._read_active_entries_sorted(
+                db, project, matched_ids, quality_view=quality_view, corrected_only=True
+            )
+        else:
+            sql_quality = (
+                "" if quality_view else
+                "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
+            )
+            entries = [
+                json.loads(row[0])
+                for row in db.execute(
+                    f"""SELECT data FROM records
+                        WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+                          AND substr(id, 1, instr(id, ':') - 1)=?
+                          AND json_extract(data,'$.origin')='corrected'
+                          {sql_quality}
+                        ORDER BY json_extract(data,'$.updated_at') DESC, id""",
+                    (project,),
+                )
+            ]
         candidates = []
-        for row in rows:
-            entry = json.loads(row[0])
+        for entry in entries:
             if entry["superseded_on"] and entry["superseded_on"] <= today:
                 continue
             candidates.append(entry)

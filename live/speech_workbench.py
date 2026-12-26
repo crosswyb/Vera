@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import stat
 import time
 
@@ -47,9 +48,24 @@ class SpeechWorkbench:
             return []
         bindings = {(gap['capture_epoch'], gap.get('source')) for gap in gaps}
         failures, diagnostics = {}, {}
-        rows = db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') "
-                          "IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap') ORDER BY seq",
-                          (meeting['id'],))
+        diag_where = (
+            "WHERE meeting=? AND json_extract(data,'$.type') "
+            "IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap') ORDER BY seq"
+        )
+        try:
+            rows = db.execute(
+                f"SELECT data FROM events INDEXED BY idx_events_speech_diag {diag_where}",
+                (meeting['id'],),
+            )
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if (
+                "no such index" not in msg
+                and "no query solution" not in msg
+                and "cannot use index" not in msg
+            ):
+                raise
+            rows = db.execute(f"SELECT data FROM events {diag_where}", (meeting['id'],))
         for row in rows:
             event = json.loads(row[0])
             value = event['payload']
