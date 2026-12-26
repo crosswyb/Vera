@@ -22,25 +22,21 @@ if installed != locked or not required.specifier.contains(installed):
     raise SystemExit("Build Python filelock must match requirements-build.lock and the runtime requirement.")
 PYBUILD
 if [[ -f "$task_project_dir/frontend/package.json" ]]; then
-  task_need_frontend_build=0
-  if [[ "${ZSJH_CLEAN_BUILD:-0}" == "1" || "${ZSJH_FORCE_FRONTEND_BUILD:-0}" == "1" ]]; then
-    task_need_frontend_build=1
-  elif [[ ! -s "$task_project_dir/static/app/workbench.js" || ! -s "$task_project_dir/static/app/workbench.css" ]]; then
-    task_need_frontend_build=1
-  elif [[ -n "$(find "$task_project_dir/frontend/src" "$task_project_dir/frontend/index.html" \
-      "$task_project_dir/frontend/package.json" "$task_project_dir/frontend/pnpm-lock.yaml" \
-      "$task_project_dir/frontend/vite.config.ts" "$task_project_dir/frontend/tsconfig.json" \
-      "$task_project_dir/frontend/tsconfig.app.json" \
-      -type f \( -newer "$task_project_dir/static/app/workbench.js" -o -newer "$task_project_dir/static/app/workbench.css" \) \
-      -print -quit 2>/dev/null)" ]]; then
-    task_need_frontend_build=1
-  fi
-  if (( task_need_frontend_build == 1 )); then
+  task_frontend_stamp="$task_project_dir/native/build/.frontend.stamp"
+  task_frontend_files=(
+    "$task_project_dir/frontend/src" "$task_project_dir/frontend/index.html"
+    "$task_project_dir/frontend/package.json" "$task_project_dir/frontend/pnpm-lock.yaml"
+    "$task_project_dir/frontend/pnpm-workspace.yaml" "$task_project_dir/frontend/vite.config.ts"
+    "$task_project_dir/frontend/tsconfig.json" "$task_project_dir/static/app"
+  )
+  if [[ "${ZSJH_CLEAN_BUILD:-0}" == "1" || "${ZSJH_FORCE_FRONTEND_BUILD:-0}" == "1" ]] ||
+      ! "$task_python" "$task_project_dir/tools/build_fingerprint.py" --check "$task_frontend_stamp" "${task_frontend_files[@]}"; then
     if command -v pnpm >/dev/null 2>&1; then
       if [[ ! -d "$task_project_dir/frontend/node_modules" ]]; then
         pnpm --dir "$task_project_dir/frontend" install --frozen-lockfile
       fi
       pnpm --dir "$task_project_dir/frontend" build
+      "$task_python" "$task_project_dir/tools/build_fingerprint.py" --save "$task_frontend_stamp" "${task_frontend_files[@]}"
     else
       print -u2 -- "WARNING: pnpm not found in PATH; reusing prebuilt static/app/ artifacts."
     fi

@@ -9,34 +9,9 @@ fi
 
 /bin/zsh "$task_native_dir/scripts/build-app.sh"
 
-# Skip unchanged QwenASR helper rebuild unless forced or clean build requested.
-task_qwen_bin="$task_native_dir/build/ZSJHQwenASR"
-task_qwen_shaders="$task_native_dir/build/mlx-default-shaders.json"
-task_need_qwen=1
-if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && "${ZSJH_FORCE_QWEN_BUILD:-0}" != "1" \
-      && -x "$task_qwen_bin" && -s "$task_qwen_shaders" ]]; then
-  task_qwen_watch=("$task_native_dir/QwenASR/Sources" "$task_native_dir/QwenASR/Package.swift" "$task_native_dir/scripts/build-qwen-asr.sh")
-  if [[ -f "$task_native_dir/QwenASR/Package.resolved" ]]; then
-    task_qwen_watch+=("$task_native_dir/QwenASR/Package.resolved")
-  fi
-  task_qwen_stale="$(find "${task_qwen_watch[@]}" \
-    -type f \( -newer "$task_qwen_bin" -o -newer "$task_qwen_shaders" \) \
-    -print -quit 2>/dev/null || true)"
-  if [[ -z "$task_qwen_stale" ]]; then
-    task_need_qwen=0
-  fi
-fi
-if (( task_need_qwen )); then
-  /bin/zsh "$task_native_dir/scripts/build-qwen-asr.sh"
-fi
-
-# Skip unchanged AppIcon.icns regeneration unless clean build requested.
-task_icon_src="$task_native_dir/Assets/AppIcon/AppIcon.png"
-task_icon_out="$task_native_dir/build/AppIcon.icns"
-if [[ "${ZSJH_CLEAN_BUILD:-0}" == "1" || ! -s "$task_icon_out" \
-      || "$task_icon_src" -nt "$task_icon_out" || "$task_native_dir/scripts/build-icon.sh" -nt "$task_icon_out" ]]; then
-  /bin/zsh "$task_native_dir/scripts/build-icon.sh"
-fi
+# Each helper owns its own input and output checks, including forced builds.
+/bin/zsh "$task_native_dir/scripts/build-qwen-asr.sh"
+/bin/zsh "$task_native_dir/scripts/build-icon.sh"
 
 # Reuse resolved release bin path from build-app.sh stamp when valid to avoid an extra swift build invocation.
 task_bin_dir=""
@@ -78,34 +53,11 @@ codesign --force --sign - --identifier com.zsjh.speakerworker "$task_app_dir/Con
 cp "$task_native_dir/build/mlx-default-shaders.json" "$task_app_dir/Contents/Resources/mlx-default-shaders.json"
 
 _vera_tree_fingerprint() {
-  /usr/bin/python3 - "$1" "$2" <<'PY'
-import hashlib, os, stat, sys
-
-root = os.path.abspath(sys.argv[1])
-ignore_ds_store = sys.argv[2] == "1"
-h = hashlib.sha256()
-
-def walk(current: str, prefix: str) -> None:
-    with os.scandir(current) as it:
-        entries = sorted(it, key=lambda e: e.name)
-    for entry in entries:
-        if ignore_ds_store and entry.name == ".DS_Store":
-            continue
-        rel = f"{prefix}/{entry.name}" if prefix else entry.name
-        st = entry.stat(follow_symlinks=False)
-        mode = st.st_mode
-        if stat.S_ISLNK(mode):
-            target = os.readlink(entry.path)
-            h.update(f"L\0{rel}\0{target}\n".encode("utf-8", "surrogateescape"))
-        elif stat.S_ISDIR(mode):
-            h.update(f"D\0{rel}\0{stat.S_IMODE(mode):o}\n".encode("utf-8", "surrogateescape"))
-            walk(entry.path, rel)
-        else:
-            h.update(f"F\0{rel}\0{stat.S_IMODE(mode):o}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
-
-walk(root, "")
-print(h.hexdigest())
-PY
+  local -a flags=()
+  if [[ "$2" == "1" ]]; then
+    flags+=(--ignore-ds-store)
+  fi
+  /usr/bin/python3 "$task_native_dir/../tools/build_fingerprint.py" "${flags[@]}" "$1"
 }
 
 # Sync selected build resources via incremental fingerprint skip + APFS copy-on-write (cp -cRp) with ditto fallback.
@@ -149,6 +101,10 @@ _vera_sync_bundle_tree() {
 
   local synced_dst_fp
   synced_dst_fp="$(_vera_tree_fingerprint "$dst_dir" "$ignore_ds_store")"
+  if [[ "$synced_dst_fp" != "$src_fp" ]]; then
+    print -u2 -- "Staged $name content does not match its source."
+    return 1
+  fi
   local stamp_tmp
   stamp_tmp="$(mktemp "$task_sync_stamp_dir/.${name}.stamp.XXXXXXXX")"
   {

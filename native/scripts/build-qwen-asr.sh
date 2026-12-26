@@ -9,16 +9,17 @@ mkdir -p "$task_native_dir/build"
 task_out_bin="$task_native_dir/build/ZSJHQwenASR"
 task_shaders_out="$task_native_dir/build/mlx-default-shaders.json"
 
-if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && "${ZSJH_FORCE_QWEN_BUILD:-0}" != "1" \
-      && -x "$task_out_bin" && -s "$task_shaders_out" ]]; then
-  task_qwen_stale="$(find "$task_qwen_pkg/Sources" "$task_qwen_pkg/Package.swift" "$task_qwen_pkg/Package.resolved" \
-      "$task_native_dir/scripts/build-qwen-asr.sh" \
-      -type f \( -newer "$task_out_bin" -o -newer "$task_shaders_out" \) \
-      -print -quit 2>/dev/null || true)"
-  if [[ -z "$task_qwen_stale" ]]; then
-    print -r -- "$task_out_bin"
-    exit 0
-  fi
+task_stamp="$task_native_dir/build/.qwen.stamp"
+task_key=(/usr/bin/python3 "$task_project_dir/tools/build_fingerprint.py" --context "$(swiftc --version)")
+task_inputs=("$task_qwen_pkg/Sources" "$task_qwen_pkg/Package.swift" "$task_native_dir/scripts/build-qwen-asr.sh")
+if [[ -f "$task_qwen_pkg/Package.resolved" ]]; then
+  task_inputs+=("$task_qwen_pkg/Package.resolved")
+fi
+task_inputs+=("$task_out_bin" "$task_shaders_out")
+if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && "${ZSJH_FORCE_QWEN_BUILD:-0}" != "1" && -x "$task_out_bin" && -s "$task_shaders_out" ]] &&
+    "${task_key[@]}" --check "$task_stamp" "${task_inputs[@]}"; then
+  print -r -- "$task_out_bin"
+  exit 0
 fi
 
 task_build_flags=(--build-system native -c release -Xswiftc -gnone)
@@ -126,4 +127,5 @@ if [[ -n "$task_current_user" && "$task_current_user" != "runner" && "$task_curr
 fi
 
 codesign --force --sign - --identifier com.zsjh.qwenasr "$task_out_bin"
+"${task_key[@]}" --save "$task_stamp" "${task_inputs[@]}"
 print -r -- "$task_out_bin"

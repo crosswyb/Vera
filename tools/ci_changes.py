@@ -80,6 +80,8 @@ DARWIN_PYTHON_TRIGGER_PREFIXES = (
 
 NATIVE_COUPLED_TOOLS = frozenset({
     "tools/build_speaker_qa_app.py",
+    "tools/build_fingerprint.py",
+    "tools/build_workbench_backend.sh",
     "tools/speaker_qa_fixture.py",
     "tools/test_build_speaker_qa_app.py",
 })
@@ -87,6 +89,7 @@ NATIVE_COUPLED_TOOLS = frozenset({
 # DesktopHost.swift is read as text by tests/test_workbench_frontend_contract.py.
 NATIVE_PYTHON_CONTRACT_FILES = frozenset({
     "native/Sources/DesktopHost/DesktopHost.swift",
+    "native/scripts/sign-distribution.py",
 })
 
 

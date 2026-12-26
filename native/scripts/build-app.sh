@@ -37,14 +37,21 @@ _vera_build_app_fingerprint() {
   } | shasum -a 256 | awk '{print $1}'
 }
 
+_vera_app_output_key() {
+  /usr/bin/python3 "$task_project_dir/tools/build_fingerprint.py" \
+    "$1/AudioHelper" "$1/DesktopHost" "$1/SpeakerWorker" "$task_app_dir"
+}
+
 task_fingerprint="$(_vera_build_app_fingerprint)"
 
 if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && -f "$task_stamp_file" ]]; then
   task_cached_fp=""
   task_cached_bin_dir=""
+  task_cached_outputs=""
   {
     IFS= read -r task_cached_fp || true
     IFS= read -r task_cached_bin_dir || true
+    IFS= read -r task_cached_outputs || true
   } < "$task_stamp_file"
   if [[ "$task_cached_fp" == "$task_fingerprint" \
         && -n "$task_cached_bin_dir" \
@@ -57,7 +64,8 @@ if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && -f "$task_stamp_file" ]]; then
         && -s "$task_app_dir/Contents/Resources/Cicada-UPSTREAM.md" \
         && -s "$task_app_dir/Contents/Resources/speech-probe-zh-CN.wav" \
         && -s "$task_app_dir/Contents/Resources/speech-probe-zh-CN.txt" \
-        && -f "$task_app_dir/Contents/_CodeSignature/CodeResources" ]]; then
+        && -f "$task_app_dir/Contents/_CodeSignature/CodeResources" \
+        && -n "$task_cached_outputs" && "$task_cached_outputs" == "$(_vera_app_output_key "$task_cached_bin_dir")" ]]; then
     print -r -- "$task_app_dir"
     exit 0
   fi
@@ -94,6 +102,7 @@ task_stamp_tmp="$(mktemp "$task_native_dir/build/.build-app.stamp.XXXXXXXX")"
 {
   print -r -- "$task_fingerprint"
   print -r -- "$task_bin_dir"
+  _vera_app_output_key "$task_bin_dir"
 } > "$task_stamp_tmp"
 mv -f -- "$task_stamp_tmp" "$task_stamp_file"
 
