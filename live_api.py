@@ -1,17 +1,138 @@
 """Local workbench HTTP boundary; the retired replay/RTC routes are archived."""
 
+import copy
 import os
 from pathlib import Path
+import threading
 
 from flask import Flask, g, jsonify, render_template, request
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
+from werkzeug.routing import Map
 
 from live.store import LiveError, LiveStore, require
 
 
+_URL_MAP_CACHE: dict[tuple, Map] = {}
+_URL_MAP_CACHE_LOCK = threading.Lock()
+
+
+def _freeze_route_option(value):
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted((k, _freeze_route_option(v)) for k, v in value.items())))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_freeze_route_option(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(_freeze_route_option(v) for v in value)))
+    return value
+
+
+class _COWMap(Map):
+    """Werkzeug Map that shares a precompiled rule table until mutated."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._shared = False
+
+    def add(self, rulefactory):
+        if getattr(self, "_shared", False):
+            fresh = Map(
+                default_subdomain=self.default_subdomain,
+                strict_slashes=self.strict_slashes,
+                merge_slashes=self.merge_slashes,
+                redirect_defaults=self.redirect_defaults,
+                converters=self.converters,
+                sort_parameters=self.sort_parameters,
+                sort_key=self.sort_key,
+                host_matching=self.host_matching,
+            )
+            for existing_rule in self._rules:
+                fresh.add(existing_rule.empty())
+            self.__dict__.update(fresh.__dict__)
+            self._shared = False
+        return super().add(rulefactory)
+
+
+class _CachingFlask(Flask):
+    """Defer rule compilation during create_app() and reuse compiled url_maps by exact route signature."""
+
+    url_map_class = _COWMap
+
+    def __init__(self, *args, **kwargs):
+        self._deferring_rules = False
+        self._deferred_rule_specs = []
+        super().__init__(*args, **kwargs)
+
+    def _begin_deferred_rules(self):
+        self._deferring_rules = True
+
+    def add_url_rule(self, rule, endpoint=None, view_func=None, provide_automatic_options=None, **options):
+        if self._deferring_rules:
+            if endpoint is None:
+                assert view_func is not None, "expected view func if endpoint is not provided."
+                endpoint = view_func.__name__
+            methods = options.get("methods")
+            methods_key = tuple(sorted(m.upper() for m in methods)) if methods is not None else None
+            try:
+                spec_opts = tuple(
+                    sorted((k, _freeze_route_option(v)) for k, v in options.items() if k != "methods")
+                )
+                key_item = (rule, endpoint, provide_automatic_options, methods_key, spec_opts)
+                hash(key_item)
+            except TypeError:
+                self._flush_deferred_rules()
+                return super().add_url_rule(rule, endpoint, view_func, provide_automatic_options, **options)
+            if view_func is not None:
+                old_func = self.view_functions.get(endpoint)
+                if old_func is not None and old_func != view_func:
+                    raise AssertionError(
+                        f"View function mapping is overwriting an existing endpoint function: {endpoint}"
+                    )
+                self.view_functions[endpoint] = view_func
+            self._deferred_rule_specs.append((key_item, rule, endpoint, provide_automatic_options, options))
+            return None
+        return super().add_url_rule(rule, endpoint, view_func, provide_automatic_options, **options)
+
+    def _flush_deferred_rules(self):
+        if not self._deferring_rules:
+            return
+        self._deferring_rules = False
+        specs = self._deferred_rule_specs
+        self._deferred_rule_specs = []
+        for _key_item, rule, endpoint, provide_automatic_options, options in specs:
+            super().add_url_rule(rule, endpoint, None, provide_automatic_options, **options)
+
+    def _finalize_deferred_rules(self):
+        if not self._deferring_rules:
+            return
+        self._deferring_rules = False
+        specs = self._deferred_rule_specs
+        self._deferred_rule_specs = []
+        signature = (
+            self.url_map.host_matching,
+            self.url_map.strict_slashes,
+            tuple(item[0] for item in specs),
+        )
+        with _URL_MAP_CACHE_LOCK:
+            cached = _URL_MAP_CACHE.get(signature)
+        if cached is not None:
+            shared = copy.copy(cached)
+            shared._shared = True
+            self.url_map = shared
+            return
+        for _key_item, rule, endpoint, provide_automatic_options, options in specs:
+            super().add_url_rule(rule, endpoint, None, provide_automatic_options, **options)
+        self.url_map.update()
+        with _URL_MAP_CACHE_LOCK:
+            cached = _URL_MAP_CACHE.setdefault(signature, self.url_map)
+        shared = copy.copy(cached)
+        shared._shared = True
+        self.url_map = shared
+
+
 def create_app(database=None, config=None):
-    app = Flask(__name__)
+    app = _CachingFlask(__name__)
+    app._begin_deferred_rules()
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024,
                       TRUSTED_HOSTS=os.getenv("ZSJH_LIVE_TRUSTED_HOSTS", "localhost,127.0.0.1,[::1]").split(","),
                       LIVE_DB=database or os.getenv("ZSJH_LIVE_DB", ".zsjh/workbench-pilot/workbench.sqlite3"),
@@ -111,6 +232,7 @@ def create_app(database=None, config=None):
 
     from live.workbench_api import register_workbench
     register_workbench(app, store)
+    app._finalize_deferred_rules()
     return app
 
 
