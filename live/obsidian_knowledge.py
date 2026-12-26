@@ -3,6 +3,7 @@
 from urllib.parse import urlsplit
 import json
 import time
+import unicodedata
 
 from live.obsidian_render import opaque
 from live.obsidian_vault import KNOW, scoped, tags
@@ -109,15 +110,39 @@ def derive(proj):
 
 
 def canonical(x):
-    import unicodedata
-
     if isinstance(x, str):
-        return " ".join(unicodedata.normalize("NFKC", x).casefold().split())
+        s = x if x.isascii() else unicodedata.normalize("NFKC", x)
+        return " ".join(s.casefold().split())
     if isinstance(x, dict):
         return {k: canonical(v) for k, v in sorted(x.items())}
     if isinstance(x, list):
         return [canonical(v) for v in x]
     return x
+
+
+def _build_compare_index(existing, active):
+    by_exact = {}
+    accepted_by_mf = {}
+    for r in existing:
+        exact_key = (r["meeting_id"], r["fact_id"], r["source_hash"])
+        if exact_key not in by_exact:
+            by_exact[exact_key] = r
+        if r.get("state") == "accepted":
+            accepted_by_mf.setdefault((r["meeting_id"], r["fact_id"]), []).append(r)
+    active_by_type_topic = {}
+    active_ids = set()
+    for entry in active:
+        r, _, _ = entry
+        active_ids.add(r["id"])
+        active_by_type_topic.setdefault((r["type"], canonical(r["topic"])), []).append(
+            entry
+        )
+    return {
+        "by_exact": by_exact,
+        "accepted_by_mf": accepted_by_mf,
+        "active_by_type_topic": active_by_type_topic,
+        "active_ids": active_ids,
+    }
 
 
 def semantics(item):
@@ -214,7 +239,7 @@ class Knowledge:
             members[gid, mid]["count"] = len(unique)
         return list(groups.values())
 
-    def compare(self, p, v, mid, item, existing, active):
+    def compare(self, p, v, mid, item, existing, active, *, _index=None):
         def display(x):
             if isinstance(x, (tuple, list)):
                 return "\n".join(display(e) for e in x)
@@ -226,33 +251,45 @@ class Knowledge:
                 else json.dumps(x, ensure_ascii=False, sort_keys=True)
             )
 
-        matching = next(
-            (
-                r
-                for r in existing
-                if r["meeting_id"] == mid
-                and r["fact_id"] == item["id"]
-                and r["source_hash"] == item["source_hash"]
-            ),
-            None,
-        )
+        if _index is not None:
+            matching = _index["by_exact"].get((mid, item["id"], item["source_hash"]))
+        else:
+            matching = next(
+                (
+                    r
+                    for r in existing
+                    if r["meeting_id"] == mid
+                    and r["fact_id"] == item["id"]
+                    and r["source_hash"] == item["source_hash"]
+                ),
+                None,
+            )
         actual_scope = (matching or {}).get("scope", item["scope"])
+        item_title_canon = canonical(item["title"])
+        actual_scope_canon = canonical(actual_scope)
+        item_sem = None
         previous = []
-        for r, f, title in active:
+        if _index is not None:
+            active_candidates = _index["active_by_type_topic"].get(
+                (item["type"], item_title_canon), ()
+            )
+        else:
+            active_candidates = (
+                entry
+                for entry in active
+                if entry[0]["type"] == item["type"]
+                and canonical(entry[0]["topic"]) == item_title_canon
+            )
+        for r, f, title in active_candidates:
             if matching and r["id"] == matching["id"]:
                 continue
-            if r["type"] != item["type"] or canonical(r["topic"]) != canonical(
-                item["title"]
-            ):
-                continue
-            same_scope = canonical(r["scope"]) == canonical(actual_scope)
-            rel = (
-                "different_scope"
-                if not same_scope
-                else "same"
-                if semantics(f) == semantics(item)
-                else "conflict"
-            )
+            same_scope = canonical(r["scope"]) == actual_scope_canon
+            if not same_scope:
+                rel = "different_scope"
+            else:
+                if item_sem is None:
+                    item_sem = semantics(item)
+                rel = "same" if semantics(f) == item_sem else "conflict"
             changes = []
             for key in (
                 "scope",
@@ -285,16 +322,24 @@ class Knowledge:
         # longer available as evidence; do not re-display removed material.
         # Its existence still prevents automatic replacement or double publishing.
         if not matching:
-            active_ids = {r["id"] for r, _, _ in active}
-            for prior in existing:
-                if (
-                    prior["id"] in active_ids
-                    or prior["meeting_id"] != mid
-                    or prior["fact_id"] != item["id"]
-                    or prior.get("state") != "accepted"
-                ):
+            if _index is not None:
+                active_ids = _index["active_ids"]
+                prior_candidates = _index["accepted_by_mf"].get((mid, item["id"]), ())
+            else:
+                active_ids = {r["id"] for r, _, _ in active}
+                prior_candidates = (
+                    prior
+                    for prior in existing
+                    if prior["meeting_id"] == mid
+                    and prior["fact_id"] == item["id"]
+                    and prior.get("state") == "accepted"
+                )
+            for prior in prior_candidates:
+                if prior["id"] in active_ids:
                     continue
-                same = prior.get("meaning") == semantics(item)
+                if item_sem is None:
+                    item_sem = semantics(item)
+                same = prior.get("meaning") == item_sem
                 previous.append(
                     {
                         "id": prior["id"],
@@ -304,7 +349,7 @@ class Knowledge:
                         "scope": "旧版未重新核实",
                         "body": "不展示失效原文",
                         "relation": "different_scope"
-                        if canonical(prior["scope"]) != canonical(actual_scope)
+                        if canonical(prior["scope"]) != actual_scope_canon
                         else "same"
                         if same
                         else "conflict",
@@ -342,10 +387,12 @@ class Knowledge:
             current = self.service._project_minutes(p, mid, v)
             existing = scoped(db, KNOW, p, vid)
             active = self.active(db, p, v, existing)
+            derived = derive(current)
+            compare_index = _build_compare_index(existing, active) if derived else None
             return {
                 "items": [
-                    self.compare(p, v, mid, i, existing, active)
-                    for i in derive(current).values()
+                    self.compare(p, v, mid, i, existing, active, _index=compare_index)
+                    for i in derived.values()
                 ],
                 "revision": current.get("revision"),
                 "groups": self.groups(vid, active),

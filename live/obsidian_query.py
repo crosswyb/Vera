@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 import unicodedata
 from live.obsidian_relevance import features, score
 from pathlib import PurePosixPath
@@ -81,10 +82,12 @@ def body_lines(payload):
     s = payload.decode("utf-8-sig", errors="replace").splitlines()
     start = 0
     if s and s[0].rstrip(" \t") == "---":
-        _, body_start = split_frontmatter(payload, max_bytes=None, max_lines=len(s), allow_unclosed=False)
-        if body_start <= 0:
+        for idx in range(1, len(s)):
+            if s[idx].rstrip(" \t") in ("---", "..."):
+                start = idx + 1
+                break
+        else:
             return
-        start = body_start
     fence = None
     for ix, line in enumerate(s[start:], start=start + 1):
         trimmed = line.strip()
@@ -261,12 +264,34 @@ class VaultQuery:
             known = {r["path"]: r for r in records if r["state"] == "written"}
             knownlines = {h for r in records for h in r.get("line_hashes", [])}
 
-        def authorized():
+        last_ver = None
+        last_ts = 0.0
+        calls_since_full = 0
+
+        def full_authorized():
+            nonlocal last_ver, last_ts, calls_since_full
+            ver = self.store.write_version
             require(
                 self._snapshot(p, vid)["epoch"] == v["epoch"],
                 "授权已变化，结果已丢弃",
                 409,
             )
+            last_ver = ver
+            last_ts = time.monotonic()
+            calls_since_full = 0
+
+        def authorized():
+            nonlocal calls_since_full
+            if (
+                self.store.write_version != last_ver
+                or calls_since_full >= 256
+                or (time.monotonic() - last_ts) >= 0.15
+            ):
+                full_authorized()
+                return
+            calls_since_full += 1
+
+        authorized.strict = full_authorized
 
         try:
             index = self.service.indexes.get(vid, v["epoch"])
@@ -349,9 +374,7 @@ class VaultQuery:
                     page.append({k: x for k, x in hit.items() if k != "digest"})
             except (OSError, LiveError):
                 pass
-        require(
-            self._snapshot(p, vid)["epoch"] == v["epoch"], "授权已变化，结果已丢弃", 409
-        )
+        full_authorized()
         return self.decorate(
             p,
             v,

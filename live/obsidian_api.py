@@ -136,11 +136,10 @@ def register_obsidian(app, wb, project_minutes):
             wb._meeting(db, g.member, mid)
             rows = [
                 visible_record(r)
-                for r in scoped(db, ART, g.member)
-                if r["meeting_id"] == mid
+                for r in scoped(db, ART, g.member, meeting_id=mid)
             ]
             from live.obsidian_retry import KIND as RETRY
-            retries=[{k:r.get(k) for k in ("id","kind","state","attempts","due")} for r in scoped(db,RETRY,g.member) if r["meeting_id"]==mid]
+            retries=[{k:r.get(k) for k in ("id","kind","state","attempts","due")} for r in scoped(db,RETRY,g.member,meeting_id=mid)]
         return jsonify(items=rows,retries=retries)
 
     @api.get("/meetings/<mid>/exports/<jid>")
@@ -493,5 +492,7 @@ def register_obsidian(app, wb, project_minutes):
             close()
     wb.store._obsidian_shutdown = weakref.WeakMethod(service.close)
     weakref.finalize(app, service.index_monitor.close)
-    service.index_monitor.refresh_registrations()
+    service.index_monitor.refresh_registrations(
+        initial_delay=0.0 if app.config.get("TESTING") else 2.0
+    )
     return service

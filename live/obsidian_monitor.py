@@ -121,9 +121,10 @@ class IndexMonitor:
         self.thread = None
         self.closed = False
         self.generation = 0
+        self._defer_until = 0.0
         self.stats = collections.Counter()
 
-    def refresh_registrations(self):
+    def refresh_registrations(self, *, initial_delay=0.0):
         s = self.ref()
         if not s:
             return
@@ -147,8 +148,14 @@ class IndexMonitor:
                             return
                         continue
                     grants[vid] = (principal, epoch)
+            delay = max(0.0, float(initial_delay or 0.0))
             if self.jobs != grants:
                 self.jobs = grants
+                self._defer_until = (time.monotonic() + delay) if delay > 0.0 else 0.0
+                self.generation += 1
+                self.condition.notify_all()
+            elif delay == 0.0 and self._defer_until > 0.0:
+                self._defer_until = 0.0
                 self.generation += 1
                 self.condition.notify_all()
             if grants and (not self.thread or not self.thread.is_alive()):
@@ -161,13 +168,21 @@ class IndexMonitor:
         from live.obsidian_suppression import load
         from live.obsidian_vault import ART, scoped
 
-        def authorize():
+        last_ver = None
+        last_gen = None
+        last_ts = 0.0
+        calls_since_full = 0
+
+        def full_authorize():
+            nonlocal last_ver, last_gen, last_ts, calls_since_full
             with self.condition:
                 require(
                     not self.closed and self.jobs.get(vid) == (p, epoch),
                     "索引计划已撤回",
                     403,
                 )
+                gen = self.generation
+            ver = s.store.write_version
             with s.store.read_transaction() as db:
                 now = s.grant(db, p, vid)
                 require(
@@ -178,8 +193,27 @@ class IndexMonitor:
                     "正文检索许可已变化",
                     403,
                 )
+            last_ver = ver
+            last_gen = gen
+            last_ts = time.monotonic()
+            calls_since_full = 0
 
-        authorize()
+        def authorize():
+            nonlocal calls_since_full
+            if (
+                self.closed
+                or self.generation != last_gen
+                or s.store.write_version != last_ver
+                or calls_since_full >= 256
+                or (time.monotonic() - last_ts) >= 0.15
+            ):
+                full_authorize()
+                return
+            calls_since_full += 1
+
+        authorize.strict = full_authorize
+
+        full_authorize()
         with s.store.read_transaction() as db:
             v = s.grant(db, p, vid)
             records = scoped(db, ART, p, vid)
@@ -189,11 +223,12 @@ class IndexMonitor:
         fs = VaultFS(v["root"], v["identity"])
         idx = s.indexes.get(vid, epoch)
         with idx.lock:
-            authorize()
+            full_authorize()
             idx.next_refresh = 0
             idx.refresh(fs, v["read_folders"], known, lines, authorize, denied)
             stamps = list(idx.stamps)
         signal.replace(fs, v["read_folders"], stamps, authorize, cap=budget)
+        full_authorize()
         self.stats["scans"] += 1
 
     def run(self):
@@ -208,11 +243,15 @@ class IndexMonitor:
                     jobs = self.jobs.copy()
                     changed = generation != self.generation
                     generation = self.generation
+                    defer_until = self._defer_until
                 if changed:
                     for signal in self.signals.values():
                         signal.close()
                     self.signals.clear()
                     self.schedule.clear()
+                    if defer_until > time.monotonic():
+                        for vid in jobs:
+                            self.schedule[vid] = defer_until
                 for ix, (vid, (principal, epoch)) in enumerate(jobs.items()):
                     with self.condition:
                         if self.closed or generation != self.generation:

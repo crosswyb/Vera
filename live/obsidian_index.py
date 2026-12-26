@@ -11,27 +11,60 @@ import unicodedata
 from pathlib import PurePosixPath
 from live.obsidian_relevance import features, score
 
-from live.obsidian_files import fingerprint, is_vera_generated_header
+from live.obsidian_files import VaultFS, fingerprint, is_vera_generated_header
 from live.store import LiveError, require
+
+_TOKEN_RE = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
 
 
 def normalized(s):
-    return unicodedata.normalize("NFKC", s).casefold().strip()
+    if not s.isascii():
+        s = unicodedata.normalize("NFKC", s)
+    return s.casefold().strip()
+
+
+def _tokens_from_normalized(norm_s):
+    tokens = []
+    extend = tokens.extend
+    append = tokens.append
+    for run in _TOKEN_RE.findall(norm_s):
+        if "\u3400" <= run[0] <= "\u9fff":
+            hx = [f"{ord(c):x}" for c in run]
+            extend(["u" + h for h in hx])
+            if len(hx) > 1:
+                extend(["b" + a + b for a, b in zip(hx, hx[1:])])
+        else:
+            append("w" + run)
+    return list(dict.fromkeys(tokens))
 
 
 def token_list(s):
     """FTS tokens for contiguous CJK words and Latin words (no generative expansion)."""
-    tokens = []
-    for run in re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", normalized(s)):
-        if "\u3400" <= run[0] <= "\u9fff":
-            tokens += ["u" + format(ord(c), "x") for c in run]
-            tokens += [
-                "b" + format(ord(a), "x") + format(ord(b), "x")
-                for a, b in zip(run, run[1:])
-            ]
-        else:
-            tokens.append("w" + run)
-    return list(dict.fromkeys(tokens))
+    return _tokens_from_normalized(normalized(s))
+
+
+def _stem_tokens(path):
+    return tuple(_tokens_from_normalized(normalized(PurePosixPath(path).stem)))
+
+
+def _merge_tokens(raw_tokens, stem_tokens):
+    if not stem_tokens:
+        return " ".join(raw_tokens)
+    if not raw_tokens:
+        return " ".join(stem_tokens)
+    seen = set(raw_tokens)
+    extra = [t for t in stem_tokens if t not in seen]
+    if not extra:
+        return " ".join(raw_tokens)
+    return " ".join((*raw_tokens, *extra))
+
+
+def _authorize_strict(authorize):
+    strict = getattr(authorize, "strict", None)
+    if strict is not None:
+        strict()
+    else:
+        authorize()
 
 
 class LocalIndex:
@@ -40,9 +73,34 @@ class LocalIndex:
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.stamps = {}
         self.next_refresh = 0.0
+        self._next_rowid = 1
         try:
             self.conn.execute(
-                "CREATE VIRTUAL TABLE snippets USING fts5(tokens, path UNINDEXED, line UNINDEXED, raw UNINDEXED, mark UNINDEXED)"
+                "CREATE TABLE snippet_files("
+                "id INTEGER PRIMARY KEY, "
+                "path TEXT NOT NULL UNIQUE, "
+                "start_rowid INTEGER NOT NULL, "
+                "end_rowid INTEGER NOT NULL)"
+            )
+            self.conn.execute(
+                "CREATE TABLE snippet_rows("
+                "rowid INTEGER PRIMARY KEY, "
+                "file_id INTEGER NOT NULL, "
+                "line INTEGER NOT NULL, "
+                "raw TEXT NOT NULL, "
+                "mark INTEGER NOT NULL)"
+            )
+            self.conn.execute(
+                "CREATE VIEW snippets AS "
+                "SELECT r.rowid AS rowid, f.path AS path, r.line AS line, r.raw AS raw, r.mark AS mark "
+                "FROM snippet_rows r JOIN snippet_files f ON f.id = r.file_id"
+            )
+            self.conn.execute(
+                "CREATE VIEW snippet_fts_stub AS SELECT rowid, '' AS tokens FROM snippet_rows"
+            )
+            self.conn.execute(
+                "CREATE VIRTUAL TABLE snippets_fts USING fts5("
+                "tokens, content='snippet_fts_stub', content_rowid='rowid')"
             )
         except BaseException:
             self.conn.close()
@@ -54,23 +112,64 @@ class LocalIndex:
                 self.conn.close()
                 self.conn = None
 
+    def _delete_path(self, path):
+        row = self.conn.execute(
+            "SELECT id, start_rowid, end_rowid FROM snippet_files WHERE path=?",
+            (path,),
+        ).fetchone()
+        if row is None:
+            return
+        file_id, start_rid, end_rid = row
+        old_rows = self.conn.execute(
+            "SELECT rowid, raw FROM snippet_rows WHERE rowid >= ? AND rowid < ?",
+            (start_rid, end_rid),
+        ).fetchall()
+        if old_rows:
+            stem_toks = _stem_tokens(path)
+            self.conn.executemany(
+                "INSERT INTO snippets_fts(snippets_fts, rowid, tokens) VALUES('delete',?,?)",
+                (
+                    (rid, _merge_tokens(_tokens_from_normalized(normalized(raw)), stem_toks))
+                    for rid, raw in old_rows
+                ),
+            )
+            self.conn.execute(
+                "DELETE FROM snippet_rows WHERE rowid >= ? AND rowid < ?",
+                (start_rid, end_rid),
+            )
+        self.conn.execute("DELETE FROM snippet_files WHERE id=?", (file_id,))
+
     def refresh(self, fs, folders, knownpaths, fingerprints, authorize, denied=None):
         from live.obsidian_query import body_lines
 
         require(self.conn is not None, "索引已撤销", 403)
         if time.monotonic() < self.next_refresh:
             return
+        _authorize_strict(authorize)
         prev_stamps = dict(self.stamps)
+        prev_next_rowid = self._next_rowid
         seen = set()
         total = 0
+        use_fast_walk = (
+            isinstance(fs, VaultFS)
+            and type(fs).file_stamp is VaultFS.file_stamp
+            and "file_stamp" not in fs.__dict__
+            and type(fs).walk_md is VaultFS.walk_md
+            and "walk_md" not in fs.__dict__
+        )
         try:
-            for path in fs.walk_md(folders, authorize=authorize):
+            if use_fast_walk:
+                entries = fs.walk_md_stamps(folders, authorize=authorize)
+            else:
+                entries = ((path, None) for path in fs.walk_md(folders, authorize=authorize))
+            for path, stamp in entries:
                 # No read outside the declared scope. Recheck before each new file, not only when returning results.
                 authorize()
-                try:
-                    stamp = fs.file_stamp(path)
-                except (OSError, LiveError):
-                    continue
+                if stamp is None:
+                    try:
+                        stamp = fs.file_stamp(path)
+                    except (OSError, LiveError):
+                        continue
                 total += stamp[2]
                 require(
                     total <= 256 * 1024 * 1024,
@@ -81,7 +180,7 @@ class LocalIndex:
                 if self.stamps.get(path) == stamp:
                     continue
                 if path in self.stamps:
-                    self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
+                    self._delete_path(path)
                 try:
                     payload, _ = fs.read(path)
                 except (OSError, LiveError):
@@ -92,38 +191,55 @@ class LocalIndex:
                     self.stamps[path] = stamp
                     continue
                 auto = path in knownpaths or is_vera_generated_header(payload)
+                stem_toks = _stem_tokens(path)
 
-                def rows():
-                    # A pasted boilerplate repeated 200 times on one page should not build 200 index rows.
-                    indexed = set()
-                    for ix, raw in body_lines(payload):
-                        if denied and denied.line(raw):
-                            continue
-                        h = fingerprint(normalized(raw).encode())
-                        if h in indexed:
-                            continue
-                        indexed.add(h)
-                        lineage = 2 if h in fingerprints else int(auto)
-                        yield (
-                            " ".join(token_list(raw + " " + PurePosixPath(path).stem)),
-                            path,
-                            ix,
-                            raw,
-                            lineage,
-                        )
+                # A pasted boilerplate repeated 200 times on one page should not build 200 index rows.
+                indexed = set()
+                fts_rows = []
+                meta_rows = []
+                start_rid = self._next_rowid
+                rid = start_rid
+                for ix, raw in body_lines(payload):
+                    if denied and denied.line(raw):
+                        continue
+                    norm_raw = normalized(raw)
+                    h = fingerprint(norm_raw.encode())
+                    if h in indexed:
+                        continue
+                    indexed.add(h)
+                    lineage = 2 if h in fingerprints else int(auto)
+                    toks = _merge_tokens(_tokens_from_normalized(norm_raw), stem_toks)
+                    fts_rows.append((rid, toks))
+                    meta_rows.append((rid, ix, raw, lineage))
+                    rid += 1
 
-                self.conn.executemany("INSERT INTO snippets VALUES(?,?,?,?,?)", rows())
+                if fts_rows:
+                    self._next_rowid = rid
+                    file_id = self.conn.execute(
+                        "INSERT INTO snippet_files(path, start_rowid, end_rowid) VALUES(?,?,?)",
+                        (path, start_rid, rid),
+                    ).lastrowid
+                    self.conn.executemany(
+                        "INSERT INTO snippet_rows(rowid, file_id, line, raw, mark) VALUES(?,?,?,?,?)",
+                        ((r_id, file_id, ix, raw, lineage) for r_id, ix, raw, lineage in meta_rows),
+                    )
+                    self.conn.executemany(
+                        "INSERT INTO snippets_fts(rowid, tokens) VALUES(?,?)",
+                        fts_rows,
+                    )
                 self.stamps[path] = stamp
             gone = self.stamps.keys() - seen
             for path in gone:
-                self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
+                self._delete_path(path)
                 self.stamps.pop(path, None)
+            _authorize_strict(authorize)
             self.conn.commit()
             self.next_refresh = time.monotonic() + 5.0
         except BaseException:
             if self.conn is not None:
                 self.conn.rollback()
             self.stamps = prev_stamps
+            self._next_rowid = prev_next_rowid
             raise
 
     def page(
@@ -173,7 +289,12 @@ class LocalIndex:
             for ignored in range(8):
                 base = pos // window * window
                 fetched = self.conn.execute(
-                    "SELECT path,line,raw,mark FROM snippets WHERE snippets MATCH ? ORDER BY rank,rowid LIMIT ? OFFSET ?",
+                    "SELECT sf.path, r.line, r.raw, r.mark "
+                    "FROM snippets_fts f "
+                    "JOIN snippet_rows r ON r.rowid = f.rowid "
+                    "JOIN snippet_files sf ON sf.id = r.file_id "
+                    "WHERE snippets_fts MATCH ? "
+                    "ORDER BY f.rank, f.rowid LIMIT ? OFFSET ?",
                     (expr, window + 1, base),
                 ).fetchall()
                 block = fetched[:window]
@@ -223,7 +344,7 @@ class LocalIndex:
                 complete = pos - base >= len(block) and len(fetched) <= window
                 if len(hits) >= limit or complete:
                     break
-            authorize()
+            _authorize_strict(authorize)
             return {
                 "results": hits,
                 "next_cursor": None if complete else pos,

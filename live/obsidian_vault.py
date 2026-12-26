@@ -53,12 +53,15 @@ OUTPUTS = (
 AUTO_OUTPUTS = ("minutes", "personal", "verification", "transcript", "note", "audio")
 
 
-def scoped(db, kind, principal, vault=None):
+def scoped(db, kind, principal, vault=None, *, meeting_id=None):
     query = "SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
     args = [kind, principal["project_id"], principal["id"]]
     if vault is not None:
         query += " AND json_extract(data,'$.vault_id')=?"
         args.append(vault)
+    if meeting_id is not None:
+        query += " AND json_extract(data, '$.meeting_id')=?"
+        args.append(meeting_id)
     return [json.loads(row[0]) for row in db.execute(query, args)]
 
 
@@ -1104,11 +1107,11 @@ class VaultService:
                     existing_roots.append(root)
             except (OSError, LiveError):
                 continue
-        for other_path in fs.walk_md(existing_roots):
+        for other_path, other_stamp in fs.walk_md_stamps(existing_roots):
             if other_path == receipt["path"]:
                 continue
             try:
-                if list(fs.file_stamp(other_path)[:2]) == identity:
+                if list(other_stamp[:2]) == identity:
                     continue
                 hdr = fs.read_header(other_path)
             except (OSError, LiveError):
@@ -1160,12 +1163,20 @@ class VaultService:
                 "会议投影已变，请重新预览",
                 409,
             )
-            rows = [
-                r
-                for r in scoped(db, ART, p, vid)
-                if r["meeting_id"] == mid
-                or (kind == "knowledge" and r["series"] == series)
-            ]
+            if kind == "knowledge":
+                rows = [
+                    json.loads(row[0])
+                    for row in db.execute(
+                        "SELECT data FROM records WHERE kind=? "
+                        "AND json_extract(data,'$.project_id')=? "
+                        "AND json_extract(data,'$.owner')=? "
+                        "AND json_extract(data,'$.vault_id')=? "
+                        "AND (json_extract(data, '$.meeting_id')=? OR json_extract(data,'$.series')=?)",
+                        (ART, p["project_id"], p["id"], vid, mid, series),
+                    )
+                ]
+            else:
+                rows = scoped(db, ART, p, vid, meeting_id=mid)
             same = sorted(
                 (r for r in rows if r["series"] == series), key=lambda r: r["rev"]
             )
@@ -1418,7 +1429,7 @@ class VaultService:
 
                 conflicting = [
                     other
-                    for other in scoped(db, ART, p, vid)
+                    for other in rows
                     if other["id"] != rec["id"]
                     and other["meeting_id"] == mid
                     and (
@@ -1537,22 +1548,22 @@ class VaultService:
                 return saved(r)
             if r["phase"] == "prepared":
                 # Include prior durable publication intents, not only confirmed receipts.
-                existing = {
-                    a
-                    for other in scoped(db, ART, p, vid)
-                    if other["id"] != r["id"]
-                    and other["meeting_id"] == mid
-                    and (
-                        other["state"] == "written"
-                        or other.get("phase") == "publishing"
+                if r.get("anchors"):
+                    existing = {
+                        a
+                        for other in scoped(db, ART, p, vid, meeting_id=mid)
+                        if other["id"] != r["id"]
+                        and (
+                            other["state"] == "written"
+                            or other.get("phase") == "publishing"
+                        )
+                        for a in other.get("anchors", {})
+                    }
+                    require(
+                        not existing.intersection(r["anchors"]),
+                        "另一文件已预约同一任务，需核对首次位置",
+                        409,
                     )
-                    for a in other.get("anchors", {})
-                }
-                require(
-                    not existing.intersection(r["anchors"]),
-                    "另一文件已预约同一任务，需核对首次位置",
-                    409,
-                )
                 r["phase"] = "publishing"
                 self.store._put(db, ART, r["id"], r)
                 this_call_will_publish = True

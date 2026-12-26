@@ -22,6 +22,40 @@ FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
 BAD = re.compile(r'[\x00-\x1f\x7f\\:*?"<>|#^\[\]]')
 _VERA_ID_RE = re.compile(r"[a-f0-9]{30}\Z")
 
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_VOL_UUID_ATTRS = struct.pack("=HHIIIII", 5, 0, 0, 0x80000000 | 0x00040000, 0, 0, 0)
+if sys.platform == "darwin":
+    _EXCLUSIVE_RENAME_FN = getattr(_LIBC, "renameatx_np", None)
+    _EXCLUSIVE_RENAME_FLAG = 0x4  # Darwin sys/stdio.h RENAME_EXCL
+    _FGETATTRLIST_FN = getattr(_LIBC, "fgetattrlist", None)
+    if _FGETATTRLIST_FN is not None:
+        _FGETATTRLIST_FN.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint,
+        ]
+        _FGETATTRLIST_FN.restype = ctypes.c_int
+elif sys.platform.startswith("linux"):
+    _EXCLUSIVE_RENAME_FN = getattr(_LIBC, "renameat2", None)
+    _EXCLUSIVE_RENAME_FLAG = 1  # Linux RENAME_NOREPLACE
+    _FGETATTRLIST_FN = None
+else:
+    _EXCLUSIVE_RENAME_FN = None
+    _EXCLUSIVE_RENAME_FLAG = 0
+    _FGETATTRLIST_FN = None
+
+if _EXCLUSIVE_RENAME_FN is not None:
+    _EXCLUSIVE_RENAME_FN.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    _EXCLUSIVE_RENAME_FN.restype = ctypes.c_int
+
 
 def parse_yaml_scalar(val):
     """Parse a single-line YAML scalar (double-quoted, single-quoted, or unquoted) with optional trailing # comment."""
@@ -269,38 +303,32 @@ def paths_overlap(a, b):
 
 def exclusive_move(fd, source, dest):
     """Atomic no-replace. No emulation with check+overwrite or copy."""
-    lib = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        fn, flag = (
-            getattr(lib, "renameatx_np", None),
-            0x4,
-        )  # Darwin sys/stdio.h RENAME_EXCL
-    elif sys.platform.startswith("linux"):
-        fn, flag = getattr(lib, "renameat2", None), 1  # Linux RENAME_NOREPLACE
-    else:
-        fn, flag = None, 0
-    require(fn is not None, "此文件系统环境不支持排他发布，请暂停写入", 409)
-    fn.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    fn.restype = ctypes.c_int
-    if fn(fd, os.fsencode(source), fd, os.fsencode(dest), flag) != 0:
+    require(
+        _EXCLUSIVE_RENAME_FN is not None,
+        "此文件系统环境不支持排他发布，请暂停写入",
+        409,
+    )
+    if (
+        _EXCLUSIVE_RENAME_FN(
+            fd,
+            os.fsencode(source),
+            fd,
+            os.fsencode(dest),
+            _EXCLUSIVE_RENAME_FLAG,
+        )
+        != 0
+    ):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
 
 
 def volume_uuid(fd):
     """Read the persistent macOS volume identifier from the open directory."""
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or _FGETATTRLIST_FN is None:
         return None
     # sys/attr.h: ATTR_BIT_MAP_COUNT, ATTR_VOL_INFO | ATTR_VOL_UUID.
-    attrs = struct.pack("=HHIIIII", 5, 0, 0, 0x80000000 | 0x00040000, 0, 0, 0)
     result = ctypes.create_string_buffer(20)
-    if ctypes.CDLL(None).fgetattrlist(fd, attrs, result, len(result), 0):
+    if _FGETATTRLIST_FN(fd, _VOL_UUID_ATTRS, result, len(result), 0):
         return None
     size, uuid = struct.unpack("=I16s", result.raw)
     return uuid.hex() if size == len(result) and any(uuid) else None
@@ -622,3 +650,72 @@ class VaultFS:
                                     409,
                                 )
                                 yield item
+
+    def walk_md_stamps(self, folders, *, limit=10000, authorize=None):
+        """Enumerate Markdown paths and verified file stamps directly from each verified dir_fd."""
+        visited, seen = set(), set()
+        pending = [(rel, True) for rel in reversed(folders)]
+        expected_dev = self.identity[0]
+        uid = os.geteuid()
+        while pending:
+            if authorize:
+                authorize()
+            rel, is_root = pending.pop()
+            if rel in visited:
+                continue
+            visited.add(rel)
+            require(len(visited) <= 10000, "子目录超过本次限制，请缩小范围", 409)
+            try:
+                folder_ctx = self.folder(rel)
+                fd = folder_ctx.__enter__()
+            except FileNotFoundError:
+                if is_root:
+                    raise
+                continue
+            try:
+                depth = rel.count("/") + 1
+                with os.scandir(fd) as entries:
+                    for index, ent in enumerate(entries):
+                        if authorize and index and index % 128 == 0:
+                            authorize()
+                        name = ent.name
+                        if name.startswith(".") or BAD.search(name):
+                            continue
+                        if ent.is_symlink():
+                            continue
+                        if ent.is_dir(follow_symlinks=False):
+                            pending.append((rel + "/" + name, False))
+                        elif name.lower().endswith(".md") and ent.is_file(
+                            follow_symlinks=False
+                        ):
+                            item = rel + "/" + name
+                            if item in seen:
+                                continue
+                            seen.add(item)
+                            require(
+                                len(seen) <= limit,
+                                "文件超过本次限制，请缩小范围",
+                                409,
+                            )
+                            if (
+                                depth >= 14
+                                or len(item) > 1024
+                                or name != name.strip(" .")
+                                or len(name.encode()) > 240
+                            ):
+                                continue
+                            try:
+                                st = ent.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if not (
+                                stat.S_ISREG(st.st_mode)
+                                and st.st_dev == expected_dev
+                                and st.st_nlink == 1
+                                and st.st_uid == uid
+                                and st.st_size <= MAX_NOTE
+                            ):
+                                continue
+                            yield item, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            finally:
+                folder_ctx.__exit__(None, None, None)
