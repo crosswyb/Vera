@@ -621,8 +621,12 @@ class MeetingAskEvidence:
             return any(_named_meeting(question, meeting["title"])
                        for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]))
 
-    def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True, known_max_df=None):
-        if known_max_df is None or known_max_df > _FTS_BM25_MAX_DF:
+    def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True, known_max_df=None, use_bm25=None):
+        if use_bm25 is True:
+            order_by = "bm25(wb_segment_fts), rowid DESC"
+        elif use_bm25 is False:
+            order_by = "rowid DESC"
+        elif known_max_df is None or known_max_df > _FTS_BM25_MAX_DF:
             df_probe = db.execute(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT ?)",
                 (fts_query, _FTS_BM25_MAX_DF + 1),
@@ -652,10 +656,11 @@ class MeetingAskEvidence:
             (fts_query, json.dumps(list(allowed_mids)), limit),
         ).fetchall()
 
-    def _probe_fts_token_df(self, db, tokens):
+    def _probe_fts_token_df(self, db, tokens, *, cap=_FTS_RARE_DF_CAP + 1):
         """Bounded posting-list probe per token in one SQL round-trip without touching docsize/content."""
         probe = tokens[:_FTS_DF_PROBE_MAX_TOKENS]
-        cap = _FTS_RARE_DF_CAP + 1
+        if not probe:
+            return []
         exprs = ", ".join(
             f"(SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT {cap}))"
             for _ in probe
@@ -730,9 +735,9 @@ class MeetingAskEvidence:
 
             phase1_matched_meaningful = False
             selective_truncated = False
+            chosen_sel = []
             if selective:
                 selective.sort()
-                chosen_sel = []
                 budget = 0
                 for cnt, tok in selective:
                     if chosen_sel and budget + cnt > _FTS_SELECTIVE_DF_BUDGET:
@@ -773,11 +778,90 @@ class MeetingAskEvidence:
                 if phase1_conj is not None:
                     absorb(self._run_fts_query(db, phase1_conj, allowed_mids, _FTS_PHASE1_LIMIT))
                 if len(hits_by_mid) < _FTS_PHASE1_MIN_MEETINGS:
-                    phase2 = " OR ".join(f'"{tok}"' for tok in tokens)
-                    rows = self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=False)
-                    added = absorb(rows)
-                    if len(added) < min(32, len(rows)) and len(rows) == _FTS_PHASE2_LIMIT:
-                        absorb(self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=True))
+                    def run_phase2_query(fts_query, limit, *, known_max_df=None, use_bm25=None):
+                        if limit <= 0:
+                            return
+                        rows = self._run_fts_query(
+                            db, fts_query, allowed_mids, limit,
+                            filter_mid_in_sql=False, known_max_df=known_max_df, use_bm25=use_bm25,
+                        )
+                        added = absorb(rows)
+                        if len(added) < min(32, len(rows)) and len(rows) == limit:
+                            absorb(
+                                self._run_fts_query(
+                                    db, fts_query, allowed_mids, limit,
+                                    filter_mid_in_sql=True, known_max_df=known_max_df, use_bm25=use_bm25,
+                                )
+                            )
+
+                    # Partition overflow tokens into BM25-safe (df <= _FTS_BM25_MAX_DF) vs
+                    # ubiquitous (df > _FTS_BM25_MAX_DF) so ubiquitous terms never force
+                    # medium-rare historical terms into recency-only `ORDER BY rowid DESC`.
+                    overflow_probed = [tok for tok, cnt in token_dfs if cnt > _FTS_RARE_DF_CAP]
+                    bm25_candidates = list(selective[len(chosen_sel):])
+                    high_df_tokens = []
+                    proven_high_df = False
+                    if overflow_probed:
+                        for tok, cnt in self._probe_fts_token_df(
+                            db, overflow_probed, cap=_FTS_BM25_MAX_DF + 1
+                        ):
+                            if 0 < cnt <= _FTS_BM25_MAX_DF:
+                                bm25_candidates.append((cnt, tok))
+                            elif cnt > _FTS_BM25_MAX_DF:
+                                high_df_tokens.append(tok)
+                                proven_high_df = True
+                    if len(ordered_probe) > _FTS_DF_PROBE_MAX_TOKENS:
+                        high_df_tokens.extend(ordered_probe[_FTS_DF_PROBE_MAX_TOKENS:])
+
+                    if bm25_candidates:
+                        bm25_candidates.sort(
+                            key=lambda item: (
+                                item[1] not in required_primary_tokens,
+                                item[1] in _COMMON_TERMS,
+                                item[0],
+                                item[1],
+                            )
+                        )
+                        idx = 0
+                        batches = 0
+                        while idx < len(bm25_candidates) and batches < 2:
+                            batch_tokens = []
+                            batch_budget = 0
+                            while idx < len(bm25_candidates):
+                                cnt, tok = bm25_candidates[idx]
+                                if batch_tokens and batch_budget + cnt > _FTS_BM25_MAX_DF:
+                                    break
+                                batch_tokens.append(tok)
+                                batch_budget += cnt
+                                idx += 1
+                            bm25_limit = (
+                                _FTS_PHASE2_LIMIT
+                                if batches == 0
+                                else max(0, _FTS_PHASE2_LIMIT - len(seen_keys))
+                            )
+                            if bm25_limit <= 0:
+                                break
+                            bm25_query = " OR ".join(f'"{tok}"' for tok in batch_tokens)
+                            run_phase2_query(bm25_query, bm25_limit, known_max_df=batch_budget)
+                            batches += 1
+                            if (
+                                len(hits_by_mid) >= _FTS_PHASE1_MIN_MEETINGS
+                                and len(seen_keys) >= _FTS_PHASE2_LIMIT
+                            ):
+                                break
+
+                    if high_df_tokens:
+                        remaining = _FTS_PHASE2_LIMIT - len(seen_keys)
+                        ubiq_limit = remaining
+                        if ubiq_limit <= 0 and any(tok in required_primary_tokens for tok in high_df_tokens):
+                            ubiq_limit = min(100, _FTS_PHASE2_LIMIT)
+                        if ubiq_limit > 0:
+                            ubiq_query = " OR ".join(f'"{tok}"' for tok in high_df_tokens)
+                            run_phase2_query(
+                                ubiq_query,
+                                ubiq_limit,
+                                use_bm25=False if proven_high_df else None,
+                            )
 
             fetch_keys = list(seen_keys)
             if memory_anchors:

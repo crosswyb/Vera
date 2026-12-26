@@ -773,6 +773,61 @@ class LiveStore:
                             FROM wb_local_material_maintenance WHERE id=1""").fetchone()
         return bool(row and row[0] > row[1])
 
+    WB_META_INDEX_SPECS = {
+        "wb_segment": (
+            "wb_segment_meta",
+            frozenset(("trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5")),
+            frozenset((
+                "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
+                "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
+                "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
+                "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
+            )),
+        ),
+        "wb_question": (
+            "wb_question_meta",
+            frozenset(("trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2")),
+            frozenset(("trg_wb_q_meta_ins", "trg_wb_q_meta_upd", "trg_wb_q_meta_del")),
+        ),
+        "wb_document": (
+            "wb_document_meta",
+            frozenset(("trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2")),
+            frozenset(("trg_wb_d_meta_ins", "trg_wb_d_meta_upd", "trg_wb_d_meta_del")),
+        ),
+    }
+
+    @classmethod
+    def meta_index_trusted(cls, db, kind, *, existing_triggers=None, existing_tables=None):
+        """Verify derived meta table exists, all expected triggers exist on ``records``
+        (with no legacy triggers), row count matches ``records``, and no NULL meeting_id
+        rows exist. Used before trusting meta-index subqueries for privacy-critical deletes."""
+        spec = cls.WB_META_INDEX_SPECS.get(kind)
+        if spec is None:
+            return False
+        meta_tbl, expected_trgs, legacy_trgs = spec
+        if existing_tables is None:
+            existing_tables = {
+                r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        if meta_tbl not in existing_tables:
+            return False
+        if existing_triggers is None:
+            existing_triggers = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='records'"
+                )
+            }
+        if not (expected_trgs <= existing_triggers) or bool(legacy_trgs & existing_triggers):
+            return False
+        meta_count, rec_count, has_null_mid = db.execute(
+            f"SELECT (SELECT COUNT(*) FROM {meta_tbl}), "
+            "(SELECT COUNT(*) FROM records WHERE kind=?), "
+            f"(SELECT 1 FROM {meta_tbl} WHERE meeting_id IS NULL LIMIT 1)",
+            (kind,),
+        ).fetchone()
+        return meta_count == rec_count and has_null_mid is None
+
     @staticmethod
     def _init_derived_schema(db):
         db.execute("""CREATE TABLE IF NOT EXISTS wb_question_meta(
@@ -802,22 +857,15 @@ class LiveStore:
 
         # Pure built-in SQL triggers using ON CONFLICT DO UPDATE (safe under outer ON CONFLICT statements).
         expected_triggers = {
-            "trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2",
-            "trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2",
-            "trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5",
             "trg_wb_auth_meta_ins", "trg_wb_auth_meta_upd", "trg_wb_auth_meta_del",
         }
-        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         # An older app can recreate V4 alongside V5. Upgrade again even if
         # every current trigger is present, so interim writes stay out of FTS.
-        legacy_triggers = {
-            "trg_wb_q_meta_ins", "trg_wb_q_meta_upd", "trg_wb_q_meta_del",
-            "trg_wb_d_meta_ins", "trg_wb_d_meta_upd", "trg_wb_d_meta_del",
-            "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
-            "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
-            "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
-            "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
-        }
+        legacy_triggers = set()
+        for _, exp_trgs, leg_trgs in LiveStore.WB_META_INDEX_SPECS.values():
+            expected_triggers |= exp_trgs
+            legacy_triggers |= leg_trgs
+        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         triggers_rebuilt = not expected_triggers <= existing_triggers or bool(legacy_triggers & existing_triggers)
         if triggers_rebuilt:
             for name in sorted((legacy_triggers | expected_triggers) & existing_triggers):

@@ -1103,15 +1103,105 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
-                    (mid + ":", mid + ";"),
+                existing_triggers = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='records'"
+                    )
+                }
+                existing_tables = {
+                    r[0]
+                    for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                seg_meta_ok = self.store.meta_index_trusted(
+                    db, "wb_segment", existing_triggers=existing_triggers, existing_tables=existing_tables
                 )
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_segment' AND id IN "
-                    "(SELECT id FROM wb_segment_meta WHERE meeting_id=?)",
-                    (mid,),
+                q_meta_ok = self.store.meta_index_trusted(
+                    db, "wb_question", existing_triggers=existing_triggers, existing_tables=existing_tables
                 )
+                d_meta_ok = self.store.meta_index_trusted(
+                    db, "wb_document", existing_triggers=existing_triggers, existing_tables=existing_tables
+                )
+                if seg_meta_ok:
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
+                        (mid + ":", mid + ";"),
+                    )
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_segment' AND id IN "
+                        "(SELECT id FROM wb_segment_meta WHERE meeting_id=?)",
+                        (mid,),
+                    )
+                else:
+                    # Trigger drift or row-count divergence: explicitly scrub derived
+                    # meta/FTS tables (in case del trigger is missing) and fall back to
+                    # json_extract so zero deleted-meeting rows can survive.
+                    if "wb_segment_meta" in existing_tables:
+                        db.execute("DELETE FROM wb_segment_meta WHERE meeting_id=?", (mid,))
+                        db.execute(
+                            "DELETE FROM wb_segment_meta WHERE id>=? AND id<?",
+                            (mid + ":", mid + ";"),
+                        )
+                        db.execute(
+                            "DELETE FROM wb_segment_meta WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?)",
+                            (mid,),
+                        )
+                    if "wb_segment_fts" in existing_tables and "wb_segment_fts_state" in existing_tables:
+                        fts_keys = [
+                            r[0]
+                            for r in db.execute(
+                                "SELECT seg_key FROM wb_segment_fts WHERE mid=?", (mid,)
+                            ).fetchall()
+                        ]
+                        db.execute("DELETE FROM wb_segment_fts WHERE mid=?", (mid,))
+                        db.execute(
+                            "DELETE FROM wb_segment_fts WHERE rowid IN "
+                            "(SELECT rowid FROM wb_segment_fts_state WHERE id>=? AND id<?)",
+                            (mid + ":", mid + ";"),
+                        )
+                        db.execute(
+                            "DELETE FROM wb_segment_fts WHERE rowid IN ("
+                            "SELECT rowid FROM wb_segment_fts_state WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?))",
+                            (mid,),
+                        )
+                        db.execute(
+                            "DELETE FROM wb_segment_fts_state WHERE id>=? AND id<?",
+                            (mid + ":", mid + ";"),
+                        )
+                        db.execute(
+                            "DELETE FROM wb_segment_fts_state WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?)",
+                            (mid,),
+                        )
+                        for offset in range(0, len(fts_keys), 400):
+                            chunk = fts_keys[offset:offset + 400]
+                            placeholders = ",".join("?" for _ in chunk)
+                            db.execute(
+                                f"DELETE FROM wb_segment_fts_state WHERE id IN ({placeholders})",
+                                chunk,
+                            )
+                    elif "wb_segment_fts" in existing_tables:
+                        db.execute("DELETE FROM wb_segment_fts WHERE mid=?", (mid,))
+                    elif "wb_segment_fts_state" in existing_tables:
+                        db.execute(
+                            "DELETE FROM wb_segment_fts_state WHERE id>=? AND id<?",
+                            (mid + ":", mid + ";"),
+                        )
+                        db.execute(
+                            "DELETE FROM wb_segment_fts_state WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?)",
+                            (mid,),
+                        )
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
+                        (mid + ":", mid + ";"),
+                    )
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?",
+                        (mid,),
+                    )
                 db.execute(
                     "DELETE FROM records WHERE kind='wb_retranscript' AND id>=? AND id<?",
                     (mid + ":", mid + ";"),
@@ -1131,16 +1221,42 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 # Use the same owner-scoped fence for any late job, not a broad
                 # cleanup by meeting id. This does not resurrect earlier receipts.
                 fence_deleted_meeting(db, mid, m["project_id"])
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_question' AND id IN "
-                    "(SELECT id FROM wb_question_meta WHERE meeting_id=?)",
-                    (mid,),
-                )
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_document' AND id IN "
-                    "(SELECT id FROM wb_document_meta WHERE meeting_id=?)",
-                    (mid,),
-                )
+                if q_meta_ok:
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_question' AND id IN "
+                        "(SELECT id FROM wb_question_meta WHERE meeting_id=?)",
+                        (mid,),
+                    )
+                else:
+                    if "wb_question_meta" in existing_tables:
+                        db.execute("DELETE FROM wb_question_meta WHERE meeting_id=?", (mid,))
+                        db.execute(
+                            "DELETE FROM wb_question_meta WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_question' AND json_extract(data,'$.meeting_id')=?)",
+                            (mid,),
+                        )
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_question' AND json_extract(data,'$.meeting_id')=?",
+                        (mid,),
+                    )
+                if d_meta_ok:
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_document' AND id IN "
+                        "(SELECT id FROM wb_document_meta WHERE meeting_id=?)",
+                        (mid,),
+                    )
+                else:
+                    if "wb_document_meta" in existing_tables:
+                        db.execute("DELETE FROM wb_document_meta WHERE meeting_id=?", (mid,))
+                        db.execute(
+                            "DELETE FROM wb_document_meta WHERE id IN "
+                            "(SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.meeting_id')=?)",
+                            (mid,),
+                        )
+                    db.execute(
+                        "DELETE FROM records WHERE kind='wb_document' AND json_extract(data,'$.meeting_id')=?",
+                        (mid,),
+                    )
                 db.execute(
                     "DELETE FROM records WHERE kind='wb_question_source_text' AND json_extract(data,'$.meeting_id')=?",
                     (mid,),
@@ -1153,7 +1269,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "DELETE FROM records WHERE kind='wb_detection_action' AND json_extract(data,'$.meeting_id')=?",
                     (mid,),
                 )
-                self.store.optimize_segment_fts(db, incremental=True)
+                if "wb_segment_fts" in existing_tables:
+                    self.store.optimize_segment_fts(db, incremental=True)
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
