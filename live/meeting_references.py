@@ -47,12 +47,48 @@ _PASSAGE_META_INDEXES = {
     "idx_wb_local_passage_meta_chunk",
     "idx_wb_local_passage_meta_ord",
 }
+_LOCAL_SEARCH_META_CHUNK_LIMIT = 2000
+
+
+def _has_non_ascii_cased(text):
+    return any(ord(c) > 127 and (c.lower() != c.upper() or c.casefold() != c) for c in text)
 
 
 def _has_passage_meta_table(db):
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage_meta'"
     ).fetchone() is not None
+
+
+def _has_fts_docsize_table(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage_docsize'"
+    ).fetchone() is not None
+
+
+def _fts_passage_stats(db):
+    if _has_fts_docsize_table(db):
+        row = db.execute(
+            "SELECT (SELECT COUNT(*) FROM wb_local_passage_docsize), "
+            "COALESCE((SELECT MAX(id) FROM wb_local_passage_docsize), 0)"
+        ).fetchone()
+        return row[0], row[1]
+    row = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()
+    return row[0], row[1]
+
+
+def _fts_max_rowid(db):
+    if _has_fts_docsize_table(db):
+        return db.execute("SELECT COALESCE(MAX(id), 0) FROM wb_local_passage_docsize").fetchone()[0]
+    return db.execute("SELECT COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()[0]
+
+
+def _meta_passage_stats(db):
+    row = db.execute(
+        "SELECT (SELECT COUNT(*) FROM wb_local_passage_meta), "
+        "COALESCE((SELECT MAX(passage_rowid) FROM wb_local_passage_meta), 0)"
+    ).fetchone()
+    return row[0], row[1]
 
 
 def _passage_meta_synced(db):
@@ -70,9 +106,7 @@ def _passage_meta_synced(db):
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
     ).fetchone() is None:
         return True
-    fts_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()
-    meta_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()
-    return (fts_stat[0], fts_stat[1]) == (meta_stat[0], meta_stat[1])
+    return _fts_passage_stats(db) == _meta_passage_stats(db)
 
 
 def _ensure_passage_meta(db):
@@ -83,9 +117,7 @@ def _ensure_passage_meta(db):
     db.execute(_PASSAGE_META_DDL)
     db.execute(_PASSAGE_META_IDX_CHUNK)
     db.execute(_PASSAGE_META_IDX_ORD)
-    fts_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()
-    meta_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()
-    if (fts_stat[0], fts_stat[1]) != (meta_stat[0], meta_stat[1]):
+    if _fts_passage_stats(db) != _meta_passage_stats(db):
         db.execute(
             "DELETE FROM wb_local_passage_meta WHERE passage_rowid NOT IN (SELECT rowid FROM wb_local_passage)"
         )
@@ -184,7 +216,7 @@ class MeetingReferences:
                        (doc_id,meeting_id,file_name,chunk_count,created_at,extraction_note) VALUES(?,?,?,?,?,?)""",
                        (doc_id, mid, name, len(parsed.chunks), time.time(), parsed.warning))
             base_rowid = max(
-                db.execute("SELECT COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()[0],
+                _fts_max_rowid(db),
                 db.execute("SELECT COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()[0],
             )
             rows = [
@@ -211,9 +243,43 @@ class MeetingReferences:
         # web queries or model prompts.
         with self.store.read_transaction() as db:
             self._owner(db, principal, mid)
-            searched = {row[0] for row in db.execute(
-                "SELECT doc_id FROM wb_local_material WHERE meeting_id=?", (mid,))}
-            if len(query) >= 3:
+            mat_rows = db.execute(
+                "SELECT doc_id, chunk_count FROM wb_local_material WHERE meeting_id=?",
+                (mid,),
+            ).fetchall()
+            searched = {row[0] for row in mat_rows}
+            total_chunks = sum(int(row[1] or 0) for row in mat_rows)
+            if not searched:
+                hits = []
+            elif len(query) < 3:
+                hits = [dict(r) for r in db.execute("""
+                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
+                    FROM wb_local_material d JOIN wb_local_passage_meta p
+                      ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
+                    WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
+                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
+            elif total_chunks <= _LOCAL_SEARCH_META_CHUNK_LIMIT and _has_passage_meta_table(db):
+                if _has_non_ascii_cased(query):
+                    q_lower = query.lower()
+                    hits = []
+                    for r in db.execute("""
+                        SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
+                        FROM wb_local_material d JOIN wb_local_passage_meta p
+                          ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
+                        WHERE d.meeting_id=?
+                        ORDER BY d.created_at, p.ordinal""", (mid,)):
+                        if q_lower in r["text"].lower():
+                            hits.append(dict(r))
+                            if len(hits) >= 31:
+                                break
+                else:
+                    hits = [dict(r) for r in db.execute("""
+                        SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
+                        FROM wb_local_material d JOIN wb_local_passage_meta p
+                          ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
+                        WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
+                        ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
+            else:
                 term = '"' + query.replace('"', '""') + '"'
                 hits = [dict(r) for r in db.execute("""
                     SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
@@ -221,13 +287,6 @@ class MeetingReferences:
                       ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
                     WHERE p.meeting_id=? AND p.text MATCH ?
                     ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
-            else:
-                hits = [dict(r) for r in db.execute("""
-                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                    FROM wb_local_material d JOIN wb_local_passage_meta p
-                      ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
-                    WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
-                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
         # Filtering after LIMIT can discard every hit while another document
         # still matches. Reject the entire stale snapshot, including its count.
         current = self.list_for_meeting(principal, mid)
