@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, type ReactNode } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRightLeft,
   FileAudio2,
@@ -223,7 +223,9 @@ function StartMeetingDialogInner({
   const needsConsent = scope === 'real' && speechScope.requiresConsent
   const unavailable = scope === 'real' && cloudSettingsMissing(settings, speechScope)
 
-  useEffect(() => {
+  // Reset each consent draft before its controls become interactive. A passive
+  // reset can run after the first click and undo a grant or a revocation.
+  useLayoutEffect(() => {
     if (open) {
       const now = new Date()
       const pad = (n: number) => String(n).padStart(2, '0')
@@ -239,21 +241,21 @@ function StartMeetingDialogInner({
     }
   }, [open])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setAudioSource(defaultAudioSource)
   }, [defaultAudioSource])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApproved(undefined)
     setApprovedSearch(undefined)
   }, [recipient?.recipient_id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApprovedSearch(undefined)
   }, [searchRecipient?.recipient_id])
 
   // Clear consent whenever speech destination or source changes
-  useEffect(() => {
+  useLayoutEffect(() => {
     setUploadAgreed(false)
   }, [speechScope.signature, speechScope.revision, inputVersion, scope])
 
@@ -570,7 +572,7 @@ function ImportAudioDialogInner({
   const differentRecording = Boolean(expectedAudioDigest && audioFile && expectedAudioDigest !== audioFile.digest)
   const focusRef = useQuietDialogFocus(open)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       titleEdited.current = false
       setTitle('')
@@ -583,27 +585,27 @@ function ImportAudioDialogInner({
 
   const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature, speechScope.revision, inputVersion])
   const uploadAgreed = approvedUpload === uploadKey
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApprovedUpload(undefined)
   }, [uploadKey])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApproved(priorApproved)
     setApprovedSearch(priorApprovedSearch)
   }, [open, priorApproved, recipient?.recipient_id, retranscribeMeetingId])
 
   // Replacing the file clears new grants, but never restores a meeting
   // permission that the user explicitly unchecked in this draft.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!priorApproved) setApproved(undefined)
     if (!priorApprovedSearch) setApprovedSearch(undefined)
   }, [audioFile?.id, audioFile?.digest, priorApproved, priorApprovedSearch])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setApprovedSearch(priorApprovedSearch)
   }, [priorApprovedSearch, searchRecipient?.recipient_id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       setError('')
       setApprovedUpload(undefined)
@@ -834,12 +836,12 @@ function SpeechConsentDialogInner({
   const focusRef = useQuietDialogFocus(open)
   const isFileScope = scope?.kind === 'file'
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setAgreed(false)
       setError('')
     }
-  }, [open, scope?.signature])
+  }, [open, scope?.signature, scope?.revision])
 
   const handleConfirm = async () => {
     if (!agreed || busy) return
@@ -954,7 +956,7 @@ function PermissionsDialogInner({
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setApproved(prior)
       setApprovedSearch(priorSearch)
