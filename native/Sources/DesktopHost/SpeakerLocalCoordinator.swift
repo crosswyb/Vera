@@ -578,8 +578,8 @@ actor SpeakerLocalCoordinator {
     private var wakePending = false
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
-    private static let activePollIntervalMS = 800
-    private static let maxIdlePollIntervalMS = 4_000
+    static let activePollIntervalMS = 800
+    static let maxIdlePollIntervalMS = 60_000
     private var pollIntervalMS = 800
     private var consecutivePendingFailures = 0
     private var lastReportedVaultHealthKey: String?
@@ -798,6 +798,7 @@ actor SpeakerLocalCoordinator {
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         cfg.httpShouldSetCookies = false
+        cfg.connectionProxyDictionary = [:]
         self.session = URLSession(configuration: cfg)
     }
 
@@ -1109,11 +1110,12 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    @discardableResult
     private func reportVaultHealthIfNeeded(
         vaultCohortDigest: String,
         inspection: VaultTemplateInspection,
         forcePost: Bool = false
-    ) async {
+    ) async -> Bool {
         let collisions: [[String]] = inspection.complete
             ? SpeakerMatcher.detectTemplateCollisions(templatesByProfile: inspection.templates)
             : []
@@ -1122,7 +1124,7 @@ actor SpeakerLocalCoordinator {
         if inspection.status != .ready {
             lastVaultHealthStatus = inspection.status
         }
-        guard forcePost || lastReportedVaultHealthKey != healthKey else { return }
+        guard forcePost || lastReportedVaultHealthKey != healthKey else { return false }
         let body: [String: Any] = [
             "vault_cohort_digest": vaultCohortDigest,
             "status": inspection.status.rawValue,
@@ -1134,14 +1136,18 @@ actor SpeakerLocalCoordinator {
             lastReportedVaultHealthKey = healthKey
             lastVaultHealthStatus = inspection.status
             onMeetingUpdated("")
+            return false
         } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
             lastReportedVaultHealthKey = healthKey
             lastVaultHealthStatus = inspection.status
+            return false
         } catch CoordinatorHTTPFailure.httpStatus(let code) where (400..<500).contains(code) {
             lastReportedVaultHealthKey = healthKey
             lastVaultHealthStatus = inspection.status
+            return false
         } catch {
             // Transient timeout/5xx: keep lastVaultHealthStatus as-is so next tick retries automatically.
+            return true
         }
     }
 
@@ -1221,6 +1227,7 @@ actor SpeakerLocalCoordinator {
         // Sync global SpeakerVault health and template collision status BEFORE checking SpeakerModelManager.isInstalled()
         // so Settings -> Speaker Recognition surfaces broken/colliding vaults even before starting a meeting.
         let globalActiveSamples = queue["active_samples"] as? [[String: Any]] ?? []
+        var vaultHealthRetryNeeded = false
         if enabled, let vDigest = queue["vault_cohort_digest"] as? String {
             let serverSyncNeeded = (queue["reported_vault_cohort_digest"] as? String != vDigest)
             if (serverSyncNeeded || lastVaultHealthStatus != .ready), !globalActiveSamples.isEmpty {
@@ -1230,7 +1237,7 @@ actor SpeakerLocalCoordinator {
                     activeSamples: globalActiveSamples
                 )
                 if !stopped && !Task.isCancelled {
-                    await reportVaultHealthIfNeeded(
+                    vaultHealthRetryNeeded = await reportVaultHealthIfNeeded(
                         vaultCohortDigest: vDigest,
                         inspection: inspection,
                         forcePost: serverSyncNeeded
@@ -1255,16 +1262,16 @@ actor SpeakerLocalCoordinator {
             }
         }
         let analyses = queue["analyses"] as? [[String: Any]] ?? []
-        let hasActiveWork = (queue["feature_enabled"] as? Bool) != false
-            || liveSessionID != nil
+        let hasActiveWork = liveSessionID != nil
             || activeAnalysisTask != nil
             || enrollmentTask != nil
             || removalTask != nil
-            || !enrollments.isEmpty
+            || templateTask != nil
+            || (enabled && (!enrollments.isEmpty || !analyses.isEmpty))
             || !removals.isEmpty
-            || !analyses.isEmpty
             || wakePending
             || lastVaultHealthStatus != .ready
+            || vaultHealthRetryNeeded
         if hasActiveWork {
             pollIntervalMS = Self.activePollIntervalMS
         } else {
@@ -1644,12 +1651,14 @@ actor SpeakerLocalCoordinator {
                     "model_dir": modelDir,
                     "audio_path": audioURL.path,
                     "segments": segs,
+                    "omit_segment_embeddings": true,
                 ], timeoutSeconds: timeoutSeconds, trackBox: worker)
                 guard !worker.wasCancelled, !Task.isCancelled else { return }
                 _ = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath, identity: track["audio_identity"])
                 guard let outSegs = workerOut["segments"] as? [[String: Any]], outSegs.count == segs.count else {
                     throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "incomplete_output")
                 }
+                let workerGroupQueries = workerOut["group_queries"] as? [String: [NSNumber]]
                 var localGroupMap: [String: String] = [:]
                 for row in outSegs {
                     guard let segID = row["segment_id"] as? String,
@@ -1670,7 +1679,8 @@ actor SpeakerLocalCoordinator {
                     }
                     if let gid = globalGroup {
                         segmentIDsByGroup[gid, default: []].append(segID)
-                        if let nums = row["embedding"] as? [NSNumber], nums.count == 256 {
+                        if workerGroupQueries == nil,
+                           let nums = row["embedding"] as? [NSNumber], nums.count == 256 {
                             embeddingsByGroup[gid, default: []].append(nums.map(\.floatValue))
                         }
                     }
@@ -1684,6 +1694,13 @@ actor SpeakerLocalCoordinator {
                     if let gid = globalGroup { item["group"] = gid }
                     if let elig = row["enroll_eligible"] as? Bool { item["enroll_eligible"] = elig }
                     allSegmentResults.append(item)
+                }
+                if let workerGroupQueries {
+                    for (rawGroup, globalGroup) in localGroupMap {
+                        if let nums = workerGroupQueries[rawGroup], nums.count == 256 {
+                            embeddingsByGroup[globalGroup] = [nums.map(\.floatValue)]
+                        }
+                    }
                 }
             }
 

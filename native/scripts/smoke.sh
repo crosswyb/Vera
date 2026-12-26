@@ -13,6 +13,10 @@ vera_build_cached_bin "NativePerfR2Smoke" 1 "" "" \
   --compile "$task_native_dir/scripts/NativePerfR2Smoke.swift"
 "$VERA_CACHED_BIN"
 
+vera_build_cached_bin "NativePerfR3SpeakerCoordinatorSmoke" 1 "" "" \
+  --compile "$task_native_dir/scripts/NativePerfR3SpeakerCoordinatorSmoke.swift"
+"$VERA_CACHED_BIN"
+
 vera_build_cached_bin "ModelInstallIntegritySmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/ModelInstallIntegritySmoke.swift"
 "$VERA_CACHED_BIN"

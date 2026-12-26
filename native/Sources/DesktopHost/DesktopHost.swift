@@ -100,27 +100,18 @@ private final class LocalRequestDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 /// Pipes have a per-line cap. Private backend handshakes never become logs.
+/// Aggregates all complete lines parsed from each 4 KB `Darwin.read` into one batch
+/// so MainActor consumers pay a single `Task { @MainActor }` + semaphore round-trip per chunk.
 private final class LineReader: @unchecked Sendable {
-    let handle: FileHandle
-    let limit: Int
-    init(_ handle: FileHandle, limit: Int = 65_536) { self.handle = handle; self.limit = limit }
-    func start(line: @escaping (Data) -> Void, ended: @escaping () -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            var splitter = ByteLineSplitter(maxLineBytes: limit, initialCapacity: 8_192)
-            defer { ended() }
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            while true {
-                // POSIX read returns the available pipe bytes immediately;
-                // fixed-size Foundation reads can delay a short ready line.
-                let received = chunk.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress!, $0.count) }
-                if received < 0, errno == EINTR { continue }
-                guard received > 0 else { return }
-                let withinLimit = chunk.withUnsafeBufferPointer { buf in
-                    splitter.append(UnsafeBufferPointer(start: buf.baseAddress, count: received), onLine: line)
-                }
-                guard withinLimit else { return }
-            }
-        }
+    private let reader: PipeLineBatchReader
+    init(_ handle: FileHandle, limit: Int = 65_536) {
+        self.reader = PipeLineBatchReader(handle, limit: limit, chunkSize: 4_096)
+    }
+    func start(line: @escaping @Sendable (Data) -> Void, ended: @escaping @Sendable () -> Void) {
+        reader.start(line: line, ended: ended)
+    }
+    func startBatch(batch: @escaping @Sendable ([Data]) -> Void, ended: @escaping @Sendable () -> Void) {
+        reader.startBatch(batch: batch, ended: ended)
     }
 }
 
@@ -1354,19 +1345,27 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     }
                 }
                 #endif
-                LineReader(diagnostic.fileHandleForReading).start(line: { [weak self, weak process] data in
-                    let line = String(data: data, encoding: .utf8) ?? ""
-                    if let kind = Self.parseDiagnosticFailureKind(line) {
+                LineReader(diagnostic.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
+                    var lastKind: String? = nil
+                    for data in lines {
+                        let line = String(data: data, encoding: .utf8) ?? ""
+                        if let kind = Self.parseDiagnosticFailureKind(line) {
+                            lastKind = kind
+                        }
+                    }
+                    if let kind = lastKind {
                         deliverToMain {
                             guard let self, let process, self.backend === process else { return }
                             self.backendFailureKind = kind
                         }
                     }
                 }, ended: {})
-                LineReader(output.fileHandleForReading).start(line: { [weak self, weak process] data in
+                LineReader(output.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
                     deliverToMain {
                         guard let self, let process, self.backend === process else { return }
-                        self.backendLine(data)
+                        for data in lines {
+                            self.backendLine(data)
+                        }
                     }
                 // EOF can precede process exit. Only the exit handler interprets
                 // the startup error; the timer still bounds a stuck process.
@@ -2787,10 +2786,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         } }
         try process.run()
         helper = process; helperInput = input.fileHandleForWriting
-        LineReader(output.fileHandleForReading).start(line: { [weak self, weak process] value in
+        LineReader(output.fileHandleForReading).startBatch(batch: { [weak self, weak process] lines in
             deliverToMain {
                 guard let self, let process, self.helper === process else { return }
-                self.audioLine(value)
+                for value in lines {
+                    self.audioLine(value)
+                }
             }
         }, ended: { [weak self, weak process] in Task { @MainActor in
                 guard let self, let process, !self.closing, self.helper === process, process.isRunning else { return }

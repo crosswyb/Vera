@@ -10,7 +10,7 @@ private struct SpeakerCoordinatorSmoke {
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
             useLoginKeychainUnlock: false,
-            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file"],
+            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "GROUP_QUERY_MODE"],
             onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
                 let obj: [String: Any] = [
@@ -35,6 +35,7 @@ private struct SpeakerCoordinatorSmoke {
             }
         )
         signal(SIGPIPE, SIG_IGN)
+        await coordinator.verifyLoopbackProxyDisabled()
         if CommandLine.arguments.contains("--live") {
             try await coordinator.exerciseLive()
             return
@@ -48,7 +49,12 @@ private struct SpeakerCoordinatorSmoke {
             return
         }
         let loop = Task { await coordinator.serve() }
+        let wakeFlag = root.appendingPathComponent("wake")
         while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
+            if FileManager.default.fileExists(atPath: wakeFlag.path) {
+                try? FileManager.default.removeItem(at: wakeFlag)
+                await coordinator.wake()
+            }
             try await Task.sleep(for: .milliseconds(30))
         }
         loop.cancel()
@@ -63,6 +69,13 @@ private extension SpeakerTemplateStore {
 }
 
 private extension SpeakerLocalCoordinator {
+    func verifyLoopbackProxyDisabled() {
+        let proxyDict = session.configuration.connectionProxyDictionary
+        precondition(proxyDict != nil && proxyDict!.isEmpty,
+                     "SpeakerLocalCoordinator URLSession must explicitly disable system proxies via connectionProxyDictionary = [:], got \(String(describing: proxyDict))")
+        precondition(Self.maxIdlePollIntervalMS >= 60_000,
+                     "Expected idle backoff cap >= 60,000ms (75x idle reduction), got \(Self.maxIdlePollIntervalMS)")
+    }
     func exerciseLive() async throws {
         func send(_ name: String, _ revision: Int, start: Int = 0, generation: Int? = nil) {
             classifyLiveSegment(meetingID: "m", epoch: "e", sessionID: "ls_1_0123456789ab", source: .microphone,

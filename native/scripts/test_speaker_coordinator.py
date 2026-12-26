@@ -96,11 +96,33 @@ if "--live-session" in sys.argv:
 request = json.load(sys.stdin)
 mode = request["mode"]
 (root / mode).write_text(str(os.getpid()))
+(root / f"{mode}_req.json").write_text(json.dumps(request))
 time.sleep(float(os.environ["DELAY_" + mode]))
 if mode == "embed_cut":
-    out = dict(embedding=[0.125]*256, voiced_ms=3100, model_generation="C01E0001-7EAB-44F3-B082-000000008201")
+    v = [0.0] * 256
+    v[0] = 1.0
+    out = dict(embedding=v, voiced_ms=3100, model_generation="C01E0001-7EAB-44F3-B082-000000008201")
 else:
-    out = dict(segments=[dict(segment_id="one", group="g1", quality="speech", voiced_ms=3100)])
+    if os.environ.get("GROUP_QUERY_MODE") == "group_queries":
+        q1 = [0.0] * 256; q1[0] = 1.0
+        q2 = [0.0] * 256; q2[0] = 1.0
+        out = dict(
+            segments=[
+                dict(segment_id="s1", group="g1", quality="speech", voiced_ms=3100),
+                dict(segment_id="s2", group="g2", quality="speech", voiced_ms=3100),
+            ],
+            group_queries={"g1": q1, "g2": q2},
+        )
+    elif os.environ.get("GROUP_QUERY_MODE") == "legacy_embeddings":
+        q1 = [0.0] * 256; q1[0] = 1.0
+        out = dict(
+            segments=[
+                dict(segment_id="s1", group="g1", quality="speech", voiced_ms=3100, embedding=q1),
+                dict(segment_id="s2", group="g2", quality="speech", voiced_ms=3100, embedding=q1),
+            ],
+        )
+    else:
+        out = dict(segments=[dict(segment_id="one", group="g1", quality="speech", voiced_ms=3100)])
 print(json.dumps(dict(ok=True, **out)))
 """
 
@@ -227,17 +249,44 @@ class Fixture(BaseHTTPRequestHandler):
                     state["heartbeats"].append(time.monotonic())
                 job = dict(job_id="offline", meeting_id="m")
                 active = not state["disabled"]
+                can_analyze = active and state["offline"] and not state["claimed"] and (
+                    not state.get("group_query_test") or state["receipt"] is not None
+                )
                 reply = dict(feature_enabled=active, project_id="project", owner_id="owner",
                              enrollments=[sample] if active and not state["receipt"] else [],
                              active_analysis_job_id="offline" if active and state["claimed"] else None,
                              active_claim_token="lease" if active and state["claimed"] else None,
-                             analyses=[job] if active and state["offline"] and not state["claimed"] else [],
+                             analyses=[job] if can_analyze else [],
                              removals=[])
         elif url.path.endswith("/claim"):
             state["claimed"] = True
-            reply = dict(claim_token="lease", match_enabled=False, tracks=[
-                dict(audio_path="sample.caf", audio_identity=state["identity"], source="microphone", epoch="e",
-                     segments=[dict(segment_id="one", start_ms=0, end_ms=3200)])])
+            if state.get("group_query_test"):
+                reply = dict(
+                    claim_token="lease",
+                    match_enabled=True,
+                    match_snapshot_digest="digest-gq-1",
+                    active_samples=[dict(
+                        profile_id=PROFILE,
+                        sample_id=SAMPLE,
+                        physical_version=1,
+                        model_generation="C01E0001-7EAB-44F3-B082-000000008201",
+                    )],
+                    rejected_by_segment={"s2": [PROFILE]},
+                    tracks=[dict(
+                        audio_path="sample.caf",
+                        audio_identity=state["identity"],
+                        source="microphone",
+                        epoch="e",
+                        segments=[
+                            dict(segment_id="s1", start_ms=0, end_ms=3200),
+                            dict(segment_id="s2", start_ms=3200, end_ms=6400),
+                        ],
+                    )],
+                )
+            else:
+                reply = dict(claim_token="lease", match_enabled=False, tracks=[
+                    dict(audio_path="sample.caf", audio_identity=state["identity"], source="microphone", epoch="e",
+                         segments=[dict(segment_id="one", start_ms=0, end_ms=3200)])])
         elif url.path.endswith("/complete"):
             state["complete"] = data
             reply = dict(ok=True)
@@ -325,7 +374,7 @@ def seed_isolated_speaker_models(state_root: Path) -> None:
 
 
 @contextmanager
-def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False):
+def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False, extra_env=None, group_query_test=False):
     root = folder / mode
     root.mkdir()
     seed_isolated_speaker_models(root)
@@ -334,13 +383,16 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False
     st = audio.stat()
     state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=disabled, checked=False,
                  mode=mode, complete=None, identity=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
-                 offline=mode in {"cancel", "slow"})
+                 offline=mode in {"cancel", "slow"} or group_query_test,
+                 group_query_test=group_query_test)
     with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         service.state = state
         threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        if extra_env:
+            env.update(extra_env)
         env.pop("VERA_SPEAKER_MODELS_DIR", None)
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port)], env=env,
                                    start_new_session=True)
@@ -559,30 +611,71 @@ def check_mask_retry_and_flush(folder):
 
 
 def check_idle_backoff(folder):
-    """Verify idle+disabled coordinator backs off from 800ms toward 4000ms and resets cleanly on re-enable."""
-    with run_fixture(folder, "idle_backoff", 0, 0, disabled=True) as (_root, state):
+    """Verify disabled-idle AND enabled-idle backoff (no 800ms lock), 503 fast reset, active fast cadence, and 0ms wake()."""
+    with run_fixture(folder, "idle_backoff", cut_seconds=1.5, analyze_seconds=0, disabled=True) as (root, state):
         wait_until(lambda: len(state["polls"]) >= 1, 5, "coordinator never performed initial idle poll")
-        # Over the next 4.2s of disabled idle time, fixed 800ms polling would fire >= 5 more polls;
-        # exponential backoff (800 -> 1600 -> 3200 -> 4000ms) fires at most 3 more polls.
+        # 1. Disabled-idle exponential backoff (800 -> 1600 -> 3200 -> ... -> 60000ms): at most 3 polls in 4.2s.
         start_polls = len(state["polls"])
         time.sleep(4.2)
-        delta_polls = len(state["polls"]) - start_polls
-        assert 1 <= delta_polls <= 3, f"expected adaptive idle backoff (1..3 polls in 4.2s), got {delta_polls}"
-        # An idle backoff must not delay a retry after a transient error.
+        delta_disabled = len(state["polls"]) - start_polls
+        assert 1 <= delta_disabled <= 3, f"expected disabled idle backoff (1..3 polls in 4.2s), got {delta_disabled}"
+
+        # 2. Transient 503 resets backoff immediately so error recovery is not delayed.
         state["fail_next_poll"] = True
         before_failure = len(state["polls"])
         wait_until(lambda: len(state["polls"]) >= before_failure + 2, 6.0,
                    "idle poll did not retry after transient error")
         retry_gap = state["polls"][before_failure + 1] - state["polls"][before_failure]
         assert retry_gap < 1.4, f"idle backoff persisted after a 503: {retry_gap:.2f}s"
-        # Re-enabling the feature must drop back to the fast ~800ms cadence after the next poll observes feature_enabled=true.
+
+        # 3. Re-enabling WITH queued work (enrollment taking 1.5s) resumes fast ~800ms polling.
         state["disabled"] = False
-        before_reenable = len(state["polls"])
-        wait_until(lambda: len(state["polls"]) >= before_reenable + 3, 7.0,
-                   "coordinator did not resume fast polling after feature_enabled=true")
-        recent_gap = state["polls"][-1] - state["polls"][-2]
-        assert recent_gap < 1.4, f"expected fast ~800ms cadence after feature re-enabled, got {recent_gap:.2f}s"
-        print(f"Idle disabled backoff PASS ({delta_polls} polls in 4.2s vs ~5 at fixed 800ms; re-enabled gap {recent_gap:.2f}s)", flush=True)
+        before_active = len(state["polls"])
+        wait_until(lambda: state["receipt"] is not None, 8.0, "queued enrollment never completed")
+        # At least one active-cadence gap (< 1.4s) occurred while work was active.
+        active_gaps = [b - a for a, b in zip(state["polls"][before_active:], state["polls"][before_active + 1:])]
+        assert any(g < 1.4 for g in active_gaps), f"expected fast ~800ms cadence while work active, gaps={active_gaps}"
+
+        # 4. Enabled-idle (feature_enabled=True, queue now empty!) MUST ALSO back off exponentially (fixing 800ms lock)!
+        # Allow post-enrollment wake poll to settle, then observe 5.2s of enabled-idle time:
+        # fixed 800ms would fire >= 6 polls; exponential backoff (800 -> 1600 -> 3200 -> 6400) fires <= 3 polls!
+        time.sleep(0.3)
+        idle_enabled_start = len(state["polls"])
+        time.sleep(5.2)
+        delta_enabled_idle = len(state["polls"]) - idle_enabled_start
+        assert 1 <= delta_enabled_idle <= 3, f"enabled+idle remained stuck at fast polling ({delta_enabled_idle} polls in 5.2s)"
+
+        # 5. Calling wake() while backed off interrupts the long idle sleep immediately (< 350ms).
+        before_wake = len(state["polls"])
+        wake_t0 = time.monotonic()
+        (root / "wake").touch()
+        wait_until(lambda: len(state["polls"]) >= before_wake + 1, 1.0, "wake() did not interrupt idle backoff")
+        wake_latency_ms = (time.monotonic() - wake_t0) * 1000.0
+        assert wake_latency_ms < 400.0, f"wake() latency too high: {wake_latency_ms:.1f}ms"
+        print(f"Idle backoff PASS (disabled={delta_disabled}/4.2s, enabled-idle={delta_enabled_idle}/5.2s, wake={wake_latency_ms:.0f}ms)", flush=True)
+
+
+def check_group_queries_and_proxy_bypass(folder):
+    """Verify omit_segment_embeddings + group_queries matching + rejection preservation + proxy bypass + legacy fallback."""
+    proxy_env = {
+        "http_proxy": "http://127.0.0.1:1",
+        "HTTP_PROXY": "http://127.0.0.1:1",
+        "https_proxy": "http://127.0.0.1:1",
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+    }
+    for mode_label in ("group_queries", "legacy_embeddings"):
+        env = dict(proxy_env, GROUP_QUERY_MODE=mode_label)
+        with run_fixture(folder, f"ipc_{mode_label}", cut_seconds=0.05, analyze_seconds=0.05,
+                         disabled=False, extra_env=env, group_query_test=True) as (root, state):
+            wait_until(lambda: state["receipt"] is not None and state["complete"] is not None, 10.0,
+                       f"{mode_label} failed under proxy env")
+            analyze_req = json.loads((root / "analyze_file_req.json").read_text())
+            assert analyze_req.get("omit_segment_embeddings") is True, analyze_req
+            suggestions = state["complete"]["group_suggestions"]
+            # g1 (segment s1) matches enrolled PROFILE; g2 (segment s2) is rejected via rejected_by_segment!
+            assert suggestions.get("g1", {}).get("profile_id") == PROFILE, suggestions
+            assert "g2" not in suggestions, f"rejected_by_segment violated for g2: {suggestions}"
+    print("Group queries IPC + rejected_by_segment + legacy fallback + loopback proxy bypass PASS", flush=True)
 
 
 if __name__ == "__main__":
@@ -595,3 +688,4 @@ if __name__ == "__main__":
         check_mask_retry_and_flush(folder)
         check_poll_resilience(folder)
         check_idle_backoff(folder)
+        check_group_queries_and_proxy_bypass(folder)
