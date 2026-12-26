@@ -7,6 +7,8 @@ import re
 import secrets
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -24,7 +26,7 @@ from live.meeting_ask_evidence import (
 )
 from live.memory_preferences import folded
 from live.model_budget import ModelBudget
-from live.model_transport import ModelHTTPError, ModelRequestError
+from live.model_transport import ModelHTTPError, ModelRequestError, ModelSessions
 from live.output_validation import OutputValidationError, failure_details, failure_message
 from live.speaker_ask_guard import PersonAsk, local_speaker_answer, parse_person_ask
 from live.store import LiveError, require
@@ -40,7 +42,17 @@ GRANT_KIND = "wb_history_grant"
 DEFAULT_GRANT_KIND = "wb_history_default"
 SESSION_KIND = "wb_ask_session"
 TURN_KIND = "wb_ask_turn"
+_UNSET = object()
+_MAX_MODEL_SESSION_POOLS = 16
 _SOURCE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9])会议(\d+)(?!\d)")
+
+
+def _close_session_pools(lock, pools):
+    with lock:
+        items = list(pools.values())
+        pools.clear()
+    for pool in items:
+        pool.close()
 _LABEL_OPENERS = set("《「【\"'")
 _LABEL_CLOSERS = set("》」】\"'")
 
@@ -193,6 +205,11 @@ class MeetingAsk:
         self.replay = None  # Only set by the isolated offline replay driver.
         self.lock = threading.RLock()
         self.sessions = {}
+        self._model_sessions_lock = threading.Lock()
+        self._model_sessions: OrderedDict = OrderedDict()
+        self._sessions_finalizer = weakref.finalize(
+            self, _close_session_pools, self._model_sessions_lock, self._model_sessions
+        )
         with self.store.transaction() as db:
             row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='recipient_key'").fetchone()
             if row is None:
@@ -201,6 +218,44 @@ class MeetingAsk:
             else:
                 key = json.loads(row[0])["key"]
         self.recipient_key = bytes.fromhex(key)
+
+    @staticmethod
+    def _session_pool_key(config):
+        api_key = getattr(config, "api_key", "") or ""
+        return (
+            getattr(config, "provider", "") or "",
+            getattr(config, "base_url", "") or "",
+            hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+        )
+
+    def _pooled_sessions(self, config):
+        key = self._session_pool_key(config)
+        evicted = []
+        with self._model_sessions_lock:
+            pool = self._model_sessions.get(key)
+            if pool is None or pool.retired:
+                pool = ModelSessions()
+                self._model_sessions[key] = pool
+                while len(self._model_sessions) > _MAX_MODEL_SESSION_POOLS:
+                    _, old = self._model_sessions.popitem(last=False)
+                    evicted.append(old)
+            else:
+                self._model_sessions.move_to_end(key)
+        for old in evicted:
+            old.close()
+        return pool
+
+    def _build_temporary_model(self, budget, config):
+        model = TextModel(budget, config)
+        if isinstance(getattr(model, "sessions", None), ModelSessions):
+            discarded = model.sessions
+            model.sessions = self._pooled_sessions(config)
+            discarded.close()
+            return model, False
+        return model, True
+
+    def close(self):
+        _close_session_pools(self._model_sessions_lock, self._model_sessions)
 
     @staticmethod
     def _same_recipient(model, active):
@@ -785,11 +840,15 @@ class MeetingAsk:
     def _grant_key(principal, mid):
         return principal["id"] + ":" + mid
 
-    def _history_policy(self, db, principal, mid, recipient_id, *, meeting=None):
-        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?",
-                         (GRANT_KIND, self._grant_key(principal, mid))).fetchone()
-        value = json.loads(row[0]) if row else {}
-        default = self._history_default(db, principal)
+    def _history_policy(self, db, principal, mid, recipient_id, *, meeting=None, default=None, grant=_UNSET):
+        if grant is _UNSET:
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?",
+                             (GRANT_KIND, self._grant_key(principal, mid))).fetchone()
+            value = json.loads(row[0]) if row else {}
+        else:
+            value = grant or {}
+        if default is None:
+            default = self._history_default(db, principal)
         meeting = meeting or self.evidence.check_meeting(db, principal, mid)
         default_applies = (default.get("recipient_id") == recipient_id and default.get("allowed") and
                            meeting["state"] == "ended" and meeting.get("mode") != "demo")
@@ -821,11 +880,26 @@ class MeetingAsk:
                 project = principal["project_id"]
                 self.store._acl(db, principal, project, {"owner"})
                 default = self._history_default(db, principal)
+                prefix = principal["id"] + ":"
+                stop = principal["id"] + ";"
+                grants = {
+                    row_id[len(prefix):]: json.loads(raw)
+                    for row_id, raw in db.execute(
+                        "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+                        (GRANT_KIND, prefix, stop),
+                    )
+                }
                 meetings = []
+                use_meeting = self.evidence.archive is None
                 for m in self.store._all(db, "wb_meeting"):
                     if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
                         continue
-                    _, allowed, excluded = self._history_policy(db, principal, m["id"], recipient["recipient_id"])
+                    _, allowed, excluded = self._history_policy(
+                        db, principal, m["id"], recipient["recipient_id"],
+                        meeting=m if use_meeting else None,
+                        default=default,
+                        grant=grants.get(m["id"]),
+                    )
                     meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
                                      "allowed": allowed, "excluded": excluded})
                 return {"recipient": recipient, "default_allowed": bool(default.get("allowed") and
@@ -1119,8 +1193,10 @@ class MeetingAsk:
             self._check_model_config(turn)
             turn.recipient, turn.artifact_selection = rid, selection
             runtime_model = self._model()
-            temporary = runtime_model.config != turn.model_config
-            model = TextModel(runtime_model.budget, turn.model_config) if temporary else runtime_model
+            if runtime_model.config != turn.model_config:
+                model, close_model = self._build_temporary_model(runtime_model.budget, turn.model_config)
+            else:
+                model, close_model = runtime_model, False
         def check():
             with self.settings.lock, self.lock, self.store.transaction() as db:
                 self._check(db, principal, session, turn)
@@ -1137,7 +1213,7 @@ class MeetingAsk:
         except (OutputValidationError, ValueError, RuntimeError, ModelHTTPError):
             raise LiveError("模型未返回有效的成品记忆依据，请手动重新提问。", 502) from None
         finally:
-            if temporary:
+            if close_model:
                 model.close()
         with self.settings.lock, self.lock, self.store.transaction() as db:
             self._check(db, principal, session, turn)
@@ -1602,14 +1678,12 @@ class MeetingAsk:
             self._check_model_config(turn)
             runtime_model = getattr(getattr(self.wb, "runtime", None), "model", None)
             if turn.model_config is None or runtime_model and runtime_model.config == turn.model_config:
-                model = self._model()
-                temporary_model = False
+                model, close_model = self._model(), False
             else:
                 budget = runtime_model.budget if runtime_model else ModelBudget(
                     limit=self.wb.capabilities.get("model_request_limit") if
                     self.wb.capabilities.get("model_request_limit") is not None else "unlimited")
-                model = TextModel(budget, turn.model_config)
-                temporary_model = True
+                model, close_model = self._build_temporary_model(budget, turn.model_config)
 
         def check(*, dispatch=False):
             with self.settings.lock, self.lock, self.store.transaction() as db:
@@ -1720,7 +1794,7 @@ class MeetingAsk:
         except (ModelHTTPError, ValueError, RuntimeError):
             raise LiveError("文字模型未能给出有效回答。请检查模型连接和额度，再手动重试", 502) from None
         finally:
-            if temporary_model:
+            if close_model:
                 model.close()
 
         with self.settings.lock, self.lock, self.store.transaction() as db:

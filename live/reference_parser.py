@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
-from pypdf import PdfReader
-
 from live.store import LiveError
 from live.reference_pdf_worker import (MAX_PDF_CHARS, MAX_PDF_CHUNKS, MAX_PDF_PAGE_CHARS,
                                        MAX_PDF_PAGES, parse_pdf_isolated)
@@ -23,6 +21,8 @@ MAX_ZIP_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
 MAX_ZIP_ENTRIES = 500
 MAX_CHUNK_CHARS = 900
 CHUNK_OVERLAP_CHARS = 120
+MAX_TEXT_CHARS = MAX_PDF_CHARS
+MAX_CHUNKS = MAX_PDF_CHUNKS
 
 _ATX_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
@@ -58,11 +58,13 @@ class ParsedDocument:
     warning: str = ""
 
 
-def _split_text_bounded(text, *, max_chars=MAX_CHUNK_CHARS, overlap=CHUNK_OVERLAP_CHARS):
+def _split_text_bounded(text, *, max_chars=MAX_CHUNK_CHARS, overlap=CHUNK_OVERLAP_CHARS, max_parts=None):
     text = re.sub(r"\r\n?", "\n", text).strip()
     if not text:
         return []
     if len(text) <= max_chars:
+        if max_parts is not None and max_parts < 1:
+            raise LiveError("资料文字过多，请拆分导入", 413)
         return [text]
     parts = []
     start = 0
@@ -84,6 +86,8 @@ def _split_text_bounded(text, *, max_chars=MAX_CHUNK_CHARS, overlap=CHUNK_OVERLA
                 end = start + cut + 1
         piece = text[start:end].strip()
         if piece:
+            if max_parts is not None and len(parts) >= max_parts:
+                raise LiveError("资料文字过多，请拆分导入", 413)
             parts.append(piece)
         if end >= total:
             break
@@ -141,6 +145,7 @@ def _normalize_cjk_pdf_text(text):
 
 def parse_pdf(raw_bytes):
     """Extract within the private reference subprocess. Public callers use parse_pdf_isolated."""
+    from pypdf import PdfReader
     from pypdf.errors import LimitReachedError
 
     # Avoid logging the beginning of an unrelated file through PDF-reader warnings.
@@ -271,6 +276,7 @@ def parse_pptx(raw_bytes):
             if not slide_paths:
                 return ParsedDocument("pptx", 0, [], status="empty_text", warning="未在 PPTX 中找到幻灯片正文")
             chunks = []
+            extracted_chars = 0
             for slide_no, slide_path in enumerate(slide_paths, start=1):
                 slide_root = ET.fromstring(_safe_zip_read(zf, slide_path))
                 body = _extract_drawing_paragraphs(slide_root)
@@ -290,7 +296,10 @@ def parse_pptx(raw_bytes):
                 combined = body
                 if notes_text:
                     combined = f"{body}\n[演讲备注] {notes_text}".strip() if body else f"[演讲备注] {notes_text}"
-                for piece in _split_text_bounded(combined):
+                extracted_chars += len(combined)
+                if extracted_chars > MAX_TEXT_CHARS:
+                    raise LiveError("资料文字过多，请拆分导入", 413)
+                for piece in _split_text_bounded(combined, max_parts=MAX_CHUNKS - len(chunks)):
                     chunks.append(ParsedChunk(
                         chunk_index=len(chunks),
                         chunk_id=f"c-{len(chunks):04d}",
@@ -360,15 +369,21 @@ def parse_docx(raw_bytes):
         heading_stack = []
         current_path = ""
         current_lines = []
+        extracted_chars = 0
         for child in body:
             if child.tag == f"{{{_W_NS}}}p":
                 text = _docx_paragraph_text(child)
                 if not text:
                     continue
+                extracted_chars += len(text)
+                if extracted_chars > MAX_TEXT_CHARS:
+                    raise LiveError("资料文字过多，请拆分导入", 413)
                 level = _docx_heading_level(child)
                 if level is not None:
                     if current_lines:
                         sections.append((current_path, "\n".join(current_lines)))
+                        if len(sections) > MAX_CHUNKS:
+                            raise LiveError("资料文字过多，请拆分导入", 413)
                         current_lines = []
                     heading_stack = [item for item in heading_stack if item[0] < level]
                     heading_stack.append((level, text))
@@ -385,13 +400,19 @@ def parse_docx(raw_bytes):
                         if joined:
                             cells.append(joined)
                     if cells:
-                        current_lines.append(" | ".join(cells))
+                        row_text = " | ".join(cells)
+                        extracted_chars += len(row_text)
+                        if extracted_chars > MAX_TEXT_CHARS:
+                            raise LiveError("资料文字过多，请拆分导入", 413)
+                        current_lines.append(row_text)
         if current_lines:
             sections.append((current_path, "\n".join(current_lines)))
+            if len(sections) > MAX_CHUNKS:
+                raise LiveError("资料文字过多，请拆分导入", 413)
         chunks = []
         for sec_idx, (sec_path, sec_text) in enumerate(sections, start=1):
             label = sec_path or f"第 {sec_idx} 节"
-            for piece in _split_text_bounded(sec_text):
+            for piece in _split_text_bounded(sec_text, max_parts=MAX_CHUNKS - len(chunks)):
                 chunks.append(ParsedChunk(
                     chunk_index=len(chunks),
                     chunk_id=f"c-{len(chunks):04d}",
@@ -412,10 +433,14 @@ def parse_docx(raw_bytes):
 def parse_markdown(raw_bytes, doc_kind="md"):
     if b"\x00" in raw_bytes:
         raise LiveError("文本参考资料包含二进制 NUL 字节，无法作为文本解析", 400)
+    if len(raw_bytes) > MAX_TEXT_CHARS * 4:
+        raise LiveError("资料文字过多，请拆分导入", 413)
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
         return ParsedDocument(doc_kind, 0, [], status="failed", warning="文本文件不是有效的 UTF-8 编码，无法提取文字")
+    if len(text) > MAX_TEXT_CHARS:
+        raise LiveError("资料文字过多，请拆分导入", 413)
     lines = re.sub(r"\r\n?", "\n", text).split("\n")
     sections = []
     heading_stack = []
@@ -438,6 +463,8 @@ def parse_markdown(raw_bytes, doc_kind="md"):
         if heading_match:
             if any(item.strip() for item in current_lines):
                 sections.append((current_path, current_start, line_no - 1, "\n".join(current_lines).strip()))
+                if len(sections) > MAX_CHUNKS:
+                    raise LiveError("资料文字过多，请拆分导入", 413)
             level = len(heading_match.group(1))
             title = heading_match.group(2).strip()
             heading_stack = [item for item in heading_stack if item[0] < level]
@@ -451,12 +478,14 @@ def parse_markdown(raw_bytes, doc_kind="md"):
             current_lines.append(line)
     if any(item.strip() for item in current_lines):
         sections.append((current_path, current_start, len(lines), "\n".join(current_lines).strip()))
+        if len(sections) > MAX_CHUNKS:
+            raise LiveError("资料文字过多，请拆分导入", 413)
     chunks = []
     for sec_path, line_start, line_end, sec_text in sections:
         if not sec_text:
             continue
         label = f"{sec_path}（第 {line_start}–{line_end} 行）" if sec_path else f"第 {line_start}–{line_end} 行"
-        for piece in _split_text_bounded(sec_text):
+        for piece in _split_text_bounded(sec_text, max_parts=MAX_CHUNKS - len(chunks)):
             chunks.append(ParsedChunk(
                 chunk_index=len(chunks),
                 chunk_id=f"c-{len(chunks):04d}",
@@ -517,12 +546,16 @@ class _StaticHTML(HTMLParser):
         self.heading = False
         self.block = 0
         self.tags = 0
+        self.extracted_chars = 0
 
     def _flush(self):
         text = " ".join("".join(self.parts).split())
         self.parts.clear()
         if not text:
             return
+        self.extracted_chars += len(text)
+        if self.extracted_chars > MAX_TEXT_CHARS:
+            raise LiveError("HTML 正文文字过多，请拆分导入", 413)
         if self.heading:
             self.title = text[:80]
         self.block += 1
@@ -531,7 +564,7 @@ class _StaticHTML(HTMLParser):
             label = f"{self.title} · {label}"
         for piece in _split_text_bounded(text):
             index = len(self.chunks)
-            if index >= 5000:
+            if index >= MAX_CHUNKS:
                 raise LiveError("HTML 正文片段过多，请拆分导入", 413)
             self.chunks.append(ParsedChunk(
                 chunk_index=index, chunk_id=f"c-{index:04d}", locator_kind="section",

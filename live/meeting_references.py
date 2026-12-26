@@ -30,13 +30,102 @@ def has_local_material(value):
     return any(has_local_material(v) for v in value.values() if isinstance(v, (dict, list, tuple)))
 
 
+_PASSAGE_META_DDL = """CREATE TABLE IF NOT EXISTS wb_local_passage_meta(
+    passage_rowid INTEGER PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    chunk_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    locator_label TEXT NOT NULL,
+    text TEXT NOT NULL
+)"""
+_PASSAGE_META_IDX_CHUNK = """CREATE INDEX IF NOT EXISTS idx_wb_local_passage_meta_chunk
+    ON wb_local_passage_meta(meeting_id, doc_id, chunk_id)"""
+_PASSAGE_META_IDX_ORD = """CREATE INDEX IF NOT EXISTS idx_wb_local_passage_meta_ord
+    ON wb_local_passage_meta(meeting_id, doc_id, ordinal)"""
+_PASSAGE_META_INDEXES = {
+    "idx_wb_local_passage_meta_chunk",
+    "idx_wb_local_passage_meta_ord",
+}
+
+
+def _has_passage_meta_table(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage_meta'"
+    ).fetchone() is not None
+
+
+def _passage_meta_synced(db):
+    if not _has_passage_meta_table(db):
+        return False
+    indexes = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='wb_local_passage_meta'"
+        )
+    }
+    if not _PASSAGE_META_INDEXES.issubset(indexes):
+        return False
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
+    ).fetchone() is None:
+        return True
+    fts_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()
+    meta_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()
+    return (fts_stat[0], fts_stat[1]) == (meta_stat[0], meta_stat[1])
+
+
+def _ensure_passage_meta(db):
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
+    ).fetchone() is None:
+        return
+    db.execute(_PASSAGE_META_DDL)
+    db.execute(_PASSAGE_META_IDX_CHUNK)
+    db.execute(_PASSAGE_META_IDX_ORD)
+    fts_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()
+    meta_stat = db.execute("SELECT COUNT(*), COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()
+    if (fts_stat[0], fts_stat[1]) != (meta_stat[0], meta_stat[1]):
+        db.execute(
+            "DELETE FROM wb_local_passage_meta WHERE passage_rowid NOT IN (SELECT rowid FROM wb_local_passage)"
+        )
+        db.execute(
+            """INSERT OR REPLACE INTO wb_local_passage_meta
+               (passage_rowid, meeting_id, doc_id, chunk_id, ordinal, locator_label, text)
+               SELECT rowid, meeting_id, doc_id, chunk_id, ordinal, locator_label, text
+               FROM wb_local_passage
+               WHERE rowid NOT IN (SELECT passage_rowid FROM wb_local_passage_meta)"""
+        )
+
+
 def remove_materials(db, mid, doc_id=None):
     # The document ID is the generation fence: reattaching always creates a new one.
     db.execute("PRAGMA secure_delete=ON")
     where, params = "meeting_id=?", (mid,)
     if doc_id is not None:
         where, params = "meeting_id=? AND doc_id=?", (mid, doc_id)
-    db.execute("DELETE FROM wb_local_passage WHERE " + where, params)
+    if _has_passage_meta_table(db):
+        rowids = [
+            r[0]
+            for r in db.execute(
+                "SELECT passage_rowid FROM wb_local_passage_meta WHERE " + where, params
+            )
+        ]
+        expected = db.execute(
+            "SELECT COALESCE(SUM(chunk_count), 0) FROM wb_local_material WHERE " + where, params
+        ).fetchone()[0]
+        if len(rowids) == expected:
+            for offset in range(0, len(rowids), 500):
+                chunk = rowids[offset : offset + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                db.execute(f"DELETE FROM wb_local_passage WHERE rowid IN ({placeholders})", chunk)
+            if rowids:
+                db.execute("DELETE FROM wb_local_passage_meta WHERE " + where, params)
+        else:
+            db.execute("DELETE FROM wb_local_passage WHERE " + where, params)
+            db.execute("DELETE FROM wb_local_passage_meta WHERE " + where, params)
+    else:
+        db.execute("DELETE FROM wb_local_passage WHERE " + where, params)
     deleted = db.execute("DELETE FROM wb_local_material WHERE " + where, params)
     if deleted.rowcount:
         db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1 WHERE id=1")
@@ -48,6 +137,11 @@ class MeetingReferences:
     def __init__(self, workbench):
         self.wb = workbench
         self.store = workbench.store
+        with self.store.read_transaction() as db:
+            synced = _passage_meta_synced(db)
+        if not synced:
+            with self.store.transaction() as db:
+                _ensure_passage_meta(db)
 
     def _owner(self, db, principal, mid):
         meeting = self.wb._meeting(db, principal, mid)
@@ -89,8 +183,22 @@ class MeetingReferences:
             db.execute("""INSERT INTO wb_local_material
                        (doc_id,meeting_id,file_name,chunk_count,created_at,extraction_note) VALUES(?,?,?,?,?,?)""",
                        (doc_id, mid, name, len(parsed.chunks), time.time(), parsed.warning))
-            db.executemany("INSERT INTO wb_local_passage VALUES(?,?,?,?,?,?)", (
-                (mid, doc_id, c.chunk_id, c.chunk_index, c.locator_label, c.text) for c in parsed.chunks))
+            base_rowid = max(
+                db.execute("SELECT COALESCE(MAX(rowid), 0) FROM wb_local_passage").fetchone()[0],
+                db.execute("SELECT COALESCE(MAX(passage_rowid), 0) FROM wb_local_passage_meta").fetchone()[0],
+            )
+            rows = [
+                (base_rowid + idx, mid, doc_id, c.chunk_id, c.chunk_index, c.locator_label, c.text)
+                for idx, c in enumerate(parsed.chunks, start=1)
+            ]
+            db.executemany(
+                "INSERT INTO wb_local_passage(rowid,meeting_id,doc_id,chunk_id,ordinal,locator_label,text) VALUES(?,?,?,?,?,?,?)",
+                rows,
+            )
+            db.executemany(
+                "INSERT INTO wb_local_passage_meta(passage_rowid,meeting_id,doc_id,chunk_id,ordinal,locator_label,text) VALUES(?,?,?,?,?,?,?)",
+                rows,
+            )
         return {"doc_id": doc_id, "file_name": name, "chunk_count": len(parsed.chunks),
                 "extraction_note": parsed.warning}
 
@@ -99,22 +207,27 @@ class MeetingReferences:
                 "请输入不超过 100 字的关键词", 400)
         query = query.strip()
         # SQLite trigrams index phrases of at least 3 characters. Short CJK words
-        # use a literal scan and never become web queries or model prompts.
-        if len(query) >= 3:
-            match = "p.text MATCH ?"
-            term = '"' + query.replace('"', '""') + '"'
-        else:
-            match, term = "instr(lower(p.text),lower(?))>0", query
+        # use an indexed per-meeting scan on wb_local_passage_meta and never become
+        # web queries or model prompts.
         with self.store.read_transaction() as db:
             self._owner(db, principal, mid)
             searched = {row[0] for row in db.execute(
                 "SELECT doc_id FROM wb_local_material WHERE meeting_id=?", (mid,))}
-            hits = [dict(r) for r in db.execute(f"""
-                SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
-                FROM wb_local_passage p JOIN wb_local_material d
-                  ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
-                WHERE p.meeting_id=? AND {match}
-                ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
+            if len(query) >= 3:
+                term = '"' + query.replace('"', '""') + '"'
+                hits = [dict(r) for r in db.execute("""
+                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
+                    FROM wb_local_passage p JOIN wb_local_material d
+                      ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
+                    WHERE p.meeting_id=? AND p.text MATCH ?
+                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
+            else:
+                hits = [dict(r) for r in db.execute("""
+                    SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
+                    FROM wb_local_material d JOIN wb_local_passage_meta p
+                      ON p.meeting_id=d.meeting_id AND p.doc_id=d.doc_id
+                    WHERE d.meeting_id=? AND instr(lower(p.text),lower(?))>0
+                    ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, query))]
         # Filtering after LIMIT can discard every hit while another document
         # still matches. Reject the entire stale snapshot, including its count.
         current = self.list_for_meeting(principal, mid)
@@ -124,11 +237,11 @@ class MeetingReferences:
     def locate(self, principal, mid, doc_id, chunk_id):
         with self.store.read_transaction() as db:
             self._owner(db, principal, mid)
-            row = db.execute("""SELECT ordinal FROM wb_local_passage
+            row = db.execute("""SELECT ordinal FROM wb_local_passage_meta
                 WHERE meeting_id=? AND doc_id=? AND chunk_id=?""", (mid, doc_id, chunk_id)).fetchone()
             require(row is not None, "资料已移除或片段不存在", 404)
             chunks = [dict(r) for r in db.execute("""SELECT chunk_id, locator_label, text
-                FROM wb_local_passage WHERE meeting_id=? AND doc_id=? AND ordinal BETWEEN ? AND ?
+                FROM wb_local_passage_meta WHERE meeting_id=? AND doc_id=? AND ordinal BETWEEN ? AND ?
                 ORDER BY ordinal""", (mid, doc_id, row[0] - 1, row[0] + 1))]
         require(any(d["doc_id"] == doc_id for d in self.list_for_meeting(principal, mid)), "资料已移除", 404)
         return {"chunks": chunks}

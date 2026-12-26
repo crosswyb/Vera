@@ -1,10 +1,10 @@
 """Local transcript evidence for active questions. This module makes no model calls."""
 
+import functools
 import heapq
 import json
 import re
 import sqlite3
-from contextlib import closing
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 
@@ -143,12 +143,19 @@ _EXPANDED_LIMIT = 18
 _HISTORY_LIMIT = 6
 _DEDUP_STRIP = re.compile(r"[\s，,。\.！!？?、；;：:（）()\"'“”‘’]+")
 _SENTENCE_END = ("。", "！", "？", "!", "?", "；", ";", "”", "\"")
+_FTS_PHASE1_LIMIT = 200
+_FTS_PHASE2_LIMIT = 400
+_FTS_PHASE1_MIN_MEETINGS = 8
+_FTS_RARE_DF_CAP = 250
+_FTS_SELECTIVE_DF_BUDGET = 800
+_FTS_DF_PROBE_MAX_TOKENS = 24
 
 
 def _day(stamp):
     return datetime.fromtimestamp(stamp).date()
 
 
+@functools.lru_cache(maxsize=2048)
 def _title_pattern(title):
     tokens = _TITLE_TOKEN.findall(title.strip())
     if not tokens:
@@ -258,6 +265,14 @@ def _weight(term, topic=False):
 
 
 def _fts_needles_query(needles):
+    tokens = _fts_needle_tokens(needles)
+    if not tokens:
+        return None
+    return " OR ".join(f'"{tok}"' for tok in tokens)
+
+
+def _fts_needle_tokens(needles):
+    """Extract ordered, deduplicated FTS5 tokens covering all needles, or None if FTS cannot cover them."""
     literal, prior_words, terms, prior_terms = needles
     all_terms = (*literal, *prior_words, *terms, *prior_terms)
     if not all_terms:
@@ -273,7 +288,33 @@ def _fts_needles_query(needles):
             return None
     if not anchors:
         return None
-    return " OR ".join(f'"{tok}"' for tok in dict.fromkeys(anchors))
+    return list(dict.fromkeys(anchors))
+
+
+def _fts_strict_conjunction(needles):
+    """Build a high-specificity AND conjunction from primary non-common literal tokens."""
+    literal = needles[0]
+    strict_tokens = []
+    for term in literal:
+        if term in _COMMON_TERMS:
+            continue
+        norm = folded(term)
+        cjk_runs = _FTS_CJK_RUN_RE.findall(norm)
+        if cjk_runs:
+            for run in cjk_runs:
+                first = run[:2]
+                if first not in _COMMON_TERMS:
+                    strict_tokens.append(first)
+                if len(run) >= 4:
+                    last = run[-2:]
+                    if last not in _COMMON_TERMS and last != first:
+                        strict_tokens.append(last)
+        elif term.isascii():
+            for tok in _FTS_ASCII_WORD_RE.findall(norm):
+                if len(tok) >= 2 and tok not in _COMMON_TERMS:
+                    strict_tokens.append(tok)
+    strict_unique = list(dict.fromkeys(strict_tokens))[:4]
+    return " AND ".join(f'"{tok}"' for tok in strict_unique) if len(strict_unique) >= 2 else None
 
 
 def _match(text, needles):
@@ -433,8 +474,7 @@ class MeetingAskEvidence:
         self.archive = archive
 
     def _read(self):
-        uri = self.store.path.resolve().as_uri() + "?mode=ro"
-        return closing(sqlite3.connect(uri, uri=True, timeout=10))
+        return self.store.read_transaction()
 
     def check_meeting(self, db, principal, meeting_id):
         meeting = self.workbench._meeting(db, principal, meeting_id)
@@ -533,72 +573,167 @@ class MeetingAskEvidence:
             return any(_named_meeting(question, meeting["title"])
                        for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]))
 
-    def _prefilter_fts_hits(self, db, allowed_mids, needles):
-        fts_query = _fts_needles_query(needles)
-        if not fts_query or not allowed_mids:
+    def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True):
+        if not filter_mid_in_sql:
+            return db.execute(
+                "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+                "ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+                (fts_query, limit),
+            ).fetchall()
+        if len(allowed_mids) <= 900:
+            mid_list = list(allowed_mids)
+            placeholders = ",".join("?" for _ in mid_list)
+            return db.execute(
+                f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+                f"AND mid IN ({placeholders}) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+                (fts_query, *mid_list, limit),
+            ).fetchall()
+        return db.execute(
+            "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+            "AND mid IN (SELECT value FROM json_each(?)) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+            (fts_query, json.dumps(list(allowed_mids)), limit),
+        ).fetchall()
+
+    def _probe_fts_token_df(self, db, tokens):
+        """Bounded posting-list probe per token in one SQL round-trip without touching docsize/content."""
+        probe = tokens[:_FTS_DF_PROBE_MAX_TOKENS]
+        cap = _FTS_RARE_DF_CAP + 1
+        exprs = ", ".join(
+            f"(SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT {cap}))"
+            for _ in probe
+        )
+        counts = db.execute("SELECT " + exprs, [f'"{tok}"' for tok in probe]).fetchone()
+        return list(zip(probe, counts))
+
+    def _fetch_segments_batch(self, db, fetch_keys, segments_by_key, confirmed_nonempty):
+        missing = [k for k in fetch_keys if k not in segments_by_key]
+        for offset in range(0, len(missing), 400):
+            chunk = missing[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for seg_key, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ):
+                segment = json.loads(raw)
+                if segment.get("type") != "transcript.final":
+                    continue
+                mid = segment["meeting_id"]
+                if self.archive and not self.archive.segment(mid, segment):
+                    continue
+                segments_by_key[seg_key] = segment
+                confirmed_nonempty.add(mid)
+
+    def _has_final_segment(self, db, mid):
+        if self.archive is None:
+            return db.execute(
+                "SELECT 1 FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.final' LIMIT 1",
+                (mid,),
+            ).fetchone() is not None
+        return next(self._segments(db, mid), None) is not None
+
+    def _prefilter_fts_hits(self, db, allowed_mids, needles, memory_anchors=None):
+        tokens = _fts_needle_tokens(needles)
+        if not tokens or not allowed_mids:
             return None
         try:
             if db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone():
                 return None
+            # Prioritize non-common tokens for bounded DF probing so rare discriminating
+            # tokens are discovered in O(1) without scanning ubiquitous posting lists.
+            ordered_probe = [t for t in tokens if t not in _COMMON_TERMS] + [
+                t for t in tokens if t in _COMMON_TERMS
+            ]
+            token_dfs = self._probe_fts_token_df(db, ordered_probe)
+            selective = [(cnt, tok) for tok, cnt in token_dfs if 0 < cnt <= _FTS_RARE_DF_CAP]
+            has_high_df = any(cnt > _FTS_RARE_DF_CAP for _, cnt in token_dfs) or len(ordered_probe) > _FTS_DF_PROBE_MAX_TOKENS
+
             hits_by_mid = {}
-            for seg_key, mid in db.execute(
-                "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ?",
-                (fts_query,),
-            ):
-                if mid in allowed_mids:
-                    hits_by_mid.setdefault(mid, []).append(seg_key)
-            nonempty_mids = None
-            if self.archive is None:
-                nonempty_mids = set()
-                mid_list = list(allowed_mids)
-                for offset in range(0, len(mid_list), 200):
-                    chunk = mid_list[offset:offset + 200]
-                    placeholders = ",".join("?" for _ in chunk)
-                    nonempty_mids.update(
-                        r[0] for r in db.execute(
-                            f"SELECT DISTINCT meeting_id FROM wb_segment_meta WHERE type='transcript.final' AND meeting_id IN ({placeholders})",
-                            chunk,
-                        )
+            seen_keys = set()
+            segments_by_key = {}
+            confirmed_nonempty = set()
+
+            def absorb(rows):
+                new_keys = []
+                for seg_key, mid in rows:
+                    if mid in allowed_mids and seg_key not in seen_keys:
+                        seen_keys.add(seg_key)
+                        hits_by_mid.setdefault(mid, []).append(seg_key)
+                        new_keys.append(seg_key)
+                return new_keys
+
+            # Phase 1A: DF-selective tokens (union stays tiny; skips 50k-row noise postings).
+            phase1_matched_meaningful = False
+            if selective:
+                selective.sort()
+                chosen_sel = []
+                budget = 0
+                for cnt, tok in selective:
+                    if chosen_sel and budget + cnt > _FTS_SELECTIVE_DF_BUDGET:
+                        break
+                    chosen_sel.append(tok)
+                    budget += cnt
+                sel_query = " OR ".join(f'"{tok}"' for tok in chosen_sel)
+                new_keys = absorb(self._run_fts_query(db, sel_query, allowed_mids, _FTS_PHASE2_LIMIT))
+                if new_keys:
+                    self._fetch_segments_batch(db, new_keys, segments_by_key, confirmed_nonempty)
+                    phase1_matched_meaningful = any(
+                        _match(segments_by_key[k]["text"], needles)[0] > 0
+                        for k in new_keys
+                        if k in segments_by_key
                     )
-            return hits_by_mid, nonempty_mids
+
+            # Phase 1B + Phase 2 fallback when no selective hits produced a real match
+            # and high-DF tokens remain in the query.
+            if not phase1_matched_meaningful and has_high_df:
+                phase1_conj = _fts_strict_conjunction(needles)
+                if phase1_conj is not None:
+                    absorb(self._run_fts_query(db, phase1_conj, allowed_mids, _FTS_PHASE1_LIMIT))
+                if len(hits_by_mid) < _FTS_PHASE1_MIN_MEETINGS:
+                    phase2 = " OR ".join(f'"{tok}"' for tok in tokens)
+                    rows = self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=False)
+                    added = absorb(rows)
+                    if not added and rows:
+                        absorb(self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=True))
+
+            fetch_keys = list(seen_keys)
+            if memory_anchors:
+                for mid in allowed_mids:
+                    for ref in memory_anchors.get(mid, ()):
+                        if "segment_id" in ref:
+                            seg_key = f"{mid}:{ref['segment_id']}"
+                            if seg_key not in seen_keys:
+                                seen_keys.add(seg_key)
+                                fetch_keys.append(seg_key)
+            self._fetch_segments_batch(db, fetch_keys, segments_by_key, confirmed_nonempty)
+            return hits_by_mid, segments_by_key, confirmed_nonempty
         except sqlite3.OperationalError:
             return None
 
     def _memory_boost_indexed(self, db, mid, needles, mem_targets, stop_early, fts_bundle):
         if fts_bundle is None or stop_early:
             return self._memory_boost(self._segments(db, mid), needles, mem_targets, stop_early)
-        hits_by_mid, nonempty_mids = fts_bundle
-        if nonempty_mids is not None:
-            if mid not in nonempty_mids:
+        hits_by_mid, segments_by_key, confirmed_nonempty = fts_bundle
+        if mid not in confirmed_nonempty:
+            if not self._has_final_segment(db, mid):
                 return None, 0
-        else:
-            if next(self._segments(db, mid), None) is None:
-                return None, 0
+            return 0, 0
         best = 0
-        hit_keys = hits_by_mid.get(mid, ())
-        target_keys = [f"{mid}:{sid}" for sid in mem_targets]
-        fetch_keys = list(dict.fromkeys([*hit_keys, *target_keys]))
         mem_hit = False
-        if fetch_keys:
-            hit_set = set(hit_keys)
-            for offset in range(0, len(fetch_keys), 200):
-                chunk = fetch_keys[offset:offset + 200]
-                placeholders = ",".join("?" for _ in chunk)
-                for seg_key, raw in db.execute(
-                    f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
-                    chunk,
-                ):
-                    segment = json.loads(raw)
-                    if segment.get("type") != "transcript.final":
-                        continue
-                    if self.archive and not self.archive.segment(mid, segment):
-                        continue
-                    if seg_key in hit_set:
-                        strength, _ = _match(segment["text"], needles)
-                        if strength > best:
-                            best = strength
-                    if not segment.get("transcript_disputed") and mem_targets.get(segment["segment_id"]) == segment["revision"]:
-                        mem_hit = True
+        for seg_key in hits_by_mid.get(mid, ()):
+            segment = segments_by_key.get(seg_key)
+            if segment is None:
+                continue
+            strength, _ = _match(segment["text"], needles)
+            if strength > best:
+                best = strength
+            if mem_targets and not segment.get("transcript_disputed") and mem_targets.get(segment["segment_id"]) == segment["revision"]:
+                mem_hit = True
+        if mem_targets and not mem_hit:
+            for sid, rev in mem_targets.items():
+                segment = segments_by_key.get(f"{mid}:{sid}")
+                if segment is not None and not segment.get("transcript_disputed") and segment["revision"] == rev:
+                    mem_hit = True
+                    break
         boost = (12 if best == 0 else 6) if mem_hit else 0
         return best, boost
 
@@ -629,14 +764,16 @@ class MeetingAskEvidence:
             scope = _scope_text(question)
             # A date in the question can be a deadline. Only treat it as a meeting
             # filter when the question names it as such or asks for a dated meeting.
+            meetings = list(self._readable_meetings(db, origin["project_id"], origin["id"]))
             date_scope = _meeting_date(scope)
             named = False
-            for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]):
+            titled_ids = set()
+            for meeting in meetings:
                 if _named_meeting(question, meeting["title"]):
                     named = True
-                    date_scope = date_scope or _meeting_date(question, meeting["title"])
-                    if date_scope:
-                        break
+                    titled_ids.add(meeting["id"])
+                    if not date_scope:
+                        date_scope = _meeting_date(question, meeting["title"])
             date_scope = date_scope or _DATE.sub(" ", scope)
             date_filter = _date_range(date_scope, _day(origin["created_at"]))
             if date_filter == ():
@@ -646,31 +783,36 @@ class MeetingAskEvidence:
             relative = bool(_relative_history(scope) or _HISTORY_ACTION.search(scope) or
                             re.match(r"^(?:那(?:么)?[，,、：:\s]*)?" + _LAST_TIME, scope))
             eligible_meetings = []
-            for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]):
+            for meeting in meetings:
                 created = meeting["created_at"]
                 if date_filter is not None and _day(created) not in date_filter:
                     continue
-                titled = _named_meeting(question, meeting["title"])
+                titled = meeting["id"] in titled_ids
                 if named and not titled:
                     continue
                 if (relative or not titled) and date_filter is None and created >= origin["created_at"]:
                     continue
                 eligible_meetings.append((meeting, titled))
             fts_bundle = self._prefilter_fts_hits(
-                db, {m["id"] for m, _ in eligible_meetings}, needles
+                db, {m["id"] for m, _ in eligible_meetings}, needles, memory_anchors=memory_anchors
             ) if topical and eligible_meetings else None
             top = []
+            deferred = []
+            confirmed_nonempty = fts_bundle[2] if fts_bundle is not None else None
             for meeting, titled in eligible_meetings:
                 created = meeting["created_at"]
                 title_score, _ = _match(meeting["title"], needles)
                 similar_series = meeting["title"].casefold() == origin["title"].casefold()
                 score = title_score + (4 if similar_series else 0)
+                stop_early = not topical or (titled and date_filter is not None)
+                if fts_bundle is not None and not stop_early and meeting["id"] not in confirmed_nonempty:
+                    if titled or score or date_filter is not None or not topical:
+                        deferred.append(((score, created, meeting["id"]), meeting))
+                    continue
                 mem_targets = {ref["segment_id"]: ref["revision"]
                                for ref in (memory_anchors or {}).get(meeting["id"], ()) if "segment_id" in ref}
                 best, boost = self._memory_boost_indexed(
-                    db, meeting["id"], needles, mem_targets,
-                    not topical or (titled and date_filter is not None),
-                    fts_bundle,
+                    db, meeting["id"], needles, mem_targets, stop_early, fts_bundle,
                 )
                 if best is None:
                     continue
@@ -678,6 +820,13 @@ class MeetingAskEvidence:
                 rank = (score, created, meeting["id"])
                 if titled or score or date_filter is not None or not topical:
                     _push_best(top, rank, _meeting_info(meeting), 3)
+            if deferred:
+                deferred.sort(key=lambda item: item[0], reverse=True)
+                for rank, meeting in deferred:
+                    if len(top) >= 3 and rank <= top[0][0]:
+                        break
+                    if self._has_final_segment(db, meeting["id"]):
+                        _push_best(top, rank, _meeting_info(meeting), 3)
             ordered = sorted(top, reverse=True)
             if not ordered:
                 return []
@@ -724,7 +873,7 @@ class MeetingAskEvidence:
             if not date_scope and len(named) == 1:
                 date_scope = _meeting_date(question, named[0]["title"])
             dates = _date_range(date_scope or _DATE.sub(" ", scope), reference_day)
-            compare = self.compares_meetings(principal, question, meetings=meetings)
+            compare = self.compares_meetings(principal, question, meetings=named)
             needles = _needles(question, topic, aliases)
             overview = (compare and bool(_EXPLICIT_MULTI.search(scope)) and
                         not any(_needles(_OVERVIEW_WORDS.sub(" ", _EXPLICIT_MULTI.sub(" ", scope)), topic, aliases)))
@@ -736,22 +885,29 @@ class MeetingAskEvidence:
                 if origin and relative and not compare and created >= origin["created_at"]:
                     continue
                 eligible_meetings.append(meeting)
+            has_needles = any(needles)
             fts_bundle = self._prefilter_fts_hits(
-                db, {m["id"] for m in eligible_meetings}, needles
-            ) if (not named and not overview and any(needles) and eligible_meetings) else None
+                db, {m["id"] for m in eligible_meetings}, needles, memory_anchors=memory_anchors
+            ) if (not named and not overview and has_needles and eligible_meetings) else None
             top, mem_hits, title_core_hits = [], set(), set()
+            deferred = []
+            is_named = bool(named)
+            confirmed_nonempty = fts_bundle[2] if fts_bundle is not None else None
             for meeting in eligible_meetings:
                 created = meeting["created_at"]
-                is_named = bool(named)
                 title_score, _ = _match(meeting["title"], needles)
                 if origin and meeting["title"].casefold() == origin["title"].casefold():
                     title_score += 4
+                stop_early = is_named or overview or not has_needles
+                if fts_bundle is not None and not stop_early and meeting["id"] not in confirmed_nonempty:
+                    score = 0 if overview else title_score
+                    if is_named or overview or dates is not None or score or (relative and not has_needles):
+                        deferred.append(((score, created, meeting["id"]), meeting))
+                    continue
                 mem_targets = {ref["segment_id"]: ref["revision"]
                                for ref in (memory_anchors or {}).get(meeting["id"], ()) if "segment_id" in ref}
                 best, mem_boost = self._memory_boost_indexed(
-                    db, meeting["id"], needles, mem_targets,
-                    is_named or overview or not any(needles),
-                    fts_bundle,
+                    db, meeting["id"], needles, mem_targets, stop_early, fts_bundle,
                 )
                 if best is None:
                     continue
@@ -761,8 +917,15 @@ class MeetingAskEvidence:
                 if mem_boost > 0:
                     mem_hits.add(meeting["id"])
                 score = 0 if overview else title_score + best + mem_boost
-                if is_named or overview or dates is not None or score or (relative and not any(needles)):
+                if is_named or overview or dates is not None or score or (relative and not has_needles):
                     _push_best(top, (score, created, meeting["id"]), _meeting_info(meeting), 4)
+            if deferred:
+                deferred.sort(key=lambda item: item[0], reverse=True)
+                for rank, meeting in deferred:
+                    if len(top) >= 4 and rank <= top[0][0]:
+                        break
+                    if self._has_final_segment(db, meeting["id"]):
+                        _push_best(top, rank, _meeting_info(meeting), 4)
             ordered = sorted(top, reverse=True)
             if not ordered:
                 return [], False
