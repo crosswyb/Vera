@@ -263,10 +263,10 @@ def _strip_locale_segments(path):
         path = updated
 
 
-_TRACKING_QUERY_PREFIXES = ("utm_", "mtm_", "pk_", "hsa_", "spm", "scm")
+_TRACKING_QUERY_PREFIXES = ("utm_", "mtm_", "pk_", "hsa_")
 _TRACKING_QUERY_KEYS = frozenset({
     "fbclid", "gclid", "dclid", "msclkid", "twclid", "igshid",
-    "mc_cid", "mc_eid", "ref_src", "ref_url",
+    "mc_cid", "mc_eid", "ref_src", "ref_url", "spm", "scm",
     "vd_source", "mkt_tok", "_hsenc", "_hsmi", "oly_anon_id", "oly_enc_id",
     "vero_id", "wickedid", "yclid", "srsltid",
 })
@@ -276,18 +276,18 @@ _DISPLAY_LOCALE_QUERY_KEYS = frozenset({"hl", "lang", "locale"})
 def _canonical_query_suffix(query: str, *, strip_locale: bool = False) -> str:
     if not query:
         return ""
-    kept = []
+    by_key: dict[str, list[str]] = {}
     for key, value in parse_qsl(query, keep_blank_values=False):
         lower = key.lower()
         if lower in _TRACKING_QUERY_KEYS or lower.startswith(_TRACKING_QUERY_PREFIXES):
             continue
         if strip_locale and lower in _DISPLAY_LOCALE_QUERY_KEYS:
             continue
-        kept.append((lower, value))
-    if not kept:
+        by_key.setdefault(key, []).append(value)
+    if not by_key:
         return ""
-    kept.sort()
-    return "?" + urlencode(kept, doseq=True)
+    ordered = [(k, v) for k in sorted(by_key.keys()) for v in by_key[k]]
+    return "?" + urlencode(ordered, doseq=True)
 
 
 def _prefetch_candidate_key(source):
@@ -782,6 +782,15 @@ class Researcher:
             )
             if non_low_high >= 3:
                 scored_sources = [item for item in scored_sources if not _is_low_authority_url(item[2].get("url"))]
+            winner_by_key = {}
+            for sc, idx, s in scored_sources:
+                dedup_key = _canonical_source_key(s)
+                if not dedup_key:
+                    continue
+                priority = (s.get("read_status") == "read" and bool(s.get("text")), sc, -idx)
+                prev = winner_by_key.get(dedup_key)
+                if prev is None or priority > prev[0]:
+                    winner_by_key[dedup_key] = (priority, s)
             deduped_sources, seen_keys = [], set()
             for _, _, s in scored_sources:
                 dedup_key = _canonical_source_key(s)
@@ -789,7 +798,9 @@ class Researcher:
                     if dedup_key in seen_keys:
                         continue
                     seen_keys.add(dedup_key)
-                deduped_sources.append(s)
+                    deduped_sources.append(winner_by_key[dedup_key][1])
+                else:
+                    deduped_sources.append(s)
             sources = deduped_sources
         sources = sources[:6]
         if progress:

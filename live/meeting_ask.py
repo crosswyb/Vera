@@ -355,6 +355,44 @@ class MeetingAsk:
         )
         return [json.loads(row[0]) for row in rows]
 
+    @staticmethod
+    def _turn_meeting_ids_from_obj(turn: AskTurn) -> list[str]:
+        candidates = [
+            turn.scope,
+            turn.source,
+            *turn.source_ids,
+            *(turn.authorized_sources.keys() if isinstance(turn.authorized_sources, dict) else ()),
+            *(
+                item.get("meeting_id")
+                for item in (
+                    *turn.provenance.values(),
+                    *turn.citations,
+                    *turn.dependencies,
+                    *turn.coverage,
+                )
+                if isinstance(item, dict)
+            ),
+        ]
+        return list(dict.fromkeys(mid for mid in candidates if isinstance(mid, str) and mid))
+
+    @staticmethod
+    def _turn_meeting_ids_from_record(record: dict) -> list[str]:
+        raw_mids = record.get("source_meeting_ids")
+        auth = record.get("authorized_sources")
+        candidates = [
+            *(raw_mids if isinstance(raw_mids, (list, tuple)) else ()),
+            record.get("meeting_id"),
+            record.get("source"),
+            *(
+                item.get("meeting_id")
+                for group_key in ("provenance", "citations", "coverage")
+                for item in (record.get(group_key) or ())
+                if isinstance(item, dict)
+            ),
+            *(auth.keys() if isinstance(auth, dict) else ()),
+        ]
+        return list(dict.fromkeys(mid for mid in candidates if isinstance(mid, str) and mid))
+
     def _pending_answer(self, db, principal, saved):
         # List only process-local receipts, never answer/question content.
         # No GET can persist an answer or bypass the existing display recheck.
@@ -372,6 +410,11 @@ class MeetingAsk:
                    *(ref["meeting_id"] for ref in turn.provenance.values())}
         if any(not self._available_meeting(db, principal, mid) for mid in sources if mid):
             return None
+        if turn.state == "answered" and turn.artifact_selection is None:
+            try:
+                self.evidence.check(db, principal, [*turn.citations, *turn.provenance.values()], check_metadata=False)
+            except LiveError:
+                return None
         return {"turn_id": turn.id, "status": "ready" if turn.state == "answered" else "working"}
 
     def list_sessions(self, principal):
@@ -477,7 +520,9 @@ class MeetingAsk:
             **({"answer_literals": turn.answer_literals} if turn.answer_literals and not turn.private_speaker_read else {}),
             "citations": turn.citations, "coverage": turn.coverage, "uncertainty": turn.uncertainty,
             "recipient": turn.recipient, "provenance": list(turn.provenance.values()),
-            "authorized_sources": turn.authorized_sources, "project": saved["project"],
+            "authorized_sources": turn.authorized_sources,
+            "source_meeting_ids": [] if turn.private_speaker_read else self._turn_meeting_ids_from_obj(turn),
+            "project": saved["project"],
         })
         title = "本机人物原话" if turn.private_speaker_read else turn.question[:60]
         saved.update(sequence=sequence, updated_at=time.time(), title=saved.get("title") or title)
@@ -502,24 +547,55 @@ class MeetingAsk:
         db.execute("DELETE FROM records WHERE kind=? AND id>? AND id<?",
                    (TURN_KIND, sid + ":", sid + ";"))
 
-    @staticmethod
-    def _purge_source_turns(db, mid, project, segment_id=None, revision=None):
+    def _purge_source_turns(self, db, mid, project, segment_id, revision):
         db.execute("PRAGMA secure_delete=ON")
-        db.execute(
-            """UPDATE records SET data=json_set(data,'$.status','forgotten','$.source','',
-                 '$.topic','','$.answer','','$.answer_literals',json('[]'),'$.citations',json('[]'),
-                 '$.coverage',json('[]'),'$.uncertainty',json('[]'),
-                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','')
+        rows = db.execute(
+            """SELECT id, data FROM records
                WHERE kind=? AND json_extract(data,'$.project')=?
                  AND EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
                             WHERE json_extract(ref.value,'$.meeting_id')=?
-                            AND (? IS NULL OR (json_extract(ref.value,'$.segment_id')=?
-                            AND json_extract(ref.value,'$.revision')=?)))""",
-            (TURN_KIND, project, mid, segment_id, segment_id, revision),
-        )
+                              AND json_extract(ref.value,'$.segment_id')=?
+                              AND json_extract(ref.value,'$.revision')=?)""",
+            (TURN_KIND, project, mid, segment_id, revision),
+        ).fetchall()
+        for row_id, raw in rows:
+            rec = json.loads(raw)
+            preserved_mids = self._turn_meeting_ids_from_record(rec)
+            if isinstance(mid, str) and mid and mid not in preserved_mids:
+                preserved_mids.append(mid)
+            rec.update(
+                status="forgotten",
+                source="",
+                topic="",
+                answer="",
+                answer_literals=[],
+                citations=[],
+                coverage=[],
+                uncertainty=[],
+                provenance=[],
+                authorized_sources={},
+                recipient="",
+                source_meeting_ids=preserved_mids,
+            )
+            rec.pop("artifact_receipt", None)
+            rec.pop("artifact_ids", None)
+            self.store._put(db, TURN_KIND, row_id, rec)
 
     def purge_segment(self, db, mid, project, segment_id, revision):
+        # Caller holds LiveStore.transaction(); never acquire self.lock or mutate
+        # self.sessions here (canonical lock order: self.lock -> store transaction).
         self._purge_source_turns(db, mid, project, segment_id, revision)
+
+    def _stored_artifact_selection(self, db, project, owner_id, question, rid):
+        if not owner_id or not rid or not question:
+            return None
+        selection = self.wb.business_memory.artifact_selection(db, project, rid, question)
+        if not selection:
+            return None
+        principal = {"id": owner_id, "project_id": project, "role": "owner"}
+        if self.evidence.needs_meeting_evidence(db, principal, question):
+            return None
+        return selection
 
     def purge_meeting(self, db, mid, project):
         """Run inside the meeting deletion fence. In-flight readers must recheck it."""
@@ -529,7 +605,8 @@ class MeetingAsk:
                  '$.meeting_id',NULL,'$.source','','$.topic','','$.answer','',
                  '$.answer_literals',json('[]'),'$.citations',json('[]'),
                  '$.coverage',json('[]'),'$.uncertainty',json('[]'),
-                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','')
+                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','',
+                 '$.source_meeting_ids',json('[]'),'$.artifact_receipt',NULL,'$.artifact_ids',json('[]'))
                WHERE kind=? AND json_extract(data,'$.project')=?
                  AND (json_extract(data,'$.meeting_id')=?
                       OR json_extract(data,'$.source')=?
@@ -541,13 +618,55 @@ class MeetingAsk:
                                 WHERE json_extract(ref.value,'$.meeting_id')=?)
                       OR (json_type(data,'$.authorized_sources')='object'
                           AND EXISTS(SELECT 1 FROM json_each(data,'$.authorized_sources') AS auth
-                                     WHERE auth.key=?)))""",
-            (TURN_KIND, project, mid, mid, mid, mid, mid, mid),
+                                     WHERE auth.key=?))
+                      OR (json_type(data,'$.source_meeting_ids')='array'
+                          AND EXISTS(SELECT 1 FROM json_each(data,'$.source_meeting_ids') AS sm
+                                     WHERE sm.value=?)))""",
+            (TURN_KIND, project, mid, mid, mid, mid, mid, mid, mid),
         )
         session_rows = db.execute(
             "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.project')=?",
             (SESSION_KIND, project),
         ).fetchall()
+        session_owners = {
+            sid: json.loads(raw_session).get("owner")
+            for sid, raw_session in session_rows
+        }
+        artifact_rows = db.execute(
+            """SELECT id, data FROM records
+               WHERE kind=? AND json_extract(data,'$.project')=?
+                 AND json_extract(data,'$.status')!='forgotten'
+                 AND json_type(data,'$.artifact_receipt') IS NOT NULL
+                 AND json_type(data,'$.artifact_receipt')!='null'""",
+            (TURN_KIND, project),
+        ).fetchall()
+        for row_id, raw_turn in artifact_rows:
+            rec = json.loads(raw_turn)
+            sid = row_id.split(":", 1)[0]
+            owner_id = session_owners.get(sid)
+            selection = self._stored_artifact_selection(
+                db, project, owner_id, rec.get("question", ""), rec.get("recipient", "")
+            )
+            if not selection or self._artifact_receipt(selection) != rec.get("artifact_receipt"):
+                rec.update(
+                    status="forgotten",
+                    question="",
+                    meeting_id=None,
+                    source="",
+                    topic="",
+                    answer="",
+                    answer_literals=[],
+                    citations=[],
+                    coverage=[],
+                    uncertainty=[],
+                    provenance=[],
+                    authorized_sources={},
+                    recipient="",
+                    source_meeting_ids=[],
+                )
+                rec.pop("artifact_receipt", None)
+                rec.pop("artifact_ids", None)
+                self.store._put(db, TURN_KIND, row_id, rec)
         for sid, raw_session in session_rows:
             saved = json.loads(raw_session)
             bound_to_mid = (
@@ -586,6 +705,36 @@ class MeetingAsk:
 
     def forget_meeting(self, mid):
         with self.lock:
+            has_artifact_turns = any(
+                turn.artifact_selection is not None
+                for session in self.sessions.values()
+                for turn in session.turns.values()
+            )
+            stale_artifact_turns = set()
+            if has_artifact_turns:
+                with self.store.read_transaction() as db:
+                    owner_projects = {}
+                    for sid, session in self.sessions.items():
+                        for turn_id, turn in session.turns.items():
+                            if turn.artifact_selection is None:
+                                continue
+                            project = owner_projects.get(session.owner)
+                            if project is None:
+                                row = db.execute(
+                                    "SELECT data FROM records WHERE kind='member' AND id=?",
+                                    (session.owner,),
+                                ).fetchone()
+                                project = json.loads(row[0]).get("project_id", "") if row else ""
+                                owner_projects[session.owner] = project
+                            current_sel = (
+                                self._stored_artifact_selection(
+                                    db, project, session.owner, turn.question, turn.recipient
+                                )
+                                if project
+                                else None
+                            )
+                            if current_sel != turn.artifact_selection:
+                                stale_artifact_turns.add((sid, turn_id))
             for sid, session in list(self.sessions.items()):
                 if session.origin == mid and not session.durable:
                     del self.sessions[sid]
@@ -596,12 +745,15 @@ class MeetingAsk:
                 )
                 for turn_id, turn in list(session.turns.items()):
                     if (
-                        turn.source == mid
+                        (sid, turn_id) in stale_artifact_turns
+                        or turn.source == mid
                         or turn.scope == mid
                         or mid in turn.source_ids
                         or mid in turn.authorized_sources
                         or any(candidate.get("meeting_id") == mid for candidate in turn.candidates)
                         or any(citation.get("meeting_id") == mid for citation in turn.citations)
+                        or any(dep.get("meeting_id") == mid for dep in turn.dependencies)
+                        or any(cov.get("meeting_id") == mid for cov in turn.coverage)
                         or any(ref["meeting_id"] == mid for ref in turn.provenance.values())
                     ):
                         session.turns[turn_id] = AskTurn("", id=turn_id, state="forgotten")
@@ -1147,6 +1299,7 @@ class MeetingAsk:
         if disputed := self._disputed_answer(principal, session, turn, source_ids, citations, comparing=comparing):
             return disputed
         if not citations:
+            turn.source_ids = list(dict.fromkeys(mid for mid in source_ids if isinstance(mid, str) and mid))
             return self._local(principal, session, turn, "这场会议的定稿转写里暂时找不到足够依据。可以补充议题后再问。")
         with self.settings.lock, self.lock, self.store.transaction() as db:
             self._check_active(db, principal, session, turn)
@@ -1158,7 +1311,8 @@ class MeetingAsk:
             turn.recall_aliases = tuple(aliases)
             turn.user_anchors = tuple(anchors)
             turn.memory_anchors = memory_anchors
-            turn.source_ids = list(dict.fromkeys(ref["meeting_id"] for ref in citations))
+            matched_mids = list(dict.fromkeys(ref["meeting_id"] for ref in citations if ref.get("meeting_id")))
+            turn.source_ids = list(matched_mids)
             turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
             for mid in turn.source_ids:
                 meeting = self._owned_meeting(db, principal, mid)
@@ -1176,6 +1330,7 @@ class MeetingAsk:
             turn.citations = [ref for ref in citations if ref["meeting_id"] in turn.authorized_sources]
             turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
             if not turn.source_ids:
+                turn.source_ids = matched_mids
                 turn.state, turn.answer = "local", "这场会议已从往期问答中排除。可在记忆设置中恢复授权。"
                 self._save_turn(db, principal, session, turn)
                 return self._response(turn)

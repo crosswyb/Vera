@@ -390,37 +390,78 @@ class ProviderSettings:
         self.search_state_invalid = False
         self.search_addresses = {}
         self.search_state_path = self.path.with_name(self.path.name + ".search-state.json") if self.path else None
+        model_reset_on_load = False
         if self.path and (self.path.exists() or self.path.is_symlink()):
             try:
                 self._check_file()
                 require(self.path.stat().st_size <= 4 * 1024 * 1024, "设置文件过大", 409)
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("invalid settings root")
+                raw_profiles = raw.get("model_profiles")
+                core_raw = {k: v for k, v in raw.items() if k != "model_profiles"}
+                if raw_profiles is None:
+                    valid_profiles, dropped_profiles = [], False
+                elif not isinstance(raw_profiles, list):
+                    valid_profiles, dropped_profiles = [], True
+                else:
+                    valid_profiles, dropped_profiles = [], False
+                    for entry in raw_profiles:
+                        try:
+                            valid_profiles.append(ModelService.model_validate(entry))
+                        except ValidationError:
+                            dropped_profiles = True
+                warnings = []
                 try:
-                    saved = SavedServices.model_validate(raw)
+                    saved = SavedServices.model_validate({**core_raw, "model_profiles": []})
                 except ValidationError as exc:
-                    # A future unknown search protocol cannot authorize anything.
-                    # Only isolate search-related errors; validate the rest strictly.
+                    # Isolate only model/search endpoint validation errors; fail closed
+                    # on empty-loc root errors, unknown keys, or speech/revision corruption.
                     errors = exc.errors(include_input=False)
                     if not errors or any(
-                        not error["loc"] or error["loc"][0] not in {"search", "search_key_scope"}
+                        not error.get("loc") or error["loc"][0] not in {"model", "search", "search_key_scope"}
                         for error in errors
                     ):
                         raise
-                    raw = {**raw, "search": SearchService(enabled=False, use_model_key=False).model_dump(),
-                           "search_key_scope": None}
-                    saved = SavedServices.model_validate(raw)
-                    self.load_error = "已保存的搜索格式不受支持，仅搜索已关闭；保存前请备份设置，并重新选择搜索服务。"
+                    bad_roots = {error["loc"][0] for error in errors}
+                    patched_core = {**core_raw, "model_profiles": []}
+                    if "model" in bad_roots:
+                        model_reset_on_load = True
+                        patched_core["model"] = ModelService(enabled=False, api_key="").model_dump()
+                        warnings.append(
+                            "已保存的当前模型接口地址不符合安全规范，模型联网已关闭；"
+                            "原音保留与语音设置未受影响，请核对模型地址后重新填写密钥。"
+                        )
+                    raw_search = core_raw.get("search")
+                    if isinstance(raw_search, dict):
+                        search_provider = str(raw_search.get("provider", "deepseek") or "deepseek").strip().lower()
+                        shares_model_key = bool(raw_search.get("use_model_key", search_provider == "deepseek"))
+                    else:
+                        shares_model_key = False
+                    if "search" in bad_roots or "search_key_scope" in bad_roots:
+                        patched_core["search"] = SearchService(enabled=False, use_model_key=False).model_dump()
+                        patched_core["search_key_scope"] = None
+                        warnings.append("已保存的搜索格式不受支持，仅搜索已关闭；保存前请备份设置，并重新选择搜索服务。")
+                    elif "model" in bad_roots and shares_model_key and isinstance(raw_search, dict):
+                        patched_core["search"] = {**raw_search, "enabled": False}
+                    saved = SavedServices.model_validate(patched_core)
                 self.current = Services.model_validate(saved.model_dump(exclude={"model_profiles", "search_key_scope"}))
                 if saved.search.api_key and saved.search_key_scope != credential_endpoint(saved.search.provider, saved.search.base_url):
                     # Legacy files do not say where a separately stored key was originally approved.
                     self.current = self.current.model_copy(update={
                         "search": saved.search.model_copy(update={"api_key": ""})})
-                    self.load_error = "旧搜索密钥的接收方未经确认，请为当前搜索接口重新填写独立密钥。"
+                    warnings.append("旧搜索密钥的接收方未经确认，请为当前搜索接口重新填写独立密钥。")
                 elif saved.search.use_model_key and not saved.search.can_share_key(saved.model):
-                    self.load_error = "搜索和模型的接收方不同，请为搜索接口配置独立密钥。"
-                self.model_profiles = saved.model_profiles
+                    warnings.append("搜索和模型的接收方不同，请为搜索接口配置独立密钥。")
+                if dropped_profiles:
+                    warnings.append("部分历史备用模型配置不符合当前接口规范，已自动忽略失效备用项。")
+                self.load_error = " ".join(warnings)
+                self.model_profiles = list(valid_profiles)
                 self.path.chmod(0o600)
             except (OSError, ValueError, LiveError):
+                model_reset_on_load = False
+                self.current = None
+                self.model_profiles = []
                 self.load_error = "已保存的服务设置无法读取，联网能力已关闭；请检查后重新保存。"
         if self.current is None:
             try:
@@ -432,7 +473,8 @@ class ProviderSettings:
                 self.current = self.current.model_copy(update={
                     "model": self.current.model.model_copy(update={"enabled": False}),
                     "search": self.current.search.model_copy(update={"enabled": False})})
-        self.model_profiles = self._profiles_for(self.current.model)
+        if not model_reset_on_load:
+            self.model_profiles = self._profiles_for(self.current.model)
         if self.search_state_path and (self.search_state_path.exists() or self.search_state_path.is_symlink()):
             try:
                 self._check_file(self.search_state_path)
