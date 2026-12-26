@@ -97,22 +97,21 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
         self.close_connection = True
         self._requests_handled = 0
         try:
-            self._handle_one_loopback_request(idle_wait=False)
+            self._handle_one_loopback_request()
             while not self.close_connection:
                 if (
                     self.server._closing
                     or self._requests_handled >= self.keep_alive_max_requests
                 ):
                     break
-                self._handle_one_loopback_request(idle_wait=True)
+                self._handle_one_loopback_request()
         except (ConnectionError, TimeoutError, socket.timeout) as exc:
             self.connection_dropped(exc)
         except OSError:
             if not self.server._closing:
                 raise
 
-    def _handle_one_loopback_request(self, *, idle_wait: bool) -> None:
-        self.server._register_idle_socket(self.connection)
+    def _handle_one_loopback_request(self) -> None:
         try:
             self.connection.settimeout(self.keep_alive_timeout)
             self.raw_requestline = self.rfile.readline(65537)
@@ -120,7 +119,6 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
             self.close_connection = True
             return
         finally:
-            self.server._unregister_idle_socket(self.connection)
             try:
                 self.connection.settimeout(None)
             except OSError:
@@ -164,8 +162,9 @@ class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
         self.environ = environ = self.make_environ()
         bounded = self._bounded_body_stream()
         if bounded is not None:
+            # Werkzeug must enforce the declared length. Marking a fixed-size
+            # upload as input_terminated would let an early EOF count as success.
             environ["wsgi.input"] = bounded
-            environ["wsgi.input_terminated"] = True
 
         status_set: str | None = None
         headers_set: list[tuple[str, str]] | None = None
@@ -296,9 +295,8 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
     def __init__(self, host, port, app, handler=None, **kwargs):
         self._closing = False
         self._state_lock = threading.Lock()
-        self._active_workers = 0
         self._keep_alive_limit = max(1, self.max_workers // 2)
-        self._idle_sockets: set[socket.socket] = set()
+        self._connections: set[socket.socket] = set()
         self._pool = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="vera-loopback-http",
@@ -313,27 +311,14 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
 
     def _can_keep_alive(self) -> bool:
         with self._state_lock:
-            return not self._closing and self._active_workers <= self._keep_alive_limit
+            return not self._closing and len(self._connections) <= self._keep_alive_limit
 
-    def _register_idle_socket(self, sock: socket.socket) -> None:
-        with self._state_lock:
-            if self._closing:
-                try:
-                    sock.shutdown(socket.SHUT_RD)
-                except OSError:
-                    pass
-                return
-            self._idle_sockets.add(sock)
-
-    def _unregister_idle_socket(self, sock: socket.socket) -> None:
-        with self._state_lock:
-            self._idle_sockets.discard(sock)
-
-    def _wake_idle_sockets(self) -> None:
+    def _stop_reading_requests(self) -> None:
+        # A worker can be waiting for a request line, headers, or the body.
+        # Leave the write side open so completed requests can still reply.
         with self._state_lock:
             self._closing = True
-            sockets = tuple(self._idle_sockets)
-            self._idle_sockets.clear()
+            sockets = tuple(self._connections)
         for sock in sockets:
             try:
                 sock.shutdown(socket.SHUT_RD)
@@ -345,12 +330,12 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
             if self._closing:
                 self.shutdown_request(request)
                 return
-            self._active_workers += 1
+            self._connections.add(request)
         try:
             self._pool.submit(self.process_request_thread, request, client_address)
         except RuntimeError:
             with self._state_lock:
-                self._active_workers = max(0, self._active_workers - 1)
+                self._connections.discard(request)
             self.shutdown_request(request)
 
     def process_request_thread(self, request, client_address):
@@ -361,14 +346,14 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
         finally:
             self.shutdown_request(request)
             with self._state_lock:
-                self._active_workers = max(0, self._active_workers - 1)
+                self._connections.discard(request)
 
     def shutdown(self):
-        self._wake_idle_sockets()
+        self._stop_reading_requests()
         super().shutdown()
 
     def server_close(self):
-        self._wake_idle_sockets()
+        self._stop_reading_requests()
         BaseWSGIServer.server_close(self)
         self._pool.shutdown(wait=True)
 
