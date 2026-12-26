@@ -41,13 +41,18 @@ private struct Command: Decodable {
 private final class JSONLWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.zsjh.audio.jsonl")
     private let lock = NSLock()
+    private let encoderLock = NSLock()
+    private let encoder = JSONEncoder()
     private var pending = 0
     private var latest: [String: Data] = [:]
     private var failed = false
     var onFailure: (() -> Void)?
 
     func write(_ event: AudioEvent) {
-        guard let data = try? JSONEncoder().encode(event) else { return }
+        encoderLock.lock()
+        let encoded = try? encoder.encode(event)
+        encoderLock.unlock()
+        guard let data = encoded else { return }
         let key = CaptureEventOutbox.replaceable(event.type)
             ? "\(event.streamID)/\(event.type)/\(event.segmentID ?? "")" : nil
         write(data, replacing: key)

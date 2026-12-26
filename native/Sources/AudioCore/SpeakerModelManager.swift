@@ -305,6 +305,7 @@ public actor SpeakerModelManager {
 
     private var activeTask: Task<Void, Error>?
     private var activeOperationID: UUID?
+    private var activeTransferID: UUID?
     private var currentPhase: String?
     private var currentDownloadedBytes: Int64 = 0
     private var currentSpeedBytesPerSec: Int64 = 0
@@ -421,8 +422,13 @@ public actor SpeakerModelManager {
         )
     }
 
-    public func cancelDownload() {
-        activeTask?.cancel()
+    public func cancelDownload() async {
+        guard let task = activeTask, let opID = activeOperationID else { return }
+        task.cancel()
+        // The delegate can still be flushing its last buffer. Don't let a new
+        // operation reuse or remove the part until that handle has been closed.
+        _ = try? await task.value
+        guard activeOperationID == opID else { return }
         activeTask = nil
         activeOperationID = nil
         currentPhase = nil
@@ -472,7 +478,7 @@ public actor SpeakerModelManager {
         progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)? = nil
     ) async throws -> SpeakerModelSnapshotStatus {
         guard Self.isAppleSilicon else { throw SpeakerModelError.unsupportedArchitecture }
-        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
+        guard activeTask == nil && currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
         let freeDisk = availableDiskBytes()
         if freeDisk > 0 && freeDisk < SpeakerModelManifest.minimumFreeDiskBytes {
             let err = SpeakerModelError.insufficientDiskSpace(
@@ -495,7 +501,7 @@ public actor SpeakerModelManager {
         }
         activeTask = task
         do {
-            try await task.value
+            try await awaitModelOperation(task)
             if activeOperationID == opID {
                 activeTask = nil
                 activeOperationID = nil
@@ -529,7 +535,7 @@ public actor SpeakerModelManager {
         progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)? = nil
     ) async throws -> SpeakerModelSnapshotStatus {
         guard Self.isAppleSilicon else { throw SpeakerModelError.unsupportedArchitecture }
-        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
+        guard activeTask == nil && currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
         guard let cacheMap = findLocalCache() else { throw SpeakerModelError.localCacheNotFound }
 
         let opID = UUID()
@@ -543,26 +549,23 @@ public actor SpeakerModelManager {
         do {
             try ensurePrivateDirectory(storageDirectory)
             var done: Int64 = 0
+            var verified: [(URL, ModelFileStamp)] = []
             for spec in files {
                 try Task.checkCancellation()
                 guard let src = cacheMap[spec.localPath] else { throw SpeakerModelError.localCacheNotFound }
                 let dest = storageDirectory.appendingPathComponent(spec.localPath)
                 try ensurePrivateDirectory(dest.deletingLastPathComponent())
                 let tmp = dest.appendingPathExtension("importing")
-                try? FileManager.default.removeItem(at: tmp)
+                _ = Darwin.unlink(tmp.path)
                 try FileManager.default.copyItem(at: src, to: tmp)
+                let stamp = try ModelFileStamp(tmp)
                 try verifyFile(tmp, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
-                } else {
-                    try FileManager.default.moveItem(at: tmp, to: dest)
-                }
+                verified.append((dest, try stamp.promote(tmp, to: dest)))
                 done += spec.bytes
                 currentDownloadedBytes = done
                 progress?(statusSnapshot())
             }
-            try writeReceipt()
+            try writeReceipt(verified: verified)
             if activeOperationID == opID {
                 activeOperationID = nil
                 currentPhase = nil
@@ -583,22 +586,37 @@ public actor SpeakerModelManager {
         }
     }
 
+    private func updateDownloadProgressIfActive(
+        transfer: UUID,
+        downloaded: Int64,
+        speed: Int64,
+        progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)?
+    ) {
+        guard currentPhase == "downloading", activeTransferID == transfer else { return }
+        currentSpeedBytesPerSec = speed
+        currentDownloadedBytes = min(totalBytes, downloaded)
+        progress?(statusSnapshot())
+    }
+
     private func performDownload(progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)?) async throws {
         try ensurePrivateDirectory(storageDirectory)
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
+        let downloader = ChunkedDownloadSession(requestTimeout: 30, resourceTimeout: 600)
+        defer { downloader.invalidate() }
 
         var completedBase: Int64 = 0
+        var verified: [(URL, ModelFileStamp)] = []
+        let receipt = storageDirectory.appendingPathComponent(SpeakerModelManifest.receiptFileName)
         for spec in files {
+            try Task.checkCancellation()
             let finalURL = storageDirectory.appendingPathComponent(spec.localPath)
-            if FileManager.default.fileExists(atPath: finalURL.path),
+            if let stamp = try? ModelFileStamp(finalURL),
                (try? verifyFile(finalURL, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)) != nil {
+                try stamp.check(finalURL, invalidating: receipt)
+                verified.append((finalURL, stamp))
                 completedBase += spec.bytes
                 continue
             }
+            _ = Darwin.unlink(receipt.path)
             try ensurePrivateDirectory(finalURL.deletingLastPathComponent())
             let partURL = finalURL.appendingPathExtension("part")
             var downloaded = false
@@ -609,19 +627,18 @@ public actor SpeakerModelManager {
                 guard let url = mirror.url(for: spec) else { continue }
                 currentSourceLabel = mirror.label
                 do {
-                    try await downloadSingleFile(
-                        session: session, url: url, partURL: partURL, spec: spec,
+                    let result = try await downloadSingleFile(
+                        downloader: downloader, url: url, partURL: partURL, spec: spec,
                         completedBase: completedBase, progress: progress
                     )
+                    try Task.checkCancellation()
                     currentPhase = "verifying"
                     progress?(statusSnapshot())
-                    try verifyFile(partURL, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partURL.path)
-                    if FileManager.default.fileExists(atPath: finalURL.path) {
-                        _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: partURL)
-                    } else {
-                        try FileManager.default.moveItem(at: partURL, to: finalURL)
+                    guard try await result.matchesDigest(spec.sha256, at: partURL) else {
+                        throw SpeakerModelError.checksumMismatch(file: spec.localPath)
                     }
+                    let installed = try result.fileStamp.promote(partURL, to: finalURL)
+                    verified.append((finalURL, installed))
                     completedBase += spec.bytes
                     currentDownloadedBytes = completedBase
                     currentPhase = "downloading"
@@ -629,8 +646,13 @@ public actor SpeakerModelManager {
                     break
                 } catch is CancellationError {
                     throw SpeakerModelError.cancelled
+                } catch SpeakerModelError.networkFailure(let detail) {
+                    // A rejected response never opened the existing partial file.
+                    lastError = SpeakerModelError.networkFailure(detail: detail)
                 } catch {
-                    try? FileManager.default.removeItem(at: partURL)
+                    // A stalled connection leaves a usable prefix for the next mirror.
+                    if !(error is URLError) { _ = Darwin.unlink(partURL.path) }
+                    currentPhase = "downloading"
                     lastError = error
                 }
             }
@@ -638,73 +660,79 @@ public actor SpeakerModelManager {
         }
         currentPhase = "verifying"
         progress?(statusSnapshot())
-        try writeReceipt()
+        try writeReceipt(verified: verified)
     }
 
     private func downloadSingleFile(
-        session: URLSession, url: URL, partURL: URL, spec: SpeakerModelFileSpec,
+        downloader: ChunkedDownloadSession, url: URL, partURL: URL, spec: SpeakerModelFileSpec,
         completedBase: Int64, progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)?
-    ) async throws {
+    ) async throws -> ChunkedDownloadResult {
         var existingBytes: Int64 = 0
         if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
            let sz = attrs[.size] as? NSNumber, sz.int64Value > 0, sz.int64Value < spec.bytes {
             existingBytes = sz.int64Value
         } else if FileManager.default.fileExists(atPath: partURL.path) {
-            try? FileManager.default.removeItem(at: partURL)
+            _ = Darwin.unlink(partURL.path)
         }
         var request = URLRequest(url: url)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if existingBytes > 0 {
             request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
         }
-        let (asyncBytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw SpeakerModelError.networkFailure(detail: "HTTP \(code)")
-        }
-        let resumed = http.statusCode == 206 && existingBytes > 0
-        if !resumed {
-            existingBytes = 0
-            try? FileManager.default.removeItem(at: partURL)
-            FileManager.default.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        let handle = try FileHandle(forWritingTo: partURL)
-        defer { try? handle.close() }
-        if resumed { try handle.seekToEnd() }
-        var written = existingBytes
-        var buffer = Data()
-        buffer.reserveCapacity(131_072)
-        var lastTick = ContinuousClock.now
-        var bytesSinceTick: Int64 = 0
 
-        for try await byte in asyncBytes {
-            try Task.checkCancellation()
-            buffer.append(byte)
-            if buffer.count >= 65_536 {
-                try handle.write(contentsOf: buffer)
-                written += Int64(buffer.count)
-                bytesSinceTick += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                let now = ContinuousClock.now
-                let elapsed = lastTick.duration(to: now)
-                if elapsed >= .milliseconds(250) {
-                    let secs = max(0.05, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
-                    currentSpeedBytesPerSec = Int64(Double(bytesSinceTick) / secs)
-                    currentDownloadedBytes = completedBase + written
-                    lastTick = now
-                    bytesSinceTick = 0
-                    progress?(statusSnapshot())
+        let transferID = UUID()
+        activeTransferID = transferID
+        defer { activeTransferID = nil }
+        let result: ChunkedDownloadResult
+        do {
+            result = try await downloader.download(
+                request: request,
+                to: partURL,
+                expectedBytes: spec.bytes,
+                requestedResumeOffset: existingBytes,
+                bufferSize: 131_072,
+                progressIntervalSeconds: 0.25,
+                synchronizeOnComplete: false,
+                validateResponse: { http, requestedOffset in
+                    if http.statusCode == 416 {
+                        _ = Darwin.unlink(partURL.path)
+                    }
+                    guard http.statusCode == 200 || http.statusCode == 206 else {
+                        return .reject(SpeakerModelError.networkFailure(detail: "HTTP \(http.statusCode)"))
+                    }
+                    let resumed = http.statusCode == 206
+                    if resumed && !ChunkedDownloadSession.matchesResume(http, offset: requestedOffset, total: spec.bytes) {
+                        return .reject(SpeakerModelError.networkFailure(detail: "HTTP 206 断点范围不匹配"))
+                    }
+                    return .accept(appending: resumed, effectiveResumeOffset: resumed ? requestedOffset : 0)
+                },
+                onProgress: { [weak self] written, speed in
+                    Task {
+                        await self?.updateDownloadProgressIfActive(
+                            transfer: transferID,
+                            downloaded: completedBase + written,
+                            speed: speed,
+                            progress: progress
+                        )
+                    }
                 }
+            )
+        } catch let cerr as ChunkedDownloadError {
+            switch cerr {
+            case .invalidResponse:
+                throw SpeakerModelError.networkFailure(detail: "HTTP 0")
+            case let .sizeExceeded(actual, expected):
+                throw SpeakerModelError.sizeMismatch(file: spec.localPath, actual: actual, expected: expected)
+            case .resumeFileMismatch:
+                throw SpeakerModelError.networkFailure(detail: "断点文件不一致")
             }
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            written += Int64(buffer.count)
-            currentDownloadedBytes = completedBase + written
+
+        currentDownloadedBytes = completedBase + result.bytesWritten
+        guard result.bytesWritten == spec.bytes else {
+            throw SpeakerModelError.sizeMismatch(file: spec.localPath, actual: result.bytesWritten, expected: spec.bytes)
         }
-        guard written == spec.bytes else {
-            throw SpeakerModelError.sizeMismatch(file: spec.localPath, actual: written, expected: spec.bytes)
-        }
+        return result
     }
 
     private func verifyFile(_ url: URL, expectedBytes: Int64, expectedSHA256: String, label: String) throws {
@@ -727,7 +755,7 @@ public actor SpeakerModelManager {
         }
     }
 
-    private func writeReceipt() throws {
+    private func writeReceipt(verified: [(URL, ModelFileStamp)]) throws {
         var fileMap: [String: Int64] = [:]
         for spec in files { fileMap[spec.localPath] = spec.bytes }
         let receipt = SpeakerManifestReceipt(
@@ -740,6 +768,8 @@ public actor SpeakerModelManager {
         )
         let data = try JSONEncoder().encode(receipt)
         let url = storageDirectory.appendingPathComponent(SpeakerModelManifest.receiptFileName)
+        try Task.checkCancellation()
+        for (file, stamp) in verified { try stamp.check(file, invalidating: url) }
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }

@@ -211,6 +211,7 @@ public actor QwenModelManager {
 
     private var activeTask: Task<Void, Error>?
     private var activeOperationID: UUID?
+    private var activeTransferID: UUID?
     private var currentPhase: String? // "downloading" | "verifying"
     private var currentDownloadedBytes: Int64 = 0
     private var currentSpeedBytesPerSec: Int64 = 0
@@ -364,8 +365,10 @@ public actor QwenModelManager {
             currentSourceLabel = nil
             return
         }
+        let opID = activeOperationID
         task.cancel()
         _ = try? await task.value
+        if let opID { clearActiveOperationIfMatches(opID) }
     }
 
     private func clearActiveOperationIfMatches(_ opID: UUID) {
@@ -393,9 +396,10 @@ public actor QwenModelManager {
         currentSourceLabel = "本机缓存"
         onProgress?(statusSnapshot())
 
-        let task = Task { [storageDirectory, files, totalBytes] in
+        let task = Task { [self, storageDirectory, files, totalBytes] in
             try Self.ensurePrivateDirectory(storageDirectory)
             var completedBytes: Int64 = 0
+            var verified: [(URL, ModelFileStamp)] = []
             for spec in files {
                 try Task.checkCancellation()
                 let baseBytes = completedBytes
@@ -406,7 +410,7 @@ public actor QwenModelManager {
                     throw QwenModelError.sizeMismatch(file: spec.name, actual: actualSize, expected: spec.bytes)
                 }
                 let digest = try await Self.sha256HexDetached(of: resolvedSource) { [weak self] delta in
-                    Task { await self?.bumpProgress(completedBase: baseBytes, fileOffset: delta, speed: 0, onProgress: onProgress) }
+                    Task { await self?.bumpProgress(operation: opID, completedBase: baseBytes, fileOffset: delta, speed: 0, onProgress: onProgress) }
                 }
                 guard digest == spec.sha256 else {
                     throw QwenModelError.checksumMismatch(file: spec.name)
@@ -414,28 +418,30 @@ public actor QwenModelManager {
                 try Task.checkCancellation()
                 let partURL = storageDirectory.appendingPathComponent("\(spec.name).part")
                 let finalURL = storageDirectory.appendingPathComponent(spec.name)
-                try await Task.detached(priority: .utility) {
+                let copy = Task.detached(priority: .utility) {
                     try Task.checkCancellation()
                     let fm = FileManager.default
-                    try? fm.removeItem(at: partURL)
+                    _ = Darwin.unlink(partURL.path)
                     try fm.copyItem(at: resolvedSource, to: partURL)
-                    let copiedDigest = try Self.sha256Hex(of: partURL)
+                    let stamp = try ModelFileStamp(partURL)
+                    let copiedDigest = try Self.sha256Hex(of: partURL, checkCancellation: true)
                     guard copiedDigest == spec.sha256 else {
-                        try? fm.removeItem(at: partURL)
+                        _ = Darwin.unlink(partURL.path)
                         throw QwenModelError.checksumMismatch(file: spec.name)
                     }
-                    try Task.checkCancellation()
-                    try Self.promoteVerifiedPart(partURL: partURL, finalURL: finalURL)
-                }.value
+                    return stamp
+                }
+                let stamp = try await awaitModelOperation(copy)
+                verified.append((finalURL, try stamp.promote(partURL, to: finalURL)))
                 completedBytes += spec.bytes
                 self.updateProgress(downloaded: completedBytes, speed: 0, sourceLabel: "本机缓存", onProgress: onProgress)
             }
-            try Self.writeReceipt(in: storageDirectory, files: files, totalBytes: totalBytes)
+            try Self.writeReceipt(in: storageDirectory, files: files, totalBytes: totalBytes, verified: verified)
         }
         activeTask = task
 
         do {
-            try await task.value
+            try await awaitModelOperation(task)
             clearActiveOperationIfMatches(opID)
             let snap = statusSnapshot()
             onProgress?(snap)
@@ -484,47 +490,45 @@ public actor QwenModelManager {
             let orderedSources = await Self.rankSources(sources, probeSpec: files.first)
             var completedBytes: Int64 = 0
             let fm = FileManager.default
+            var verified: [(URL, ModelFileStamp)] = []
 
             for spec in files {
                 try Task.checkCancellation()
                 let finalURL = storageDirectory.appendingPathComponent(spec.name)
                 if Self.fileSize(at: finalURL) == spec.bytes {
+                    let stamp = try ModelFileStamp(finalURL)
                     let digest = try await Self.sha256HexDetached(of: finalURL)
                     if digest == spec.sha256 {
+                        try stamp.check(finalURL, invalidating: storageDirectory.appendingPathComponent(QwenModelManifest.receiptFileName))
+                        verified.append((finalURL, stamp))
                         completedBytes += spec.bytes
                         self.updateProgress(downloaded: completedBytes, speed: 0, sourceLabel: nil, onProgress: onProgress)
                         continue
                     } else {
-                        try? fm.removeItem(at: finalURL)
+                        _ = Darwin.unlink(finalURL.path)
                     }
                 } else if fm.fileExists(atPath: finalURL.path) {
-                    try? fm.removeItem(at: finalURL)
+                    _ = Darwin.unlink(finalURL.path)
                 }
 
-                try await self.downloadSingleFile(
+                let installed = try await self.downloadSingleFile(
                     spec: spec,
                     into: storageDirectory,
                     completedBase: completedBytes,
                     sources: orderedSources,
                     onProgress: onProgress
                 )
+                verified.append((finalURL, installed))
                 completedBytes += spec.bytes
             }
 
             self.setPhase("verifying", onProgress: onProgress)
-            for spec in files {
-                try Task.checkCancellation()
-                let finalURL = storageDirectory.appendingPathComponent(spec.name)
-                guard Self.fileSize(at: finalURL) == spec.bytes else {
-                    throw QwenModelError.sizeMismatch(file: spec.name, actual: Self.fileSize(at: finalURL) ?? -1, expected: spec.bytes)
-                }
-            }
-            try Self.writeReceipt(in: storageDirectory, files: files, totalBytes: totalBytes)
+            try Self.writeReceipt(in: storageDirectory, files: files, totalBytes: totalBytes, verified: verified)
         }
         activeTask = task
 
         do {
-            try await task.value
+            try await awaitModelOperation(task)
             clearActiveOperationIfMatches(opID)
             let snap = statusSnapshot()
             onProgress?(snap)
@@ -591,11 +595,13 @@ public actor QwenModelManager {
     }
 
     private func bumpProgress(
+        operation: UUID,
         completedBase: Int64,
         fileOffset: Int64,
         speed: Int64,
         onProgress: (@Sendable (QwenModelSnapshotStatus) -> Void)?
     ) {
+        guard activeOperationID == operation, currentPhase == "verifying" else { return }
         currentDownloadedBytes = min(totalBytes, completedBase + fileOffset)
         currentSpeedBytesPerSec = speed
         onProgress?(statusSnapshot())
@@ -615,45 +621,53 @@ public actor QwenModelManager {
         onProgress?(statusSnapshot())
     }
 
+    private func updateDownloadProgressIfActive(
+        transfer: UUID,
+        downloaded: Int64,
+        speed: Int64,
+        sourceLabel: String?,
+        onProgress: (@Sendable (QwenModelSnapshotStatus) -> Void)?
+    ) {
+        guard currentPhase == "downloading", activeTransferID == transfer else { return }
+        updateProgress(downloaded: downloaded, speed: speed, sourceLabel: sourceLabel, onProgress: onProgress)
+    }
+
     private func downloadSingleFile(
         spec: QwenModelFileSpec,
         into directory: URL,
         completedBase: Int64,
         sources: [QwenDownloadSource],
         onProgress: (@Sendable (QwenModelSnapshotStatus) -> Void)?
-    ) async throws {
-        let fm = FileManager.default
+    ) async throws -> ModelFileStamp {
         let partURL = directory.appendingPathComponent("\(spec.name).part")
         let finalURL = directory.appendingPathComponent(spec.name)
         var lastError: Error = QwenModelError.networkFailure(detail: "无可用下载源")
 
         if let existingPartSize = Self.fileSize(at: partURL), existingPartSize > spec.bytes {
-            try? fm.removeItem(at: partURL)
+            _ = Darwin.unlink(partURL.path)
         }
 
         if Self.fileSize(at: partURL) == spec.bytes {
+            let stamp = try ModelFileStamp(partURL)
             let digest = try await Self.sha256HexDetached(of: partURL)
             if digest == spec.sha256 {
-                try Self.promoteVerifiedPart(partURL: partURL, finalURL: finalURL)
+                let installed = try stamp.promote(partURL, to: finalURL)
                 updateProgress(downloaded: completedBase + spec.bytes, speed: 0, sourceLabel: nil, onProgress: onProgress)
-                return
+                return installed
             } else {
-                try? fm.removeItem(at: partURL)
+                _ = Darwin.unlink(partURL.path)
             }
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 7200
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let downloader = ChunkedDownloadSession(requestTimeout: 25, resourceTimeout: 7200)
+        defer { downloader.invalidate() }
 
         for source in sources {
             try Task.checkCancellation()
             guard let remoteURL = source.fileURL(for: spec.name) else { continue }
             var resumeOffset = Self.fileSize(at: partURL) ?? 0
             if resumeOffset < 0 || resumeOffset > spec.bytes {
-                try? fm.removeItem(at: partURL)
+                _ = Darwin.unlink(partURL.path)
                 resumeOffset = 0
             }
 
@@ -666,129 +680,104 @@ public actor QwenModelManager {
             }
 
             do {
+                let transferID = UUID()
+                activeTransferID = transferID
+                defer { activeTransferID = nil }
                 updateProgress(downloaded: completedBase + resumeOffset, speed: 0, sourceLabel: source.label, onProgress: onProgress)
-                let (asyncBytes, response) = try await session.bytes(for: req)
-                guard let http = response as? HTTPURLResponse else {
-                    throw QwenModelError.networkFailure(detail: "\(source.label) 响应无效")
-                }
+                let sourceLabel = source.label
+                let expectedBytes = spec.bytes
+                let fileName = spec.name
+                let result = try await downloader.download(
+                    request: req,
+                    to: partURL,
+                    expectedBytes: expectedBytes,
+                    requestedResumeOffset: resumeOffset,
+                    bufferSize: 262_144,
+                    progressIntervalSeconds: 0.18,
+                    synchronizeOnComplete: true,
+                    validateResponse: { http, requestedOffset in
+                        let appending: Bool
+                        let effectiveOffset: Int64
+                        if requestedOffset > 0 && http.statusCode == 206 {
+                            guard ChunkedDownloadSession.matchesResume(http, offset: requestedOffset, total: expectedBytes) else {
+                                return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 断点起始位置不匹配"))
+                            }
+                            appending = true
+                            effectiveOffset = requestedOffset
+                        } else if http.statusCode == 200 {
+                            appending = false
+                            effectiveOffset = 0
+                        } else if http.statusCode == 416 {
+                            _ = Darwin.unlink(partURL.path)
+                            return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 断点范围失效，正在重试"))
+                        } else {
+                            return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 返回 HTTP \(http.statusCode)"))
+                        }
 
-                let appending: Bool
-                if resumeOffset > 0 && http.statusCode == 206 {
-                    appending = true
-                } else if http.statusCode == 200 {
-                    appending = false
-                    resumeOffset = 0
-                } else if http.statusCode == 416 {
-                    try? fm.removeItem(at: partURL)
-                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 断点范围失效，正在重试")
-                    continue
-                } else {
-                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 返回 HTTP \(http.statusCode)")
-                    continue
-                }
-
-                if let remoteTotal = Self.parseExpectedTotalBytes(statusCode: http.statusCode, headers: http.allHeaderFields),
-                   remoteTotal != spec.bytes {
-                    if !appending {
-                        try? fm.removeItem(at: partURL)
-                    }
-                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: remoteTotal, expected: spec.bytes)
-                    continue
-                }
-
-                if !appending || !fm.fileExists(atPath: partURL.path) {
-                    fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                }
-                let handle = try FileHandle(forWritingTo: partURL)
-                defer { try? handle.close() }
-                if appending {
-                    try handle.seekToEnd()
-                } else {
-                    try handle.truncate(atOffset: 0)
-                }
-
-                var writtenInFile = resumeOffset
-                var chunkBuffer = Data()
-                chunkBuffer.reserveCapacity(262_144)
-                var speedWindowStart = ContinuousClock.now
-                var speedWindowBytes: Int64 = 0
-                var currentSpeed: Int64 = 0
-
-                for try await byte in asyncBytes {
-                    chunkBuffer.append(byte)
-                    if chunkBuffer.count >= 262_144 {
-                        try Task.checkCancellation()
-                        try handle.write(contentsOf: chunkBuffer)
-                        let count = Int64(chunkBuffer.count)
-                        writtenInFile += count
-                        speedWindowBytes += count
-                        chunkBuffer.removeAll(keepingCapacity: true)
-
-                        let elapsed = ContinuousClock.now - speedWindowStart
-                        let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                        if elapsedSec >= 0.18 {
-                            currentSpeed = Int64((Double(speedWindowBytes) / elapsedSec).rounded())
-                            speedWindowStart = ContinuousClock.now
-                            speedWindowBytes = 0
-                            updateProgress(
+                        if let remoteTotal = Self.parseExpectedTotalBytes(statusCode: http.statusCode, headers: http.allHeaderFields),
+                           remoteTotal != expectedBytes {
+                            return .reject(QwenModelError.sizeMismatch(file: fileName, actual: remoteTotal, expected: expectedBytes))
+                        }
+                        return .accept(appending: appending, effectiveResumeOffset: effectiveOffset)
+                    },
+                    onProgress: { [weak self] writtenInFile, speed in
+                        Task {
+                            await self?.updateDownloadProgressIfActive(
+                                transfer: transferID,
                                 downloaded: completedBase + writtenInFile,
-                                speed: currentSpeed,
-                                sourceLabel: source.label,
+                                speed: speed,
+                                sourceLabel: sourceLabel,
                                 onProgress: onProgress
                             )
                         }
                     }
-                }
-                if !chunkBuffer.isEmpty {
-                    try Task.checkCancellation()
-                    try handle.write(contentsOf: chunkBuffer)
-                    writtenInFile += Int64(chunkBuffer.count)
-                    chunkBuffer.removeAll()
-                }
-                try handle.synchronize()
-                try handle.close()
+                )
 
-                guard writtenInFile == spec.bytes else {
-                    if !appending || writtenInFile > spec.bytes {
-                        try? fm.removeItem(at: partURL)
+                try Task.checkCancellation()
+                guard result.bytesWritten == spec.bytes else {
+                    if !result.appending || result.bytesWritten > spec.bytes {
+                        _ = Darwin.unlink(partURL.path)
                     }
-                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: writtenInFile, expected: spec.bytes)
+                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: result.bytesWritten, expected: spec.bytes)
                     continue
                 }
 
                 setPhase("verifying", onProgress: onProgress)
-                let digest = try await Self.sha256HexDetached(of: partURL)
+                let matches = try await result.matchesDigest(spec.sha256, at: partURL)
                 currentPhase = "downloading"
-                guard digest == spec.sha256 else {
-                    try? fm.removeItem(at: partURL)
+                guard matches else {
+                    _ = Darwin.unlink(partURL.path)
                     lastError = QwenModelError.checksumMismatch(file: spec.name)
                     continue
                 }
 
-                try Self.promoteVerifiedPart(partURL: partURL, finalURL: finalURL)
-                updateProgress(downloaded: completedBase + spec.bytes, speed: currentSpeed, sourceLabel: source.label, onProgress: onProgress)
-                return
+                let installed = try result.fileStamp.promote(partURL, to: finalURL)
+                updateProgress(downloaded: completedBase + spec.bytes, speed: result.finalSpeedBytesPerSec, sourceLabel: source.label, onProgress: onProgress)
+                return installed
             } catch is CancellationError {
                 throw CancellationError()
             } catch let qerr as QwenModelError {
                 lastError = qerr
+            } catch let cerr as ChunkedDownloadError {
+                switch cerr {
+                case .invalidResponse:
+                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 响应无效")
+                case let .sizeExceeded(actual, expected):
+                    _ = Darwin.unlink(partURL.path)
+                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: actual, expected: expected)
+                case .resumeFileMismatch:
+                    _ = Darwin.unlink(partURL.path)
+                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 断点文件不一致，正在重试")
+                }
+            } catch let error as CocoaError {
+                currentPhase = "downloading"
+                lastError = QwenModelError.fileSystemFailure(detail: error.localizedDescription)
             } catch {
                 lastError = QwenModelError.networkFailure(detail: "\(source.label) 连接中断")
             }
         }
 
         throw (lastError as? QwenModelError) ?? .networkFailure(detail: lastError.localizedDescription)
-    }
-
-    private static func promoteVerifiedPart(partURL: URL, finalURL: URL) throws {
-        let fm = FileManager.default
-        try chmodPrivateFile(partURL)
-        if fm.fileExists(atPath: finalURL.path) {
-            _ = try fm.replaceItemAt(finalURL, withItemAt: partURL)
-        } else {
-            try fm.moveItem(at: partURL, to: finalURL)
-        }
-        try chmodPrivateFile(finalURL)
     }
 
     public static func parseExpectedTotalBytes(statusCode: Int, headers: [AnyHashable: Any]) -> Int64? {
@@ -872,9 +861,10 @@ public actor QwenModelManager {
     }
 
     private static func sha256HexDetached(of url: URL, onBytesRead: (@Sendable (Int64) -> Void)? = nil) async throws -> String {
-        try await Task.detached(priority: .utility) {
+        let reader = Task.detached(priority: .utility) {
             try Self.sha256Hex(of: url, checkCancellation: true, onBytesRead: onBytesRead)
-        }.value
+        }
+        return try await awaitModelOperation(reader)
     }
 
     public static func sha256Hex(of url: URL, checkCancellation: Bool = false, onBytesRead: ((Int64) -> Void)? = nil) throws -> String {
@@ -915,7 +905,9 @@ public actor QwenModelManager {
         _ = Darwin.chmod(url.path, 0o600)
     }
 
-    private static func writeReceipt(in directory: URL, files: [QwenModelFileSpec], totalBytes: Int64) throws {
+    private static func writeReceipt(
+        in directory: URL, files: [QwenModelFileSpec], totalBytes: Int64, verified: [(URL, ModelFileStamp)]
+    ) throws {
         let map = Dictionary(uniqueKeysWithValues: files.map { ($0.name, $0.bytes) })
         let receipt = QwenManifestReceipt(
             repoID: QwenModelManifest.repoID,
@@ -926,6 +918,8 @@ public actor QwenModelManager {
         )
         let receiptURL = directory.appendingPathComponent(QwenModelManifest.receiptFileName)
         let data = try JSONEncoder().encode(receipt)
+        try Task.checkCancellation()
+        for (url, stamp) in verified { try stamp.check(url, invalidating: receiptURL) }
         try data.write(to: receiptURL, options: .atomic)
         try chmodPrivateFile(receiptURL)
     }

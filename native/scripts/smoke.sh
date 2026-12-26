@@ -2,10 +2,19 @@
 set -euo pipefail
 task_native_dir="${0:A:h:h}"
 source "$task_native_dir/scripts/_smoke_cache.sh"
+/bin/zsh "$task_native_dir/scripts/test-smoke-products.sh"
 vera_ensure_audiocore "$task_native_dir"
 
 vera_build_cached_bin "AudioCoreSmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/CoreSmoke.swift"
+"$VERA_CACHED_BIN"
+
+vera_build_cached_bin "NativePerfR2Smoke" 1 "" "" \
+  --compile "$task_native_dir/scripts/NativePerfR2Smoke.swift"
+"$VERA_CACHED_BIN"
+
+vera_build_cached_bin "ModelInstallIntegritySmoke" 1 "" "" \
+  --compile "$task_native_dir/scripts/ModelInstallIntegritySmoke.swift"
 "$VERA_CACHED_BIN"
 
 vera_build_cached_bin "RecordingSmoke" 1 "" "" \

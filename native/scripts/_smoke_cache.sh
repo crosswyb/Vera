@@ -100,30 +100,37 @@ _vera_use_swiftpm_audiocore() {
   local bin_dir="$VERA_NATIVE_DIR/.build/debug"
   # SwiftPM's Swift Build backend stores per-architecture modules under
   # AudioCore.swiftmodule/. Its older backend emits a single file in Modules/.
-  local module
-  local -a modules=() products
-  for module in "$bin_dir/Modules/AudioCore.swiftmodule" "$bin_dir/AudioCore.swiftmodule"; do
-    if [[ -f "$module" ]]; then
-      modules+=("$module")
-    elif [[ -d "$module" ]]; then
-      modules+=("$module"/*.swiftmodule(N))
-    fi
-  done
-  (( ${#modules} > 0 )) || return 1
-  if [[ -f "$bin_dir/libAudioCore.a" ]]; then
-    products=("$bin_dir/libAudioCore.a")
-  elif [[ -f "$bin_dir/libAudioCore.dylib" ]]; then
-    products=("$bin_dir/libAudioCore.dylib")
-  else
+  local -a modules=("$bin_dir"/AudioCore.swiftmodule/*.swiftmodule(N)) products=()
+  local include_dir="$bin_dir"
+  # A product-only build refreshes AudioCore.o but may leave a stale archive
+  # from a prior full build. Match the object layout to the selected module.
+  if [[ -f "$bin_dir/Modules/AudioCore.swiftmodule" ]]; then
+    (( ${#modules} == 0 )) || return 1  # Mixed backends: use our isolated module.
+    include_dir="$bin_dir/Modules"
+    modules=("$include_dir/AudioCore.swiftmodule")
     products=("$bin_dir"/AudioCore.build/*.swift.o(N))
-    if (( ${#products} == 0 )) && [[ -f "$bin_dir/AudioCore.o" ]]; then
-      products=("$bin_dir/AudioCore.o")
-    fi
+  elif (( ${#modules} > 0 )); then
+    products=("$bin_dir"/AudioCore.o(N))
+  elif [[ -f "$bin_dir/AudioCore.swiftmodule" ]]; then
+    modules=("$bin_dir/AudioCore.swiftmodule")
+  else
+    return 1
+  fi
+  if (( ${#products} == 0 )); then
+    local library module
+    for library in "$bin_dir/libAudioCore.a" "$bin_dir/libAudioCore.dylib"; do
+      [[ -f "$library" ]] || continue
+      for module in "${modules[@]}"; do
+        [[ "$library" -ot "$module" ]] && continue 2
+      done
+      products=("$library")
+      break
+    done
   fi
   (( ${#products} > 0 )) || return 1
   VERA_AUDIOCORE_KEY="$(_vera_cache_hash "audiocore-swiftpm" "$bin_dir" "${modules[@]}" "${products[@]}")" || return 1
   VERA_AUDIOCORE_DIR="$bin_dir"
-  VERA_AUDIOCORE_INCLUDE_FLAGS=(-I "$bin_dir" -I "$bin_dir/Modules")
+  VERA_AUDIOCORE_INCLUDE_FLAGS=(-I "$include_dir")
   VERA_AUDIOCORE_LINK_FLAGS=("${products[@]}" -Xlinker -rpath -Xlinker "$bin_dir")
 }
 
@@ -137,7 +144,7 @@ vera_ensure_audiocore() {
   local -a audio_sources
   audio_sources=("$VERA_NATIVE_DIR"/Sources/AudioCore/*.swift(N))
   (( ${#audio_sources} > 0 )) || _vera_cache_die "No Sources/AudioCore/*.swift found"
-  local ac_flags="-parse-as-library -swift-version 5 -enable-testing -target arm64-apple-macos26.0"
+  local ac_flags="-parse-as-library -swift-version 5 -enable-testing -D DEBUG -target arm64-apple-macos26.0"
   local ac_key
   ac_key="$(_vera_cache_hash "audiocore" "$ac_flags" "${audio_sources[@]}")"
   local target_dir="$VERA_SMOKE_CACHE_DIR/audiocore-${ac_key}"
@@ -147,7 +154,7 @@ vera_ensure_audiocore() {
     if [[ ! -f "$target_dir/libAudioCore.dylib" || ! -f "$target_dir/AudioCore.swiftmodule" ]]; then
       local tmp_dir="$VERA_SMOKE_CACHE_DIR/.tmp-audiocore-${ac_key}-$$-${RANDOM}"
       mkdir -p "$tmp_dir"
-      if ! swiftc -parse-as-library -swift-version 5 -enable-testing -target arm64-apple-macos26.0 \
+      if ! swiftc -parse-as-library -swift-version 5 -enable-testing -D DEBUG -target arm64-apple-macos26.0 \
         -j "$VERA_SMOKE_JOBS" -num-threads "$VERA_SMOKE_JOBS" \
         -emit-module -emit-library -module-name AudioCore \
         -Xlinker -install_name -Xlinker @rpath/libAudioCore.dylib \
