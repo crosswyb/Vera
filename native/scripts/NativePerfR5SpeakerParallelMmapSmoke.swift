@@ -8,7 +8,7 @@ import Foundation
 // - Anonymous unlinked 0600 mkstemp + mmap Pass-1 -> Pass-2 PCM cache (zero disk residue during & after,
 //   0600 + FD_CLOEXEC, size-cap / bad-dir / mmap-failure fallbacks, zero fd leaks, 0.0 bit-exact diff vs
 //   SequentialAudioWindowReader on 48 kHz AAC .m4a, and Pass-2 speedup)
-// - Vectorized compactDominantSpeech (vDSP_rmsqv), decimate16kTo8k + stepRMS (vDSP_vasm + vDSP_rmsqv),
+// - Vectorized compactDominantSpeech (vDSP_svesqD), decimate16kTo8k + stepRMS (vDSP_vasm + vDSP_svesqD),
 //   and LSEENDMelDSP (64B-aligned vDSP_fft_zrip + 64B-row-aligned batched cblas_sgemm + vvlog10f)
 //   including exact online causal mean parity and 100-run concurrent cross-thread 0-bit determinism!
 
@@ -384,6 +384,32 @@ struct NativePerfR5SpeakerParallelMmapSmoke {
 
         try require(voiced == refVoiced && voiced == locked.rawVoicedMS && voiced > 5_000,
                     "voicedDurationMS parity failed: \(voiced) vs ref=\(refVoiced) locked=\(locked.rawVoicedMS)")
+        // A single 10 ms frame decides whether a two-second sample qualifies.
+        // Adjacent Float values expose a threshold crossing when squared
+        // samples are accumulated in Float before widening the result.
+        let floor = Float(0.0016)
+        let last = [Float](repeating: floor.nextUp, count: 149)
+            + [Float](repeating: Float(bitPattern: floor.bitPattern - 8), count: 11)
+        let passage = [Float](repeating: 0.03, count: 199 * 160) + last
+        let referenceMS = scalarVoicedDurationMS(passage[...], speechRMS: 0.0016)
+        let lockedGate = computeLockedSpeechThreshold(passage[...], ambientNoiseRMS: 0.0)
+        try require(referenceMS == 2_000 && lockedGate.rawVoicedMS == referenceMS &&
+                    voicedDurationMS(passage[...], speechRMS: 0.0016) == referenceMS,
+                    "Two-second speech threshold changed after vectorization")
+        let below = [Float](repeating: floor, count: 159)
+        try require(voicedDurationMS(below[...], speechRMS: 0.0016) == 0,
+                    "A partial frame below the speech floor was counted")
+        let quiet = [Float](repeating: Float(0.0045).nextUp, count: 1_600)
+        try require(computeSliceRMS(quiet[...]) > 0.0045, "Noise above the ambient ceiling was included")
+        let partial = [Float](repeating: 0, count: 1_599) + [1]
+        var energy = 0.0, count = 0, steps = [Float]()
+        partial.withUnsafeBufferPointer { buf in
+            accumulateStepRMS16k(src: buf.baseAddress!, count: 1_599,
+                                 stepEnergyAcc: &energy, stepSampleCount: &count, into: &steps)
+            accumulateStepRMS16k(src: buf.baseAddress!.advanced(by: 1_599), count: 1,
+                                 stepEnergyAcc: &energy, stepSampleCount: &count, into: &steps)
+        }
+        try require(steps == [0.025] && count == 0 && energy == 0, "Energy lost across a chunk boundary")
         // NaN safety check
         let nanSlice: [Float] = [0.1, .nan, 0.2]
         try require(computeSliceRMS(nanSlice[...]) == 0.0, "NaN slice must sanitize to 0.0")

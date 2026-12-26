@@ -55,7 +55,7 @@ def cleanup(*_):
     active_file.unlink(missing_ok=True)
     sys.exit(0)
 
-signal.signal(signal.SIGTERM, cleanup)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if audio_name == "stalled_cleanup.caf" else cleanup)
 
 try:
     delays = json.loads(os.environ.get("TRACK_DELAYS_JSON", "{}"))
@@ -387,9 +387,12 @@ def main():
              "segments": [{"segment_id": "b1", "start_ms": 0, "end_ms": 3200}]},
             {"audio_path": "slow_sibling.caf", "source": "system", "epoch": "e1",
              "segments": [{"segment_id": "s1", "start_ms": 0, "end_ms": 3200}]},
+            # Simulate a worker blocked while handling the shutdown signal.
+            {"audio_path": "stalled_cleanup.caf", "source": "system", "epoch": "e2",
+             "segments": [{"segment_id": "s2", "start_ms": 0, "end_ms": 3200}]},
         ]
         root_fail, st_fail = run_case(folder, "midflight_track_fail", tracks_fail, extra_env={
-            "TRACK_DELAYS_JSON": json.dumps({"bad.caf": 0.15, "slow_sibling.caf": 15.0}),
+            "TRACK_DELAYS_JSON": json.dumps({"bad.caf": 0.15, "slow_sibling.caf": 15.0, "stalled_cleanup.caf": 3.0}),
             "FAIL_TRACKS_JSON": json.dumps(["bad.caf"]),
         })
         wall_fail = st_fail["complete_ts"] - st_fail["claim_ts"]
@@ -397,6 +400,7 @@ def main():
         assert "无法读取" in st_fail["complete"]["error"], f"Unexpected error msg: {st_fail['complete']}"
         assert wall_fail < 2.0, f"Sibling was not cancelled promptly on track failure: {wall_fail:.2f}s"
         fail_events = [json.loads(line) for line in (root_fail / "worker_events.jsonl").read_text().splitlines() if line.strip()]
+        assert any(e["audio"] == "stalled_cleanup.caf" for e in fail_events), "Stalled sibling did not start"
         pids_fail = {ev["pid"] for ev in fail_events}
         wait_until(lambda: all(not pid_alive(p) for p in pids_fail), 2.0, f"Orphan worker survived failure: {pids_fail}")
         print(f"3. Mid-flight track failure cancels sibling PASS (wall={wall_fail*1000:.0f}ms, 0/{len(pids_fail)} orphans, error preserved)", flush=True)

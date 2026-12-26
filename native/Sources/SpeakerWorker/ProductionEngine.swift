@@ -522,6 +522,26 @@ func decimate16kTo8k(_ samples16k: [Float]) -> [Float] {
     }
 }
 
+// Float rounding can move even one 10 ms frame across the two-second
+// acceptance boundary. Widen before the vector reduction, not after it.
+// A fixed-size scratch buffer also bounds memory for long audio slices.
+private func sampleEnergy(_ samples: UnsafePointer<Float>, count: Int) -> Double {
+    withUnsafeTemporaryAllocation(of: Double.self, capacity: 256) { scratch in
+        var total = 0.0
+        var offset = 0
+        while offset < count {
+            let n = min(scratch.count, count - offset)
+            let workspace = scratch.baseAddress!
+            vDSP_vspdp(samples.advanced(by: offset), 1, workspace, 1, vDSP_Length(n))
+            var energy = 0.0
+            vDSP_svesqD(workspace, 1, &energy, vDSP_Length(n))
+            total += energy
+            offset += n
+        }
+        return total
+    }
+}
+
 /// Vectorized 100 ms (1,600-sample) step RMS accumulation across arbitrary streaming chunk boundaries.
 func accumulateStepRMS16k(
     src: UnsafePointer<Float>,
@@ -534,9 +554,7 @@ func accumulateStepRMS16k(
     var pos = 0
     if stepSampleCount > 0 {
         let take = min(1_600 - stepSampleCount, count)
-        var partSq: Float = 0
-        vDSP_svesq(src, 1, &partSq, vDSP_Length(take))
-        stepEnergyAcc += Double(partSq)
+        stepEnergyAcc += sampleEnergy(src, count: take)
         stepSampleCount += take
         pos += take
         if stepSampleCount == 1_600 {
@@ -547,16 +565,14 @@ func accumulateStepRMS16k(
         }
     }
     while pos + 1_600 <= count {
-        var rmsF: Float = 0
-        vDSP_rmsqv(src.advanced(by: pos), 1, &rmsF, 1_600)
-        rmsSteps.append(rmsF.isFinite ? rmsF : 0)
+        let energy = sampleEnergy(src.advanced(by: pos), count: 1_600)
+        let rms = Float(sqrt(energy / 1_600.0))
+        rmsSteps.append(rms.isFinite ? rms : 0)
         pos += 1_600
     }
     let tail = count - pos
     if tail > 0 {
-        var tailSq: Float = 0
-        vDSP_svesq(src.advanced(by: pos), 1, &tailSq, vDSP_Length(tail))
-        stepEnergyAcc += Double(tailSq)
+        stepEnergyAcc += sampleEnergy(src.advanced(by: pos), count: tail)
         stepSampleCount += tail
     }
 }
@@ -668,13 +684,10 @@ func summarizeMaskWindow(smoothedMasks: [UInt16], loStep: Int, hiStep: Int) -> M
 
 func computeSliceRMS(_ samples: ArraySlice<Float>) -> Double {
     guard !samples.isEmpty else { return 0.0 }
-    let rmsF: Float = samples.withUnsafeBufferPointer { buf in
+    let rms = samples.withUnsafeBufferPointer { buf -> Double in
         guard let ptr = buf.baseAddress else { return 0 }
-        var out: Float = 0
-        vDSP_rmsqv(ptr, 1, &out, vDSP_Length(buf.count))
-        return out
+        return sqrt(sampleEnergy(ptr, count: buf.count) / Double(buf.count))
     }
-    let rms = Double(rmsF)
     return rms.isFinite ? rms : 0.0
 }
 
@@ -696,9 +709,7 @@ func computeLockedSpeechThreshold(
         var fIdx = 0
         while pos < count {
             let len = min(160, count - pos)
-            var rmsF: Float = 0
-            vDSP_rmsqv(ptr.advanced(by: pos), 1, &rmsF, vDSP_Length(len))
-            let rms = Double(rmsF)
+            let rms = sqrt(sampleEnergy(ptr.advanced(by: pos), count: len) / Double(len))
             let safeRMS = rms.isFinite ? rms : 0.0
             frameRMS[fIdx] = safeRMS
             frameLengths[fIdx] = len
@@ -737,16 +748,15 @@ func computeLockedSpeechThreshold(
 func voicedDurationMS(_ samples16k: ArraySlice<Float>, speechRMS: Double) -> Int {
     guard !samples16k.isEmpty else { return 0 }
     let count = samples16k.count
+    let thresholdSquared = speechRMS * speechRMS
     var voicedFrames = 0
     samples16k.withUnsafeBufferPointer { buf in
         guard let ptr = buf.baseAddress else { return }
         var pos = 0
         while pos < count {
             let len = min(160, count - pos)
-            var rmsF: Float = 0
-            vDSP_rmsqv(ptr.advanced(by: pos), 1, &rmsF, vDSP_Length(len))
-            let rms = Double(rmsF)
-            if rms.isFinite && rms >= speechRMS {
+            let meanSquare = sampleEnergy(ptr.advanced(by: pos), count: len) / Double(len)
+            if meanSquare.isFinite && meanSquare >= thresholdSquared {
                 voicedFrames += len
             }
             pos += len

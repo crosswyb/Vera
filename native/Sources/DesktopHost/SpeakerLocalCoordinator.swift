@@ -695,6 +695,18 @@ actor SpeakerLocalCoordinator {
         private var procs: [ObjectIdentifier: Process] = [:]
         private var terminatedByCancel = false
 
+        // A stalled cleanup handler must not block the other tracks while
+        // they wait for EOF. Escalate only for this invocation's child.
+        static func stop(_ process: Process) {
+            guard process.isRunning else { return }
+            let pid = process.processIdentifier
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(600)) {
+                guard pid > 1, process.isRunning, process.processIdentifier == pid else { return }
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
         func set(_ process: Process) {
             lock.lock()
             let cancelled = terminatedByCancel
@@ -702,7 +714,7 @@ actor SpeakerLocalCoordinator {
                 procs[ObjectIdentifier(process)] = process
             }
             lock.unlock()
-            if cancelled, process.isRunning { process.terminate() }
+            if cancelled { Self.stop(process) }
         }
 
         func clear(_ process: Process) {
@@ -717,9 +729,7 @@ actor SpeakerLocalCoordinator {
             let running = Array(procs.values)
             procs.removeAll()
             lock.unlock()
-            for p in running where p.isRunning {
-                p.terminate()
-            }
+            for process in running { Self.stop(process) }
         }
 
         var wasCancelled: Bool {
@@ -1301,12 +1311,11 @@ actor SpeakerLocalCoordinator {
                     var didTimeout = false
                     var didStart = false
                     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                    timer.schedule(deadline: .now() + timeoutSeconds)
                     timer.setEventHandler {
                         timedOutLock.lock()
                         didTimeout = true
                         timedOutLock.unlock()
-                        if proc.isRunning { proc.terminate() }
+                        ActiveWorkerBox.stop(proc)
                     }
                     timer.resume()
                     defer {
@@ -1321,10 +1330,11 @@ actor SpeakerLocalCoordinator {
                         }
                         try proc.run()
                         didStart = true
+                        timer.schedule(deadline: .now() + timeoutSeconds)
                         trackBox.set(proc)
                         localBox.set(proc)
                         if trackBox.wasCancelled || localBox.wasCancelled {
-                            if proc.isRunning { proc.terminate() }
+                            // set() and cancellation share a lock and arrange termination.
                             try? stdinPipe.fileHandleForWriting.close()
                             proc.waitUntilExit()
                             continuation.resume(throwing: WorkerInvocationError.cancelled)
@@ -1355,7 +1365,7 @@ actor SpeakerLocalCoordinator {
                     } catch {
                         try? stdinPipe.fileHandleForWriting.close()
                         if didStart {
-                            if proc.isRunning { proc.terminate() }
+                            ActiveWorkerBox.stop(proc)
                             proc.waitUntilExit()
                         }
                         if trackBox.wasCancelled || localBox.wasCancelled {
