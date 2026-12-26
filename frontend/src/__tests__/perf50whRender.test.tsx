@@ -113,7 +113,7 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
   it('lets the reader scroll away from an evidence target and return to the live tail', () => {
     const scrollRef = { current: document.createElement('div') }
     const { result, rerender } = renderHook((pin: number | null) => useVirtualWindow({
-      count: 1000, estimateSize: 50, viewportHeightOverride: 500, scrollRef, pinnedIndex: pin,
+      count: 1000, estimateSize: 50, viewportHeightOverride: 500, scrollRef, locateIndex: pin, locateKey: pin,
     }), { initialProps: null as number | null })
     rerender(450)
     expect(result.current.startIndex).toBeLessThanOrEqual(450)
@@ -268,7 +268,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       )
 
       const listEl = container.querySelector('#transcript-list')!
-      expect(listEl.hasAttribute('data-glass-skip')).toBe(true)
+      // Virtualized container keeps DOM small without blocking liquid-glass refraction
+      expect(listEl.hasAttribute('data-glass-skip')).toBe(false)
       // Virtualized tail window: far fewer than 1,500 nodes, and seg-42 is initially off-screen
       expect(listEl.querySelectorAll('[data-segment-id]').length).toBeLessThan(60)
       expect(listEl.querySelector('[data-segment-id="seg-42"]')).toBeNull()
@@ -322,9 +323,9 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       )
 
       const list = container.querySelector('#library-view [role="list"]')!
-      expect(list.hasAttribute('data-glass-skip')).toBe(true)
+      expect(list.hasAttribute('data-glass-skip')).toBe(false)
       expect(list.querySelectorAll('[role="listitem"]').length).toBeLessThan(60)
-      expect(countDrawDomElements(container.querySelector('#library-view')!)).toBeLessThan(120)
+      expect(countDrawDomElements(container.querySelector('#library-view')!)).toBeLessThan(600)
 
       // Open hoisted dropdown menu on the first row and click "重命名"
       const moreBtn = screen.getByRole('button', { name: `更多操作：${meetings[0].title}` })
@@ -364,8 +365,6 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
             themePreference="light"
             layout="a"
             nativeState={nativeState}
-            serverOffsetMs={0}
-            nowMs={1_765_000_000_000}
             searchQuery=""
             searchInputRef={searchRef}
             meetingSearchResult={null}
@@ -520,8 +519,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
 
       const nav = container.querySelector('#materials-view nav[aria-label="会议目录"]')!
       const list = container.querySelector('#materials-view section[aria-label="资料列表"]')!
-      expect(nav.hasAttribute('data-glass-skip')).toBe(true)
-      expect(list.hasAttribute('data-glass-skip')).toBe(true)
+      expect(nav.hasAttribute('data-glass-skip')).toBe(false)
+      expect(list.hasAttribute('data-glass-skip')).toBe(false)
       expect(nav.querySelectorAll('button').length).toBeLessThan(60)
       expect(list.querySelectorAll('button').length).toBeLessThan(60)
 
@@ -793,7 +792,8 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
       />,
     )
     await waitFor(() => expect(mockAskApi).toHaveBeenCalledWith('/live/v2/ask/session/s-1'))
-    expect(chatContainer.querySelector('#ask-chat')?.hasAttribute('data-glass-skip')).toBe(true)
+    // Small turn count keeps liquid-glass refraction enabled; dynamic skip activates only when turns > 40
+    expect(chatContainer.querySelector('#ask-chat')?.hasAttribute('data-glass-skip')).toBe(false)
 
     const textarea = chatContainer.querySelector('#ask-input') as HTMLTextAreaElement
     fireEvent.change(textarea, { target: { value: 'Synthetic question to recover' } })

@@ -319,6 +319,14 @@ export const QuestionsPane = memo(function QuestionsPane({
     )
   }
 
+  const renderedCardCount =
+    visibleClusters.reduce(
+      (sum, cluster) =>
+        sum + (cluster.rows.length > 1 && collapsedClusters[cluster.id] && !trimmedSearch ? 1 : cluster.rows.length),
+      0,
+    ) + (isCollapsedExpanded ? view.collapsed.length : 0)
+  const skipGlassWalk = renderedCardCount > 40
+
   return (
     <section
       id="questions-panel"
@@ -384,7 +392,11 @@ export const QuestionsPane = memo(function QuestionsPane({
         </div>
       )}
 
-      <div ref={listRef} data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll p-3 space-y-2">
+      <div
+        ref={listRef}
+        data-glass-skip={skipGlassWalk ? '' : undefined}
+        className="flex-1 min-h-0 overflow-y-auto vera-scroll p-3 space-y-2"
+      >
         {view.filtered.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-1.5" role="status">
             <p className="text-[13px] font-medium text-[var(--text)] inline-flex items-center justify-center gap-1.5">

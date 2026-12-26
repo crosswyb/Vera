@@ -32,7 +32,7 @@ const AudioLevelMeters = React.memo(function AudioLevelMeters({
   fallbackLevels?: Record<string, number>
 }) {
   const live = useAudioLevels(true)
-  const levels = live?.sourceLevels ?? fallbackLevels
+  const levels = live !== null ? live.sourceLevels : fallbackLevels
   const sysLevel = Math.min(1, Math.max(0, levels?.system ?? 0))
   const micLevel = Math.min(1, Math.max(0, levels?.microphone ?? 0))
 
@@ -82,8 +82,6 @@ export interface TopBarProps {
   themePreference: ThemePreference
   layout: LayoutPreference
   nativeState: NativeState | null
-  serverOffsetMs: number
-  nowMs?: number
   searchQuery: string
   searchInputRef: React.RefObject<HTMLInputElement | null>
   meetingSearchResult: MeetingSearchResult | null

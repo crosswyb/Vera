@@ -1074,8 +1074,22 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     rerender(<SpeakerLocalBar {...baseProps} view={view} />)
     fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
     fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
-    fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
-    await waitFor(() => expect(onNamedExport).toHaveBeenCalledTimes(1))
+    // jsdom cannot follow downloads. Check the actual browser fallback before navigation.
+    const downloads: Array<{ filename: string; href: string }> = []
+    const captureDownload = (event: MouseEvent) => {
+      if (event.target instanceof HTMLAnchorElement && event.target.download) {
+        event.preventDefault()
+        downloads.push({ filename: event.target.download, href: event.target.href })
+      }
+    }
+    document.addEventListener('click', captureDownload)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
+      await waitFor(() => expect(downloads).toEqual([{ filename: 'real.md', href: expect.stringMatching(/^blob:/) }]))
+      expect(onNamedExport).toHaveBeenCalledTimes(1)
+    } finally {
+      document.removeEventListener('click', captureDownload)
+    }
     expect(onApplyLabel).not.toHaveBeenCalled()
     expect(screen.queryByRole('group', { name: '实名阅读稿导出范围确认' })).toBeNull()
   })

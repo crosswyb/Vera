@@ -308,6 +308,8 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       return json({})
     }) as typeof fetch
 
+    // This test checks page contents. Measure a viewport large enough for every row.
+    const viewport = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(60_000)
     try {
       const { unmount } = render(<App />)
 
@@ -347,6 +349,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
 
       unmount()
     } finally {
+      viewport.mockRestore()
       globalThis.fetch = originalFetch
       window.location.hash = previousHash
       window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
@@ -444,6 +447,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
     }
 
     let unmount: ReturnType<typeof render>['unmount'] | undefined
+    const viewport = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(60_000)
     vi.useFakeTimers()
     try {
       unmount = render(<App />).unmount
@@ -477,6 +481,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       expect(screen.getAllByText('长会议第7条发言')).toHaveLength(1)
     } finally {
       unmount?.()
+      viewport.mockRestore()
       vi.useRealTimers()
       globalThis.fetch = originalFetch
       window.location.hash = previousHash

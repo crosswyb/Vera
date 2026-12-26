@@ -29,13 +29,14 @@ export type EvidenceContext = {
   awaitingRefresh?: (id: string) => boolean
   revealTranscript: (segmentId?: string) => void
   scrollToSegment?: (segmentId: string) => void
+  clearPinnedSegment?: () => void
   feishuPendingStatus?: FeishuPendingStatus
   feishuPendingByQuestion?: Record<string, FeishuPendingJob[]>
 }
 
 export type ReadScope = Omit<
   EvidenceContext,
-  'api' | 'revealTranscript' | 'scrollToSegment' | 'accessDenied'
+  'api' | 'revealTranscript' | 'scrollToSegment' | 'clearPinnedSegment' | 'accessDenied'
 >
 
 export type Kind = 'meeting_evidence' | 'source_refs'
@@ -156,7 +157,7 @@ export function selectCurrentQuestions(questions: QuestionRecord[]): QuestionRec
       byKey.set(key, q)
     }
   }
-  const result = order.map((key) => byKey.get(key)!)
+  const result = Object.freeze(order.map((key) => byKey.get(key)!)) as QuestionRecord[]
   currentQuestionsCache.set(questions, { len, first, last, result })
   return result
 }
@@ -256,8 +257,12 @@ type TranscriptPageObj = NonNullable<MeetingSnapshot['transcript_page']>
 type PageIndexEntry = {
   retractedRef: TranscriptPageObj['retracted_ids']
   retractedLen: number
+  retractedFirst: string | undefined
+  retractedLast: string | undefined
   changesRef: TranscriptPageObj['changes']
   changesLen: number
+  changesFirst: NonNullable<TranscriptPageObj['changes']>[number] | undefined
+  changesLast: NonNullable<TranscriptPageObj['changes']>[number] | undefined
   retracted: Set<string>
   maxChangeRev: Map<string, number>
 }
@@ -270,13 +275,21 @@ function getPageIndex(page: TranscriptPageObj | undefined): PageIndexEntry | nul
   const changesArr = page.changes
   const retractedLen = retractedArr?.length ?? 0
   const changesLen = changesArr?.length ?? 0
+  const retractedFirst = retractedLen > 0 ? retractedArr![0] : undefined
+  const retractedLast = retractedLen > 0 ? retractedArr![retractedLen - 1] : undefined
+  const changesFirst = changesLen > 0 ? changesArr![0] : undefined
+  const changesLast = changesLen > 0 ? changesArr![changesLen - 1] : undefined
   const cached = pageIndexCache.get(page)
   if (
     cached &&
     cached.retractedRef === retractedArr &&
     cached.retractedLen === retractedLen &&
+    cached.retractedFirst === retractedFirst &&
+    cached.retractedLast === retractedLast &&
     cached.changesRef === changesArr &&
-    cached.changesLen === changesLen
+    cached.changesLen === changesLen &&
+    cached.changesFirst === changesFirst &&
+    cached.changesLast === changesLast
   ) {
     return cached
   }
@@ -296,8 +309,12 @@ function getPageIndex(page: TranscriptPageObj | undefined): PageIndexEntry | nul
   const entry: PageIndexEntry = {
     retractedRef: retractedArr,
     retractedLen,
+    retractedFirst,
+    retractedLast,
     changesRef: changesArr,
     changesLen,
+    changesFirst,
+    changesLast,
     retracted,
     maxChangeRev,
   }

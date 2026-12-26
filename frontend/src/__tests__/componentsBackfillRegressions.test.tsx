@@ -392,6 +392,7 @@ describe('Build 77 exception-path regressions', () => {
     globalThis.fetch = mockedFetch
 
     let unmount: (() => void) | undefined
+    const viewport = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(60_000)
     vi.useFakeTimers()
     try {
       const flush = async (ms = 0) => {
@@ -459,6 +460,7 @@ describe('Build 77 exception-path regressions', () => {
     } finally {
       releaseFirstPage()
       unmount?.()
+      viewport.mockRestore()
       vi.useRealTimers()
       if (globalThis.fetch === mockedFetch) {
         globalThis.fetch = originalFetch

@@ -5,7 +5,7 @@ import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -269,6 +269,7 @@ export interface MeetingViewProps {
   searchQuery: string
   searchFilter: SearchFilterKind
   searchResult: MeetingSearchResult | null
+  searchPayload?: { query: string; result: MeetingSearchResult } | null
   searchLoading: boolean
   syncStatus: string
   onRetryTranscriptGap?: () => void
@@ -287,7 +288,7 @@ export interface MeetingViewProps {
   questionFeedback?: string
   evidenceCurrent?: (meetingId: string, generation: number) => boolean
   onLocateSegment: (segmentId: string) => void
-  onAddUtterance: (text: string) => Promise<void>
+  onAddUtterance: (meetingId: string, text: string) => Promise<void>
   onOpenQuestionDialog: (
     prefill?: string,
     editQuestion?: QuestionRecord,
@@ -424,6 +425,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
 
   const [detectionBusy, setDetectionBusy] = useState<string | null>(null)
   const [evidencePinnedSegmentId, setEvidencePinnedSegmentId] = useState<string | null>(null)
+  const [pendingLocate, setPendingLocate] = useState<{ segmentId: string; seq: number } | null>(null)
+  const pendingLocateSeqRef = useRef(0)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -443,7 +446,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
 
   useEffect(() => {
     setEvidencePinnedSegmentId(null)
+    setPendingLocate(null)
   }, [snapMeetingId])
+
+  useEffect(() => {
+    if (followLatest) {
+      setEvidencePinnedSegmentId(null)
+      setPendingLocate(null)
+    }
+  }, [followLatest])
 
   const lastFinalSeg = useMemo(() => {
     for (let i = segments.length - 1; i >= 0; i--) {
@@ -520,15 +531,50 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
       ? snapshot.capabilities.speaker_attribution_version
       : undefined
 
+  const handleFollowLatestChange = useCallback(
+    (follow: boolean) => {
+      if (follow) {
+        setEvidencePinnedSegmentId(null)
+        setPendingLocate(null)
+      }
+      props.onFollowLatestChange(follow)
+    },
+    [props.onFollowLatestChange],
+  )
+
+  const handleConsumePendingLocate = useCallback((seq: number) => {
+    setPendingLocate((prev) => (prev && prev.seq === seq ? null : prev))
+  }, [])
+
+  // Auto-clear speaker filter if a focused segment locate targets a segment outside the active speaker filter
+  useEffect(() => {
+    if (!focusedSegmentId || !speakerFilterActive) return
+    const inFiltered = filteredTranscriptSegments.some(
+      (seg) => (seg.segment_id || seg.id) === focusedSegmentId,
+    )
+    if (!inFiltered && segments.some((seg) => (seg.segment_id || seg.id) === focusedSegmentId)) {
+      speakerLocal.setFilter('all')
+    }
+  }, [
+    focusedSegmentId,
+    focusRequestSeq,
+    speakerFilterActive,
+    filteredTranscriptSegments,
+    segments,
+    speakerLocal.setFilter,
+  ])
+
   const revealCallbacksRef = useRef({
-    onFollowLatestChange: props.onFollowLatestChange,
+    onFollowLatestChange: handleFollowLatestChange,
     onClearFocusedSegment: props.onClearFocusedSegment,
     onMeetingTabChange: props.onMeetingTabChange,
+    setSpeakerFilter: speakerLocal.setFilter,
   })
   revealCallbacksRef.current = {
-    onFollowLatestChange: props.onFollowLatestChange,
+    onFollowLatestChange: handleFollowLatestChange,
     onClearFocusedSegment: props.onClearFocusedSegment,
     onMeetingTabChange: props.onMeetingTabChange,
+    setSpeakerFilter: speakerLocal.setFilter,
   }
 
   const evidenceContext = useMemo(() => {
@@ -550,7 +596,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
       feishuPendingStatus: snapshot.feishu_pending_status,
       feishuPendingByQuestion: snapshot.feishu_pending_by_question,
       revealTranscript: (segmentId?: string) => {
-        if (segmentId) setEvidencePinnedSegmentId(segmentId)
+        revealCallbacksRef.current.setSpeakerFilter('all')
+        if (segmentId) {
+          setEvidencePinnedSegmentId(segmentId)
+          pendingLocateSeqRef.current += 1
+          setPendingLocate({ segmentId, seq: pendingLocateSeqRef.current })
+        }
         revealCallbacksRef.current.onFollowLatestChange(false)
         revealCallbacksRef.current.onClearFocusedSegment?.()
         revealCallbacksRef.current.onMeetingTabChange('transcript')
@@ -561,6 +612,10 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         stream?.dispatchEvent(
           new CustomEvent('vera-scroll-to-segment', { detail: { segmentId } }),
         )
+      },
+      clearPinnedSegment: () => {
+        setEvidencePinnedSegmentId(null)
+        setPendingLocate(null)
       },
     }
   }, [
@@ -1600,39 +1655,48 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             layout === 'b' ? 'w-[42%]' : 'flex-1'
           }`}
         >
-          {fullSearchOpen ? (
-            <MeetingSearchPane
-              query={searchQuery}
-              filter={searchFilter}
-              result={searchResult && evidenceContext
-                ? projectMeetingSearch(evidenceContext, searchResult, searchQuery, currentQuestions)
-                : null}
-              questions={currentQuestions}
-              evidenceContext={evidenceContext}
-              isOwner={isOwner}
-              loading={searchLoading}
-              effectiveTheme={effectiveTheme}
-              onFilterChange={props.onSearchFilterChange}
-              onLoadMore={props.onLoadMoreSearch}
-              onSelectSegment={props.onLocateSegment}
-              onSelectQuestion={(qid) => {
-                const target = selectCurrentQuestionById(currentQuestions, qid, meeting.id)
-                if (target && evidenceContext) {
-                  const presented = questionPresentation(evidenceContext, target)
-                  if (!matchesQuestionTab(presented.state, queueFilter)) {
-                    props.onQueueFilterChange('all')
+          {fullSearchOpen ? (() => {
+            const atomicSearch =
+              props.searchPayload !== undefined
+                ? props.searchPayload
+                : searchResult
+                  ? { query: searchQuery, result: searchResult }
+                  : null
+            const searchDisplayQuery = atomicSearch ? atomicSearch.query : searchQuery
+            return (
+              <MeetingSearchPane
+                query={searchDisplayQuery}
+                filter={searchFilter}
+                result={atomicSearch && evidenceContext
+                  ? projectMeetingSearch(evidenceContext, atomicSearch.result, atomicSearch.query, currentQuestions)
+                  : null}
+                questions={currentQuestions}
+                evidenceContext={evidenceContext}
+                isOwner={isOwner}
+                loading={searchLoading}
+                effectiveTheme={effectiveTheme}
+                onFilterChange={props.onSearchFilterChange}
+                onLoadMore={props.onLoadMoreSearch}
+                onSelectSegment={props.onLocateSegment}
+                onSelectQuestion={(qid) => {
+                  const target = selectCurrentQuestionById(currentQuestions, qid, meeting.id)
+                  if (target && evidenceContext) {
+                    const presented = questionPresentation(evidenceContext, target)
+                    if (!matchesQuestionTab(presented.state, queueFilter)) {
+                      props.onQueueFilterChange('all')
+                    }
+                    const anchor = validAnchorRef(evidenceContext, target)
+                    if (anchor && loaded(evidenceContext, anchor)) {
+                      ;(props.onFocusSegmentOnly ?? props.onLocateSegment)(anchor.segment_id)
+                    }
                   }
-                  const anchor = validAnchorRef(evidenceContext, target)
-                  if (anchor && loaded(evidenceContext, anchor)) {
-                    ;(props.onFocusSegmentOnly ?? props.onLocateSegment)(anchor.segment_id)
-                  }
-                }
-                props.onCloseFullSearch()
-                props.onSelectQuestion(qid)
-              }}
-              onClose={props.onCloseFullSearch}
-            />
-          ) : effectiveTab === 'transcript' ? (
+                  props.onCloseFullSearch()
+                  props.onSelectQuestion(qid)
+                }}
+                onClose={props.onCloseFullSearch}
+              />
+            )
+          })() : effectiveTab === 'transcript' ? (
             <div className="h-full min-h-0 flex flex-col">
               {props.returnToClaimAuditVisible && props.onReturnToClaimAudit && (
                 <div
@@ -1697,10 +1761,14 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         loadingOlder={loadingOlder}
                         onLoadOlder={props.onLoadOlderSegments}
                         onFilterChange={(nextFilter) => {
-                          speakerLocal.setFilter(nextFilter)
-                          if (nextFilter !== 'all' && followLatest) {
-                            props.onFollowLatestChange(false)
+                          // The manual filter supersedes earlier search and citation jumps.
+                          if (nextFilter !== 'all') {
+                            props.onClearFocusedSegment?.()
+                            setEvidencePinnedSegmentId(null)
+                            setPendingLocate(null)
+                            if (followLatest) handleFollowLatestChange(false)
                           }
+                          speakerLocal.setFilter(nextFilter)
                         }}
                         onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
                         onAnalyze={speakerLocal.triggerAnalyze}
@@ -1727,12 +1795,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         followLatest={followLatest}
                         focusedSegmentId={focusedSegmentId}
                         pinnedSegmentId={evidencePinnedSegmentId}
+                        pendingLocateSegmentId={pendingLocate?.segmentId ?? null}
+                        pendingLocateSeq={pendingLocate?.seq ?? 0}
                         focusRequestSeq={focusRequestSeq}
                         selectedQuestionId={selectedQuestionId}
                         isListening={isListeningThis}
                         isImporting={isImportingActive}
-                        onFollowLatestChange={props.onFollowLatestChange}
+                        onFollowLatestChange={handleFollowLatestChange}
                         onClearFocusedSegment={props.onClearFocusedSegment}
+                        onConsumePendingLocate={handleConsumePendingLocate}
                         onLoadOlder={props.onLoadOlderSegments}
                         onReturnToLatest={props.onReturnToLatestSegments}
                         onInspectSegment={props.onInspectSegment}
