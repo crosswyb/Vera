@@ -8,7 +8,7 @@ type Purpose=keyof typeof accepted
 type Entry={sample_id:string;sample_version:number;state:string;expires_at:number|null;purposes:Purpose[];source:null|{meeting_id:string;reference:{segment_id:string;revision:number};start_ms:number;end_ms:number}}
 type Ident={version:number;display_name:string;alias:string|null;organization:string|null;is_self:boolean}
 type Detail={profile_id:string;state:string;identity_version:number;identity:Ident|null;sources:Entry[];sources_partial?:boolean}
-type Props={api:LocalApi;id:string;current:()=>boolean;openSource?:(meeting:string,segment:string)=>void}
+type Props={api:LocalApi;id:string;current:()=>boolean;openSource?:(meeting:string,segment:string)=>void;onActiveChange?:(profileId:string,active:boolean)=>void}
 const pos=(v:unknown)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0
 const text=(v:unknown,n=120)=>typeof v==='string'&&v.length<=n
 const opt=(v:unknown)=>v===null||v===undefined||text(v)
@@ -27,9 +27,13 @@ export function SpeakerProfileDetails(p:Props){
  const [removing,remove]=useState<{id:string;version:number}|null>(null)
  const [busy,wait]=useState(false),[message,say]=useState('');const req=useRef<AbortController|null>(null),alive=useRef(true)
  const scope=useRef(p.current);scope.current=p.current
+ const activeNotify=useRef(p.onActiveChange);activeNotify.current=p.onActiveChange
  const path='/live/v2/speaker-profiles/'+encodeURIComponent(p.id)
  function wipe(){remove(null);setName('');setAlias('');setOrg('');setSelf(false);setEdit(false);setPreview(false);clearing(false)}
  function close(){req.current?.abort();req.current=null;if(alive.current){setD(null);wipe();wait(false);say('')}}
+ const isActive=Boolean(d||busy||edit||preview||clear||removing)
+ useLayoutEffect(()=>{activeNotify.current?.(p.id,isActive)},[p.id,isActive])
+ useLayoutEffect(()=>{return()=>{activeNotify.current?.(p.id,false)}},[p.id])
  useLayoutEffect(()=>{alive.current=true;const hidden=()=>{if(document.hidden)close()};window.addEventListener('blur',close);document.addEventListener('visibilitychange',hidden)
    return()=>{alive.current=false;close();window.removeEventListener('blur',close);document.removeEventListener('visibilitychange',hidden)}},[])
  async function read(save=false,withdraw=false){

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
@@ -6,6 +6,7 @@ import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { Vault, VaultIndex } from '../../lib/vaultTypes'
@@ -2372,6 +2373,79 @@ export function LivePersonalNotes({ api, meetingId }: { api: LocalApi; meetingId
   )
 }
 
+const PERSONAL_BRIEF_VIRTUAL_THRESHOLD = 40
+
+const PersonalBriefSectionList = memo(function PersonalBriefSectionList({
+  sectionKey,
+  items,
+  onLocate,
+}: {
+  sectionKey: string
+  items: MinuteItem[]
+  onLocate: (sid: string, revision?: number) => void
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const [noScrollContainer, setNoScrollContainer] = useState(false)
+  const wantsVirtualization = items.length > PERSONAL_BRIEF_VIRTUAL_THRESHOLD
+  const getItemKey = useCallback((idx: number) => items[idx]?.id ?? String(idx), [items])
+  const virtual = useVirtualWindow({
+    count: wantsVirtualization && !noScrollContainer ? items.length : 0,
+    estimateSize: 34,
+    listRef,
+    overscan: 8,
+    threshold: PERSONAL_BRIEF_VIRTUAL_THRESHOLD,
+    resetKey: `${sectionKey}:${items.length}`,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey,
+  })
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!wantsVirtualization) {
+      setNoScrollContainer(false)
+      return
+    }
+    const target = findScrollableAncestor(listRef.current)
+    bindScroll(target)
+    setNoScrollContainer(target === null)
+  }, [wantsVirtualization, bindScroll])
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized ? items.slice(virtual.startIndex, virtual.endIndex) : items).map(
+        (row) => (
+          <div
+            key={row.id}
+            ref={virtual.isVirtualized ? virtual.getItemRef(row.id) : undefined}
+            className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
+          >
+            <span>
+              {row.text}
+              {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
+            </span>
+            {row.basis_stale && <BasisStaleBadge />}
+            {row.source_refs?.[0] && (
+              <button
+                type="button"
+                className="text-[12px] text-[var(--accent-ink)] hover:underline"
+                onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
+              >
+                出处
+              </button>
+            )}
+          </div>
+        ),
+      )}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
+
 function PersonalBrief({
   api,
   base,
@@ -2431,29 +2505,9 @@ function PersonalBrief({
           summary={`${sections[k as Section] ?? (k === 'personal' ? '与我相关' : '其他')} · ${Array.isArray(items) ? items.length : 0} 项`}
         >
           {() =>
-            Array.isArray(items)
-              ? items.map((row) => (
-                  <div
-                    key={row.id}
-                    className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
-                  >
-                    <span>
-                      {row.text}
-                      {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
-                    </span>
-                    {row.basis_stale && <BasisStaleBadge />}
-                    {row.source_refs?.[0] && (
-                      <button
-                        type="button"
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                        onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
-                      >
-                        出处
-                      </button>
-                    )}
-                  </div>
-                ))
-              : null
+            Array.isArray(items) ? (
+              <PersonalBriefSectionList sectionKey={k} items={items} onLocate={onLocate} />
+            ) : null
           }
         </LazyDetails>
       ))}

@@ -196,6 +196,7 @@ export const MeetingsView = memo(function MeetingsView({
       ref={virtual.scrollRef}
       id="library-view"
       aria-labelledby="library-title"
+      data-glass-skip=""
       className="h-full min-h-0 overflow-y-auto vera-scroll px-7 py-6 space-y-5 bg-[var(--settings-canvas)]"
     >
       {/* Heading */}

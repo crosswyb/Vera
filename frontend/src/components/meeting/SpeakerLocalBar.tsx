@@ -177,7 +177,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     return false
   }, [selectedGroupId, view?.segments, segments])
 
-  // Enrollment needs a visible utterance. Only collect & sort all candidates when enroll panel is open.
+  // Keep every eligible utterance. The form pages options and pins the selection.
   const samples = useMemo(() => {
     const candidates: SpeakerSample[] = []
     if (!enrollPanelOpen || !selectedGroupId || !view) return candidates
@@ -188,7 +188,13 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
       if (!id || segment.interim || segment.retracted || segment.transcript_disputed) continue
       const info = segMap[id]
       if (info?.group !== selectedGroupId || !info.can_enroll || info.state === 'overlap') continue
-      candidates.push({ id, token: info.segment_state_token, voicedMs: info.voiced_ms, segment })
+      const candidate: SpeakerSample = {
+        id,
+        token: info.segment_state_token,
+        voicedMs: info.voiced_ms,
+        segment,
+      }
+      candidates.push(candidate)
     }
     return candidates.sort((a, b) => b.voicedMs - a.voicedMs)
   }, [enrollPanelOpen, selectedGroupId, view?.segments, segments])

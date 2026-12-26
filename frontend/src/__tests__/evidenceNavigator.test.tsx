@@ -86,6 +86,27 @@ it('distinguishes 2/0/1, rechecks on navigation, then restores both scroll posit
   expect(screen.getByText('可见段')).not.toHaveAttribute('data-evidence-focus')
 })
 
+it('restores an offscreen virtual citation after returning from its transcript', async () => {
+  const ctx = context()
+  const refs = Array.from({ length: 180 }, () => q.result!.meeting_evidence![0])
+  const question = { ...q, result: { ...q.result, meeting_evidence: refs } }
+  const fetch = vi.fn(async (_url, options) => response(options))
+  vi.stubGlobal('fetch', fetch)
+  render(tree(ctx, question))
+  const reader = document.getElementById('dossier-reader')!
+  fireEvent.scroll(reader, { target: { scrollTop: 92 * 110 } })
+  const trigger = screen.getByText('111 · 本场证据').closest('button')!
+  fireEvent.click(trigger)
+  fireEvent.click(await screen.findByText('定位到转写'))
+  await screen.findByText('返回查证问题')
+  expect(fetch.mock.calls.map(([, opts]) => JSON.parse(opts.body).index)).toEqual([110, 110])
+  fireEvent.scroll(reader, { target: { scrollTop: 0 } })
+  expect(trigger).not.toBeInTheDocument()
+  fireEvent.click(screen.getByText('返回查证问题'))
+  await waitFor(() => expect(reader.scrollTop).toBe(92 * 110))
+  expect(screen.getByText('111 · 本场证据').closest('button')).toHaveFocus()
+})
+
 it('shows the cited text only for its own read source, without declaring an official original', () => {
   render(tree(context(), { ...q, result: {
     answer: '见引用片段', evidence_status: 'supported',

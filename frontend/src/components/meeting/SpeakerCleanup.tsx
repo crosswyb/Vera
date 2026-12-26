@@ -1,5 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { LocalApi } from './LocalMeetingMaterials'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
+
+const CLEANUP_VIRTUAL_THRESHOLD = 40
 
 type Props = { api: LocalApi; meetingId?: string; current: () => boolean }
 type RawSample = { id?: unknown; version?: unknown; state?: unknown }
@@ -39,6 +43,48 @@ const sampleLabels: Record<ActionableSample['state'], string> = {
   waiting_vault: '待本机保管',
   prepared: '准备中',
   active: '已保管',
+}
+
+function CleanupVirtualList<T>({
+  items,
+  resetKey,
+  renderRow,
+}: {
+  items: T[]
+  resetKey: string
+  renderRow: (item: T, absIdx: number) => React.ReactNode
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const virtual = useVirtualWindow({
+    count: items.length,
+    estimateSize: 30,
+    itemGap: 6,
+    listRef,
+    overscan: 8,
+    threshold: CLEANUP_VIRTUAL_THRESHOLD,
+    resetKey,
+    resetScroll: false,
+  })
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target = findScrollableAncestor(listRef.current)
+    if (target) bindScroll(target)
+  }, [virtual.isVirtualized, bindScroll])
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized ? items.slice(virtual.startIndex, virtual.endIndex) : items).map(
+        (item, offset) => renderRow(item, virtual.isVirtualized ? virtual.startIndex + offset : offset),
+      )}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
 }
 
 export function SpeakerCleanup({ api, meetingId, current }: Props) {
@@ -201,6 +247,7 @@ export function SpeakerCleanup({ api, meetingId, current }: Props) {
   return (
     <section
       aria-label={meetingId ? '撤回本场受管发言人资料' : '本机发言人资料清理'}
+      data-glass-skip=""
       className="space-y-2 rounded-lg border border-[var(--line)] p-2.5 text-xs"
     >
       <button className={btn} onClick={() => (open ? close() : void inspect())} aria-expanded={open}>
@@ -250,55 +297,69 @@ export function SpeakerCleanup({ api, meetingId, current }: Props) {
           {!busy && !meetingId && row && !row.reason && row.actionableProfiles.length > 0 && (
             <div className="space-y-1.5 border-t border-[var(--line)] pt-2">
               <p>可停用的本机声音档案（关闭态不显示人名）：</p>
-              {row.actionableProfiles.map((profile, idx) => {
-                const index = idx + 1
-                const confirming = confirm?.kind === 'forget_profile' && confirm.id === profile.id
-                return (
-                  <div key={index} className="flex flex-wrap items-center gap-2">
-                    <span>已登记声音档案 #{index}</span>
-                    {confirming ? (
-                      <>
-                        <button className={btn} onClick={() => void inspect(confirm)}>确认忘记档案 #{index}</button>
-                        <button className={btn} onClick={() => ask(null)}>取消</button>
-                      </>
-                    ) : (
-                      <button
-                        className={btn}
-                        onClick={() => ask({ kind: 'forget_profile', index, id: profile.id, version: profile.version })}
-                      >
-                        忘记档案 #{index}…
-                      </button>
-                    )}
-                  </div>
-                )
-              })}
+              <CleanupVirtualList
+                items={row.actionableProfiles}
+                resetKey={`profiles:${row.actionableProfiles.length}`}
+                renderRow={(profile, idx) => {
+                  const index = idx + 1
+                  const confirming = confirm?.kind === 'forget_profile' && confirm.id === profile.id
+                  return (
+                    <div
+                      key={index}
+                      className={`${idx < row.actionableProfiles.length - 1 ? 'mb-1.5 ' : ''}flex flex-wrap items-center gap-2`}
+                    >
+                      <span>已登记声音档案 #{index}</span>
+                      {confirming ? (
+                        <>
+                          <button className={btn} onClick={() => void inspect(confirm)}>确认忘记档案 #{index}</button>
+                          <button className={btn} onClick={() => ask(null)}>取消</button>
+                        </>
+                      ) : (
+                        <button
+                          className={btn}
+                          onClick={() => ask({ kind: 'forget_profile', index, id: profile.id, version: profile.version })}
+                        >
+                          忘记档案 #{index}…
+                        </button>
+                      )}
+                    </div>
+                  )
+                }}
+              />
             </div>
           )}
           {!busy && !meetingId && row && !row.reason && row.revocableSamples.length > 0 && (
             <div className="space-y-1.5 border-t border-[var(--line)] pt-2">
               <p>可单独撤回的本机声音样本（关闭态不读取原音）：</p>
-              {row.revocableSamples.map((sample, idx) => {
-                const index = idx + 1
-                const confirming = confirm?.kind === 'revoke_sample' && confirm.id === sample.id
-                return (
-                  <div key={index} className="flex flex-wrap items-center gap-2">
-                    <span>声音样本 #{index} · {sampleLabels[sample.state]}</span>
-                    {confirming ? (
-                      <>
-                        <button className={btn} onClick={() => void inspect(confirm)}>确认撤回样本 #{index}</button>
-                        <button className={btn} onClick={() => ask(null)}>取消</button>
-                      </>
-                    ) : (
-                      <button
-                        className={btn}
-                        onClick={() => ask({ kind: 'revoke_sample', index, id: sample.id, version: sample.version })}
-                      >
-                        撤回样本 #{index}…
-                      </button>
-                    )}
-                  </div>
-                )
-              })}
+              <CleanupVirtualList
+                items={row.revocableSamples}
+                resetKey={`samples:${row.revocableSamples.length}`}
+                renderRow={(sample, idx) => {
+                  const index = idx + 1
+                  const confirming = confirm?.kind === 'revoke_sample' && confirm.id === sample.id
+                  return (
+                    <div
+                      key={index}
+                      className={`${idx < row.revocableSamples.length - 1 ? 'mb-1.5 ' : ''}flex flex-wrap items-center gap-2`}
+                    >
+                      <span>声音样本 #{index} · {sampleLabels[sample.state]}</span>
+                      {confirming ? (
+                        <>
+                          <button className={btn} onClick={() => void inspect(confirm)}>确认撤回样本 #{index}</button>
+                          <button className={btn} onClick={() => ask(null)}>取消</button>
+                        </>
+                      ) : (
+                        <button
+                          className={btn}
+                          onClick={() => ask({ kind: 'revoke_sample', index, id: sample.id, version: sample.version })}
+                        >
+                          撤回样本 #{index}…
+                        </button>
+                      )}
+                    </div>
+                  )
+                }}
+              />
             </div>
           )}
           <button className={btn} disabled={busy} onClick={() => void inspect()}>重新核对清理状态</button>
