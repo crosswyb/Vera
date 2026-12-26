@@ -224,7 +224,7 @@ class SpeakerCleanup:
             ).fetchone()
         except sqlite3.OperationalError as exc:
             # Old stores may lack the index or have an incompatible partial predicate.
-            if str(exc) not in ("no such index: idx_wb_spk_owner_rec", "no query solution"):
+            if str(exc).lower() not in ("no such index: idx_wb_spk_owner_rec", "no query solution"):
                 raise
             return db.execute(
                 f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1", params,
