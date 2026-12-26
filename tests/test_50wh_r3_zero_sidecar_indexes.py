@@ -860,6 +860,23 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. SpeakerCleanup: future kind, removed exclusion, external cache invalidation & /home 304
     # ------------------------------------------------------------------
+    def test_speaker_owner_lookup_falls_back_on_missing_or_legacy_partial_index(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE records(kind TEXT, data TEXT)")
+        db.execute("INSERT INTO records VALUES ('wb_speaker_profile', ?)",
+                   (json.dumps({"project_id": self.pid, "owner_id": self.uid}),))
+        for old_index in (False, True):
+            if old_index:
+                db.execute("CREATE INDEX idx_wb_spk_owner_rec ON records(kind) WHERE kind='retired'")
+            with self.subTest(old_index=old_index):
+                self.assertTrue(SpeakerCleanup._owner_has_records(db, self.owner))
+                self.assertFalse(SpeakerCleanup._owner_has_records(db, {**self.owner, "id": self.uid + " "}))
+                self.assertFalse(SpeakerCleanup._owner_has_records(db, {**self.owner, "project_id": "different"}))
+        db.execute("DROP TABLE records")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+            SpeakerCleanup._owner_has_records(db, self.owner)
+
     def test_04_speaker_cleanup_recursive_future_kind_and_home_304_invalidation(self):
         cleanup = self.wb.speaker_cleanup
 
@@ -1176,6 +1193,13 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         try:
             low_conn.execute("PRAGMA cache_size=-512")
             low_conn.execute("PRAGMA temp_store=MEMORY")
+            low_ohr_plan = _explain(
+                low_conn,
+                f"SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
+                (self.pid, self.uid),
+            )
+            self.assertIn("idx_wb_spk_owner_rec", low_ohr_plan)
+            self.assertIn("SEARCH", low_ohr_plan)
             t_low_mhr = _median_ms(lambda: SpeakerCleanup._meeting_has_records(low_conn, "m-none", self.pid), iters=7)
             # ANALYZE sees a single owner in the partial index. Missing owners
             # must still be index seeks even on a CPU fast enough to hide a scan.

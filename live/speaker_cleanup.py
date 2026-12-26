@@ -9,6 +9,7 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -213,10 +214,21 @@ class SpeakerCleanup:
 
     @staticmethod
     def _owner_has_records(db, actor):
-        return db.execute(
-            f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
-            (actor["project_id"], actor["id"]),
-        ).fetchone()
+        params = (actor["project_id"], actor["id"])
+        try:
+            # A single owner in sqlite_stat1 can tempt older SQLite versions
+            # into a scan. Keep the bounded expression seek on the owner index.
+            return db.execute(
+                f"SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1",
+                params,
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            # Old stores may lack the index or have an incompatible partial predicate.
+            if str(exc) not in ("no such index: idx_wb_spk_owner_rec", "no query solution"):
+                raise
+            return db.execute(
+                f"SELECT 1 FROM records WHERE {WB_SPK_OWNER_LOOKUP} LIMIT 1", params,
+            ).fetchone()
 
     def recover(self):
         """Resume already retired outputs and freeze positively invalid records.
