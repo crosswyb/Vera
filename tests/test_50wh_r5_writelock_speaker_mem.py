@@ -868,6 +868,268 @@ class Test50WHR5WriteLockSpeakerMem(unittest.TestCase):
             for s_idle in idle_sessions:
                 s_idle.close()
 
+    def test_loopback_server_stalled_header_and_body_shutdown_and_timeout(self):
+        logging.getLogger("werkzeug").setLevel(logging.WARNING)
+        body_reading = threading.Event()
+
+        def app(environ, start_response):
+            if environ.get("PATH_INFO") == "/echo":
+                body_reading.set()
+                body = environ["wsgi.input"].read()
+                start_response("200 OK", [
+                    ("Content-Type", "application/octet-stream"),
+                    ("Content-Length", str(len(body))),
+                ])
+                return [body]
+            body = b'{"ok":true}'
+            start_response("200 OK", [
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(body))),
+            ])
+            return [body]
+
+        # 1) Stalled mid-header + stalled mid-body clients must NOT deadlock shutdown()+server_close() (<1s)
+        server = make_loopback_server(0, app)
+        th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        header_stall = None
+        body_stall = None
+        try:
+            header_stall = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+            header_stall.sendall(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Stalled: 1\r\n")
+
+            body_stall = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+            body_stall.sendall(
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8192\r\n\r\npartial"
+            )
+            self.assertTrue(body_reading.wait(timeout=2.0), "body stall client did not enter wsgi.input.read()")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with server._state_lock:
+                    if len(server._active_sockets) == 2 and len(server._idle_sockets) == 0:
+                        break
+                time.sleep(0.01)
+            with server._state_lock:
+                self.assertEqual(len(server._active_sockets), 2)
+                self.assertEqual(len(server._idle_sockets), 0)
+
+            t0 = time.perf_counter()
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2.0)
+            elapsed = time.perf_counter() - t0
+            self.assertFalse(th.is_alive(), "serve_forever thread must exit cleanly")
+            self.assertLess(elapsed, 1.0, f"shutdown+close deadlocked/slow on stalled clients: {elapsed:.2f}s")
+            with server._state_lock:
+                self.assertEqual(len(server._active_sockets), 0)
+                self.assertEqual(server._active_workers, 0)
+        finally:
+            for sock in (header_stall, body_stall):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if th.is_alive():
+                server.shutdown()
+                server.server_close()
+                th.join(timeout=2.0)
+
+        # 2) Finite request_timeout drops mid-header and mid-body stalls without server shutdown
+        body_reading.clear()
+        server2 = make_loopback_server(0, app, request_timeout=0.15, keep_alive_timeout=0.5)
+        th2 = threading.Thread(target=server2.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th2.start()
+        s_hdr = None
+        s_body = None
+        sess = requests.Session()
+        sess.trust_env = False
+        try:
+            s_hdr = socket.create_connection(("127.0.0.1", server2.server_port), timeout=5)
+            s_hdr.sendall(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            s_body = socket.create_connection(("127.0.0.1", server2.server_port), timeout=5)
+            s_body.sendall(
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\nhalf"
+            )
+            self.assertTrue(body_reading.wait(timeout=2.0))
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with server2._state_lock:
+                    if server2._active_workers == 0:
+                        break
+                time.sleep(0.02)
+            with server2._state_lock:
+                self.assertEqual(server2._active_workers, 0, "stalled workers must time out via request_timeout")
+
+            # Server remains healthy after dropping stalled clients
+            r = sess.get(f"http://127.0.0.1:{server2.server_port}/ping", timeout=5)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json(), {"ok": True})
+        finally:
+            sess.close()
+            for sock in (s_hdr, s_body):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            server2.shutdown()
+            server2.server_close()
+            th2.join(timeout=2.0)
+
+    def test_loopback_server_non_ascii_content_length_and_expect_100_continue_early_reject(self):
+        logging.getLogger("werkzeug").setLevel(logging.WARNING)
+        handler_errors: list[tuple] = []
+
+        def app(environ, start_response):
+            path = environ.get("PATH_INFO", "/")
+            if path == "/reject-unread":
+                body = b'{"error":"unauthorized"}'
+                start_response("401 Unauthorized", [
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", str(len(body))),
+                ])
+                return [body]
+            if path == "/echo":
+                body = environ["wsgi.input"].read()
+                start_response("200 OK", [
+                    ("Content-Type", "application/octet-stream"),
+                    ("Content-Length", str(len(body))),
+                ])
+                return [body]
+            body = b'{"ok":true}'
+            start_response("200 OK", [
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(body))),
+            ])
+            return [body]
+
+        server = make_loopback_server(0, app)
+        orig_handle_error = server.handle_error
+
+        def _spy_handle_error(request, client_address):
+            handler_errors.append((request, client_address))
+            return orig_handle_error(request, client_address)
+
+        server.handle_error = _spy_handle_error
+        th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        sess = requests.Session()
+        sess.trust_env = False
+        try:
+            # 1) Non-ASCII Latin-1 Content-Length: \xb2 ('²') returns clean HTTP 400 with zero uncaught error
+            for raw_req in (
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \xb2\r\n\r\n",
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: \xb2\r\n\r\n",
+                b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+            ):
+                with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+                    s.sendall(raw_req)
+                    chunks = []
+                    while True:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        chunks.append(d)
+                resp = b"".join(chunks)
+                self.assertNotIn(b"100 Continue", resp)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), f"expected HTTP 400, got: {resp[:120]!r}")
+                self.assertIn(b"Connection: close", resp)
+            self.assertEqual(handler_errors, [], "malformed Content-Length must not crash handler thread")
+
+            # 2) Expect: 100-continue early 401 rejection with unread body delivers clean JSON without TCP RST
+            for _ in range(15):
+                with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+                    s.sendall(
+                        b"POST /reject-unread HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Expect: 100-continue\r\n"
+                        b"Content-Length: 32768\r\n\r\n"
+                    )
+                    s.sendall(b"X" * 32768)
+                    chunks = []
+                    while True:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        chunks.append(d)
+                resp = b"".join(chunks)
+                self.assertEqual(resp.count(b"HTTP/1.1 100 Continue\r\n\r\n"), 1, f"bad 100-continue count: {resp[:120]!r}")
+                self.assertIn(b"HTTP/1.1 401 Unauthorized", resp)
+                self.assertTrue(resp.endswith(b'{"error":"unauthorized"}'), f"truncated/missing body: {resp[-80:]!r}")
+
+            # 3) Expect: 100-continue waiting for 100 Continue before sending body to early-reject route
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+                s.sendall(
+                    b"POST /reject-unread HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Expect: 100-continue\r\n"
+                    b"Content-Length: 16384\r\n\r\n"
+                )
+                first = b""
+                while b"\r\n\r\n" not in first:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    first += chunk
+                self.assertTrue(first.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), f"unexpected interim: {first!r}")
+                try:
+                    s.sendall(b"Y" * 16384)
+                except OSError:
+                    pass
+                chunks = [first]
+                while True:
+                    d = s.recv(4096)
+                    if not d:
+                        break
+                    chunks.append(d)
+            resp_wait = b"".join(chunks)
+            self.assertIn(b"HTTP/1.1 401 Unauthorized", resp_wait)
+            self.assertTrue(resp_wait.endswith(b'{"error":"unauthorized"}'))
+
+            # 4) Expect: 100-continue on normal /echo succeeds and preserves keep-alive
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+                payload = b"hello-100-continue"
+                s.sendall(
+                    f"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                )
+                interim = b""
+                while b"\r\n\r\n" not in interim:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    interim += chunk
+                self.assertEqual(interim, b"HTTP/1.1 100 Continue\r\n\r\n")
+                s.sendall(payload)
+                reply = b""
+                while b"\r\n\r\n" not in reply:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+                head, _, body = reply.partition(b"\r\n\r\n")
+                while len(body) < len(payload):
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    body += chunk
+                reply = head + b"\r\n\r\n" + body
+                self.assertIn(b"HTTP/1.1 200 OK", head)
+                self.assertIn(b"Connection: keep-alive", head)
+                self.assertEqual(body, payload)
+
+            # Follow-up normal request still succeeds cleanly
+            r = sess.get(f"http://127.0.0.1:{server.server_port}/ping", timeout=5)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json(), {"ok": True})
+            self.assertEqual(handler_errors, [])
+        finally:
+            sess.close()
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
