@@ -3,8 +3,9 @@
 Partitions `tests/test_*.py` cleanly into:
 - Linux cross-platform modules (all modules except `DARWIN_ONLY_MODULES`, including
   any newly added test file automatically), LPT-packed across `--shard i/N`.
-- Darwin-only modules (`DARWIN_ONLY_MODULES`, exact 9 modules requiring macOS
-  Core Audio `afconvert`, Darwin ACLs, `DesktopHost` swiftc probe, or Darwin case checks).
+- Darwin-only modules (`DARWIN_ONLY_MODULES`, exact 12 modules requiring macOS
+  Core Audio `afconvert`, Accelerate `vDSP`, Darwin ACLs, `DesktopHost` swiftc
+  probe, `Application Support` path derivation, or APFS/Darwin file identity/case checks).
 
 Also runs the exact 11 native Swift smoke scripts from `tools/verify_meeting_workbench.py`
 with deadlock-free SwiftPM ordering and bounded concurrency (`--jobs 2`, `--timeout 240`).
@@ -25,12 +26,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Exact 9 test modules that exercise macOS-only primitives (Core Audio afconvert,
-# Darwin chmod +a ACLs, Swift DesktopHost probe compilation, or Darwin case checks).
+# Exact 12 test modules that exercise macOS-only primitives (Core Audio afconvert,
+# Accelerate vDSP, Darwin chmod +a ACLs, Swift DesktopHost probe compilation,
+# macOS Application Support path derivation, or APFS/Darwin file identity/case checks).
 DARWIN_ONLY_MODULES: tuple[str, ...] = (
     "tests.test_audio_archive_integration",
     "tests.test_merged_meeting_audio",
     "tests.test_minutes_obsidian_audit_1225",
+    "tests.test_minutes_round3_remediation",
+    "tests.test_obsidian_crossmeeting",
+    "tests.test_performance_optimizations",
     "tests.test_private_state_directory",
     "tests.test_speaker_live_match_qa",
     "tests.test_speaker_match_qa",
@@ -372,6 +377,7 @@ def run_native_smokes(
     started = time.monotonic()
     swiftpm_chain, independent = native_smoke_specs(repo_root, python_exe, speaker_model_dir)
     base_env = dict(os.environ)
+    base_env.setdefault("ZSJH_PYTHON", python_exe)
 
     def run_chain(chain: Sequence[tuple[str, list[str]]]) -> list[dict[str, object]]:
         out = []

@@ -4,9 +4,18 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
+import socketserver
 import sys
 from threading import Lock
 import zipfile
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
 
 
 class DownloadFixture(BaseHTTPRequestHandler):
@@ -70,7 +79,7 @@ def main():
         archive.writestr('安装与首次使用.md', '合成安装说明')
     with zipfile.ZipFile(directory / 'unsafe.zip', 'w') as archive:
         archive.writestr('真实交互.app/../../escape.txt', '不可解压')
-    server = ThreadingHTTPServer(('127.0.0.1', 0), DownloadFixture)
+    server = LoopbackHTTPServer(('127.0.0.1', 0), DownloadFixture)
     server.payload = payload
     server.fixture_lock = Lock()
     server.sent_flaky_failure = False

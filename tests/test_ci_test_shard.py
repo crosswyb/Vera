@@ -28,6 +28,14 @@ class CiTestShardTests(unittest.TestCase):
         # New tests land on Linux automatically by default.
         self.assertIn("tests.test_ci_changes", linux_mods)
         self.assertIn("tests.test_ci_test_shard", linux_mods)
+        # Live-verified Darwin-only modules (Accelerate vDSP, macOS path/APFS identity).
+        for darwin_mod in (
+            "tests.test_performance_optimizations",
+            "tests.test_minutes_round3_remediation",
+            "tests.test_obsidian_crossmeeting",
+        ):
+            self.assertIn(darwin_mod, darwin_mods)
+            self.assertNotIn(darwin_mod, linux_mods)
 
     def test_lpt_four_way_sharding_is_deterministic_disjoint_and_complete(self):
         all_mods = ci_test_shard.discover_test_modules(ROOT)
