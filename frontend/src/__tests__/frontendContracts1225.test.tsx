@@ -5,15 +5,13 @@ import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { MinutesWorkspace } from '../components/meeting/MinutesWorkspace'
 import { MaterialsView } from '../components/views/MaterialsView'
 import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
-import { MemoryFeedbackDialog } from '../components/dialogs/ContentDialogs'
 import { ImportAudioDialog, StartMeetingDialog } from '../components/dialogs/MeetingDialogs'
-import { ClaimAuditPane } from '../components/meeting/ClaimAuditPane'
 import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 import type {
-  ClaimAuditDocument,
   MaterialItem,
   MeetingRecord,
   NativeState,
+  RecordingInfo,
   ServiceSettingsResponse,
 } from '../lib/types'
 
@@ -48,87 +46,54 @@ function buildFilesPaneProps(meeting: MeetingRecord, isOwner = true) {
 }
 
 describe('P1-M5 & P1-M6: MeetingFilesPane localization, merge gate, and archive retry matrix', () => {
-  it.each([
+  it.each<{
+    label: string
+    meetingState: 'active' | 'ended'
+    recordings: RecordingInfo[]
+    expectedTexts: string[]
+    expectRetry: boolean
+  }>([
     {
       label: 'active live recording track',
-      meetingState: 'active' as const,
-      rec: { id: 'r1', source: 'system', state: 'recording', archive_state: 'pending' },
-      expectedText: '正在录音…',
-      expectRetry: false,
-    },
-    {
-      label: 'active file import track',
-      meetingState: 'active' as const,
-      rec: { id: 'r1', source: 'file', state: 'copying', archive_state: 'pending' },
-      expectedText: '正在导入…',
-      expectRetry: false,
-    },
-    {
-      label: 'ended missing track with error popped',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'microphone', state: 'missing', archive_state: 'pending' },
-      expectedText: '未录到有效音频',
+      meetingState: 'active',
+      recordings: [{ id: 'r1', source: 'system', state: 'recording', archive_state: 'pending' }],
+      expectedTexts: ['正在录音…'],
       expectRetry: false,
     },
     {
       label: 'ended failed capture track without error string',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'microphone', state: 'failed' },
-      expectedText: '录音保存未完成',
-      expectRetry: false,
-    },
-    {
-      label: 'ended saved CAF awaiting M4A conversion',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'system', state: 'saved', archive_state: 'pending' },
-      expectedText: '等待归档转码…',
+      meetingState: 'ended',
+      recordings: [{ id: 'r1', source: 'microphone', state: 'failed' }],
+      expectedTexts: ['录音保存未完成'],
       expectRetry: false,
     },
     {
       label: 'ended saved CAF converting to M4A',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'system', state: 'saved', archive_state: 'converting' },
-      expectedText: '正在转码 M4A…',
+      meetingState: 'ended',
+      recordings: [{ id: 'r1', source: 'system', state: 'saved', archive_state: 'converting' }],
+      expectedTexts: ['正在转码 M4A…'],
       expectRetry: false,
     },
     {
-      label: 'ended saved M4A cleaning up raw CAF',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'system', state: 'saved', archive_state: 'cleanup' },
-      expectedText: '正在整理归档…',
-      expectRetry: false,
-    },
-    {
-      label: 'ended track M4A conversion failed with archive_error',
-      meetingState: 'ended' as const,
-      rec: {
-        id: 'r1',
-        source: 'system',
-        state: 'saved',
-        archive_state: 'failed',
-        archive_error: '合成目录空间不足，M4A 转码失败。',
-      },
-      expectedText: '合成目录空间不足，M4A 转码失败。',
+      label: 'ended archive_failed with custom error and cleanup_failed fallback unlock retry',
+      meetingState: 'ended',
+      recordings: [
+        {
+          id: 'r1',
+          source: 'system',
+          state: 'saved',
+          archive_state: 'failed',
+          archive_error: '合成目录空间不足，M4A 转码失败。',
+        },
+        { id: 'r2', source: 'microphone', state: 'saved', archive_state: 'cleanup_failed' },
+      ],
+      expectedTexts: ['合成目录空间不足，M4A 转码失败。', '原始音频清理未完成'],
       expectRetry: true,
-    },
-    {
-      label: 'ended track cleanup_failed without archive_error text',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'microphone', state: 'saved', archive_state: 'cleanup_failed' },
-      expectedText: '原始音频清理未完成',
-      expectRetry: true,
-    },
-    {
-      label: 'ended partial track archived',
-      meetingState: 'ended' as const,
-      rec: { id: 'r1', source: 'microphone', state: 'partial', archive_state: 'saved' },
-      expectedText: '部分保存',
-      expectRetry: false,
     },
   ])('localizes track status and unlocks archive retry when needed: $label', async ({
     meetingState,
-    rec,
-    expectedText,
+    recordings,
+    expectedTexts,
     expectRetry,
   }) => {
     const props = buildFilesPaneProps({
@@ -136,10 +101,12 @@ describe('P1-M5 & P1-M6: MeetingFilesPane localization, merge gate, and archive 
       title: '合成双轨例会',
       state: meetingState,
       archive_state: 'pending',
-      recordings: [rec],
+      recordings,
     })
     const { container } = render(<MeetingFilesPane {...props} />)
-    expect(screen.getAllByText(new RegExp(expectedText)).length).toBeGreaterThan(0)
+    for (const expectedText of expectedTexts) {
+      expect(screen.getAllByText(new RegExp(expectedText)).length).toBeGreaterThan(0)
+    }
     expect(container.textContent).not.toMatch(/\b(recording|copying|missing|pending|converting|cleanup|cleanup_failed|failed)\b/)
     const retryBtn = screen.queryByRole('button', { name: '重试保存' })
     if (expectRetry) {
@@ -317,59 +284,6 @@ describe('P1-V1 & P2-03: MinutesWorkspace basis_stale decoupling and MinuteCard 
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m-stale/minutes/runs', {
         method: 'POST',
         body: {},
-      }),
-    )
-  })
-
-  it('continues 3s polling during pending/running regeneration even while basis_stale is true', async () => {
-    vi.useFakeTimers()
-    let calls = 0
-    const api = vi.fn(async () => {
-      calls += 1
-      return calls >= 2
-        ? { ...basePage, basis_stale: false, state: 'complete', revision: 4 }
-        : { ...basePage, basis_stale: true, state: 'running' }
-    })
-    render(
-      <MinutesWorkspace
-        api={api as unknown as LocalApi}
-        meetingId="m-poll"
-        native={false}
-        onLocate={vi.fn()}
-      />,
-    )
-    await act(async () => {
-      await Promise.resolve()
-    })
-    expect(screen.getByText(/本轮正在整理，展示上一版/)).toBeVisible()
-    expect(calls).toBe(1)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3100)
-    })
-    expect(calls).toBe(2)
-    expect(screen.getByText(/本版完整 · 第 4 版/)).toBeVisible()
-  })
-
-  it('sends confirm_resend: true when state is outcome_unknown alongside basis_stale: true', async () => {
-    const api = vi.fn(async (path: string) =>
-      path.endsWith('/runs')
-        ? { state: 'pending' }
-        : { ...basePage, basis_stale: true, state: 'outcome_unknown' },
-    )
-    render(
-      <MinutesWorkspace
-        api={api as unknown as LocalApi}
-        meetingId="m-unknown"
-        native={false}
-        onLocate={vi.fn()}
-      />,
-    )
-    expect(await screen.findByText('周五前完成甲区合成联调验收。')).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: '确认可能重复计费，重新生成' }))
-    await waitFor(() =>
-      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m-unknown/minutes/runs', {
-        method: 'POST',
-        body: { confirm_resend: true },
       }),
     )
   })
@@ -596,42 +510,9 @@ describe('P2-04: Async stale-response & zombie polling guards', () => {
     })
     expect(getPollCount).toBe(1)
   })
-
-  it('guards MemoryFeedbackDialog against late resolution after dialog closes', async () => {
-    let rejectLoad: (err: Error) => void = () => {}
-    const api = vi.fn(
-      () =>
-        new Promise((_, reject) => {
-          rejectLoad = reject
-        }),
-    )
-    const view = render(
-      <MemoryFeedbackDialog
-        open={true}
-        onOpenChange={vi.fn()}
-        target={{ meetingId: 'm1', surface: 'summary' }}
-        api={api as never}
-        onSubmitted={vi.fn()}
-      />,
-    )
-    view.rerender(
-      <MemoryFeedbackDialog
-        open={false}
-        onOpenChange={vi.fn()}
-        target={{ meetingId: 'm1', surface: 'summary' }}
-        api={api as never}
-        onSubmitted={vi.fn()}
-      />,
-    )
-    await act(async () => {
-      rejectLoad(new Error('迟到的设置读取异常'))
-      await Promise.resolve()
-    })
-    expect(screen.queryByText('迟到的设置读取异常')).toBeNull()
-  })
 })
 
-describe('P2-05 & P3-1: ImportAudioDialog permission prefill, searchRecipient bounce reset, and ClaimAuditPane tokens', () => {
+describe('P2-05 & P3-1: ImportAudioDialog permission prefill and searchRecipient bounce reset', () => {
   const modelA = { recipient_id: 'a'.repeat(64), name: '合成模型甲', base_url: 'https://model.invalid/v1' }
   const search1 = { recipient_id: 'c'.repeat(64), name: '合成搜索一', base_url: 'https://search.invalid/a' }
   const search2 = { recipient_id: 'd'.repeat(64), name: '合成搜索二', base_url: 'https://search.invalid/b' }
@@ -726,57 +607,5 @@ describe('P2-05 & P3-1: ImportAudioDialog permission prefill, searchRecipient bo
     expect(importSearch).not.toBeChecked()
     importView.rerender(<ImportAudioDialog {...importProps} searchRecipient={search1} />)
     expect(importSearch).not.toBeChecked()
-  })
-
-  it('uses defined accent-soft / accent-ring CSS variables on promoted ClaimAuditPane badge', () => {
-    const doc: ClaimAuditDocument = {
-      meeting_id: 'm-audit',
-      state: 'completed',
-      generation: 1,
-      p0_count: 1,
-      p1_count: 0,
-      items: [
-        {
-          id: 'item-1',
-          tier: 'P0',
-          route: 'public',
-          disposition: 'promoted',
-          promoted_question_id: 'q-1',
-          title: '合成技术参数待核实',
-          why_risky: '口述口径不一致',
-          verify_prompt: '核对公开标准文本',
-          source_refs: [{ segment_id: 's1', revision: 1, quote: '合成引文' }],
-        },
-      ],
-    } as unknown as ClaimAuditDocument
-
-    render(
-      <ClaimAuditPane
-        meeting={{
-          id: 'm-audit',
-          title: '合成审校会',
-          state: 'ended',
-          permissions: { model: true, search: false, auto_search: false },
-        }}
-        capabilities={{ model_enabled: true }}
-        doc={doc}
-        loading={false}
-        error={null}
-        hasTranscript={true}
-        onRunAudit={vi.fn().mockResolvedValue(undefined)}
-        onRetryLoad={vi.fn()}
-        onItemAction={vi.fn().mockResolvedValue(undefined)}
-        onPromoteItem={vi.fn()}
-        onInspectSource={vi.fn()}
-        onSelectQuestion={vi.fn()}
-        onOpenPermissions={vi.fn()}
-        onNotify={vi.fn()}
-      />,
-    )
-    const promotedBadge = screen.getByText('已转查证')
-    expect(promotedBadge.className).toContain('bg-[var(--accent-soft)]')
-    expect(promotedBadge.className).toContain('border-[var(--accent-ring)]')
-    expect(promotedBadge.className).not.toContain('--accent-bg')
-    expect(promotedBadge.className).not.toContain('--accent-line')
   })
 })

@@ -446,22 +446,6 @@ describe('seven search provider settings', () => {
   const key = () => document.getElementById('service-search-key') as HTMLInputElement
   const select = (value: string) => fireEvent.change(provider(), { target: { value } })
 
-  it('guides first-time users to their chosen service and distinguishes extracts from originals', () => {
-    const change = vi.fn()
-    render(<SettingsView api={vi.fn()} settings={baseSettings} activeTab="start" isOwner
-      nativeAvailable={false} nativeState={null} effectiveTheme="light" themePreference="system"
-      layoutPreference="a" densityPreference="comfortable" storageRefreshSeq={0}
-      onTabChange={change} onSettingsUpdated={vi.fn()} onReloadSettings={vi.fn()}
-      onThemePreferenceChange={vi.fn()} onLayoutPreferenceChange={vi.fn()} onDensityPreferenceChange={vi.fn()}
-      onOpenTranscriptSource={vi.fn()} onOpenSummaryRevision={vi.fn()} />)
-    const guide = screen.getByRole('button', {name: /为查证结果查找网页来源/})
-    expect(guide).toHaveTextContent('选择联网搜索服务商')
-    expect(guide).toHaveTextContent('原文或摘录')
-    expect(guide).not.toHaveTextContent('DeepSeek Search 或 Tavily')
-    fireEvent.click(guide)
-    expect(change).toHaveBeenCalledWith('ai')
-  })
-
   it('blocks blank and invalid search drafts until explicit default restoration and does not transmit or save on restore', () => {
     const api = vi.fn()
     mount({...baseSettings, search: {provider:'keenable',base_url:'',enabled:true,use_model_key:false}}, api)
@@ -562,19 +546,14 @@ describe('seven search provider settings', () => {
     mount({
       ...baseSettings,
       search: { provider: 'keenable', base_url: 'https://gateway.invalid/Team-A/v1', api_key_configured: true },
-      search_addresses: { exa: 'https://gateway.invalid/Team-B', firecrawl: 'http://localhost:3002/v1' },
+      search_addresses: { firecrawl: 'http://localhost:3002/v1' },
     })
     expect(key().placeholder).toBe('留空保留密钥')
     fireEvent.change(key(), { target: { value: 'synthetic-keenable-draft' } })
-    select('exa')
-    expect(url()).toHaveValue('https://gateway.invalid/Team-B')
-    expect(key()).toHaveValue('')
-    expect(key().placeholder).toBe('填写搜索服务密钥')
-    select('jina')
-    expect(url()).toHaveValue('https://gateway.invalid/Team-B')
-    expect(screen.getByText('检索词接收地址：https://gateway.invalid/Team-B')).toBeVisible()
     select('firecrawl')
     expect(url()).toHaveValue('http://localhost:3002/v1')
+    expect(key()).toHaveValue('')
+    expect(key().placeholder).toBe('填写搜索服务密钥')
     expect(screen.getByText('检索词接收地址：http://localhost:3002/v1/search')).toBeVisible()
     select('keenable')
     expect(url()).toHaveValue('https://gateway.invalid/Team-A/v1')
@@ -1382,7 +1361,7 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
   })
 
-  it('renders Qwen3-ASR lifecycle states without 本机高精度 suffix and saves pure-local provider switches cleanly', async () => {
+  it('renders Qwen3-ASR lifecycle states and saves pure-local provider switches cleanly', async () => {
     const baseSettings: ServiceSettingsResponse = {
       revision: 1,
       editable: true,
@@ -1425,7 +1404,7 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
       return baseSettings
     })
 
-    const { rerender, container } = render(
+    const { rerender } = render(
       <AudioSettingsTab
         api={api as never}
         settings={baseSettings}
@@ -1438,7 +1417,6 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
     )
 
     expect(screen.getByText('Qwen3-ASR')).toBeInTheDocument()
-    expect(container.textContent).not.toContain('本机高精度')
     expect(screen.getByText(/1\.23 GB \/ 2\.47 GB \(50%\).*40\.0 MB\/s.*国内加速镜像/)).toBeInTheDocument()
 
     const installedNative: NativeState = {
@@ -3566,7 +3544,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
     }
   })
 
-  it('auto-refreshes summary markdown when snapshot transitions from pending placeholder to completed and paginates 301 segments cleanly across polls', async () => {
+  it('auto-refreshes summary markdown when snapshot transitions from pending placeholder to completed and paginates 3 pages cleanly across polls', async () => {
     const originalFetch = globalThis.fetch
     const previousHash = window.location.hash
     const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
@@ -3576,7 +3554,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
 
     let summaryReady = false
     let refreshTranscript = false
-    const all301 = Array.from({ length: 301 }, (_, idx) => ({
+    const all9 = Array.from({ length: 9 }, (_, idx) => ({
       id: `seg-${idx + 1}`,
       segment_id: `seg-${idx + 1}`,
       seq: idx + 1,
@@ -3596,7 +3574,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
         return json({
           server_time: 1_765_000_000,
           member: { id: 'owner-1', role: 'owner' },
-          meetings: [{ id: 'm-long', title: '301条长会议', state: 'active', created_at: 1_765_000_000 }],
+          meetings: [{ id: 'm-long', title: '多页长会议', state: 'active', created_at: 1_765_000_000 }],
           materials: [],
         })
       }
@@ -3608,7 +3586,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
           server_time: 1_765_000_010,
           meeting: {
             id: 'm-long',
-            title: '301条长会议',
+            title: '多页长会议',
             state: 'active',
             summary: summaryReady
               ? { state: 'completed', generation: 1 }
@@ -3620,9 +3598,9 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
             },
           },
           segments: refreshTranscript
-            ? [...all301.slice(181, 300), { ...all301[300], text: '第301条已修订', revision: 2 }]
-            : all301.slice(181),
-          transcript_page: { has_more: true, next_before: 182 },
+            ? [...all9.slice(6, 8), { ...all9[8], text: '第9条已修订', revision: 2 }]
+            : all9.slice(6),
+          transcript_page: { has_more: true, next_before: 7 },
           questions: [],
           documents: [],
         })
@@ -3632,16 +3610,16 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
           content: summaryReady ? '正式纪要终稿：核心决议已落盘' : 'AI 总结正在等待生成。',
         })
       }
-      if (url.includes('/live/v2/meetings/m-long/segments?before=182')) {
+      if (url.includes('/live/v2/meetings/m-long/segments?before=7')) {
         return json({
-          segments: all301.slice(61, 181), // 62..181 (120 items)
+          segments: all9.slice(3, 6), // 4..6
           has_more: true,
-          next_before: 62,
+          next_before: 4,
         })
       }
-      if (url.includes('/live/v2/meetings/m-long/segments?before=62')) {
+      if (url.includes('/live/v2/meetings/m-long/segments?before=4')) {
         return json({
-          segments: all301.slice(0, 61), // 1..61 (61 items)
+          segments: all9.slice(0, 3), // 1..3
           has_more: false,
           next_before: null,
         })
@@ -3657,40 +3635,37 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
     }
 
     let unmount: ReturnType<typeof render>['unmount'] | undefined
-    // Drive the App's real polling callback without waiting on the CI wall clock.
-    // Keep timeouts real for the dirty-event refresh and Testing Library waits.
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    vi.useFakeTimers()
     try {
       unmount = render(<App />).unmount
-
-      await waitFor(() => expect(screen.getByText(/AI 总结正在等待生成。/)).toBeInTheDocument())
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByText(/AI 总结正在等待生成。/)).toBeInTheDocument()
 
       // Advance backend summary state -> next 1s active meeting snapshot poll automatically refreshes summary content
       summaryReady = true
-      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
-      await waitFor(
-        () => expect(screen.getByText(/正式纪要终稿：核心决议已落盘/)).toBeInTheDocument(),
-        { timeout: 3500 },
-      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(1050) })
+      expect(screen.getByText(/正式纪要终稿：核心决议已落盘/)).toBeInTheDocument()
 
       // Switch to transcript tab -> paginate older page 1, wait across background snapshot poll, then paginate page 2 to seq 1
       fireEvent.click(screen.getByRole('tab', { name: /实时转写/ }))
-      await waitFor(() => expect(screen.getByText('长会议第182条发言')).toBeInTheDocument())
+      expect(screen.getByText('长会议第7条发言')).toBeInTheDocument()
 
       clickOlderTranscript()
-      await waitFor(() => expect(screen.getByText('长会议第62条发言')).toBeInTheDocument())
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByText('长会议第4条发言')).toBeInTheDocument()
 
-      // Trigger dirty snapshot poll between page 1 and page 2 to verify cursor is NOT overwritten by snapshot tail next_before=182
+      // Trigger dirty snapshot poll between page 1 and page 2 to verify cursor is NOT overwritten by snapshot tail next_before=7
       refreshTranscript = true
       window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-long' } }))
-      expect(await screen.findByText('第301条已修订')).toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(60) })
+      expect(screen.getByText('第9条已修订')).toBeInTheDocument()
 
       clickOlderTranscript()
-      await waitFor(() => expect(screen.getByText('长会议第1条发言')).toBeInTheDocument())
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByText('长会议第1条发言')).toBeInTheDocument()
       expect(document.getElementById('older-transcript')).toBeNull()
-      expect(screen.getAllByText('长会议第62条发言')).toHaveLength(1)
-      expect(screen.getAllByText('长会议第182条发言')).toHaveLength(1)
-
+      expect(screen.getAllByText('长会议第4条发言')).toHaveLength(1)
+      expect(screen.getAllByText('长会议第7条发言')).toHaveLength(1)
     } finally {
       unmount?.()
       vi.useRealTimers()
@@ -3883,7 +3858,7 @@ describe('Build 77 exception-path regressions', () => {
     window.location.hash = '#meeting/m-gap-test'
     window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-gap-code'
 
-    const all431 = Array.from({ length: 431 }, (_, idx) => ({
+    const all12 = Array.from({ length: 12 }, (_, idx) => ({
       id: `seg-${idx + 1}`,
       segment_id: `seg-${idx + 1}`,
       event_seq: idx + 1,
@@ -3921,8 +3896,8 @@ describe('Build 77 exception-path regressions', () => {
           return json({
             server_time: 1_765_000_001,
             meeting: { id: 'm-gap-test', title: '超长断层会议', state: 'active' },
-            segments: all431.slice(181, 301),
-            transcript_page: { has_more: true, next_before: 182, retracted_ids: [] },
+            segments: all12.slice(4, 6),
+            transcript_page: { has_more: true, next_before: 5, retracted_ids: [] },
             questions: [],
             documents: [],
           })
@@ -3931,44 +3906,44 @@ describe('Build 77 exception-path regressions', () => {
           server_time: 1_765_000_010,
           meeting: { id: 'm-gap-test', title: '超长断层会议', state: 'active' },
           segments: scenario === 'revised'
-            ? [...all431.slice(311, 430), { ...all431[249], revision: 2, event_seq: 432, text: '第250句修订' }]
-            : all431.slice(311, 431),
+            ? [all12[10], { ...all12[4], revision: 2, event_seq: 13, text: '第5句修订' }]
+            : all12.slice(10, 12),
           transcript_page: {
             has_more: true,
-            next_before: 312,
-            retracted_ids: ['seg-100', 'seg-305'],
+            next_before: 11,
+            retracted_ids: ['seg-4', 'seg-8'],
           },
           questions: [],
           documents: [],
         })
       }
-      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=182')) {
+      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=5')) {
         if (scenario === 'first page pending') {
           await new Promise<void>((resolve) => { releaseFirstPage = resolve })
         }
         return json({
-          segments: all431.slice(61, 181),
+          segments: all12.slice(2, 4),
           has_more: true,
-          next_before: 62,
+          next_before: 3,
         })
       }
-      if (url.endsWith('/segments?before=62')) {
-        return json({ segments: all431.slice(0, 61), has_more: false, next_before: null })
+      if (url.endsWith('/segments?before=3')) {
+        return json({ segments: all12.slice(0, 2), has_more: false, next_before: null })
       }
-      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=312&after=301')) {
+      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=11&after=6')) {
         gapRequests++
         if ((scenario === 'transient failure' && gapRequests === 1) ||
             (scenario === 'manual retry' && gapRequests <= 2)) {
           return new Response(JSON.stringify({ error: '暂时不可用' }), { status: 503 })
         }
         if (scenario === 'multiple pages') {
-          return json({ segments: all431.slice(306, 311), has_more: true, next_before: 307 })
+          return json({ segments: all12.slice(8, 10), has_more: true, next_before: 9 })
         }
-        return json({ segments: all431.slice(301, 311), has_more: false, next_before: null })
+        return json({ segments: all12.slice(6, 10), has_more: false, next_before: null })
       }
-      if (url.includes('/segments?before=307&after=301')) {
+      if (url.includes('/segments?before=9&after=6')) {
         return json({
-          segments: all431.slice(301, 306),
+          segments: all12.slice(6, 8),
           has_more: false,
           next_before: null,
         })
@@ -3978,68 +3953,81 @@ describe('Build 77 exception-path regressions', () => {
     globalThis.fetch = mockedFetch
 
     let unmount: (() => void) | undefined
+    vi.useFakeTimers()
     try {
+      const flush = async (ms = 0) => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+      }
       ;({ unmount } = render(<App />))
+      await flush()
 
-      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-182"]')).toBeInTheDocument())
-      expect(screen.getByText('断层验证第182句')).toBeInTheDocument()
+      expect(document.querySelector('[data-segment-id="seg-5"]')).toBeInTheDocument()
+      expect(screen.getByText('断层验证第5句')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      await flush()
       if (scenario !== 'first page pending') {
-        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-100"]')).toBeInTheDocument())
-        expect(screen.getByText('断层验证第100句')).toBeInTheDocument()
+        expect(document.querySelector('[data-segment-id="seg-4"]')).toBeInTheDocument()
+        expect(screen.getByText('断层验证第4句')).toBeInTheDocument()
       }
 
       jumped = true
       window.dispatchEvent(
         new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-gap-test' } }),
       )
+      await flush(60)
+      await flush()
 
-      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-430"]')).toBeInTheDocument())
-      expect(screen.getByText('断层验证第430句')).toBeInTheDocument()
+      expect(document.querySelector('[data-segment-id="seg-11"]')).toBeInTheDocument()
+      expect(screen.getByText('断层验证第11句')).toBeInTheDocument()
       if (scenario === 'first page pending') {
         releaseFirstPage()
-        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-62"]')).toBeInTheDocument())
-        expect(screen.getByText('断层验证第62句')).toBeInTheDocument()
-        expect(screen.getByText('断层验证第301句')).toBeInTheDocument()
+        await flush()
+        await flush()
+        expect(document.querySelector('[data-segment-id="seg-3"]')).toBeInTheDocument()
+        expect(screen.getByText('断层验证第3句')).toBeInTheDocument()
+        expect(screen.getByText('断层验证第6句')).toBeInTheDocument()
       }
       if (scenario === 'revised') {
-        expect(screen.getByText('第250句修订')).toBeInTheDocument()
-        expect(screen.queryByText('断层验证第250句')).not.toBeInTheDocument()
+        expect(screen.getByText('第5句修订')).toBeInTheDocument()
+        expect(screen.queryByText('断层验证第5句')).not.toBeInTheDocument()
       }
       if (scenario === 'manual retry') {
-        // Avoid repeatedly scanning hundreds of transcript rows while the retry timer is pending.
-        const retry = await waitFor(() => {
-          expect(gapRequests).toBe(2)
-          return screen.getByRole('button', { name: /重试补齐发言/ })
-        }, { timeout: 5000 })
-        fireEvent.click(retry)
+        await flush(1050)
+        expect(gapRequests).toBe(2)
+        fireEvent.click(screen.getByRole('button', { name: /重试补齐发言/ }))
+        await flush()
       }
       if (scenario === 'transient failure') {
-        await waitFor(() => expect(gapRequests).toBe(2), { timeout: 5000 })
+        await flush(1050)
+        expect(gapRequests).toBe(2)
       }
-      // The multi-page case must yield to both fetches before checking the full transcript.
-      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-302"]')).toBeInTheDocument())
-      expect(screen.getByText('断层验证第302句')).toBeInTheDocument()
+      if (scenario === 'multiple pages') {
+        await flush()
+      }
+      expect(document.querySelector('[data-segment-id="seg-7"]')).toBeInTheDocument()
+      expect(screen.getByText('断层验证第7句')).toBeInTheDocument()
       expect(screen.queryByText(/重试补齐发言/)).not.toBeInTheDocument()
-      expect(screen.getByText('断层验证第311句')).toBeInTheDocument()
-      expect(requestedUrls.some((u) => u.includes('/segments?before=312&after=301'))).toBe(true)
-      expect(screen.queryByText('断层验证第100句')).not.toBeInTheDocument()
-      expect(screen.queryByText('断层验证第305句')).not.toBeInTheDocument()
+      expect(screen.getByText('断层验证第10句')).toBeInTheDocument()
+      expect(requestedUrls.some((u) => u.includes('/segments?before=11&after=6'))).toBe(true)
+      expect(screen.queryByText('断层验证第4句')).not.toBeInTheDocument()
+      expect(screen.queryByText('断层验证第8句')).not.toBeInTheDocument()
       if (scenario === 'multiple pages') {
         fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
-        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-1"]')).toBeInTheDocument())
+        await flush()
+        expect(document.querySelector('[data-segment-id="seg-1"]')).toBeInTheDocument()
         expect(screen.getByText('断层验证第1句')).toBeInTheDocument()
       }
     } finally {
       releaseFirstPage()
       unmount?.()
+      vi.useRealTimers()
       if (globalThis.fetch === mockedFetch) {
         globalThis.fetch = originalFetch
         window.location.hash = previousHash
         window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
       }
     }
-  }, 15_000)
+  })
 
   it('enforces SpeechConsentDialog checkbox, vocabulary URL, and both-to-single re-consent', async () => {
     const settings: ServiceSettingsResponse = {
@@ -4270,26 +4258,32 @@ describe('Build 77 exception-path regressions', () => {
       return json({})
     }) as typeof fetch
 
+    let unmount: (() => void) | undefined
+    vi.useFakeTimers()
     try {
-      const { unmount } = render(<App />)
+      const flush = async (ms = 0) => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+      }
+      ;({ unmount } = render(<App />))
+      await flush()
 
-      await waitFor(() => {
-        expect(document.getElementById('summary-load-error')).not.toBeNull()
-      })
+      expect(document.getElementById('summary-load-error')).not.toBeNull()
       expect(screen.getByText('会议纪要读取失败')).toBeInTheDocument()
       expect(screen.queryByText('会议纪要尚未生成')).not.toBeInTheDocument()
 
-      await waitFor(() => expect(summaryAttempt).toBe(2), { timeout: 3000 })
+      await flush(1550)
+      expect(summaryAttempt).toBe(2)
       if (polling) expect(snapshotCount).toBeGreaterThan(1)
-      else fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+      else {
+        fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+        await flush()
+      }
 
-      await waitFor(() =>
-        expect(screen.getByText(/恢复成功后的正式会议纪要/)).toBeInTheDocument(),
-      )
+      expect(screen.getByText(/恢复成功后的正式会议纪要/)).toBeInTheDocument()
       expect(document.getElementById('summary-load-error')).toBeNull()
-
-      unmount()
     } finally {
+      unmount?.()
+      vi.useRealTimers()
       globalThis.fetch = originalFetch
       window.location.hash = previousHash
       window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess

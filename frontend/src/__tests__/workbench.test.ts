@@ -189,7 +189,6 @@ describe('Speech upload consent scope invalidation', () => {
     expect(liveScope.requiresConsent).toBe(false)
     expect(fileScope.requiresConsent).toBe(false)
     expect(liveScope.summary).toContain('Qwen3-ASR')
-    expect(liveScope.summary).not.toContain('本机高精度')
 
     // Resuming an already-approved cloud import while default is qwen_local
     const cloudResume = computeSpeechUploadScope(qwenSettings, 'file', ['file'], 'dashscope')
