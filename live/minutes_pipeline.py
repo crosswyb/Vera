@@ -9,15 +9,274 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextvars
 from hashlib import sha256
+from itertools import chain, islice
 import json
+import os
+import random
 import re
+import threading
+import time
 import unicodedata
 from typing import Literal
 
 from pydantic import Field
 from live.model_stream import CompletionLimit
+from live.model_transport import ModelHTTPError
+from live.store import LiveError
 from live.workbench_contracts import Contract
+
+DEFAULT_MINUTES_MAX_WORKERS = 6
+MAX_MINUTES_WORKERS = 16
+MINUTES_MAX_WORKERS_ENV = "VERA_MINUTES_MAX_WORKERS"
+DEFAULT_RATE_LIMIT_MAX_RETRIES = 2
+DEFAULT_RATE_LIMIT_BASE_DELAY = 0.5
+_PERMANENT_QUOTA_CODES = frozenset({"insufficient_quota", "insufficient_credits"})
+
+
+class _StageCancelled(Exception):
+    """Internal cooperative cancellation sentinel for parallel minutes stages."""
+
+
+def _guard_stage_check(check, cancelled):
+    """Recheck before transport handoff, including after a blocking authorization."""
+    def guarded():
+        if cancelled():
+            raise _StageCancelled()
+        check()
+        if cancelled():
+            raise _StageCancelled()
+
+    return guarded
+
+
+def resolve_max_workers(requested=None):
+    """Resolve bounded parallel worker count with safe serial fallback."""
+    raw = requested
+    if raw is None:
+        raw = os.getenv(MINUTES_MAX_WORKERS_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_MINUTES_MAX_WORKERS
+    if isinstance(raw, bool):
+        return DEFAULT_MINUTES_MAX_WORKERS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MINUTES_MAX_WORKERS
+    return max(1, min(MAX_MINUTES_WORKERS, value))
+
+
+def _is_transient_rate_limit(exc):
+    if not isinstance(exc, ModelHTTPError) or exc.status != 429:
+        return False
+    if getattr(exc, "code", "") in _PERMANENT_QUOTA_CODES:
+        return False
+    diag = getattr(exc, "diagnostic", None)
+    if isinstance(diag, dict) and diag.get("provider_code") in _PERMANENT_QUOTA_CODES:
+        return False
+    return True
+
+
+class _RateLimitGate:
+    """Shared AIMD concurrency throttle + jittered cooldown to avoid 429 storms."""
+
+    def __init__(
+        self,
+        max_workers,
+        *,
+        base_delay=DEFAULT_RATE_LIMIT_BASE_DELAY,
+        max_retries=DEFAULT_RATE_LIMIT_MAX_RETRIES,
+    ):
+        self.max_workers = max(1, int(max_workers))
+        self.current_limit = self.max_workers
+        self.base_delay = max(0.0, float(base_delay))
+        self.max_retries = max(0, int(max_retries))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self.active = 0
+        self.cooldown_until = 0.0
+        self._consecutive_ok = 0
+        self.rate_limit_hits = 0
+
+    def wake_all(self):
+        with self._cond:
+            self._cond.notify_all()
+
+    def acquire(self, cancel_check, external_cancel=None):
+        with self._cond:
+            while True:
+                if cancel_check():
+                    raise _StageCancelled()
+                remaining = self.cooldown_until - time.monotonic()
+                if remaining > 0:
+                    wait_for = min(remaining, 0.05) if external_cancel is not None else remaining
+                    self._cond.wait(timeout=wait_for)
+                    continue
+                if self.active < self.current_limit:
+                    self.active += 1
+                    return
+                self._cond.wait(timeout=0.05 if external_cancel is not None else None)
+
+    def release(self, *, succeeded=True):
+        with self._cond:
+            self.active = max(0, self.active - 1)
+            if succeeded:
+                self._consecutive_ok += 1
+                if (
+                    self.current_limit < self.max_workers
+                    and self._consecutive_ok >= self.current_limit * 2
+                ):
+                    self.current_limit += 1
+                    self._consecutive_ok = 0
+            self._cond.notify_all()
+
+    def record_rate_limit(self, attempt, retry_after=None):
+        with self._cond:
+            self.rate_limit_hits += 1
+            self._consecutive_ok = 0
+            self.current_limit = max(1, self.current_limit // 2)
+            if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after >= 0:
+                # Keep the same five-minute ceiling as retry_after_seconds().
+                delay = min(300.0, float(retry_after))
+            else:
+                base = min(8.0, self.base_delay * (2**attempt))
+                delay = base + random.uniform(0.0, base * 0.25)
+            self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
+            self._cond.notify_all()
+            return delay
+
+    def run(self, invoke, cancel_check, external_cancel=None):
+        for attempt in range(self.max_retries + 1):
+            self.acquire(cancel_check, external_cancel=external_cancel)
+            succeeded = False
+            try:
+                value = invoke()
+                succeeded = True
+                return value
+            except BaseException as exc:
+                if (
+                    attempt < self.max_retries
+                    and _is_transient_rate_limit(exc)
+                    and not cancel_check()
+                ):
+                    diag = getattr(exc, "diagnostic", None)
+                    retry_after = diag.get("retry_after_seconds") if isinstance(diag, dict) else None
+                    self.record_rate_limit(attempt, retry_after=retry_after)
+                    continue
+                raise
+            finally:
+                self.release(succeeded=succeeded)
+
+
+def parallel_map_ordered(
+    items,
+    fn,
+    *,
+    max_workers=None,
+    cancel_event=None,
+    external_cancel=None,
+    gate=None,
+    thread_name_prefix="vera-minutes",
+):
+    """Execute independent callables with bounded threads, contextvars propagation,
+    cooperative cancellation, and exact input-index result ordering.
+    """
+    stage_cancel = cancel_event if cancel_event is not None else threading.Event()
+
+    def _is_cancelled():
+        return stage_cancel.is_set() or (
+            external_cancel is not None and external_cancel.is_set()
+        )
+
+    def _trigger_cancel():
+        stage_cancel.set()
+        if gate is not None:
+            gate.wake_all()
+
+    if _is_cancelled():
+        raise LiveError("本场生成已中止", 409)
+    remaining = iter(items)
+    initial = list(islice(remaining, resolve_max_workers(max_workers)))
+    workers = len(initial)
+    if workers <= 1:
+        out = []
+        for item in chain(initial, remaining):
+            if _is_cancelled():
+                raise LiveError("本场生成已中止", 409)
+            try:
+                ctx = contextvars.copy_context()
+                out.append(ctx.run(fn, item))
+            except _StageCancelled:
+                raise LiveError("本场生成已中止", 409) from None
+        if _is_cancelled():
+            raise LiveError("本场生成已中止", 409)
+        return out
+
+    results = []
+    errors = {}
+
+    def _run_one(item):
+        if _is_cancelled():
+            raise _StageCancelled()
+        try:
+            return fn(item)
+        except BaseException:
+            _trigger_cancel()
+            raise
+
+    pool = ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix=thread_name_prefix
+    )
+    future_to_idx = {}
+
+    def submit(item):
+        ctx = contextvars.copy_context()
+        future = pool.submit(ctx.run, _run_one, item)
+        future_to_idx[future] = len(results)
+        results.append(None)
+
+    try:
+        for item in initial:
+            if _is_cancelled():
+                break
+            submit(item)
+        # Keep only a worker-sized window of payloads and futures. Drain all
+        # submitted work even on failure so an unknown outcome cannot be lost.
+        while future_to_idx:
+            done, _ = wait(future_to_idx, return_when=FIRST_COMPLETED)
+            for future in done:
+                idx = future_to_idx.pop(future)
+                try:
+                    results[idx] = future.result()
+                except _StageCancelled:
+                    continue
+                except BaseException as exc:
+                    errors[idx] = exc
+            if not _is_cancelled():
+                try:
+                    for item in islice(remaining, len(done)):
+                        if _is_cancelled():
+                            break
+                        submit(item)
+                except Exception as exc:
+                    errors[len(results)] = exc
+                    _trigger_cancel()
+    finally:
+        if future_to_idx:
+            _trigger_cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    if errors:
+        from live.failure_diagnostics import RequestOutcomeUnknown
+        unknown_idxs = [
+            i for i, e in errors.items() if isinstance(e, RequestOutcomeUnknown)
+        ]
+        raise errors[min(unknown_idxs) if unknown_idxs else min(errors)]
+    if _is_cancelled():
+        raise LiveError("本场生成已中止", 409)
+    return results
 
 Kind = Literal[
     "definition",
@@ -746,7 +1005,16 @@ _ROLE_CLAIM_PATTERNS = (
 _ACCEPTED_DISQUALIFY_RE = re.compile(r"(?:让|叫|要|说|安排|通知|指派)我|(?:他|她)说")
 
 
-def threads(facts, catalogue, call):
+def threads(
+    facts,
+    catalogue,
+    call,
+    *,
+    max_workers=1,
+    cancel_event=None,
+    external_cancel=None,
+    gate=None,
+):
     """Compare unresolved changes with the *entire* prior ledger, not just a recent chunk."""
     by_location = {(s["segment_id"], s["offset"]): i for i, s in catalogue.items()}
     by_segment = defaultdict(list)
@@ -775,69 +1043,93 @@ def threads(facts, catalogue, call):
         facts,
         key=lambda f: 0 if fact_min_span[id(f)] is None else fact_min_span[id(f)],
     )
-    for i, f in enumerate(order):
-        reason = f["linkage"]
-        if reason == "independent" and not f.get("previous_topic"):
-            continue
-        fids = fact_spans[id(f)]
-        fmin = fact_min_span[id(f)]
-        here = 0 if fmin is None else fmin
-        # References from another pass may overlap the same expression. A later
-        # statement may not invalidate a future one or itself.
-        earlier = [
-            p
-            for p in order[:i]
-            if p["kind"] == f["kind"]
-            and (pmin := fact_min_span[id(p)]) is not None
-            and pmin < here
-        ]
-        matches = []
-        for start in range(0, len(earlier), 8):
-            group = earlier[start : start + 8]
-            groupspans = {j + 1: fact_spans[id(p)] for j, p in enumerate(group)}
-            available = set(fids)
-            for ids in groupspans.values():
-                available.update(ids)
+    # Only build comparison groups as slots become available. Apply mutations
+    # after all reads have completed, in the original chronological order.
+    linked_indices = []
 
-            def validate(page):
-                found = set()
-                for edge in page.edges:
-                    if edge.item in found or edge.item not in groupspans:
-                        raise ValueError("事项关系引用不存在或重复")
-                    found.add(edge.item)
-                    raw = {r.span for r in edge.proof}
-                    if not raw & groupspans[edge.item] or not raw & fids:
-                        raise ValueError("关系缺少变更前后两端的原话")
-                    for q in edge.proof:
-                        bind(q, catalogue, available)
-                return page.edges
+    def comparisons():
+        for i, f in enumerate(order):
+            if f["linkage"] == "independent" and not f.get("previous_topic"):
+                continue
+            linked_indices.append(i)
+            fids = fact_spans[id(f)]
+            here = fact_min_span[id(f)] or 0
+            # A later statement may not invalidate a future one or itself.
+            earlier = [
+                p for p in order[:i]
+                if p["kind"] == f["kind"]
+                and (pmin := fact_min_span[id(p)]) is not None
+                and pmin < here
+            ]
+            for start in range(0, len(earlier), 8):
+                group = earlier[start : start + 8]
+                groupspans = {j + 1: fact_spans[id(p)] for j, p in enumerate(group)}
+                available = set(fids)
+                for ids in groupspans.values():
+                    available.update(ids)
+                yield i, f, fids, group, groupspans, available
 
-            edges = call(
-                "review",
-                THREAD_AUDIT,
-                {
-                    "new": {
-                        "kind": f["kind"],
-                        "topic": f["topic"],
-                        "text": f["text"],
-                        "raw_ids": sorted(fids),
-                    },
-                    "earlier": [
-                        {
-                            "item": j + 1,
-                            "topic": p["topic"],
-                            "text": p["text"],
-                            "scope": p["fields"].get("scope"),
-                            "raw_ids": sorted(groupspans[j + 1]),
-                        }
-                        for j, p in enumerate(group)
-                    ],
-                    "sources": [public_source(catalogue[k]) for k in sorted(available)],
+    def _run_thread_task(task):
+        index, f, fids, group, groupspans, available = task
+
+        def validate(page):
+            found = set()
+            for edge in page.edges:
+                if edge.item in found or edge.item not in groupspans:
+                    raise ValueError("事项关系引用不存在或重复")
+                found.add(edge.item)
+                raw = {r.span for r in edge.proof}
+                if not raw & groupspans[edge.item] or not raw & fids:
+                    raise ValueError("关系缺少变更前后两端的原话")
+                for q in edge.proof:
+                    bind(q, catalogue, available)
+            return page.edges
+
+        edges = call(
+            "review",
+            THREAD_AUDIT,
+            {
+                "new": {
+                    "kind": f["kind"],
+                    "topic": f["topic"],
+                    "text": f["text"],
+                    "raw_ids": sorted(fids),
                 },
-                ThreadMatches,
-                validate,
-            )
-            matches.extend((group[edge.item - 1], edge) for edge in edges)
+                "earlier": [
+                    {
+                        "item": j + 1,
+                        "topic": p["topic"],
+                        "text": p["text"],
+                        "scope": p["fields"].get("scope"),
+                        "raw_ids": sorted(groupspans[j + 1]),
+                    }
+                    for j, p in enumerate(group)
+                ],
+                "sources": [public_source(catalogue[k]) for k in sorted(available)],
+            },
+            ThreadMatches,
+            validate,
+        )
+        return index, [(group[edge.item - 1], edge) for edge in edges]
+
+    task_results = parallel_map_ordered(
+        comparisons(),
+        _run_thread_task,
+        max_workers=max_workers,
+        cancel_event=cancel_event,
+        external_cancel=external_cancel,
+        gate=gate,
+        thread_name_prefix="vera-min-threads",
+    )
+
+    matches_by_idx = defaultdict(list)
+    for index, group_matches in task_results:
+        matches_by_idx[index].extend(group_matches)
+
+    for i in linked_indices:
+        f = order[i]
+        reason = f["linkage"]
+        matches = matches_by_idx.get(i, [])
         if len(matches) != 1:
             f["possible_predecessors"] = [p["id"] for p, _ in matches]
             if reason in ("unresolved", "correction", "cancellation", "reassignment"):
@@ -936,16 +1228,56 @@ def connect_actions(facts):
     return facts
 
 
-def generate(structured, work):
+def generate(structured, work, *, max_workers=None, per_request=False):
     catalogue = catalog(work["segments"])
     if not catalogue:
         raise ValueError("没有可核验原话")
     pages = list(batches(catalogue))
+    workers = resolve_max_workers(
+        max_workers if max_workers is not None else work.get("max_workers")
+    )
+    cancel_event = threading.Event()
+    external_cancel = work.get("cancel_event")
+    gate = (
+        _RateLimitGate(
+            workers,
+            base_delay=work.get("rate_limit_base_delay", DEFAULT_RATE_LIMIT_BASE_DELAY),
+            max_retries=work.get("rate_limit_max_retries", DEFAULT_RATE_LIMIT_MAX_RETRIES),
+        )
+        if workers > 1
+        else None
+    )
+    stats_lock = threading.Lock()
+    page_io_lock = threading.Lock()
+    load_page_cb = work.get("load_page")
+    save_page_cb = work.get("save_page")
+    on_phase_cb = work.get("on_phase")
+
+    def _is_cancelled():
+        return cancel_event.is_set() or (
+            external_cancel is not None and external_cancel.is_set()
+        )
+
+    def _load_page(*entry):
+        if load_page_cb is None:
+            return None
+        with page_io_lock:
+            return load_page_cb(*entry)
+
+    def _save_page(*entry):
+        if save_page_cb is None:
+            return
+        with page_io_lock:
+            save_page_cb(*entry)
+
     kwargs = {
-        k: work[k]
-        for k in ("before_request", "before_dispatch", "on_response")
+        k: _guard_stage_check(work[k], _is_cancelled)
+        for k in ("before_request", "before_dispatch")
         if work.get(k)
     }
+    # A response already received must reach the disclosure and billing hooks.
+    if work.get("on_response"):
+        kwargs["on_response"] = work["on_response"]
     kwargs["conversation_id"] = work["meeting"]["id"]
     accepted = []
     seen = set()
@@ -955,25 +1287,43 @@ def generate(structured, work):
     stages = defaultdict(int)
 
     def call(label, *args, **options):
-        nonlocal requests, input_bytes
-        if work.get("on_phase"):
-            work["on_phase"](label, correction=False)
-        requests += 1
-        stages[label] += 1
-        # Byte ceiling is intentionally labelled an estimate of input only;
-        # token usage/cost comes from the model transport, never inferred here.
-        input_bytes += len(args[0].encode()) + len(
-            json.dumps(args[1], ensure_ascii=False).encode()
-        )
-        return structured(*args, **options, usage_stage="summary_" + label, **kwargs)
+        def run_request(send, prompt, *, correction=False):
+            def invoke():
+                nonlocal requests, input_bytes
+                if _is_cancelled():
+                    raise _StageCancelled()
+                if on_phase_cb:
+                    on_phase_cb(label, correction=correction)
+                # An input-size estimate only. Transport receipts account for tokens and cost.
+                req_bytes = len(args[0].encode()) + len(json.dumps(prompt, ensure_ascii=False).encode())
+                with stats_lock:
+                    requests += 1
+                    stages[label] += 1
+                    input_bytes += req_bytes
+                return send()
+
+            if gate is not None:
+                return gate.run(invoke, _is_cancelled, external_cancel=external_cancel)
+            return invoke()
+
+        if _is_cancelled():
+            raise _StageCancelled()
+        options["usage_stage"] = "summary_" + label
+        if per_request:
+            # TextModel may issue a separate correction. Retry only the rejected
+            # prompt, never a previously completed and potentially paid request.
+            return structured(*args, **options, **kwargs, request_runner=run_request)
+        return run_request(lambda: structured(*args, **options, **kwargs), args[1])
 
     for pass_name in ("extract", "review"):
         completed = set()
 
-        def scan(ids):
+        def scan(ids, _pass_name=pass_name):
+            if _is_cancelled():
+                raise _StageCancelled()
             # Stable partition key: a split child cannot collide with the checkpoint of an original page.
-            entry = (f"{pass_name}:{ids[-1]}", ids[0])
-            prior = work.get("load_page", lambda *_: None)(*entry)
+            entry = (f"{_pass_name}:{ids[-1]}", ids[0])
+            prior = _load_page(*entry)
             if prior is not None:
                 claims = [Claim.model_validate(c) for c in prior]
             else:
@@ -981,6 +1331,8 @@ def generate(structured, work):
                 cursor = ""
                 claims = []
                 for _ in range(64):
+                    if _is_cancelled():
+                        raise _StageCancelled()
 
                     def validate(page):
                         if not set(page.coverage) <= set(ids) or (
@@ -1001,16 +1353,16 @@ def generate(structured, work):
 
                     try:
                         page = call(
-                            pass_name,
+                            _pass_name,
                             SCAN
                             + (
                                 "\n独立重读全部原文，优先查漏、条件、否定及反证。"
-                                if pass_name == "review"
+                                if _pass_name == "review"
                                 else ""
                             ),
                             {
                                 "meeting_title": work["meeting"]["title"],
-                                "pass": pass_name,
+                                "pass": _pass_name,
                                 "continuation": cursor,
                                 "context_only": [
                                     public_source(catalogue[j])
@@ -1039,15 +1391,19 @@ def generate(structured, work):
                             raise
                         if len(ids) > 1:
                             cut = len(ids) // 2
-                            claims = scan(ids[:cut]) + scan(ids[cut:])
+                            claims = scan(ids[:cut], _pass_name) + scan(
+                                ids[cut:], _pass_name
+                            )
                         else:
                             # A single raw sentence may still yield many independent
                             # claims. A bounded disjoint field window is smaller than
                             # "try the same prompt again"; a second miss fails closed.
                             claims = []
                             for group_ix, keys in enumerate(FIELD_WINDOWS):
-                                key = (f"{pass_name}:fields:{group_ix}", ids[0])
-                                prior = work.get("load_page", lambda *_: None)(*key)
+                                if _is_cancelled():
+                                    raise _StageCancelled()
+                                key = (f"{_pass_name}:fields:{group_ix}", ids[0])
+                                prior = _load_page(*key)
                                 if prior is not None:
                                     claims.extend(
                                         Claim.model_validate(c) for c in prior
@@ -1057,6 +1413,8 @@ def generate(structured, work):
                                 field_cursors = set()
                                 field_cursor = ""
                                 for _field_page in range(16):
+                                    if _is_cancelled():
+                                        raise _StageCancelled()
 
                                     def exact_fields(cp):
                                         validate(cp)
@@ -1075,19 +1433,19 @@ def generate(structured, work):
 
                                     try:
                                         partial = call(
-                                            pass_name,
+                                            _pass_name,
                                             SCAN
                                             + "\n按 field_window 逐字段续页，只输出有原话支持的字段；同一事项沿用相同主张及共同出处。"
                                             + (
                                                 "独立查遗漏、反证与否定。"
-                                                if pass_name == "review"
+                                                if _pass_name == "review"
                                                 else ""
                                             ),
                                             {
                                                 "meeting_title": work["meeting"][
                                                     "title"
                                                 ],
-                                                "pass": pass_name,
+                                                "pass": _pass_name,
                                                 "field_window": keys,
                                                 "continuation": field_cursor,
                                                 "segments": [
@@ -1099,18 +1457,17 @@ def generate(structured, work):
                                             exact_fields,
                                         )
                                     except (ValueError, CompletionLimit) as sub:
-                                        raise IncompleteSlice(pass_name, ids) from sub
+                                        raise IncompleteSlice(_pass_name, ids) from sub
                                     field_claims.extend(partial.claims)
                                     if not partial.more:
                                         break
                                     field_cursor = partial.continuation
                                     field_cursors.add(field_cursor)
                                 else:
-                                    raise IncompleteSlice(pass_name, ids)
-                                if work.get("save_page"):
-                                    work["save_page"](
-                                        *key, [c.model_dump() for c in field_claims]
-                                    )
+                                    raise IncompleteSlice(_pass_name, ids)
+                                _save_page(
+                                    *key, [c.model_dump() for c in field_claims]
+                                )
                                 claims.extend(field_claims)
                         break
                     claims.extend(page.claims)
@@ -1119,13 +1476,20 @@ def generate(structured, work):
                     cursor = page.continuation
                     cursors.add(cursor)
                 else:
-                    raise IncompleteSlice(pass_name, ids)
-                if work.get("save_page"):
-                    work["save_page"](*entry, [c.model_dump() for c in claims])
+                    raise IncompleteSlice(_pass_name, ids)
+                _save_page(*entry, [c.model_dump() for c in claims])
             return claims
 
-        for ids in pages:
-            claims = scan(ids)
+        page_claims = parallel_map_ordered(
+            pages,
+            scan,
+            max_workers=workers,
+            cancel_event=cancel_event,
+            external_cancel=external_cancel,
+            gate=gate,
+            thread_name_prefix=f"vera-min-{pass_name}",
+        )
+        for ids, claims in zip(pages, page_claims, strict=True):
             completed.update(ids)
             for c in claims:
                 sig = stable(c.model_dump())
@@ -1133,9 +1497,10 @@ def generate(structured, work):
                     accepted.append(c)
                     seen.add(sig)
         coverage[pass_name] = len(completed)
-    reviewed = []
-    for i in range(0, len(accepted), 6):
-        group = accepted[i : i + 6]
+
+    audit_groups = [accepted[i : i + 6] for i in range(0, len(accepted), 6)]
+
+    def _audit_group(group):
         visible = {
             q.span
             for c in group
@@ -1168,11 +1533,28 @@ def generate(structured, work):
             VerdictPage,
             exact,
         )
-        reviewed.extend((v, visible) for v in verdicts)
+        return [(v, visible) for v in verdicts]
+
+    reviewed = []
+    for batch_reviewed in parallel_map_ordered(
+        audit_groups,
+        _audit_group,
+        max_workers=workers,
+        cancel_event=cancel_event,
+        external_cancel=external_cancel,
+        gate=gate,
+        thread_name_prefix="vera-min-audit",
+    ):
+        reviewed.extend(batch_reviewed)
+
     facts = threads(
         make_facts(accepted, reviewed, catalogue, work["meeting"]["id"]),
         catalogue,
         call,
+        max_workers=workers,
+        cancel_event=cancel_event,
+        external_cancel=external_cancel,
+        gate=gate,
     )
     return {
         "minutes_v2": True,
