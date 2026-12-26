@@ -15,6 +15,8 @@ export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   etag?: string
+  etagCacheKey?: string
+  transformForCache?: (payload: unknown, prevCached: unknown, headers: Headers) => unknown
   fresh?: boolean
   snapshotPoll?: boolean
   isCurrent?: () => boolean
@@ -149,7 +151,8 @@ export function createApiClient(config: ApiClientConfig) {
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
     const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
-    const key = !skipMemoryEtag && method === 'GET' && token ? `${token}:${path}` : null
+    const cachePath = opts.etagCacheKey ?? path
+    const key = !skipMemoryEtag && method === 'GET' && token ? `${token}:${cachePath}` : null
     // A 304 validates the payload paired with the outgoing If-None-Match,
     // not whatever a concurrent response has since placed under this path.
     const cached = key ? touchEtagEntry(key) : undefined
@@ -160,7 +163,7 @@ export function createApiClient(config: ApiClientConfig) {
     if (method !== 'GET') {
       if (!fileForm) headers['Content-Type'] = 'application/json'
     } else {
-      if (opts.snapshotPoll && /^\/live\/v2\/meetings\/[^/]+\/snapshot$/.test(path)) {
+      if (opts.snapshotPoll && /^\/live\/v2\/meetings\/[^/]+\/snapshot(?:[?]|$)/.test(path)) {
         headers['X-Vera-Snapshot-Poll'] = '1'
       }
       if (noDiskCache) {
@@ -260,9 +263,16 @@ export function createApiClient(config: ApiClientConfig) {
         throw new ApiError(message, res.status, obj)
       }
 
+      let resultPayload: unknown = payload
       if (!opts.signal?.aborted && (!opts.isCurrent || opts.isCurrent()) && (!key || latestRead.get(key) === request)) {
+        const isDeltaPayload = Boolean(payload && typeof payload === 'object' && (payload as { delta?: unknown }).delta === true)
+        if (opts.transformForCache && payload != null) {
+          resultPayload = opts.transformForCache(payload, cached?.data, res.headers)
+        }
         const resEtag = res.headers.get('ETag')
-        if (key && resEtag && payload != null) setEtagEntry(key, path, resEtag, payload, text.length)
+        const effectiveBytes =
+          isDeltaPayload && cached ? Math.max(text.length, Math.floor(cached.bytes / 2)) : text.length
+        if (key && resEtag && resultPayload != null) setEtagEntry(key, cachePath, resEtag, resultPayload, effectiveBytes)
         else if (key) deleteEtagEntry(key)
         // A 304 reuses the original body, not a fresh sample of server time.
         const seconds = (payload as { server_time?: unknown } | null)?.server_time
@@ -271,7 +281,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
       }
       if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|permission|profile-use|identity|remove|decide|withdraw|speaker-binding|revoke|retry|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()
-      return payload as T
+      return resultPayload as T
     } catch (error) {
       if (timedOut && !opts.signal?.aborted) {
         throw new ApiError('请求超时，请重试', 408, { code: 'request_timeout' })

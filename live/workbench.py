@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from urllib.parse import urlencode
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -253,24 +254,48 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
         self._ephemeral_levels = {}
+        self._ephemeral_interims = {}
+        self._interim_seq = {}
+        self._ended_interim_tails = {}
+        self._ephemeral_q_seq = {}
         self._ephemeral_model_deltas = {}
         self._etag_cache_version = -1
         self._etag_meetings = {}
         self._legacy_failure_cache = {}
         self._retrans_token_cache = {}
         self._home_version = store.write_version
+        self._home_page_version = store.write_version
+        self._q_version = store.write_version
+        self._d_version = store.write_version
+        self._m_version = store.write_version
+        self._seg_reset_version = store.write_version
         self._home_cache_lock = threading.Lock()
         self._home_cache = OrderedDict()
         self._home_cache_version = (-1, -1)
         self._interim_write_local = threading.local()
+        self._tx_delta_local = threading.local()
 
         def _on_store_invalidate(external=False):
-            if external or not getattr(self._interim_write_local, "active", False):
-                with self._ephemeral_lock:
+            tx_scope = None if external else getattr(self._tx_delta_local, "scope", None)
+            interim_only = (not external) and bool(getattr(self._interim_write_local, "active", False))
+            home_unchanged = (not external) and bool(getattr(self._interim_write_local, "home_unchanged", False))
+            bump_home_page = external or not (interim_only or home_unchanged)
+            with self._ephemeral_lock:
+                if external or not interim_only:
                     self._home_version += 1
-                    if external:
-                        self._etag_cache_version = -1
-                        self._etag_meetings.clear()
+                if bump_home_page:
+                    self._home_page_version += 1
+                if tx_scope == "transcript_final_only":
+                    self._m_version += 1
+                else:
+                    self._q_version += 1
+                    self._d_version += 1
+                    self._m_version += 1
+                    self._seg_reset_version += 1
+                if external:
+                    self._etag_cache_version = -1
+                    self._etag_meetings.clear()
+            if bump_home_page:
                 with self._home_cache_lock:
                     self._home_cache.clear()
                     self._home_cache_version = (-1, -1)
@@ -421,15 +446,47 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     @contextmanager
     def _interim_aware_transaction(self):
         self._interim_write_local.active = False
+        self._interim_write_local.home_unchanged = False
+        self._tx_delta_local.scope = None
         try:
             with self.store.transaction() as db:
                 yield db
         finally:
             self._interim_write_local.active = False
+            self._interim_write_local.home_unchanged = False
+            self._tx_delta_local.scope = None
 
     def _clear_ephemeral_level(self, mid):
         with self._ephemeral_lock:
             self._ephemeral_levels.pop(mid, None)
+
+    def _clear_ephemeral_interim(self, mid, sid):
+        with self._ephemeral_lock:
+            removed = False
+            live = self._ephemeral_interims.get(mid)
+            if live and sid in live:
+                live.pop(sid, None)
+                if not live:
+                    self._ephemeral_interims.pop(mid, None)
+                removed = True
+            tail = self._ended_interim_tails.get(mid)
+            if tail and sid in tail[1]:
+                tail[1].pop(sid, None)
+                if not tail[1]:
+                    self._ended_interim_tails.pop(mid, None)
+            if removed:
+                self._interim_seq[mid] = self._interim_seq.get(mid, 0) + 1
+                self._bump_ephemeral(mid)
+
+    def _retire_ephemeral_interims_on_end(self, mid, ended_at):
+        with self._ephemeral_lock:
+            live = self._ephemeral_interims.pop(mid, None)
+            if live:
+                self._ended_interim_tails[mid] = (ended_at + LIVE_TRANSCRIPT_TAIL_SECONDS + 5.0, live)
+                self._interim_seq[mid] = self._interim_seq.get(mid, 0) + 1
+                self._bump_ephemeral(mid)
+            for expired_mid in [k for k, v in self._ended_interim_tails.items() if v[0] < ended_at]:
+                self._ended_interim_tails.pop(expired_mid, None)
 
     def _clear_ephemeral_question(self, qid, mid=None):
         with self._ephemeral_lock:
@@ -438,12 +495,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._ephemeral_model_deltas.pop(key, None)
                 removed = True
             if removed and mid is not None:
+                self._ephemeral_q_seq[mid] = self._ephemeral_q_seq.get(mid, 0) + 1
                 self._bump_ephemeral(mid)
 
     def _clear_ephemeral_meeting(self, mid, qids=()):
         qset = set(qids)
         with self._ephemeral_lock:
             self._ephemeral_levels.pop(mid, None)
+            self._ephemeral_interims.pop(mid, None)
+            self._interim_seq.pop(mid, None)
+            self._ended_interim_tails.pop(mid, None)
+            self._ephemeral_q_seq.pop(mid, None)
             self._ephemeral_seq.pop(mid, None)
             if qset:
                 for key in [k for k in self._ephemeral_model_deltas if k[0] in qset]:
@@ -494,12 +556,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             summary["result"] = None
         return m
 
-    def _save(self, db, m):
-        with self._ephemeral_lock:
-            lvl = self._ephemeral_levels.get(m["id"])
-            if lvl is not None and not self._capture_accepts_level(m):
-                self._ephemeral_levels.pop(m["id"], None)
-                lvl = None
+    def _save(self, db, m, *, flush_ephemeral_level=True):
+        lvl = None
+        if flush_ephemeral_level:
+            with self._ephemeral_lock:
+                lvl = self._ephemeral_levels.get(m["id"])
+                if lvl is not None and not self._capture_accepts_level(m):
+                    self._ephemeral_levels.pop(m["id"], None)
+                    lvl = None
         if lvl and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"].update(updated_at=lvl[0], level=lvl[1])
         m.pop("audio_archive_pending", None)
@@ -599,6 +663,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             yield q
 
     _HOME_CACHE_MAXSIZE = 32
+    _HOME_INTERNAL_MEETING_KEYS = frozenset({
+        "seq", "semantic_seq", "coordinator_cursor", "pending_since",
+    })
+    _HOME_IGNORED_SIG_KEYS = _HOME_INTERNAL_MEETING_KEYS | frozenset({
+        "audio_archive_pending", "transcript_reading", "transcript_archive_reading_refresh",
+    })
+
+    @classmethod
+    def _home_meeting_sig(cls, m):
+        return encode({k: v for k, v in m.items() if k not in cls._HOME_IGNORED_SIG_KEYS})
 
     @staticmethod
     def _clone_json(val):
@@ -609,25 +683,31 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return [Workbench._clone_json(v) for v in val]
         return val
 
-    def home(self, principal):
-        store_ver = self.store.sync_external_version()
-        home_ver = self._home_version
+    def home(self, principal, *, copy=True):
+        self.store.sync_external_version()
+        ext_ver = self.store.external_version
+        home_ver = self._home_page_version
         project_id = principal["project_id"]
         actor_id = principal["id"]
         role = principal.get("role")
         caps_sig = digest(encode(self._public_capabilities(principal)))[:16] if role is not None else None
         cache_key = (
-            (store_ver, home_ver, project_id, actor_id, role, caps_sig)
+            (ext_ver, home_ver, project_id, actor_id, role, caps_sig)
             if caps_sig is not None
             else None
         )
         if cache_key is not None:
             with self._home_cache_lock:
-                cached_payload = self._home_cache.get(cache_key)
-                if cached_payload is not None:
+                cached_entry = self._home_cache.get(cache_key)
+                if cached_entry is not None:
                     self._home_cache.move_to_end(cache_key)
-            if cached_payload is not None:
-                return self._clone_json(cached_payload)
+            if cached_entry is not None:
+                cached_payload, cached_encoded = cached_entry
+                if not copy:
+                    return {**cached_payload, "capabilities": dict(cached_payload["capabilities"])}
+                if cached_encoded is None:
+                    cached_encoded = encode(cached_payload)
+                return json.loads(cached_encoded)
         with self.store.read_transaction() as db:
             member = self.store._acl(db, principal, project_id)
             all_meetings = [
@@ -690,6 +770,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 base_count = sum(f["state"] == "saved" for f in m.get("base_files", {}).values())
                 audio_count = sum(r["state"] in {"saved", "partial"} for r in m.get("recordings", []))
                 row = self._redact_meeting_for_role(m, member["role"])
+                for internal_key in self._HOME_INTERNAL_MEETING_KEYS:
+                    row.pop(internal_key, None)
                 if isinstance(row.get("summary"), dict) and ("result" in row["summary"] or "result_hash" in row["summary"]):
                     row["summary"] = {k: v for k, v in row["summary"].items() if k not in {"result", "result_hash"}}
                 row["question_count"] = q_count
@@ -725,19 +807,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 payload["feishu_needs_confirmation"] = project_home_confirmation(db, member)
         if (cache_key is not None
                 and member["role"] == role
-                and self.store.sync_external_version() == store_ver
-                and self._home_version == home_ver
+                and self.store.sync_external_version() >= 0
+                and self.store.external_version == ext_ver
+                and self._home_page_version == home_ver
                 and digest(encode(self._public_capabilities(principal)))[:16] == caps_sig):
-            snapshot_copy = self._clone_json(payload)
+            if copy:
+                cached_encoded = encode(payload)
+                cache_entry = (json.loads(cached_encoded), cached_encoded)
+            else:
+                cache_entry = (payload, None)
             with self._home_cache_lock:
-                if self.store.write_version == store_ver and self._home_version == home_ver:
-                    if self._home_cache_version != (store_ver, home_ver):
+                if self.store.external_version == ext_ver and self._home_page_version == home_ver:
+                    if self._home_cache_version != (ext_ver, home_ver):
                         self._home_cache.clear()
-                        self._home_cache_version = (store_ver, home_ver)
-                    self._home_cache[cache_key] = snapshot_copy
+                        self._home_cache_version = (ext_ver, home_ver)
+                    self._home_cache[cache_key] = cache_entry
                     self._home_cache.move_to_end(cache_key)
                     while len(self._home_cache) > self._HOME_CACHE_MAXSIZE:
                         self._home_cache.popitem(last=False)
+        if not copy:
+            return {**payload, "capabilities": dict(payload["capabilities"])}
         return payload
 
     def update_readiness(self, principal):
@@ -831,7 +920,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def state_etag(self, principal, scope, mid=None):
         store_ver = self.store.sync_external_version()
-        home_ver = self._home_version
+        home_ver = self._home_page_version
         if mid is not None:
             cached_proj = None
             with self._ephemeral_lock:
@@ -844,7 +933,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 with self.store.read_transaction() as db:
                     m = self._meeting(db, principal, mid)
                     if (store_ver == self.store.sync_external_version()
-                            and home_ver == self._home_version):
+                            and home_ver == self._home_page_version):
                         with self._ephemeral_lock:
                             if self._etag_cache_version != home_ver:
                                 self._etag_meetings.clear()
@@ -1312,9 +1401,100 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "segment_total": segment_total, "question_total": question_total,
                     "segment_offset": segment_offset, "question_offset": question_offset}
 
-    def snapshot(self, principal, mid, *, include_document_content=True, flush_archive=True):
+    def _live_ephemeral_interims_in(self, db, mid, meeting_state):
+        if meeting_state != "active":
+            return [], 0
+        with self._ephemeral_lock:
+            raw_interims = [dict(seg) for seg in (self._ephemeral_interims.get(mid) or {}).values()]
+        if not raw_interims:
+            return [], 0
+        ephem_keys = [mid + ":" + s["id"] for s in raw_interims]
+        placeholders = ",".join("?" for _ in ephem_keys)
+        db_existing = {
+            r[0]: r[1]
+            for r in db.execute(
+                f"SELECT id, type FROM wb_segment_meta WHERE id IN ({placeholders})",
+                ephem_keys,
+            )
+        }
+        live_interims = []
+        ephem_new_count = 0
+        for eseg in raw_interims:
+            ekey = mid + ":" + eseg["id"]
+            db_type = db_existing.get(ekey)
+            if db_type is not None and db_type != "transcript.interim":
+                continue
+            live_interims.append(eseg)
+            if db_type is None:
+                ephem_new_count += 1
+        live_interims.sort(key=lambda s: (s["event_seq"], mid + ":" + s["id"]))
+        return live_interims, ephem_new_count
+
+    def _build_delta_cursor(self, mid, m, actor, *, max_durable_seq, db_visible_count, retracted_count,
+                            max_event_seq=None, extra_caps_sig=""):
+        caps_sig = digest(encode(self._public_capabilities(actor)))[:16]
+        with self._ephemeral_lock:
+            q_ver = f"{self._q_version}:{self._ephemeral_q_seq.get(mid, 0)}"
+            d_ver = str(self._d_version)
+            m_ver = f"{self._m_version}:{caps_sig}:{extra_caps_sig}"
+            interim_seq = self._interim_seq.get(mid, 0)
+            seg_reset_ver = self._seg_reset_version
+        ev_seq = int(m.get("seq", 0)) if max_event_seq is None else max(int(m.get("seq", 0)), int(max_event_seq))
+        return {
+            "boot": self.boot_id,
+            "ext": self.store.external_version,
+            "since_seq": int(max_durable_seq),
+            "since_ev_seq": ev_seq,
+            "db_seg_count": int(db_visible_count),
+            "q_ver": q_ver,
+            "d_ver": d_ver,
+            "m_ver": m_ver,
+            "interim_seq": int(interim_seq),
+            "rev_epoch": int(m.get("transcript_revision_epoch", 0)),
+            "retracted_count": int(retracted_count),
+            "seg_reset_ver": int(seg_reset_ver),
+            "role": actor["role"],
+        }
+
+    @staticmethod
+    def encode_delta_cursor(cursor):
+        return urlencode([
+            ("boot", cursor["boot"]),
+            ("ext", cursor["ext"]),
+            ("since_seq", cursor["since_seq"]),
+            ("since_ev_seq", cursor["since_ev_seq"]),
+            ("db_seg_count", cursor["db_seg_count"]),
+            ("q_ver", cursor["q_ver"]),
+            ("d_ver", cursor["d_ver"]),
+            ("m_ver", cursor["m_ver"]),
+            ("interim_seq", cursor["interim_seq"]),
+            ("rev_epoch", cursor["rev_epoch"]),
+            ("retracted_count", cursor["retracted_count"]),
+            ("seg_reset_ver", cursor["seg_reset_ver"]),
+            ("role", cursor["role"]),
+        ])
+
+    def _prepare_meeting_for_snapshot(self, db, raw_meeting, actor):
+        m = self._hydrate_meeting_summary(db, raw_meeting)
+        with self._ephemeral_lock:
+            lvl = self._ephemeral_levels.get(m["id"])
+        if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
+            m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
+        permissions = m.get("permissions") or {}
+        if (m["data_scope"] == "real" and permissions.get("search")
+                and not self.meeting_search_allowed(db, m)):
+            m["permissions"] = permissions = {**permissions, "search": False, "auto_search": False,
+                                              "search_recipient_changed": True}
+        if (m["data_scope"] == "real" and permissions.get("model")
+                and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
+            m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
+        return self._redact_meeting_for_role(m, actor["role"])
+
+    def snapshot(self, principal, mid, *, include_document_content=True, flush_archive=True,
+                 cursor_out=None, extra_caps_sig=""):
         # Never publish while holding the reader used to authorize the request.
         # Passive UI refreshes must not turn bursts of notes into N file writes.
+        self.store.sync_external_version()
         for attempt in range(2):
             with self.store.read_transaction() as db:
                 raw = self._meeting(db, principal, mid)
@@ -1324,10 +1504,333 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and self._pending_import_reading(raw)
                 )
                 if not flush:
-                    return self._snapshot_in(db, principal, mid, raw, actor, include_document_content)
+                    return self._snapshot_in(
+                        db, principal, mid, raw, actor, include_document_content,
+                        cursor_out=cursor_out, extra_caps_sig=extra_caps_sig,
+                    )
             self._flush_pending_transcript_archive(mid, force_reading=True)
 
-    def _snapshot_in(self, db, principal, mid, raw_meeting, actor, include_document_content):
+    def snapshot_delta(self, principal, mid, *, include_document_content=False, flush_archive=True,
+                       cursor=None, extra_caps_sig=""):
+        self.store.sync_external_version()
+        for attempt in range(2):
+            with self.store.read_transaction() as db:
+                raw = self._meeting(db, principal, mid)
+                actor = self.store._acl(db, principal, raw["project_id"])
+                flush = (
+                    flush_archive and not attempt and actor["role"] == "owner"
+                    and self._pending_import_reading(raw)
+                )
+                if not flush:
+                    return self._snapshot_delta_in(
+                        db, principal, mid, raw, actor, include_document_content,
+                        cursor=cursor, extra_caps_sig=extra_caps_sig,
+                    )
+            self._flush_pending_transcript_archive(mid, force_reading=True)
+
+    def _snapshot_delta_in(self, db, principal, mid, raw_meeting, actor, include_document_content,
+                           *, cursor, extra_caps_sig):
+        def _full_reset():
+            cbox = {}
+            full = self._snapshot_in(
+                db, principal, mid, raw_meeting, actor, include_document_content,
+                cursor_out=cbox, extra_caps_sig=extra_caps_sig,
+            )
+            return {**full, "delta": False, "delta_cursor": cbox}
+
+        if not isinstance(cursor, dict):
+            return _full_reset()
+        required = ("boot", "ext", "since_seq", "db_seg_count", "q_ver", "d_ver", "m_ver",
+                    "rev_epoch", "retracted_count", "seg_reset_ver", "role")
+        if any(cursor.get(k) is None for k in required):
+            return _full_reset()
+
+        retracted_count = db.execute(
+            "SELECT COUNT(*) FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.retracted'",
+            (mid,),
+        ).fetchone()[0]
+        db_stats = db.execute(
+            """SELECT COUNT(*), COALESCE(MAX(event_seq), 0),
+                      SUM(CASE WHEN type='transcript.interim' THEN 1 ELSE 0 END)
+               FROM wb_segment_meta WHERE meeting_id=? AND type!='transcript.retracted'""",
+            (mid,),
+        ).fetchone()
+        db_visible_count = int(db_stats[0] or 0)
+        max_durable_seq = int(db_stats[1] or 0)
+        legacy_db_interims = int(db_stats[2] or 0)
+        current_cursor = self._build_delta_cursor(
+            mid, raw_meeting, actor,
+            max_durable_seq=max_durable_seq,
+            db_visible_count=db_visible_count,
+            retracted_count=retracted_count,
+            extra_caps_sig=extra_caps_sig,
+        )
+
+        # Fail-safe reset checks: any mismatch or non-monotonic history forces a full snapshot.
+        since_seq = cursor["since_seq"]
+        req_db_seg_count = cursor["db_seg_count"]
+        if (
+            cursor["boot"] != current_cursor["boot"]
+            or cursor["ext"] != current_cursor["ext"]
+            or cursor["role"] != current_cursor["role"]
+            or cursor["rev_epoch"] != current_cursor["rev_epoch"]
+            or cursor["retracted_count"] != current_cursor["retracted_count"]
+            or cursor["seg_reset_ver"] != current_cursor["seg_reset_ver"]
+            or legacy_db_interims > 0
+            or since_seq < 0
+            or since_seq > max(raw_meeting.get("seq", 0), max_durable_seq)
+            or req_db_seg_count < 0
+            or req_db_seg_count > db_visible_count
+        ):
+            return _full_reset()
+
+        new_meta = db.execute(
+            """SELECT id, event_seq FROM wb_segment_meta
+               WHERE meeting_id=? AND type!='transcript.retracted' AND event_seq > ?
+               ORDER BY event_seq ASC, id ASC LIMIT ?""",
+            (mid, since_seq, TRANSCRIPT_PAGE_SIZE + 1),
+        ).fetchall()
+        if len(new_meta) > TRANSCRIPT_PAGE_SIZE or req_db_seg_count + len(new_meta) != db_visible_count:
+            return _full_reset()
+
+        if new_meta:
+            new_ids = [r[0] for r in new_meta]
+            placeholders = ",".join("?" for _ in new_ids)
+            by_id = {
+                row[0]: json.loads(row[1])
+                for row in db.execute(
+                    f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                    new_ids,
+                )
+            }
+            segments_append = [self._public_utterance(by_id[sid]) for sid in new_ids if sid in by_id]
+        else:
+            segments_append = []
+
+        live_interims, ephem_new_count = self._live_ephemeral_interims_in(db, mid, raw_meeting["state"])
+        public_interims = [self._public_utterance(s) for s in live_interims]
+
+        # Exact has_more / next_before for the combined 120-segment window.
+        total_visible = db_visible_count + ephem_new_count
+        db_slots = max(0, TRANSCRIPT_PAGE_SIZE - len(public_interims))
+        if total_visible <= TRANSCRIPT_PAGE_SIZE:
+            has_earlier = False
+            first_window_seq = None
+        elif db_slots == 0:
+            has_earlier = db.execute(
+                "SELECT 1 FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.final' LIMIT 1",
+                (mid,),
+            ).fetchone() is not None
+            first_window_seq = public_interims[0]["event_seq"] if has_earlier and public_interims else None
+        else:
+            boundary = db.execute(
+                """SELECT id, event_seq FROM wb_segment_meta
+                   WHERE meeting_id=? AND type!='transcript.retracted'
+                   ORDER BY event_seq DESC, id DESC LIMIT 1 OFFSET ?""",
+                (mid, db_slots - 1),
+            ).fetchone()
+            if boundary:
+                first_id, first_seq = boundary[0], boundary[1]
+                has_earlier = db.execute(
+                    """SELECT 1 FROM wb_segment_meta
+                       WHERE meeting_id=? AND type='transcript.final'
+                         AND (event_seq<? OR (event_seq=? AND id<?))
+                       LIMIT 1""",
+                    (mid, first_seq, first_seq, first_id),
+                ).fetchone() is not None
+                first_window_seq = first_seq if has_earlier else None
+            else:
+                has_earlier = False
+                first_window_seq = None
+
+        q_changed = cursor["q_ver"] != current_cursor["q_ver"]
+        d_changed = cursor["d_ver"] != current_cursor["d_ver"]
+        m_changed = cursor["m_ver"] != current_cursor["m_ver"]
+        req_m_parts = str(cursor["m_ver"]).split(":", 1)
+        cur_m_parts = str(current_cursor["m_ver"]).split(":", 1)
+        c_changed = (len(req_m_parts) < 2 or req_m_parts[1] != cur_m_parts[1])
+
+        delta = {
+            "delta": True,
+            "delta_cursor": current_cursor,
+            "server_time": time.time(),
+            "segments_append": segments_append,
+            "interims": public_interims,
+            "interims_replace": True,
+            "segment_count": total_visible,
+            "transcript_page_patch": {
+                "has_more": has_earlier,
+                "next_before": first_window_seq,
+                "revision_epoch": raw_meeting.get("transcript_revision_epoch", 0),
+            },
+        }
+
+        raw_meeting_for_feishu = dict(raw_meeting) if (q_changed and actor["role"] == "owner") else None
+
+        if m_changed:
+            prepared_m = self._prepare_meeting_for_snapshot(db, dict(raw_meeting), actor)
+            delta["meeting"] = prepared_m
+            delta["output_directory"] = (
+                str(Path(raw_meeting["output_root"]) / raw_meeting["directory"])
+                if raw_meeting["directory"]
+                else "已按期限清理"
+            )
+            if c_changed:
+                delta["capabilities"] = self._public_capabilities(actor)
+        else:
+            with self._ephemeral_lock:
+                lvl = self._ephemeral_levels.get(mid)
+            if lvl and self._capture_accepts_level(raw_meeting) and lvl[0] >= raw_meeting["capture"].get("updated_at", 0):
+                delta["capture_patch"] = {"updated_at": lvl[0], "level": lvl[1]}
+
+        questions = None
+        raw_questions_for_feishu = None
+        if q_changed:
+            questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
+            raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
+                                        if actor["role"] == "owner" else None)
+            bm_memo = None
+            bm_config = None
+            for question in questions:
+                self._apply_ephemeral_question(question, consume=False)
+                if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
+                    res = question["result"]
+                    if any("text" in s for s in res["sources"]):
+                        question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
+                if question.get("memory_used"):
+                    selection = question["memory_used"]
+                    if actor["role"] == "owner":
+                        if bm_memo is None:
+                            bm_memo = self.business_memory._new_memo()
+                            bm_config = self.business_memory._config(db, raw_meeting["project_id"])
+                        question["memory_used"] = self.business_memory.public_entries(
+                            db, raw_meeting["project_id"], selection, config=bm_config, memo=bm_memo
+                        )
+                    else:
+                        question["memory_used"] = []
+                if actor["role"] != "owner":
+                    question.pop("summary_term_correction", None)
+            self._snapshot_failure_diagnostics(db, mid, questions)
+            delta["questions"] = questions
+
+        docs = None
+        if d_changed:
+            if include_document_content:
+                docs = self._items(db, "wb_document", mid)
+            else:
+                docs = [
+                    {"id": r[0], "meeting_id": r[1], "question_id": r[2], "question_version": r[3],
+                     "state": r[4], "basis_stale": bool(r[5]), "path": r[6], "hash": r[7], "created_at": r[8]}
+                    for r in db.execute(
+                        "SELECT id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at FROM wb_document_meta WHERE meeting_id=?",
+                        (mid,),
+                    )
+                ]
+            delta["documents"] = docs
+
+        if q_changed or d_changed:
+            if questions is not None:
+                counts = dict(Counter(q["state"] for q in questions))
+            else:
+                counts = {
+                    r[0]: int(r[1])
+                    for r in db.execute(
+                        "SELECT state, COUNT(*) FROM wb_question_meta WHERE meeting_id=? GROUP BY state",
+                        (mid,),
+                    )
+                }
+            if docs is not None:
+                counts["documents"] = sum(d["state"] == "saved" for d in docs)
+            else:
+                counts["documents"] = db.execute(
+                    "SELECT COUNT(*) FROM wb_document_meta WHERE meeting_id=? AND state='saved'",
+                    (mid,),
+                ).fetchone()[0]
+            delta["counts"] = counts
+
+        if q_changed:
+            cursor_seq = raw_meeting["coordinator_cursor"]
+            ap_agg = db.execute(
+                """SELECT SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
+                   FROM wb_segment_meta WHERE meeting_id=?""",
+                (cursor_seq, cursor_seq, mid),
+            ).fetchone()
+            final_total = int(ap_agg[0] or 0)
+            processed = int(ap_agg[1] or 0)
+            pending_chars = int(ap_agg[2] or 0)
+            recovery = self.detection_task_snapshot(db, raw_meeting, questions=questions)
+            dismissed = sum(t["state"] == "dismissed" for t in self._detection_tasks(db, mid))
+            delta["detection_tasks"] = recovery
+            delta["automation_progress"] = {
+                "processed": processed,
+                "pending": final_total - processed,
+                "pending_characters": pending_chars,
+                "strategy": "import" if raw_meeting.get("input_kind") == "audio_file" else "live",
+                "recovering": sum(t["state"] in {"pending", "running"} for t in recovery),
+                "needs_review": sum(t["state"] == "needs_review" for t in recovery),
+                "dismissed": dismissed,
+                "complete": processed == final_total and not recovery and not dismissed,
+                "held_questions": sum(self._automation_held(raw_meeting, q) for q in questions),
+            }
+            delta["speech_gaps"] = self._speech_gaps(db, raw_meeting)
+            activity = [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40",
+                (mid,),
+            )][::-1]
+            if actor["role"] != "owner":
+                activity = [ev for ev in activity if not str(ev.get("type", "")).startswith("claim_audit.")]
+            delta["activity"] = activity
+            if actor["role"] == "owner":
+                try:
+                    feishu_pending = project_meeting_pending(
+                        db, raw_meeting_for_feishu, raw_questions_for_feishu,
+                        sync=getattr(self, "feishu_sync", None),
+                    )
+                    feishu_status = "ok"
+                except Exception:
+                    feishu_pending = {}
+                    feishu_status = "unknown"
+                    with self._ephemeral_lock:
+                        self._ephemeral_q_seq[mid] = self._ephemeral_q_seq.get(mid, 0) + 1
+                        self._bump_ephemeral(mid)
+                delta["feishu_pending_status"] = feishu_status
+                delta["feishu_pending_by_question"] = feishu_pending
+        elif m_changed:
+            # Pure transcript.final path: lightweight incremental activity & automation_progress patch.
+            cursor_seq = raw_meeting["coordinator_cursor"]
+            ap_agg = db.execute(
+                """SELECT SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
+                   FROM wb_segment_meta WHERE meeting_id=?""",
+                (cursor_seq, cursor_seq, mid),
+            ).fetchone()
+            final_total = int(ap_agg[0] or 0)
+            processed = int(ap_agg[1] or 0)
+            pending_chars = int(ap_agg[2] or 0)
+            delta["automation_progress_patch"] = {
+                "processed": processed,
+                "pending": final_total - processed,
+                "pending_characters": pending_chars,
+                "all_processed": processed == final_total,
+            }
+            since_ev_seq = cursor.get("since_ev_seq")
+            if since_ev_seq is None:
+                since_ev_seq = since_seq
+            new_activity = [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq ASC LIMIT 40",
+                (mid, since_ev_seq),
+            )]
+            if actor["role"] != "owner":
+                new_activity = [ev for ev in new_activity if not str(ev.get("type", "")).startswith("claim_audit.")]
+            if new_activity:
+                delta["activity_append"] = new_activity
+        return delta
+
+    def _snapshot_in(self, db, principal, mid, raw_meeting, actor, include_document_content,
+                     *, cursor_out=None, extra_caps_sig=""):
         raw_meeting_for_feishu = dict(raw_meeting) if actor["role"] == "owner" else None
         m = self._hydrate_meeting_summary(db, raw_meeting)
         with self._ephemeral_lock:
@@ -1340,6 +1843,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                ORDER BY event_seq DESC, id DESC LIMIT ?""",
             (mid, TRANSCRIPT_PAGE_SIZE),
         ).fetchall()
+        max_durable_seq = int(tail_meta[0][1]) if tail_meta else 0
         if tail_meta:
             tail_ids = [r[0] for r in reversed(tail_meta)]
             placeholders = ",".join("?" for _ in tail_ids)
@@ -1353,9 +1857,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             segments = [self._public_utterance(by_id[sid]) for sid in tail_ids if sid in by_id]
         else:
             tail_ids, segments = [], []
+        live_interims, ephem_new_count = self._live_ephemeral_interims_in(db, mid, m["state"])
+        if live_interims:
+            interim_by_id = {s["id"]: self._public_utterance(s) for s in live_interims}
+            merged = [interim_by_id.pop(s["id"], s) for s in segments]
+            if interim_by_id:
+                merged.extend(interim_by_id.values())
+            merged.sort(key=lambda s: (s["event_seq"], mid + ":" + s["id"]))
+            segments = merged[-TRANSCRIPT_PAGE_SIZE:]
         cursor_seq = m["coordinator_cursor"]
-        if len(tail_meta) == TRANSCRIPT_PAGE_SIZE:
-            first_id, first_seq = tail_meta[-1][0], tail_meta[-1][1]
+        if len(segments) == TRANSCRIPT_PAGE_SIZE and segments:
+            first_seq = segments[0]["event_seq"]
+            first_id = mid + ":" + segments[0]["id"]
             agg = db.execute(
                 """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
                           SUM(CASE WHEN type='transcript.final' AND (event_seq<? OR (event_seq=? AND id<?)) THEN 1 ELSE 0 END),
@@ -1375,7 +1888,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                    FROM wb_segment_meta WHERE meeting_id=?""",
                 (cursor_seq, cursor_seq, mid),
             ).fetchone()
-        visible_count = int(agg[0] or 0)
+        db_visible_count = int(agg[0] or 0)
+        visible_count = db_visible_count + ephem_new_count
         has_earlier = bool(agg[1] and segments)
         final_total = int(agg[2] or 0)
         processed = int(agg[3] or 0)
@@ -1428,6 +1942,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             (mid,),
         ).fetchall()
         retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
+        if cursor_out is not None:
+            max_ev_seq = int(activity[-1]["seq"]) if activity and isinstance(activity[-1].get("seq"), int) else None
+            cursor_out.update(self._build_delta_cursor(
+                mid, m, actor,
+                max_durable_seq=max_durable_seq,
+                db_visible_count=db_visible_count,
+                retracted_count=len(retracted_ids),
+                max_event_seq=max_ev_seq,
+                extra_caps_sig=extra_caps_sig,
+            ))
         permissions = m.get("permissions") or {}
         if (m["data_scope"] == "real" and permissions.get("search")
                 and not self.meeting_search_allowed(db, m)):
@@ -1467,6 +1991,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 feishu_pending = {}
                 feishu_status = "unknown"
                 with self._ephemeral_lock:
+                    self._ephemeral_q_seq[mid] = self._ephemeral_q_seq.get(mid, 0) + 1
                     self._bump_ephemeral(mid)
             payload["feishu_pending_status"] = feishu_status
             payload["feishu_pending_by_question"] = feishu_pending
@@ -1857,6 +2382,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         self.archive_meeting(mid)
         return self.snapshot(principal, mid)["meeting"]
+
+    def transcript_etag(self, principal, mid):
+        store_ver = self.store.sync_external_version()
+        with self.store.read_transaction() as db:
+            m = self._meeting(db, principal, mid)
+            require(m["state"] != "expired", "会议转写已按期限清理", 409)
+            rec_sig = digest(encode([
+                (r.get("id"), r.get("epoch"), r.get("source"), r.get("state"),
+                 r.get("started_at"), r.get("duration_ms"))
+                for r in m.get("recordings", ())
+            ]))[:16]
+            return f'"transcript:{mid}:{self.boot_id}:{store_ver}:{m.get("transcript_revision_epoch", 0)}:{rec_sig}"'
 
     def transcript(self, principal, mid):
         from live.meeting_archive import final_segments, render_transcript
@@ -2253,6 +2790,27 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def audio(self, principal, mid, value, manual=False, event_id=""):
         require(value.meeting_id == mid, "音频会议 ID 不匹配", 400)
         data = value.model_dump(exclude_none=True)
+
+        def _transcript_meta(seg_row, *, needs_cls: bool) -> dict:
+            if not seg_row:
+                return {
+                    "canonical_segment_id": f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}",
+                    "current_revision": int(value.revision),
+                    "current_type": value.type,
+                    "audio_start_ms": value.audio_start_ms,
+                    "audio_end_ms": value.audio_end_ms,
+                    "needs_acoustic_classification": False,
+                }
+            return {
+                "canonical_segment_id": seg_row["segment_id"],
+                "current_revision": int(seg_row["revision"]),
+                "current_type": seg_row["type"],
+                "acoustic_revision": seg_row.get("acoustic_revision", 0),
+                "audio_start_ms": seg_row.get("audio_start_ms"),
+                "audio_end_ms": seg_row.get("audio_end_ms"),
+                "needs_acoustic_classification": bool(needs_cls),
+            }
+
         if value.type == "audio.level" and not manual:
             needs_durable_write = False
             with self.store.read_transaction() as db:
@@ -2287,10 +2845,164 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lvl = value.level if value.level is not None else min(value.rms or 0, 1)
                 self._set_ephemeral_level(mid, time.time(), lvl)
                 return {"type": value.type, "accepted": True}
+
+        if value.type == "transcript.interim" and not manual:
+            sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+            key = mid + ":" + sid
+            source = f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}"
+            for _attempt in range(3):
+                needs_durable_fallback = False
+                need_observed_audio_write = False
+                db_segment = None
+                meeting_seq = 0
+                with self.store.read_transaction() as db:
+                    wv_read = self.store.write_version
+                    m = self._meeting(db, principal, mid, True)
+                    self.store._acl(db, principal, m["project_id"], {"agent"})
+                    if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
+                        needs_durable_fallback = True
+                    else:
+                        if value.provider == "qwen_local" and value.text:
+                            from live.transcript_refiner import collect_speech_hotwords, normalize_qwen_transcript
+
+                            def _lazy_prior_refs_ro():
+                                with self._ephemeral_lock:
+                                    mem_prev = (self._ephemeral_interims.get(mid) or {}).get(sid)
+                                if mem_prev:
+                                    return (mem_prev.get("raw_asr_text") or "", mem_prev.get("text") or "")
+                                prior_row = db.execute(
+                                    "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                                    (key,),
+                                ).fetchone()
+                                if not prior_row:
+                                    return ()
+                                prior_seg = json.loads(prior_row[0])
+                                return (prior_seg.get("raw_asr_text") or "", prior_seg.get("text") or "")
+
+                            normalized = normalize_qwen_transcript(
+                                value.text,
+                                reference_texts=_lazy_prior_refs_ro,
+                                hotwords=lambda: collect_speech_hotwords(self, db, m),
+                            )
+                            if normalized != value.text:
+                                value = value.model_copy(update={"text": normalized})
+                                data = value.model_dump(exclude_none=True)
+
+                        previous = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source)).fetchone()
+                        if previous:
+                            prior = json.loads(previous[0])
+                            require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
+                            cur_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
+                            cur_seg = json.loads(cur_row[0]) if cur_row else None
+                            return {**prior, **_transcript_meta(cur_seg, needs_cls=False)}
+
+                        raw_ep_before = (
+                            (m.get("capture_epochs") or {}).get(value.capture_epoch)
+                            if value.source != "file" else None
+                        )
+                        was_observed = bool(raw_ep_before.get("observed_audio")) if raw_ep_before is not None else True
+                        epoch = self._capture_event_binding(m, value) if value.source != "file" else None
+                        if value.source == "file":
+                            job = m.get("audio_import", {})
+                            require(m.get("input_kind") == "audio_file" and job.get("import_id") == value.capture_epoch
+                                    and job.get("state") == "processing", "不是当前音频导入任务", 409)
+                            require(value.audio_end_ms <= job["duration_ms"], "转写时间超出音频范围", 400)
+                            if value.stream_id == "file-" + value.capture_epoch and value.seq > int(job.get("last_event_seq") or 0):
+                                needs_durable_fallback = True
+                        else:
+                            require(m.get("input_kind", "live") == "live", "音频导入会议不接收实时采音", 409)
+                            if epoch is not None and not was_observed:
+                                need_observed_audio_write = True
+
+                        require(m["state"] in {"active", "ended"}, "会议数据已到期，不再接收内容", 409)
+                        require(m["state"] == "active", "会议已经结束", 409)
+                        if not needs_durable_fallback:
+                            row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
+                            db_segment = json.loads(row[0]) if row else None
+                            if db_segment is not None and db_segment.get("type") != "transcript.interim":
+                                needs_durable_fallback = True
+                            elif value.code == "fallback_unrefined" and db_segment is None:
+                                with self._ephemeral_lock:
+                                    has_mem = sid in (self._ephemeral_interims.get(mid) or {})
+                                if not has_mem:
+                                    return {"type": value.type, "accepted": True, **_transcript_meta(None, needs_cls=False)}
+                            meeting_seq = m["seq"]
+
+                if needs_durable_fallback:
+                    break
+
+                if need_observed_audio_write:
+                    with self.store.transaction() as db:
+                        m_obs = self._meeting(db, principal, mid, True)
+                        require(m_obs["state"] == "active", "会议已经结束", 409)
+                        ep_obs = (m_obs.get("capture_epochs") or {}).get(value.capture_epoch)
+                        if ep_obs is not None and not ep_obs.get("observed_audio"):
+                            ep_obs["observed_audio"] = True
+                            self._save(db, m_obs)
+                        meeting_seq = m_obs["seq"]
+                    wv_read = self.store.write_version
+
+                with self._ephemeral_lock:
+                    if self.store.write_version != wv_read:
+                        continue
+                    mem_map = self._ephemeral_interims.get(mid)
+                    mem_seg = mem_map.get(sid) if mem_map else None
+                    if mem_seg is not None and db_segment is not None:
+                        previous_segment = mem_seg if mem_seg["revision"] >= db_segment["revision"] else db_segment
+                    else:
+                        previous_segment = mem_seg if mem_seg is not None else db_segment
+
+                    if previous_segment is not None:
+                        if previous_segment.get("source_event_id") == source:
+                            require(previous_segment.get("interim_payload") == data, "相同事件 ID 携带不同内容", 409)
+                            return {
+                                "id": f"{mid}:interim:{sid}:{previous_segment['revision']}",
+                                "seq": previous_segment["event_seq"], "meeting_id": mid,
+                                "source_event_id": source, "type": value.type,
+                                "actor_ref": principal["id"],
+                                "received_at": previous_segment["received_at"], "payload": data,
+                                **_transcript_meta(previous_segment, needs_cls=False),
+                            }
+                        require(value.revision > previous_segment["revision"], "片段修订过期", 409)
+
+                    now = time.time()
+                    event_seq = previous_segment["event_seq"] if previous_segment is not None else meeting_seq + 1
+                    segment = {
+                        **data,
+                        "id": sid,
+                        "segment_id": sid,
+                        "meeting_id": mid,
+                        "event_seq": event_seq,
+                        "received_at": now,
+                        "first_received_at": now,
+                        "source_event_id": source,
+                        "interim_payload": data,
+                    }
+                    self._ephemeral_interims.setdefault(mid, {})[sid] = segment
+                    self._interim_seq[mid] = self._interim_seq.get(mid, 0) + 1
+                    self._bump_ephemeral(mid)
+                    return {
+                        "id": f"{mid}:interim:{sid}:{value.revision}",
+                        "seq": event_seq,
+                        "meeting_id": mid,
+                        "source_event_id": source,
+                        "type": value.type,
+                        "actor_ref": principal["id"],
+                        "received_at": now,
+                        "payload": data,
+                        **_transcript_meta(segment, needs_cls=False),
+                    }
+
         refresh_index = False
         interim_ack = None
+        clear_interim_sid = None
         with self._interim_aware_transaction() as db:
             m = self._meeting(db, principal, mid, True)
+            home_sig_before = (
+                self._home_meeting_sig(m)
+                if value.type == "transcript.final" and value.source != "file" and m["state"] == "active"
+                else None
+            )
             if not manual:
                 self.store._acl(db, principal, m["project_id"], {"agent"})
                 if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
@@ -2300,6 +3012,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
                 def _lazy_prior_refs():
                     sid_lookup = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                    with self._ephemeral_lock:
+                        mem_prev = (self._ephemeral_interims.get(mid) or {}).get(sid_lookup)
+                    if mem_prev:
+                        return (mem_prev.get("raw_asr_text") or "", mem_prev.get("text") or "")
                     prior_row = db.execute(
                         "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
                         (mid + ":" + sid_lookup,),
@@ -2322,25 +3038,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 source = "manual:" + (event_id or f"{principal['id']}:{value.segment_id}:{value.revision}")
                 # The receive clock is not part of a manual event's identity.
                 data.pop("occurred_at", None)
-            def _transcript_meta(seg_row, *, needs_cls: bool) -> dict:
-                if not seg_row:
-                    return {
-                        "canonical_segment_id": f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}",
-                        "current_revision": int(value.revision),
-                        "current_type": value.type,
-                        "audio_start_ms": value.audio_start_ms,
-                        "audio_end_ms": value.audio_end_ms,
-                        "needs_acoustic_classification": False,
-                    }
-                return {
-                    "canonical_segment_id": seg_row["segment_id"],
-                    "current_revision": int(seg_row["revision"]),
-                    "current_type": seg_row["type"],
-                    "acoustic_revision": seg_row.get("acoustic_revision", 0),
-                    "audio_start_ms": seg_row.get("audio_start_ms"),
-                    "audio_end_ms": seg_row.get("audio_end_ms"),
-                    "needs_acoustic_classification": bool(needs_cls),
-                }
 
             previous = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source)).fetchone()
             if previous:
@@ -2383,6 +3080,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 key = mid + ":" + sid
                 row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
                 previous_segment = json.loads(row[0]) if row else None
+                promoted_ephemeral_interim = False
+                if previous_segment is None:
+                    with self._ephemeral_lock:
+                        mem_prev = (self._ephemeral_interims.get(mid) or {}).get(sid)
+                        if mem_prev is None and m["state"] == "ended":
+                            tail_entry = self._ended_interim_tails.get(mid)
+                            if tail_entry is not None and tail_entry[0] >= time.time():
+                                mem_prev = tail_entry[1].get(sid)
+                    if mem_prev is not None:
+                        previous_segment = dict(mem_prev)
+                        promoted_ephemeral_interim = True
+                elif previous_segment.get("type") == "transcript.interim":
+                    with self._ephemeral_lock:
+                        mem_prev = (self._ephemeral_interims.get(mid) or {}).get(sid)
+                    if mem_prev is not None and mem_prev["revision"] > previous_segment["revision"]:
+                        previous_segment = dict(mem_prev)
+                clear_interim_sid = sid
                 if previous_segment is None and value.code == "fallback_unrefined":
                     return {"type": value.type, "accepted": True, **_transcript_meta(None, needs_cls=False)}
                 require(m["state"] != "ended" or previous_segment is not None, "结束后只接受已有片段的尾部修订", 409)
@@ -2470,6 +3184,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if previous_segment and previous_segment["type"] != "transcript.interim":
                     segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
                 self.store._put(db, "wb_segment", key, segment)
+                if (promoted_ephemeral_interim
+                        and value.type == "transcript.final"
+                        and getattr(self.store, "_minutes_restore_fence", None) is not None):
+                    db.execute(
+                        "UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1"
+                    )
                 if (previous_segment and previous_segment.get("type") == "transcript.final"
                         and (value.type != "transcript.final" or not same_audio)
                         and (speakers := getattr(self, "speaker_local", None))):
@@ -2598,7 +3318,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     self._invalidate_claim_audit(db, m)
             if value.type == "audio.recording" and m["state"] == "ended":
                 invalidate_reading(m, source_changed=False)
-            self._save(db, m)
+            is_pure_live_final = bool(
+                home_sig_before is not None
+                and is_transcript
+                and value.type == "transcript.final"
+                and value.source != "file"
+                and m["state"] == "active"
+                and (previous_segment is None or previous_segment["type"] == "transcript.interim")
+                and not (
+                    m.get("transcript_reading")
+                    and m.get("input_kind") == "audio_file"
+                    and m.get("audio_import", {}).get("state") == "completed"
+                )
+            )
+            self._save(db, m, flush_ephemeral_level=not is_pure_live_final)
+            if is_pure_live_final:
+                self._tx_delta_local.scope = "transcript_final_only"
+                self._interim_write_local.home_unchanged = (self._home_meeting_sig(m) == home_sig_before)
+            if clear_interim_sid is not None:
+                sid_to_clear = clear_interim_sid
+                self.store.notify_after_commit(db, lambda: self._clear_ephemeral_interim(mid, sid_to_clear))
             if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
                 new_revs = {sid: segment["revision"]}
                 is_pass2_upgrade = (
@@ -3014,7 +3753,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["coordinator_state"] = "idle"
                 m.pop("coordinator_retry", None)
                 self._clear_ephemeral_level(mid)
-                m.update(state="ended", ended_at=time.time(), capture={"status": "stopped"})
+                ended_at = time.time()
+                m.update(state="ended", ended_at=ended_at, capture={"status": "stopped"})
+                self.store.notify_after_commit(db, lambda: self._retire_ephemeral_interims_on_end(mid, ended_at))
                 enroll_reading(m, "live")
                 self._schedule_merged_audio_if_needed(m)
             else:
@@ -3434,6 +4175,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     cutoff = now - 300
                     for stale_k in [k for k, v in self._ephemeral_model_deltas.items() if k != key and v.get("updated_at", 0) < cutoff]:
                         self._ephemeral_model_deltas.pop(stale_k, None)
+                self._ephemeral_q_seq[m["id"]] = self._ephemeral_q_seq.get(m["id"], 0) + 1
                 self._bump_ephemeral(m["id"])
             return
         with self.store.transaction() as db:
@@ -4028,6 +4770,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.publish(did)
         with self._ephemeral_lock:
             self._ephemeral_levels.clear()
+            self._ephemeral_interims.clear()
+            self._interim_seq.clear()
+            self._ended_interim_tails.clear()
+            self._ephemeral_q_seq.clear()
             self._ephemeral_model_deltas.clear()
             self._ephemeral_seq.clear()
             self._retrans_token_cache.clear()

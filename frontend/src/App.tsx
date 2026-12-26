@@ -47,9 +47,12 @@ import {
 } from './components/dialogs/ContentDialogs'
 import { ApiError, clearApiEtagCache, createApiClient } from './lib/api'
 import {
+  formatDeltaCursorQuery,
   isRefining,
   mergeDeduplicatedSegments,
   mergeLiveVisibleSegments,
+  mergeSnapshotDelta,
+  parseDeltaCursorHeader,
   pendingRefinements,
   reconcileSnapshotForPoll,
   segmentEventSeq,
@@ -106,6 +109,8 @@ import type {
   SceneGateState,
   ServiceSettingsResponse,
   SettingsTabKey,
+  SnapshotDeltaCursor,
+  SnapshotDeltaPayload,
   ThemePreference,
   TranscriptSegment,
 } from './lib/types'
@@ -508,6 +513,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
   const lastRawSnapshotRef = useRef<MeetingSnapshot | null>(null)
+  const snapshotDeltaCursorRef = useRef<{ meetingId: string; cursor: SnapshotDeltaCursor } | null>(null)
   snapshotRef.current = snapshot
   const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
   const [snapshotFailed, setSnapshotFailed] = useState(false)
@@ -1187,6 +1193,7 @@ export function App() {
     snapshotInFlightRef.current = null
     snapshotRef.current = null
     lastRawSnapshotRef.current = null
+    snapshotDeltaCursorRef.current = null
     evidenceReadyRef.current = false
     summaryReqSeqRef.current += 1
     summaryInFlightRef.current = null
@@ -1350,6 +1357,7 @@ export function App() {
       setPendingQuestions(new Set())
       snapshotRef.current = null
       lastRawSnapshotRef.current = null
+      snapshotDeltaCursorRef.current = null
       setSnapshot(null)
     }
     return () => {
@@ -1424,9 +1432,38 @@ export function App() {
       lastSnapshotPollAtRef.current = Date.now()
       if (showSpinner) setSnapshotFailed(false)
       try {
-        const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`, {
-          isCurrent, onServerTime: syncServerClock,
-          snapshotPoll: !showSpinner && snapshotRef.current?.meeting.id === mid,
+        const baseSnapshotPath = `/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`
+        const prevSnapBeforeReq = snapshotRef.current
+        const heldCursor = snapshotDeltaCursorRef.current
+        const useDelta =
+          !showSpinner &&
+          prevSnapBeforeReq?.meeting.id === mid &&
+          heldCursor?.meetingId === mid
+        const requestPath = useDelta
+          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(heldCursor.cursor)}`
+          : baseSnapshotPath
+        const data = await api<MeetingSnapshot>(requestPath, {
+          isCurrent,
+          onServerTime: syncServerClock,
+          snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
+          etagCacheKey: baseSnapshotPath,
+          transformForCache: (raw, prevCached, headers) => {
+            const headerCursor = parseDeltaCursorHeader(headers.get('X-Vera-Delta-Cursor'))
+            const baseline =
+              (snapshotRef.current?.meeting.id === mid ? snapshotRef.current : null) ??
+              ((prevCached as MeetingSnapshot | null)?.meeting?.id === mid
+                ? (prevCached as MeetingSnapshot)
+                : null)
+            const merged = mergeSnapshotDelta(
+              baseline,
+              raw as MeetingSnapshot | SnapshotDeltaPayload,
+            )
+            const nextCursor = merged.cursor ?? headerCursor
+            snapshotDeltaCursorRef.current = nextCursor
+              ? { meetingId: mid, cursor: nextCursor }
+              : null
+            return merged.snapshot
+          },
         })
         if (!isCurrent()) return
         if (data.meeting.id !== mid) throw new Error('会议不匹配')
@@ -1480,6 +1517,7 @@ export function App() {
         }
       } catch (error) {
         if (isCurrent()) {
+          snapshotDeltaCursorRef.current = null
           if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
             dropDeletedMeetingView(mid, error.details.deletion_state === 'deleting' ? 'deleting' : 'delete_failed')
             void loadHome().catch(() => setHomeRefreshFailed(true))
