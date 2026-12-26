@@ -1,3 +1,4 @@
+from functools import lru_cache
 import math
 import os
 from pathlib import Path
@@ -12,6 +13,22 @@ import wave
 from live import workbench_audio_codec as codec
 
 
+@lru_cache(maxsize=8)
+def _cached_track_fixture(rate: int, channels: int, frames: int) -> tuple[tuple[int, ...], bytes]:
+    # A different frequency in each channel catches dropped or swapped inputs.
+    samples = tuple(int(10000 * math.sin(i * (c + 1) * 2 * math.pi * 440 / rate))
+                    for i in range(frames) for c in range(channels))
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        wav = root / 'fixture.wav'
+        caf = root / 'source.caf'
+        with wave.open(str(wav), 'wb') as stream:
+            stream.setparams((channels, 2, rate, 0, 'NONE', ''))
+            stream.writeframes(struct.pack(f'<{len(samples)}h', *samples))
+        subprocess.run(['/usr/bin/afconvert', '-f', 'caff', '-d', 'LEF32', wav, caf], check=True)
+        return samples, caf.read_bytes()
+
+
 @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/afconvert').is_file(), 'macOS Core Audio')
 class CaptureCodecTest(unittest.TestCase):
     def setUp(self):
@@ -22,15 +39,9 @@ class CaptureCodecTest(unittest.TestCase):
         self.dest = self.dir / 'verified.m4a'
 
     def make_track(self, rate=48000, channels=1, frames=48019):
-        # A different frequency in each channel catches dropped or swapped inputs.
-        samples = [int(10000 * math.sin(i * (c + 1) * 2 * math.pi * 440 / rate))
-                   for i in range(frames) for c in range(channels)]
-        wav = self.dir / 'fixture.wav'
-        with wave.open(str(wav), 'wb') as stream:
-            stream.setparams((channels, 2, rate, 0, 'NONE', ''))
-            stream.writeframes(struct.pack(f'<{len(samples)}h', *samples))
-        subprocess.run(['/usr/bin/afconvert', '-f', 'caff', '-d', 'LEF32', wav, self.source], check=True)
-        return samples
+        samples, caf_bytes = _cached_track_fixture(rate, channels, frames)
+        self.source.write_bytes(caf_bytes)
+        return list(samples)
 
     def test_real_round_trip_retains_each_channel_and_all_frames(self):
         for rate, ch in [(48000, 1), (44100, 2)]:

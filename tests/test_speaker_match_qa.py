@@ -4,7 +4,10 @@ The native response is a fixture stand-in in this Python suite; the separate
 native QA host must actually produce any candidate from the approved audio.
 """
 from array import array
+from functools import lru_cache
+import hashlib
 import math
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +20,35 @@ from live.speaker_attribution import register_speaker_attribution
 from live.speaker_match_qa import register_speaker_match_qa
 from tests import test_speaker_attribution as attribution
 from tests import test_speaker_profiles as profiles
+
+
+@lru_cache(maxsize=8)
+def _synthetic_caf_bytes(frequency: int, frames: int = 4 * 48_000) -> bytes:
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        original = root / "digital-fixture.wav"
+        encoded = root / "digital-fixture.caf"
+        with wave.open(str(original), "wb") as wav:
+            wav.setparams((1, 2, 48_000, 0, "NONE", ""))
+            wav.writeframes(array("h", (int(8000 * math.sin(2 * math.pi * frequency * i / 48_000)
+                                            * (0.7 + 0.2 * math.sin(i / 3710)))
+                                       for i in range(frames))).tobytes())
+        subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEF32", original, encoded], check=True)
+        return encoded.read_bytes()
+
+
+@lru_cache(maxsize=8)
+def _synthetic_verified_m4a(frequency: int, frames: int = 4 * 48_000) -> tuple[bytes, object]:
+    from live.workbench_audio_codec import encode_caf
+
+    caf_bytes = _synthetic_caf_bytes(frequency, frames)
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        src = root / "digital-fixture.caf"
+        dst = root / "digital-fixture.m4a"
+        src.write_bytes(caf_bytes)
+        verified = encode_caf(src, dst)
+        return dst.read_bytes(), verified
 
 
 def register_for_test(app, wb, body):
@@ -59,14 +91,7 @@ class ArchivedSpeakerMatchQATest(unittest.TestCase):
             meeting = self.wb.store._get(db, "wb_meeting", self.qa.mid)
             caf = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
         frames = 4 * 48_000
-        with tempfile.TemporaryDirectory() as scratch:
-            original = Path(scratch) / "digital-fixture.wav"
-            with wave.open(str(original), "wb") as wav:
-                wav.setparams((1, 2, 48_000, 0, "NONE", ""))
-                wav.writeframes(array("h", (int(8000 * math.sin(2 * math.pi * frequency * i / 48_000)
-                                                * (0.7 + 0.2 * math.sin(i / 3710)))
-                                           for i in range(frames))).tobytes())
-            subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEF32", original, caf], check=True)
+        caf.write_bytes(_synthetic_caf_bytes(frequency, frames))
         for seq, kind, extra in [(2, "audio.recording", {"state": "saved", "frames_received": frames, "audio_end_ms": 4000}),
                                  (3, "audio.status", {"state": "stopped"})]:
             self.qa.call("/internal"+self.qa.base+"/audio-events",
@@ -77,7 +102,23 @@ class ArchivedSpeakerMatchQATest(unittest.TestCase):
         if check_active:
             self.request(ref, status=404)
         self.qa.call(self.qa.base+"/controls", {"action": "end"})
-        self.wb.archive_recording(self.qa.mid, "track:microphone")
+        expected_hash = hashlib.sha256(_synthetic_caf_bytes(frequency, frames)).hexdigest()
+
+        def cached_encode(src, dest):
+            src_path, dest_path = Path(src), Path(dest)
+            if hashlib.sha256(src_path.read_bytes()).hexdigest() != expected_hash:
+                from live.workbench_audio_codec import encode_caf
+                return encode_caf(src_path, dest_path)
+            m4a_bytes, verified = _synthetic_verified_m4a(frequency, frames)
+            fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, m4a_bytes)
+            finally:
+                os.close(fd)
+            return verified
+
+        with patch("live.recording_archive.encode_caf", side_effect=cached_encode):
+            self.wb.archive_recording(self.qa.mid, "track:microphone")
         with self.wb.store.read_transaction() as db:
             meeting = self.wb.store._get(db, "wb_meeting", self.qa.mid)
             self.assertEqual(meeting["recordings"][0]["verified_track_archive"]["representation"]["kind"],

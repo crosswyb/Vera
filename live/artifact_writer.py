@@ -26,30 +26,59 @@ def stamp(created):
     return datetime.fromtimestamp(created).astimezone().strftime("%Y%m%d-%H%M%S")
 
 
+def _private_registry_file(path):
+    """Do not redirect the temporary file registry or chmod an unrelated file."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise PermissionError("暂存文件登记库必须是当前账号拥有的独立文件")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            current = os.fstat(fd)
+            if not os.path.samestat(info, current) or current.st_nlink != 1:
+                raise PermissionError("暂存文件登记库已变化")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    return info
+
+
 class ArtifactWriter:
     def __init__(self, root, registry_path=None, *, create_root=True):
         self.root = Path(root).expanduser().resolve() if create_root else Path(root).expanduser().absolute()
         if create_root:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.temporary_registry = Path(registry_path).expanduser().resolve() if registry_path is not None else self.path(".zsjh-temporary.sqlite3")
+        if registry_path is None:
+            self.temporary_registry = self.path(".zsjh-temporary.sqlite3")
+        else:
+            registry = Path(registry_path).expanduser()
+            self.temporary_registry = registry.parent.resolve() / registry.name
         self.temporary_registry.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._registry_lock = threading.Lock()
         self._registry_db = None
-        with self._registry_lock:
-            db = self._conn()
-            db.execute("CREATE TABLE IF NOT EXISTS temporary_files(path TEXT PRIMARY KEY, device INTEGER, inode INTEGER)")
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(self.temporary_registry) + suffix)
-            if p.exists():
-                p.chmod(0o600)
+        # Reserve the private 0600 registry path without eagerly opening SQLite/WAL
+        # until the first temporary file is registered or a non-empty registry is cleaned.
+        try:
+            fd = os.open(self.temporary_registry, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            _private_registry_file(self.temporary_registry)
+        else:
+            os.close(fd)
 
     def _conn(self):
         if self._registry_db is None:
+            _private_registry_file(self.temporary_registry)
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    _private_registry_file(Path(str(self.temporary_registry) + suffix))
+                except FileNotFoundError:
+                    pass
             db = sqlite3.connect(self.temporary_registry, timeout=10, isolation_level=None, check_same_thread=False)
             try:
                 db.execute("PRAGMA busy_timeout=10000")
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE IF NOT EXISTS temporary_files(path TEXT PRIMARY KEY, device INTEGER, inode INTEGER)")
             except BaseException:
                 db.close()
                 raise
@@ -85,6 +114,12 @@ class ArtifactWriter:
                     "已核定的目录只接受确切暂存文件", 409)
         removed = 0
         with self._registry_lock:
+            if self._registry_db is None:
+                try:
+                    if _private_registry_file(self.temporary_registry).st_size == 0:
+                        return 0
+                except FileNotFoundError:
+                    return 0
             db = self._conn()
             db.execute("PRAGMA secure_delete=ON")
             db.execute("BEGIN IMMEDIATE")

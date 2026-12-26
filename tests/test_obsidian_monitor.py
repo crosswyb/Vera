@@ -26,6 +26,8 @@ class BackgroundIndexTests(unittest.TestCase):
         self.app.config.update(TESTING=True)
         install(self.app, self.wb, init)
         self.s = register_obsidian(self.app, self.wb, lambda p, m: None)
+        self.s.index_monitor.settle = 0.02
+        self.s.index_monitor.poll_interval = 0.01
         self.addCleanup(self.s.close)
 
     def vault(self, name):
@@ -60,7 +62,7 @@ class BackgroundIndexTests(unittest.TestCase):
         while time.monotonic() < end:
             if func():
                 return
-            time.sleep(0.02)
+            time.sleep(0.005)
         self.fail("timed out waiting for observable background update")
 
     def test_authorized_start_and_two_vault_events_without_queries_revoke_close(self):
@@ -111,13 +113,14 @@ class BackgroundIndexTests(unittest.TestCase):
             count = sum(root == str(adir.parent) for root, _ in touched)
             anote.write_text("撤权之后")
             self.wait_for(lambda: a not in monitor.signals)
-            # Trigger and wait for an explicit full monitor scan cycle on the surviving vault
-            # instead of sleeping for a fixed duration.
+            # Require a full cycle and an observable update on the surviving
+            # vault. Platforms without kqueue use manifest reconciliation.
             scans_before = monitor.stats["scans"]
+            (bdir / "新乙.md").write_text("新乙再次更新")
             with monitor.condition:
-                monitor.schedule[b] = 0
+                monitor.generation += 1
                 monitor.condition.notify_all()
-            self.wait_for(lambda: monitor.stats["scans"] > scans_before)
+            self.wait_for(lambda: monitor.stats["scans"] > scans_before and "新乙再次更新" in self.indexed(b))
             self.assertEqual(
                 sum(root == str(adir.parent) for root, _ in touched), count
             )
@@ -140,6 +143,8 @@ class BackgroundIndexTests(unittest.TestCase):
         newer = Flask("resume")
         newer.config.update(TESTING=True)
         self.s = register_obsidian(newer, self.wb, lambda p, m: None)
+        self.s.index_monitor.settle = 0.02
+        self.s.index_monitor.poll_interval = 0.01
         self.addCleanup(self.s.close)
         self.wait_for(lambda: "停机修改" in self.indexed(v))
         m = self.s.index_monitor

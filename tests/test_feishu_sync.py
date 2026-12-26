@@ -51,6 +51,19 @@ class DeliveryQueueTests(unittest.TestCase):
     def latest(self):
         return self.sync.recent(self.owner)[0]
 
+    def test_automatic_wakeup_only_after_visible_commit_and_never_on_rollback(self):
+        self.configure()
+        observed = []
+        self.sync.on_work_available = lambda: observed.append(self.sync.recent(self.owner))
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction() as db:
+                self.sync.enqueue_saved(db, self.meeting, self.question, self.doc)
+                raise RuntimeError("rollback")
+        self.assertEqual(observed, [])
+        self.publish()
+        self.assertEqual(len(observed), 1)
+        self.assertEqual([job["state"] for job in observed[0]], ["queued"])
+
     def pending_card(self):
         self.configure()
         self.question.update(origin='coordinator', initial_request_kind='inferred', request_kind='inferred')
