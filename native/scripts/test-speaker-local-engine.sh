@@ -632,11 +632,15 @@ try:
     assert os.path.isdir(cache_dir), f"Expected deterministic cache dir: {cache_dir}"
     assert (stat.S_IMODE(os.lstat(cache_dir).st_mode) & 0o077) == 0, "Cache root must be 0700"
     slot_dirs = [d for d in os.listdir(cache_dir) if d.startswith(f"u{os.geteuid()}-")]
-    # Analytical FBank does not open FBank.mlmodelc. Check exact bundle names,
-    # not merely a slot count that an unrelated or duplicated entry can satisfy.
-    expected = {"ls_eend_dih3_step.mlmodelc", "Embedding.mlmodelc"}
+    # Analytical FBank and native LS-EEND do not open FBank.mlmodelc / ls_eend_dih3_step.mlmodelc
+    # via CoreML unless explicitly forced. Check exact bundle names, not merely a slot count.
+    expected = {"Embedding.mlmodelc"}
     if det_env.get("VERA_SPEAKER_COREML_FBANK") == "1":
         expected.add("FBank.mlmodelc")
+    backend = det_env.get("VERA_LSEEND_BACKEND", "").strip().lower()
+    if backend == "coreml" or (backend not in {"auto", "accelerate", "metal", "metal_fp16"}
+                               and det_env.get("VERA_LSEEND_COMPUTE_UNITS") == "ane"):
+        expected.add("ls_eend_dih3_step.mlmodelc")
     observed = set()
     for sd in slot_dirs:
         path = os.path.join(cache_dir, sd)

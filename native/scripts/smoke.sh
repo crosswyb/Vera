@@ -30,6 +30,11 @@ vera_build_cached_bin "NativePerfR5SpeakerParallelMmapSmoke" 1 "" "" \
             "$task_native_dir/Sources/SpeakerWorker/ProductionEngine.swift"
 "$VERA_CACHED_BIN"
 
+vera_build_cached_bin "NativePerfR7LSEENDSmoke" 1 "" "" \
+  --compile "$task_native_dir/scripts/NativePerfR7LSEENDSmoke.swift" \
+            "$task_native_dir/Sources/SpeakerWorker/ProductionEngine.swift"
+"$VERA_CACHED_BIN"
+
 vera_build_cached_bin "NativePerfR3AudioQwenSmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/NativePerfR3AudioQwenSmoke.swift" \
             "$task_native_dir/QwenASR/Sources/ZSJHQwenASR/QwenBPETokenizer.swift" \
