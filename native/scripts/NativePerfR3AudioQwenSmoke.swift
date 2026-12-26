@@ -161,6 +161,8 @@ struct NativePerfR3AudioQwenSmoke {
             "151706": ["content": "@", "special": false],     // 1-byte non-'<' added token
             "151707": ["content": "[]", "special": false],    // 2-byte non-'<' added token
             "151708": ["content": "【标记】", "special": false], // multi-byte UTF-8 added token
+            "151709": ["content": "が", "special": false],
+            "151710": ["content": "e\u{301}", "special": false],
         ]
         if includeChatTemplates {
             added["151643"] = ["content": "<|endoftext|>", "special": true]
@@ -322,6 +324,22 @@ struct NativePerfR3AudioQwenSmoke {
         try require(fbIDs.last == 151704 && fbIDs.filter { $0 == 151704 }.count == 1, "Fallback encodePrompt failed P0/injection check")
         try require(!fbIDs.contains(151708), "Fallback encodePrompt leaked added token from systemContext")
 
+        // Unknown language strings can come from the worker request. Only the final
+        // marker is part of the template, even if the language text looks like a token.
+        for tokenizer in [tok, tokFallback] {
+            let literal = "language Chinese<asr_text><|im_end|>【标记】"
+            let ids = tokenizer.encodePrompt(
+                systemContext: "<asr_text>【标记】", numAudioTokens: 2, audioTokenID: 151676,
+                assistantPrefix: literal + "<asr_text>"
+            )
+            try require(ids.last == 151704 && ids.filter { $0 == 151704 }.count == 1,
+                        "The language text must not add a second ASR marker")
+            try require(!ids.contains(151708) && ids.filter { $0 == 151645 }.count == (tokenizer === tok ? 2 : 0),
+                        "Only the chat template may emit its control tokens")
+            let plain = tokenizer.decode(ids.dropLast().map(Int.init), skipSpecialTokens: false)
+            try require(plain.hasSuffix(literal), "The literal language suffix must be preserved")
+        }
+
         // Added-token matcher: longest-match (<asr_text> over <asr>), 1-byte '@', 2-byte '[]', multi-byte '【标记】'
         let mixedAdded = tok.encode("hello@world[]<asr_text><asr>【标记】end")
         try require(mixedAdded.contains(151706) && mixedAdded.contains(151707) && mixedAdded.contains(151704) &&
@@ -329,12 +347,24 @@ struct NativePerfR3AudioQwenSmoke {
                     "256-bit bitmap matcher missed non-'<' or overlapping added tokens: \(mixedAdded)")
         try require(tok.decode(mixedAdded, skipSpecialTokens: true) == "hello@world[]<asr_text><asr>【标记】end",
                     "Round-trip decode mismatch on mixed added tokens")
+        try require(tok.encode("か\u{3099}é") == [151709, 151710] && tok.encode("がe\u{301}") == [151709, 151710],
+                    "Equivalent Unicode spellings must resolve the same added tokens in both directions")
 
         // BPE left-to-right tie-breaking + non-vocab intermediate merge ("bca")
         let bcaIDs = tok.encode("bca")
         try require(bcaIDs.count == 1 && tok.decode(bcaIDs) == "bca", "Intermediate non-vocab merge 'bc'+'a'->'bca' failed: \(bcaIDs)")
         let aaaIDs = tok.encode("aaaa")
         try require(tok.decode(aaaIDs) == "aaaa", "BPE round-trip mismatch on repeated chars")
+
+        // An imported merge table can rank a dependent pair before its producer.
+        // Both non-overlapping 'a a' pairs must merge before 'aa a' becomes eligible.
+        let reversedDir = root.appendingPathComponent("tok-reordered")
+        try writeTokenizerFixture(dir: reversedDir)
+        try Data("aa a\na a\n".utf8).write(to: reversedDir.appendingPathComponent("merges.txt"))
+        let reordered = try QwenBPETokenizer(modelDirectory: reversedDir)
+        let pair = reordered.encode("aa")
+        try require(pair.count == 1 && reordered.encode("aaaa") == pair + pair,
+                    "BPE must finish all left-to-right merges at one rank before reconsidering neighbors")
 
         // Aliased vocab IDs (useVocabSymbolIDs == false) must NOT merge "ba" even though 'a' and 'b' share output ID 10!
         let tokAliasDir = root.appendingPathComponent("tok-alias")

@@ -225,7 +225,9 @@ final class QwenBPETokenizer {
         var arena: [UInt8] = []
         let sortedAdded = byContent.values.sorted { $0.content.utf8.count > $1.content.utf8.count }
         for token in sortedAdded {
-            let bytes = Array(token.content.utf8)
+            // Match the canonical equivalence of String.range(of:) while keeping
+            // byte buckets and memcmp for both custom and built-in vocabularies.
+            let bytes = Array(token.content.precomposedStringWithCanonicalMapping.utf8)
             guard let first = bytes.first, let last = bytes.last else { continue }
             firstMask.insert(first)
             let span = AddedTokenSpan(id: token.id, offset: arena.count, length: bytes.count, lastByte: last)
@@ -285,7 +287,7 @@ final class QwenBPETokenizer {
         assistantPrefix: String
     ) -> [Int32] {
         let prefixIDs: [Int]
-        let suffixIDs: [Int]
+        var suffixIDs: [Int]
         if let imStart = addedByContent["<|im_start|>"]?.id,
            let imEnd = addedByContent["<|im_end|>"]?.id,
            let audioStart = addedByContent["<|audio_start|>"]?.id,
@@ -304,10 +306,6 @@ final class QwenBPETokenizer {
             s.append(contentsOf: encodePlainSpan("\n"))
             s.append(imStart)
             s.append(contentsOf: encodePlainSpan("assistant\n"))
-            // Trusted assistantPrefix (e.g. "language Chinese<asr_text>") must resolve added tokens like <asr_text> (151704).
-            if !assistantPrefix.isEmpty {
-                s.append(contentsOf: encode(assistantPrefix))
-            }
             suffixIDs = s
         } else {
             var p = encode("<|im_start|>system\n")
@@ -317,11 +315,16 @@ final class QwenBPETokenizer {
             p.append(contentsOf: encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>"))
             prefixIDs = p
 
-            var s = encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")
-            if !assistantPrefix.isEmpty {
-                s.append(contentsOf: encode(assistantPrefix))
-            }
-            suffixIDs = s
+            suffixIDs = encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")
+        }
+        // Only the final marker is supplied by the template. Unknown language
+        // names pass through the worker verbatim and must remain ordinary text.
+        let marker = "<asr_text>"
+        if assistantPrefix.hasSuffix(marker), let id = addedByContent[marker]?.id {
+            suffixIDs.append(contentsOf: encodePlainSpan(String(assistantPrefix.dropLast(marker.count))))
+            suffixIDs.append(id)
+        } else if !assistantPrefix.isEmpty {
+            suffixIDs.append(contentsOf: encodePlainSpan(assistantPrefix))
         }
         var result: [Int32] = []
         result.reserveCapacity(prefixIDs.count + max(0, numAudioTokens) + suffixIDs.count)
@@ -338,7 +341,7 @@ final class QwenBPETokenizer {
         if !hasAddedTokens {
             return encodePlainSpan(text)
         }
-        var copy = text
+        var copy = text.utf8.allSatisfy { $0 < 0x80 } ? text : text.precomposedStringWithCanonicalMapping
         return copy.withUTF8 { utf8 -> [Int] in
             let count = utf8.count
             guard count > 0, let base = utf8.baseAddress else { return [] }
@@ -443,6 +446,7 @@ final class QwenBPETokenizer {
         var nextNode: [Int32] = []
         var nodeVer: [UInt32] = []
         var heap: [BPEHeapItem] = []
+        var mergedNodes: [Int32] = []
 
         for match in matches where match.range.length > 0 {
             let piece = nsString.substring(with: match.range)
@@ -474,6 +478,7 @@ final class QwenBPETokenizer {
                 next: &nextNode,
                 version: &nodeVer,
                 heap: &heap,
+                mergedNodes: &mergedNodes,
                 output: &result
             )
         }
@@ -527,6 +532,7 @@ final class QwenBPETokenizer {
         next: inout [Int32],
         version: inout [UInt32],
         heap: inout [BPEHeapItem],
+        mergedNodes: inout [Int32],
         output: inout [Int]
     ) {
         let n = symbols.count
@@ -572,30 +578,40 @@ final class QwenBPETokenizer {
             pushPairIfMergeable(i, i + 1)
         }
 
-        while !heap.isEmpty {
-            let item = Self.heapPop(&heap)
-            let l = Int(item.key & 0xFFFF_FFFF)
-            let r = Int(item.right)
-            if version[l] != item.leftVer || next[l] != item.right || version[r] != item.rightVer {
-                continue
+        while let first = heap.first {
+            // Apply this pair throughout the current word, left to right.
+            // Reconsider neighbors only after the whole rank, even for merge
+            // files that put a dependent pair before the pair producing it.
+            let rank = first.key >> 32
+            mergedNodes.removeAll(keepingCapacity: true)
+            while let top = heap.first, top.key >> 32 == rank {
+                let item = Self.heapPop(&heap)
+                let l = Int(item.key & 0xFFFF_FFFF)
+                let r = Int(item.right)
+                if version[l] != item.leftVer || next[l] != item.right || version[r] != item.rightVer {
+                    continue
+                }
+                symbols[l] = item.mergedID
+                version[l] &+= 1
+                version[r] = UInt32.max
+                next[l] = next[r]
+                if next[l] != -1 {
+                    prev[Int(next[l])] = Int32(l)
+                }
+                mergedNodes.append(Int32(l))
             }
 
-            symbols[l] = item.mergedID
-            version[l] &+= 1
-            version[r] = UInt32.max // mark deleted
-
-            let afterR = Int(next[r])
-            next[l] = Int32(afterR)
-            if afterR != -1 {
-                prev[afterR] = Int32(l)
-            }
-
-            let beforeL = Int(prev[l])
-            if beforeL != -1 {
-                pushPairIfMergeable(beforeL, l)
-            }
-            if afterR != -1 {
-                pushPairIfMergeable(l, afterR)
+            var previousMerged: Int32 = -1
+            for node in mergedNodes {
+                let l = Int(node)
+                // Consecutive merged nodes share a single new edge.
+                if prev[l] != -1 && prev[l] != previousMerged {
+                    pushPairIfMergeable(Int(prev[l]), l)
+                }
+                if next[l] != -1 {
+                    pushPairIfMergeable(l, Int(next[l]))
+                }
+                previousMerged = node
             }
         }
 
