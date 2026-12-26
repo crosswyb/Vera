@@ -340,6 +340,31 @@ class MinutesFence(SpeakerRestoreFence):
                 f"CREATE TRIGGER IF NOT EXISTS wm_guard_pseq_vault_{ev} AFTER {ev} ON records WHEN {condition}"
                 f" BEGIN UPDATE {_SEQ_MARK} SET seq=seq+1 WHERE singleton=1; END"
             )
+        # Upgrade legacy ref-update triggers in place so pure transcript.interim -> transcript.interim
+        # live updates do not rotate the witness or stall concurrent readers on LOCK_EX, while
+        # preserving full rollback protection for interim->final, final->retracted, final edits, and deletions.
+        existing_ref_sql = {
+            row[0]: row[1] or ""
+            for row in db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                "AND name IN ('wm_guard_ref_update','wm_guard_ref_update_v2','wm_guard_ref_update_v3')"
+            )
+        }
+        for trg_name, trg_sql in existing_ref_sql.items():
+            if "'transcript.interim'" not in trg_sql:
+                db.execute(f"DROP TRIGGER IF EXISTS {trg_name}")
+
+        non_interim_seg_update = (
+            "NOT ("
+            "OLD.kind='wb_segment' AND NEW.kind='wb_segment' AND OLD.id=NEW.id "
+            "AND json_extract(OLD.data,'$.type')='transcript.interim' "
+            "AND json_extract(NEW.data,'$.type')='transcript.interim' "
+            "AND coalesce(json_extract(OLD.data,'$.retracted'),0)=0 "
+            "AND coalesce(json_extract(NEW.data,'$.retracted'),0)=0 "
+            "AND coalesce(json_extract(OLD.data,'$.transcript_disputed'),0)=0 "
+            "AND coalesce(json_extract(NEW.data,'$.transcript_disputed'),0)=0"
+            ")"
+        )
         # Advance witness token on security-relevant meeting/segment/member/attachment revocations
         # so rolling back SQLite alone cannot resurrect revoked permissions, retracted segments or deleted materials.
         db.execute(
@@ -350,7 +375,7 @@ class MinutesFence(SpeakerRestoreFence):
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
         db.execute(
-            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update AFTER UPDATE ON records
+            f"""CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update AFTER UPDATE ON records
             WHEN (OLD.kind='wb_meeting' AND (
                     OLD.kind<>NEW.kind OR OLD.id<>NEW.id
                     OR json_extract(OLD.data,'$.state') IS NOT json_extract(NEW.data,'$.state')
@@ -358,7 +383,7 @@ class MinutesFence(SpeakerRestoreFence):
                     OR json_extract(OLD.data,'$.project_id') IS NOT json_extract(NEW.data,'$.project_id')
                     OR json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')
                  ))
-              OR (OLD.kind='wb_segment' AND (
+              OR (OLD.kind='wb_segment' AND {non_interim_seg_update} AND (
                     OLD.kind<>NEW.kind OR OLD.id<>NEW.id
                     OR json_extract(OLD.data,'$.retracted') IS NOT json_extract(NEW.data,'$.retracted')
                     OR json_extract(OLD.data,'$.transcript_disputed') IS NOT json_extract(NEW.data,'$.transcript_disputed')
@@ -391,7 +416,7 @@ class MinutesFence(SpeakerRestoreFence):
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
         db.execute(
-            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v2 AFTER UPDATE ON records
+            f"""CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v2 AFTER UPDATE ON records
             WHEN (OLD.kind='wb_meeting' AND (
                     json_extract(OLD.data,'$.recordings') IS NOT json_extract(NEW.data,'$.recordings')
                     OR json_extract(OLD.data,'$.capture_epochs') IS NOT json_extract(NEW.data,'$.capture_epochs')
@@ -400,7 +425,7 @@ class MinutesFence(SpeakerRestoreFence):
                         AND json_extract(OLD.data,'$.output_root') IS NOT json_extract(NEW.data,'$.output_root')
                     )
                  ))
-              OR (OLD.kind='wb_segment' AND (
+              OR (OLD.kind='wb_segment' AND {non_interim_seg_update} AND (
                     json_extract(OLD.data,'$.audio_start_ms') IS NOT json_extract(NEW.data,'$.audio_start_ms')
                     OR json_extract(OLD.data,'$.audio_end_ms') IS NOT json_extract(NEW.data,'$.audio_end_ms')
                     OR json_extract(OLD.data,'$.capture_epoch') IS NOT json_extract(NEW.data,'$.capture_epoch')
@@ -436,8 +461,8 @@ class MinutesFence(SpeakerRestoreFence):
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
         db.execute(
-            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v3 AFTER UPDATE ON records
-            WHEN (OLD.kind='wb_segment' AND (
+            f"""CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v3 AFTER UPDATE ON records
+            WHEN (OLD.kind='wb_segment' AND {non_interim_seg_update} AND (
                     json_extract(OLD.data,'$.acoustic_revision') IS NOT json_extract(NEW.data,'$.acoustic_revision')
                     OR json_extract(OLD.data,'$.original_source') IS NOT json_extract(NEW.data,'$.original_source')
                  ))

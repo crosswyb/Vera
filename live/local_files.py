@@ -55,6 +55,27 @@ def require_private_state_directory(path):
             raise StateDirectoryError("Vera 无法确认状态目录的访问权限。")
 
 
+FINISHED_MEMORY_ASK_DISABLE_ENV = "VERA_DISABLE_FINISHED_MEMORY_ASK"
+
+
+def validate_finished_memory_ask_env(environ=None):
+    """Validate VERA_DISABLE_FINISHED_MEMORY_ASK ('0', '1', or unset).
+
+    Returns True when finished-artifact Ask reuse is disabled ('1'), False when
+    normal authorization applies ('0' or unset), and raises ValueError on any
+    other explicit value so malformed configuration never silently opens egress.
+    """
+    source = os.environ if environ is None else environ
+    raw = source.get(FINISHED_MEMORY_ASK_DISABLE_ENV)
+    if raw is None or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(
+        f"配置错误：{FINISHED_MEMORY_ASK_DISABLE_ENV} 仅接受精确值 0 或 1。"
+    )
+
+
 def private_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

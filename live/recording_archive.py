@@ -7,7 +7,9 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from live.store import LiveError, require
@@ -15,6 +17,9 @@ from live.workbench_audio_codec import AudioCodecError, encode_caf, merge_audio_
 
 
 VERIFIED_TRACK_AAC = 'verified_track_aac_v1'
+_LEGACY_IMPORT_DIGEST_CACHE = OrderedDict()
+_LEGACY_IMPORT_DIGEST_LOCK = threading.Lock()
+_LEGACY_IMPORT_DIGEST_MAX = 256
 
 
 def identity(path):
@@ -114,9 +119,27 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
             if original.get("original_path") == relative and original.get("import_id") == record.get("epoch"):
                 if original.get("audio_digest"):
                     if verify_legacy_import:
-                        with path.open("rb") as stream:
-                            if hashlib.file_digest(stream, "sha256").hexdigest() == original["audio_digest"]:
-                                expected = identity(path)
+                        expected_digest = original["audio_digest"]
+                        cache_key = (str(path.resolve()), current[0], current[1], current[2], current[3])
+                        with _LEGACY_IMPORT_DIGEST_LOCK:
+                            cached_digest = _LEGACY_IMPORT_DIGEST_CACHE.get(cache_key)
+                            if cached_digest is not None:
+                                _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
+                        if cached_digest is not None:
+                            if cached_digest == expected_digest:
+                                expected = current
+                        else:
+                            with path.open("rb") as stream:
+                                actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                            after = identity(path)
+                            if actual_digest == expected_digest:
+                                expected = after
+                                if after == current:
+                                    with _LEGACY_IMPORT_DIGEST_LOCK:
+                                        _LEGACY_IMPORT_DIGEST_CACHE[cache_key] = actual_digest
+                                        _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
+                                        while len(_LEGACY_IMPORT_DIGEST_CACHE) > _LEGACY_IMPORT_DIGEST_MAX:
+                                            _LEGACY_IMPORT_DIGEST_CACHE.popitem(last=False)
                 elif (
                     not has_explicit_receipt_key
                     and "closed_identity" not in record

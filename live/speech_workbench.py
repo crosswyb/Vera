@@ -48,7 +48,6 @@ class SpeechWorkbench:
         bindings = {(gap['capture_epoch'], gap.get('source')) for gap in gaps}
         failures, diagnostics = {}, {}
         rows = db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') "
-                          "NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') "
                           "IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap') ORDER BY seq",
                           (meeting['id'],))
         for row in rows:

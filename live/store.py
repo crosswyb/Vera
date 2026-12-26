@@ -6,6 +6,7 @@ re-enter through a lease, meeting generation and field-version check.
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -19,12 +20,15 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from live.contracts import AgentPlan, Operation
 from live.local_files import require_private_state_directory
 
 
 FIELDS = ("name", "constraint", "evidence", "pending", "decision", "rationale")
 SCHEMA_USER_VERSION = 2
+SQLITE_CACHE_SIZE_KIB = -8192
+SQLITE_WRITE_POOL_LIMIT = 1
+SQLITE_READ_POOL_LIMIT = 4
+SQLITE_CACHED_STATEMENTS = 512
 GHOST_REFERENCE_TABLES = (
     "wb_reference_fts",
     "wb_reference_fts_config",
@@ -127,10 +131,13 @@ class LiveStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         require_private_state_directory(self.path.parent)
         self.write_version = 0
+        self._auth_version = 0
+        self._auth_db_version = 0
         self._version_lock = threading.Lock()
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
+        self._read_conn_dv = {}
         self._auth_cache_version = -1
         self._auth_cache = {}
         self._member_acl_cache = {}
@@ -152,10 +159,12 @@ class LiveStore:
                 expected_indexes = {
                     "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
-                    "idx_events_non_interim_seq", "idx_records_seg_disputed",
+                    "idx_events_non_interim_seq", "idx_events_speech_diag", "idx_events_interim",
+                    "idx_records_seg_disputed",
                     "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
                     "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
-                    "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
+                    "idx_wb_m_audio_arch_pend", "idx_wb_m_audio_digest",
+                    "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
                     "idx_wb_seg_reordered", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
@@ -170,12 +179,17 @@ class LiveStore:
                     WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state ON records(json_extract(data,'$.summary.state'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state ON records(json_extract(data,'$.claim_audit.state'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state ON records(json_extract(data,'$.coordinator_state'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state ON records(json_extract(data,'$.merged_audio.state'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_active_del ON records(json_extract(data,'$.state'), id) WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audio_arch_pend ON records(json_extract(data,'$.audio_archive_pending'), id) WHERE kind='wb_meeting'")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_m_audio_digest
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.audio_import.audio_digest'), id)
+                    WHERE kind='wb_meeting' AND json_extract(data,'$.audio_import.audio_digest') IS NOT NULL""")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_no_output_root ON records(id) WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_recover_extra ON records(id) WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered
@@ -190,6 +204,9 @@ class LiveStore:
                 self.init_local_materials(db)
                 if not expected_indexes <= existing_indexes:
                     db.execute("ANALYZE")
+                auth_ver = self._read_auth_db_version(db)
+                if auth_ver is not None:
+                    self._auth_db_version = auth_ver
         self._chmod_files()
 
     @staticmethod
@@ -250,12 +267,15 @@ class LiveStore:
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS wb_segment_fts USING fts5(seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')")
         db.execute("CREATE TABLE IF NOT EXISTS wb_segment_fts_state(id TEXT PRIMARY KEY, dirty INTEGER NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_fts_dirty ON wb_segment_fts_state(dirty) WHERE dirty=1")
+        db.execute("CREATE TABLE IF NOT EXISTS wb_auth_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO wb_auth_meta VALUES(1, 0)")
 
         # Pure built-in SQL triggers using ON CONFLICT DO UPDATE (safe under outer ON CONFLICT statements).
         expected_triggers = {
             "trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2",
             "trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2",
-            "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
+            "trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5",
+            "trg_wb_auth_meta_ins", "trg_wb_auth_meta_upd", "trg_wb_auth_meta_del",
         }
         existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         triggers_rebuilt = not (expected_triggers <= existing_triggers)
@@ -266,6 +286,7 @@ class LiveStore:
                 "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
                 "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
                 "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
+                "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
                 *expected_triggers,
             ):
                 if legacy in existing_triggers:
@@ -298,27 +319,49 @@ class LiveStore:
             db.execute("CREATE TRIGGER trg_wb_d_meta_del_v2 AFTER DELETE ON records WHEN OLD.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id; END")
 
             seg_mid_expr = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END)"
-            s_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
+            s_meta_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
                 VALUES (NEW.id, {seg_mid_expr}, json_extract(NEW.data,'$.event_seq'),
                         json_extract(NEW.data,'$.type'), CASE WHEN json_extract(NEW.data,'$.transcript_disputed') THEN 1 ELSE 0 END,
                         length(coalesce(json_extract(NEW.data,'$.text'),'')))
                 ON CONFLICT(id) DO UPDATE SET
                     meeting_id=excluded.meeting_id, event_seq=excluded.event_seq, type=excluded.type,
-                    transcript_disputed=excluded.transcript_disputed, text_len=excluded.text_len;
-                INSERT INTO wb_segment_fts_state(id, dirty) VALUES (NEW.id, 1)
+                    transcript_disputed=excluded.transcript_disputed, text_len=excluded.text_len;"""
+            s_fts_dirty = """INSERT INTO wb_segment_fts_state(id, dirty)
+                SELECT NEW.id, 1 WHERE json_extract(NEW.data,'$.type')='transcript.final'
                 ON CONFLICT(id) DO UPDATE SET dirty=1;"""
-            db.execute(f"CREATE TRIGGER trg_wb_seg_meta_ins_v4 AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN {s_upsert} END")
-            db.execute(f"""CREATE TRIGGER trg_wb_seg_meta_upd_v4 AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
+            db.execute(
+                f"CREATE TRIGGER trg_wb_seg_meta_ins_v5 AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN "
+                f"{s_meta_upsert} {s_fts_dirty} END"
+            )
+            db.execute(f"""CREATE TRIGGER trg_wb_seg_meta_upd_v5 AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
                 DELETE FROM wb_segment_meta WHERE id=OLD.id AND OLD.id!=NEW.id;
                 DELETE FROM wb_segment_fts WHERE OLD.id!=NEW.id AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
                 DELETE FROM wb_segment_fts_state WHERE id=OLD.id AND OLD.id!=NEW.id;
-                {s_upsert}
+                {s_meta_upsert}
+                DELETE FROM wb_segment_fts
+                WHERE json_extract(OLD.data,'$.type')='transcript.final'
+                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
+                  AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=NEW.id);
+                DELETE FROM wb_segment_fts_state
+                WHERE json_extract(OLD.data,'$.type')='transcript.final'
+                  AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.final'
+                  AND id=NEW.id;
+                {s_fts_dirty}
             END""")
-            db.execute("""CREATE TRIGGER trg_wb_seg_meta_del_v4 AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
+            db.execute("""CREATE TRIGGER trg_wb_seg_meta_del_v5 AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
                 DELETE FROM wb_segment_meta WHERE id=OLD.id;
                 DELETE FROM wb_segment_fts WHERE rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
                 DELETE FROM wb_segment_fts_state WHERE id=OLD.id;
             END""")
+            db.execute("""CREATE TRIGGER trg_wb_auth_meta_ins AFTER INSERT ON records
+                WHEN NEW.kind IN ('member','credential')
+                BEGIN UPDATE wb_auth_meta SET version=version+1 WHERE singleton=1; END""")
+            db.execute("""CREATE TRIGGER trg_wb_auth_meta_upd AFTER UPDATE ON records
+                WHEN OLD.kind IN ('member','credential') OR NEW.kind IN ('member','credential')
+                BEGIN UPDATE wb_auth_meta SET version=version+1 WHERE singleton=1; END""")
+            db.execute("""CREATE TRIGGER trg_wb_auth_meta_del AFTER DELETE ON records
+                WHEN OLD.kind IN ('member','credential')
+                BEGIN UPDATE wb_auth_meta SET version=version+1 WHERE singleton=1; END""")
 
         if (triggers_rebuilt
                 or db.execute("SELECT COUNT(*) FROM wb_question_meta").fetchone()[0] != db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question'").fetchone()[0]):
@@ -349,10 +392,11 @@ class LiveStore:
                        json_extract(data,'$.type'), CASE WHEN json_extract(data,'$.transcript_disputed') THEN 1 ELSE 0 END,
                        length(coalesce(json_extract(data,'$.text'),''))
                 FROM records WHERE kind='wb_segment'""")
-        if triggers_rebuilt or db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0] != seg_count:
+        final_seg_count = db.execute("SELECT COUNT(*) FROM wb_segment_meta WHERE type='transcript.final'").fetchone()[0]
+        if triggers_rebuilt or db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0] != final_seg_count:
             db.execute("DELETE FROM wb_segment_fts")
             db.execute("DELETE FROM wb_segment_fts_state")
-            db.execute("INSERT INTO wb_segment_fts_state(id, dirty) SELECT id, 1 FROM records WHERE kind='wb_segment'")
+            db.execute("INSERT INTO wb_segment_fts_state(id, dirty) SELECT id, 1 FROM wb_segment_meta WHERE type='transcript.final'")
         LiveStore.sync_dirty_segment_fts(db)
 
     @staticmethod
@@ -369,10 +413,10 @@ class LiveStore:
             return 0
         for fts_rowid, state_id, seg_key, mid, seg_type, text in dirty_rows:
             db.execute("DELETE FROM wb_segment_fts WHERE rowid=?", (fts_rowid,))
-            if seg_key is None:
+            if seg_key is None or seg_type != "transcript.final":
                 db.execute("DELETE FROM wb_segment_fts_state WHERE rowid=?", (fts_rowid,))
                 continue
-            if seg_type == "transcript.final" and text:
+            if text:
                 tokens = fts_segment_tokens(text)
                 if tokens:
                     db.execute("INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) VALUES (?,?,?,?)",
@@ -461,12 +505,76 @@ class LiveStore:
             if p.exists():
                 p.chmod(0o600)
 
+    @staticmethod
+    def _sqlite_mmap_bytes():
+        raw = (os.environ.get("VERA_SQLITE_MMAP_MB") or "").strip()
+        if not raw:
+            return 0
+        try:
+            return max(0, min(1024, int(raw))) * 1024 * 1024
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _read_auth_db_version(db):
+        try:
+            row = db.execute("SELECT version FROM wb_auth_meta WHERE singleton=1").fetchone()
+            return int(row[0]) if row is not None else None
+        except sqlite3.DatabaseError:
+            return None
+
     def bump_write_version(self):
         with self._version_lock:
             self.write_version += 1
+
+    def bump_auth_version(self, db_version=None):
+        with self._version_lock:
+            self._auth_version += 1
+            if db_version is not None:
+                self._auth_db_version = db_version
             self._auth_cache_version = -1
             self._auth_cache.clear()
             self._member_acl_cache.clear()
+
+    def _sync_auth_version(self):
+        if sqlite3.connect is not _ORIG_SQLITE_CONNECT:
+            return False
+        db, poolable = self._acquire_conn(write=False)
+        reusable = poolable
+        try:
+            dv = db.execute("PRAGMA data_version").fetchone()[0]
+            with self._pool_lock:
+                last_dv = self._read_conn_dv.get(id(db))
+            if last_dv is not None and dv == last_dv:
+                return True
+            db_auth_ver = self._read_auth_db_version(db)
+            with self._pool_lock:
+                self._read_conn_dv[id(db)] = dv
+            if db_auth_ver is not None:
+                with self._version_lock:
+                    if db_auth_ver != self._auth_db_version:
+                        self._auth_version += 1
+                        self._auth_db_version = db_auth_ver
+                        self._auth_cache_version = -1
+                        self._auth_cache.clear()
+                        self._member_acl_cache.clear()
+            return True
+        except sqlite3.Error:
+            reusable = False
+            self.bump_auth_version()
+            return False
+        finally:
+            self._release_conn(db, write=False, reusable=reusable)
+
+    def cached_member(self, member_id):
+        if not self._sync_auth_version():
+            return None
+        with self._version_lock:
+            if self._auth_cache_version == self._auth_version:
+                member = self._member_acl_cache.get(member_id)
+                if member is not None:
+                    return dict(member)
+        return None
 
     def close(self):
         # End any owner-authorized local vault watch before recycling DB handles.
@@ -477,6 +585,7 @@ class LiveStore:
             conns = [*self._write_pool, *self._read_pool]
             self._write_pool.clear()
             self._read_pool.clear()
+            self._read_conn_dv.clear()
         for db in conns:
             try:
                 db.close()
@@ -496,10 +605,20 @@ class LiveStore:
                 pool = self._write_pool if write else self._read_pool
                 if pool:
                     return pool.pop(), True
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+        if patched_connect:
+            db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+        else:
+            db = sqlite3.connect(
+                self.path,
+                timeout=10,
+                isolation_level=None,
+                check_same_thread=False,
+                cached_statements=SQLITE_CACHED_STATEMENTS,
+            )
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA cache_size=-65536")
+            db.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
+            db.execute(f"PRAGMA mmap_size={self._sqlite_mmap_bytes()}")
             db.execute("PRAGMA temp_store=MEMORY")
             if write:
                 db.execute("PRAGMA foreign_keys=ON")
@@ -512,7 +631,7 @@ class LiveStore:
         return db, not patched_connect
 
     def _release_conn(self, db, write, reusable=True):
-        limit = 4 if write else 8
+        limit = SQLITE_WRITE_POOL_LIMIT if write else SQLITE_READ_POOL_LIMIT
         if write and reusable:
             try:
                 if db.execute("PRAGMA secure_delete").fetchone()[0]:
@@ -525,6 +644,11 @@ class LiveStore:
                 if len(pool) < limit:
                     pool.append(db)
                     return
+                if not write:
+                    self._read_conn_dv.pop(id(db), None)
+        elif not write:
+            with self._pool_lock:
+                self._read_conn_dv.pop(id(db), None)
         try:
             db.close()
         except sqlite3.Error:
@@ -547,15 +671,20 @@ class LiveStore:
             if speaker_fence is not None:
                 speaker_fence.seal(db)
             changes = db.total_changes - before_changes
+            after_auth_db_ver = self._read_auth_db_version(db) if changes > 0 else None
             if minutes_fence is None:
                 db.execute("COMMIT")
                 if changes > 0:
                     self.bump_write_version()
+                    if after_auth_db_ver is not None and after_auth_db_ver != self._auth_db_version:
+                        self.bump_auth_version(after_auth_db_ver)
             else:
                 with minutes_fence.committing(db):
                     db.execute("COMMIT")
                     if changes > 0:
                         self.bump_write_version()
+                        if after_auth_db_ver is not None and after_auth_db_ver != self._auth_db_version:
+                            self.bump_auth_version(after_auth_db_ver)
         except BaseException:
             try:
                 if db.in_transaction:
@@ -626,23 +755,27 @@ class LiveStore:
     def authenticate(self, token):
         require(isinstance(token, str) and 8 <= len(token) <= 512, "请先使用成员访问码登录", 401)
         key = hashlib.sha256(token.encode()).hexdigest()
-        ver = self.write_version
-        with self._version_lock:
-            if self._auth_cache_version == ver and key in self._auth_cache:
-                return dict(self._auth_cache[key])
+        cache_usable = self._sync_auth_version()
+        ver = self._auth_version
+        if cache_usable:
+            with self._version_lock:
+                if self._auth_cache_version == ver and key in self._auth_cache:
+                    return dict(self._auth_cache[key])
         with self.read_transaction() as db:
             row = db.execute("SELECT data FROM records WHERE kind='credential' AND id=?", (key,)).fetchone()
             require(row, "访问码无效或已撤销", 401)
             member = self._get(db, "member", json.loads(row[0])["member_id"])
             require(member["enabled"], "成员身份已停用", 401)
-            with self._version_lock:
-                if ver == self.write_version:
-                    if self._auth_cache_version != ver:
-                        self._auth_cache.clear()
-                        self._member_acl_cache.clear()
-                        self._auth_cache_version = ver
-                    self._auth_cache[key] = dict(member)
-                    self._member_acl_cache[member["id"]] = dict(member)
+            db_auth_ver = self._read_auth_db_version(db)
+            if cache_usable:
+                with self._version_lock:
+                    if ver == self._auth_version and (db_auth_ver is None or db_auth_ver == self._auth_db_version):
+                        if self._auth_cache_version != ver:
+                            self._auth_cache.clear()
+                            self._member_acl_cache.clear()
+                            self._auth_cache_version = ver
+                        self._auth_cache[key] = dict(member)
+                        self._member_acl_cache[member["id"]] = dict(member)
             return member
 
     def _acl(self, db, principal, project_id, roles=None):
@@ -938,6 +1071,7 @@ class LiveStore:
                     "context_window": {"first_seq": ev[0]["seq"] if ev else None, "last_seq": lease["basis_seq"], "bounded": True}}
 
     def commit_agent(self, principal, mid, lease_id, plan):
+        from live.contracts import AgentPlan, Operation
         plan = AgentPlan.model_validate(plan)
         with self.transaction() as db:
             m = self._get(db, "meeting", mid)
@@ -1056,6 +1190,7 @@ class LiveStore:
             e = self._append(db, m, uid("result"), "research.result", principal["id"], {"task_id": tid, "row_id": t["row_id"], "state": t["state"], "result": result}, semantic=t["state"] == "completed")
             # Result stays attached to the originating row/task, even after topic changes.
             if t["state"] == "completed":
+                from live.contracts import Operation
                 op = Operation(op_id="result-" + tid, row_id=t["row_id"], field="evidence", expected_field_version=t["basis_version"], value=str(result.get("summary", "未核实"))[:8000], evidence_refs=[e["id"]], meeting_id=m["id"])
                 self._apply(db, principal, a, op, m)
             self._put(db, "task", tid, t)

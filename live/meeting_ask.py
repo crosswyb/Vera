@@ -668,7 +668,7 @@ class MeetingAsk:
     def purge_meeting(self, db, mid, project):
         """Run inside the meeting deletion fence. In-flight readers must recheck it."""
         db.execute("PRAGMA secure_delete=ON")
-        db.execute(
+        affected_turn_rows = db.execute(
             """UPDATE records SET data=json_set(data,'$.status','forgotten','$.question','',
                  '$.meeting_id',NULL,'$.source','','$.topic','','$.answer','',
                  '$.answer_literals',json('[]'),'$.citations',json('[]'),
@@ -689,17 +689,11 @@ class MeetingAsk:
                                      WHERE auth.key=?))
                       OR (json_type(data,'$.source_meeting_ids')='array'
                           AND EXISTS(SELECT 1 FROM json_each(data,'$.source_meeting_ids') AS sm
-                                     WHERE sm.value=?)))""",
+                                     WHERE sm.value=?)))
+               RETURNING id""",
             (TURN_KIND, project, mid, mid, mid, mid, mid, mid, mid),
-        )
-        session_rows = db.execute(
-            "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.project')=?",
-            (SESSION_KIND, project),
         ).fetchall()
-        session_owners = {
-            sid: json.loads(raw_session).get("owner")
-            for sid, raw_session in session_rows
-        }
+        affected_sids = {row[0].split(":", 1)[0] for row in affected_turn_rows}
         artifact_rows = db.execute(
             """SELECT id, data FROM records
                WHERE kind=? AND json_extract(data,'$.project')=?
@@ -708,34 +702,71 @@ class MeetingAsk:
                  AND json_type(data,'$.artifact_receipt')!='null'""",
             (TURN_KIND, project),
         ).fetchall()
-        for row_id, raw_turn in artifact_rows:
-            rec = json.loads(raw_turn)
-            sid = row_id.split(":", 1)[0]
-            owner_id = session_owners.get(sid)
-            selection = self._stored_artifact_selection(
-                db, project, owner_id, rec.get("question", ""), rec.get("recipient", "")
-            )
-            if not selection or self._artifact_receipt(selection) != rec.get("artifact_receipt"):
-                rec.update(
-                    status="forgotten",
-                    question="",
-                    meeting_id=None,
-                    source="",
-                    topic="",
-                    answer="",
-                    answer_literals=[],
-                    citations=[],
-                    coverage=[],
-                    uncertainty=[],
-                    provenance=[],
-                    authorized_sources={},
-                    recipient="",
-                    source_meeting_ids=[],
+        session_map = {}
+        if artifact_rows:
+            artifact_sids = list({row_id.split(":", 1)[0] for row_id, _ in artifact_rows})
+            for i in range(0, len(artifact_sids), 400):
+                chunk = artifact_sids[i:i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for sid, raw_session in db.execute(
+                    f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                    (SESSION_KIND, *chunk),
+                ):
+                    session_map[sid] = raw_session
+            session_owners = {
+                sid: json.loads(raw_session).get("owner")
+                for sid, raw_session in session_map.items()
+            }
+            for row_id, raw_turn in artifact_rows:
+                rec = json.loads(raw_turn)
+                sid = row_id.split(":", 1)[0]
+                owner_id = session_owners.get(sid)
+                selection = self._stored_artifact_selection(
+                    db, project, owner_id, rec.get("question", ""), rec.get("recipient", "")
                 )
-                rec.pop("artifact_receipt", None)
-                rec.pop("artifact_ids", None)
-                self.store._put(db, TURN_KIND, row_id, rec)
-        for sid, raw_session in session_rows:
+                if not selection or self._artifact_receipt(selection) != rec.get("artifact_receipt"):
+                    rec.update(
+                        status="forgotten",
+                        question="",
+                        meeting_id=None,
+                        source="",
+                        topic="",
+                        answer="",
+                        answer_literals=[],
+                        citations=[],
+                        coverage=[],
+                        uncertainty=[],
+                        provenance=[],
+                        authorized_sources={},
+                        recipient="",
+                        source_meeting_ids=[],
+                    )
+                    rec.pop("artifact_receipt", None)
+                    rec.pop("artifact_ids", None)
+                    self.store._put(db, TURN_KIND, row_id, rec)
+                    affected_sids.add(sid)
+
+        candidate_sessions = {}
+        for sid, raw_session in db.execute(
+            """SELECT id, data FROM records
+               WHERE kind=? AND json_extract(data,'$.project')=?
+                 AND (json_extract(data,'$.meeting_id')=?
+                      OR json_extract(data,'$.meeting_binding.meeting_id')=?)""",
+            (SESSION_KIND, project, mid, mid),
+        ):
+            candidate_sessions[sid] = raw_session
+        missing_sids = [sid for sid in affected_sids if sid not in candidate_sessions]
+        for i in range(0, len(missing_sids), 400):
+            chunk = missing_sids[i:i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for sid, raw_session in db.execute(
+                f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                (SESSION_KIND, *chunk),
+            ):
+                if json.loads(raw_session).get("project") == project:
+                    candidate_sessions[sid] = raw_session
+
+        for sid, raw_session in candidate_sessions.items():
             saved = json.loads(raw_session)
             bound_to_mid = (
                 saved.get("meeting_id") == mid
