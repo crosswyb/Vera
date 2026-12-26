@@ -13,6 +13,8 @@
 //
 // COPY THIS FILE VERBATIM. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { currentThemeEpoch } from './theme-signature'
+
 type Box = { x: number; y: number; w: number; h: number }
 type Drawable = HTMLImageElement | HTMLCanvasElement | HTMLVideoElement
 
@@ -718,12 +720,212 @@ function localeOf(lang: string) {
   return is
 }
 
+type CssPinInfo = {
+  /** True when a stylesheet threw SecurityError or had an unparseable pin selector, requiring viewport fallback. */
+  fallback: boolean
+  /** Combined selector for stylesheet-declared `position: fixed | sticky` rules (excluding `.fixed` / `.sticky`). */
+  pinSelector: string
+}
+
+type SheetStamp = {
+  sheet: CSSStyleSheet
+  disabled: boolean
+  blocked: boolean
+  count: number
+  first: CSSRule | null
+  last: CSSRule | null
+  nested: Array<{ rules: CSSRuleList; count: number; first: CSSRule | null; last: CSSRule | null }>
+}
+
+const cssPinCache = new WeakMap<Document, { stamps: SheetStamp[]; info: CssPinInfo }>()
+const PSEUDO_ELEMENT_RE = /::|:(?:before|after|first-line|first-letter)\b/i
+
+function splitSelectorList(text: string): string[] {
+  const out: string[] = []
+  let paren = 0
+  let bracket = 0
+  let quote = ''
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === '\\') i++
+      else if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '(') paren++
+    else if (ch === ')' && paren > 0) paren--
+    else if (ch === '[') bracket++
+    else if (ch === ']' && bracket > 0) bracket--
+    else if (ch === ',' && paren === 0 && bracket === 0) {
+      const part = text.slice(start, i).trim()
+      if (part) out.push(part)
+      start = i + 1
+    }
+  }
+  const tail = text.slice(start).trim()
+  if (tail) out.push(tail)
+  return out
+}
+
+function combineNestedSelector(parent: string, child: string): string {
+  if (!parent) return child
+  const parents = splitSelectorList(parent)
+  const children = splitSelectorList(child)
+  const out: string[] = []
+  for (const p of parents) {
+    for (const c of children) {
+      out.push(c.includes('&') ? c.replace(/&/g, `:is(${p})`) : `${p} ${c}`)
+    }
+  }
+  return out.join(', ')
+}
+
+function collectDocumentSheets(doc: Document): CSSStyleSheet[] {
+  const sheets: CSSStyleSheet[] = []
+  const list = doc.styleSheets
+  if (list) {
+    for (let i = 0; i < list.length; i++) sheets.push(list[i])
+  }
+  const adopted = (doc as Document & { adoptedStyleSheets?: readonly CSSStyleSheet[] }).adoptedStyleSheets
+  if (adopted && adopted.length) {
+    for (let i = 0; i < adopted.length; i++) sheets.push(adopted[i])
+  }
+  return sheets
+}
+
+function stampMatches(sheets: CSSStyleSheet[], prev: SheetStamp[]): boolean {
+  if (sheets.length !== prev.length) return false
+  for (let i = 0; i < sheets.length; i++) {
+    const sheet = sheets[i]
+    const entry = prev[i]
+    if (sheet !== entry.sheet || Boolean(sheet.disabled) !== entry.disabled) return false
+    if (entry.disabled) continue
+    let rules: CSSRuleList
+    try {
+      rules = sheet.cssRules
+    } catch {
+      if (!entry.blocked) return false
+      continue
+    }
+    if (entry.blocked) return false
+    const len = rules.length
+    if (len !== entry.count) return false
+    if (len > 0 && (rules[0] !== entry.first || rules[len - 1] !== entry.last)) return false
+    // A nested @supports/@media list can mutate without changing any ancestor.
+    // CSSRuleList is live, so retain each group's list instead of scanning the top level again.
+    for (const group of entry.nested) {
+      const n = group.rules.length
+      if (n !== group.count) return false
+      if (n > 0 && (group.rules[0] !== group.first || group.rules[n - 1] !== group.last)) return false
+    }
+  }
+  return true
+}
+
+/**
+ * Scans same-origin stylesheets once (recursing `@media`, `@layer`, `@supports`, `@container`,
+ * `@scope`, `@import`, and nested style rules) for rules declaring `position: fixed | sticky`.
+ * Invalidates automatically when sheets or rule lists change, and falls back to viewport-wide
+ * pin discovery if any stylesheet throws `SecurityError`.
+ */
+function getCssPinInfo(doc: Document): CssPinInfo {
+  const sheets = collectDocumentSheets(doc)
+  const cached = cssPinCache.get(doc)
+  if (cached && stampMatches(sheets, cached.stamps)) return cached.info
+
+  let fallback = false
+  const selectors = new Set<string>()
+  const stamps: SheetStamp[] = []
+  const probe = doc.createElement('div')
+
+  const addSelectors = (raw: string, parent: string) => {
+    const combined = combineNestedSelector(parent, raw)
+    for (const sel of splitSelectorList(combined)) {
+      if (!sel || sel === '.fixed' || sel === '.sticky') continue
+      if (PSEUDO_ELEMENT_RE.test(sel)) continue
+      if (selectors.has(sel)) continue
+      try {
+        probe.matches(sel)
+        selectors.add(sel)
+      } catch {
+        fallback = true
+      }
+    }
+  }
+
+  const walkRules = (rules: CSSRuleList, nested: SheetStamp['nested'], parent = '') => {
+    const descend = (sub: CSSRuleList, scope: string) => {
+      const count = sub.length
+      nested.push({ rules: sub, count, first: sub[0] ?? null, last: sub[count - 1] ?? null })
+      if (count) walkRules(sub, nested, scope)
+    }
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i] as CSSRule & {
+        selectorText?: string
+        style?: CSSStyleDeclaration
+        cssRules?: CSSRuleList
+        styleSheet?: CSSStyleSheet | null
+      }
+      if (rule.type === 7) continue // KEYFRAMES_RULE
+      if (rule.styleSheet) {
+        try {
+          descend(rule.styleSheet.cssRules, parent)
+        } catch {
+          fallback = true
+        }
+        continue
+      }
+      if (typeof rule.selectorText === 'string' && rule.style) {
+        const pos = rule.style.position
+        if (pos === 'fixed' || pos === 'sticky' || pos === '-webkit-sticky' || pos?.includes('var(')) {
+          addSelectors(rule.selectorText, parent)
+        }
+        if (rule.cssRules && rule.cssRules.length > 0) {
+          descend(rule.cssRules, combineNestedSelector(parent, rule.selectorText))
+        }
+      } else if (rule.cssRules) {
+        descend(rule.cssRules, parent)
+      }
+    }
+  }
+
+  for (const sheet of sheets) {
+    if (sheet.disabled) {
+      stamps.push({ sheet, disabled: true, blocked: false, count: 0, first: null, last: null, nested: [] })
+      continue
+    }
+    let rules: CSSRuleList
+    try {
+      rules = sheet.cssRules
+    } catch {
+      fallback = true
+      stamps.push({ sheet, disabled: false, blocked: true, count: 0, first: null, last: null, nested: [] })
+      continue
+    }
+    const len = rules.length
+    const nested: SheetStamp['nested'] = []
+    stamps.push({
+      sheet,
+      disabled: false,
+      blocked: false,
+      count: len,
+      first: len > 0 ? rules[0] : null,
+      last: len > 0 ? rules[len - 1] : null,
+      nested,
+    })
+    walkRules(rules, nested)
+  }
+
+  const info: CssPinInfo = { fallback, pinSelector: [...selectors].join(', ') }
+  cssPinCache.set(doc, { stamps, info })
+  return info
+}
+
 export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: DomSnapshotOptions) {
   const { origin, region, pinnedIn, skip, onStale, found } = options
-  const cacheKey = stripSwitchingClass(
-    options.cacheKey ??
-      `${document.documentElement.className}|${document.documentElement.getAttribute('data-theme') ?? ''}`,
-  )
+  const cacheKey = options.cacheKey == null ? currentThemeEpoch() : stripSwitchingClass(options.cacheKey)
   const originX = origin.left
   const originY = origin.top
   type RectLike = { left: number; top: number; right: number; bottom: number }
@@ -751,18 +953,33 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     return !!style.willChange && /\b(transform|perspective|filter|backdrop-filter|contain|translate|rotate|scale)\b/.test(style.willChange)
   }
   // Off-screen wrappers can have positioned descendants inside the region.
-  // Index Vera's positioning utilities and inline anchors once per snapshot,
-  // keeping ordinary rows out of style inspection even when tracking pins.
+  // Index Vera's positioning utilities, inline anchors, and cached stylesheet pin
+  // selectors once per snapshot, keeping ordinary viewport rows out of style inspection.
+  const cssPins = getCssPinInfo(root.ownerDocument ?? document)
+  const baseEscapeSelector = '.fixed, .sticky, .absolute, [style*="fixed"], [style*="sticky"], [style*="absolute"]'
+  const escapeSelector = cssPins.pinSelector ? `${baseEscapeSelector}, ${cssPins.pinSelector}` : baseEscapeSelector
   let escapePaths: Set<Element> | undefined
   const pinCandidate = (node: Element) => {
     const position = (node as HTMLElement).style?.position
-    return position === 'fixed' || position === 'sticky' || node.classList.contains('fixed') || node.classList.contains('sticky')
+    if (position === 'fixed' || position === 'sticky' || node.classList.contains('fixed') || node.classList.contains('sticky')) return true
+    if (!cssPins.pinSelector) return false
+    try {
+      return node.matches(cssPins.pinSelector)
+    } catch {
+      return false
+    }
   }
   const mayEscape = (node: Element) => {
     if (!node.childElementCount) return (!region || !!found) && pinCandidate(node)
     if (!escapePaths) {
       escapePaths = new Set()
-      for (const el of root.querySelectorAll('.fixed, .sticky, .absolute, [style*="fixed"], [style*="sticky"], [style*="absolute"]')) {
+      let matches: NodeListOf<Element>
+      try {
+        matches = root.querySelectorAll(escapeSelector)
+      } catch {
+        matches = root.querySelectorAll(baseEscapeSelector)
+      }
+      for (const el of matches) {
         if (region && !(found && pinCandidate(el)) && !hits(el.getBoundingClientRect(), region)) continue
         for (let at: Element | null = el; at && at !== root && !escapePaths.has(at); at = at.parentElement) {
           escapePaths.add(at)
@@ -840,9 +1057,9 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         const rect = node.getBoundingClientRect()
         const empty = isEmpty(rect)
         const outside = !empty && !hits(rect, region ?? childClip)
-        // A CSS-only sticky header in the viewport must still be tracked for
-        // later scrolls. Rows beyond the viewport keep the cheap bounds check.
-        if (outside && !(viewport && hits(rect, viewport)) && !mayEscape(node)) continue
+        // Non-pin viewport nodes outside the glass region are culled cleanly once
+        // stylesheet pin rules are indexed; fall back to viewport scan on SecurityError.
+        if (outside && !(cssPins.fallback && viewport && hits(rect, viewport)) && !mayEscape(node)) continue
         // A clipped leaf explicitly positioned in normal flow cannot host
         // escaping descendants. Keep visible wrappers for CSS-only pins.
         if (!empty && !node.childElementCount && !hits(rect, childClip) && (node as HTMLElement).style?.position === 'relative') continue

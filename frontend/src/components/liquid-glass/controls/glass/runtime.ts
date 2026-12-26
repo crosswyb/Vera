@@ -513,17 +513,18 @@ async function createRuntime() {
     attributeFilter: ['data-theme'],
     subtree: true,
   })
-  // class="dark" is only watched on <html> (a subtree class watch would fire on every re-render).
-  // Ignore pure transient `vera-theme-switching` toggles so next-frame cleanup does not repaint twice.
-  const stripSwitching = (cls: string) =>
-    cls.includes('vera-theme-switching')
-      ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
-      : cls
-  let lastHtmlClass = stripSwitching(document.documentElement.className)
+  // class="dark" is only watched on <html> (a subtree class watch would fire on every re-render);
+  // strip transient `vera-theme-switching` so theme switches do not trigger a duplicate redraw.
+  const rootClassSig = () =>
+    document.documentElement.className
+      .split(/\s+/)
+      .filter((tok) => tok && tok !== 'vera-theme-switching')
+      .join(' ')
+  let lastRootClass = rootClassSig()
   new MutationObserver(() => {
-    const nextClass = stripSwitching(document.documentElement.className)
-    if (nextClass === lastHtmlClass) return
-    lastHtmlClass = nextClass
+    const next = rootClassSig()
+    if (next === lastRootClass) return
+    lastRootClass = next
     themeChanged()
   }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
 
@@ -545,7 +546,29 @@ async function createRuntime() {
 
   // Cursor light, shared by every view. `mix` fades in on the first move and out when the
   // pointer leaves the window, so touch-only or idle pages keep the original fixed lighting.
+  const CURSOR_LIGHT_FULL = 200
+  const CURSOR_LIGHT_FAR = 320
+  const isInert = (v: View) => !!v.canvas.parentElement?.closest('[inert], [aria-hidden="true"]')
+  const proximityOf = (dx: number, dy: number, hx: number, hy: number) => {
+    const ex = Math.max(0, Math.abs(dx) - hx)
+    const ey = Math.max(0, Math.abs(dy) - hy)
+    const d = Math.hypot(ex, ey)
+    if (d <= CURSOR_LIGHT_FULL) return 1
+    if (d >= CURSOR_LIGHT_FAR) return 0
+    const t = (d - CURSOR_LIGHT_FULL) / (CURSOR_LIGHT_FAR - CURSOR_LIGHT_FULL)
+    return 1 - t * t * (3 - 2 * t)
+  }
   const pointer = { x: 0, y: 0, active: false, moved: false, mix: 0 }
+  const wantsCursorLight = (v: View) => {
+    if (!v.visible || isInert(v)) return false
+    const spec = v.spec()
+    if (!spec.cursorLight) return false
+    if (v.u.lightMix > 0) return true
+    const rect = v.canvas.getBoundingClientRect()
+    const dx = pointer.x - (rect.left + v.lensX * spec.unit)
+    const dy = pointer.y - (rect.top + v.lensY * spec.unit)
+    return proximityOf(dx, dy, v.lensHx * spec.unit, v.lensHy * spec.unit) > 0
+  }
   window.addEventListener(
     'pointermove',
     (e) => {
@@ -553,16 +576,37 @@ async function createRuntime() {
       pointer.y = e.clientY
       pointer.active = true
       if (views.size === 0) return
+      let anyActive = beam.id !== -1
+      if (!anyActive) {
+        for (const v of views) {
+          if (wantsCursorLight(v)) {
+            anyActive = true
+            break
+          }
+        }
+      }
+      if (!anyActive) return
       pointer.moved = true
       wake()
     },
     { passive: true },
   )
-  // Scrolling moves the controls under a still cursor.
+  // Scrolling only moves controls inside the scrolled container (or document/window scroll).
   window.addEventListener(
     'scroll',
-    () => {
+    (e) => {
       if (views.size === 0) return
+      const target = e.target
+      let affects = target === document || target === window
+      if (!affects && target instanceof Node) {
+        for (const v of views) {
+          if (v.visible && (target.contains(v.canvas) || v.canvas.contains(target))) {
+            affects = true
+            break
+          }
+        }
+      }
+      if (!affects) return
       pointer.moved = true
       wake()
     },
@@ -579,7 +623,7 @@ async function createRuntime() {
   })
   // A control answers a press by writing to the refs its `step` reads, and tells no one:
   // any press or release on the page starts the loop, which stops again if nothing moved.
-  for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'pointerout'] as const) {
+  for (const type of ['pointerdown', 'pointerup', 'pointercancel'] as const) {
     window.addEventListener(type, wake, { passive: true, capture: true })
   }
 
@@ -684,16 +728,22 @@ async function createRuntime() {
 
   /** Aims the cursor light. False when it lands where it already was: nothing to draw again. */
   function aimLight(v: View, spec: GlassViewSpec) {
+    if (!spec.cursorLight || pointer.mix <= 0) {
+      const same = v.u.lightMix === 0
+      v.u.lightMix = 0
+      return !same
+    }
     const rect = v.canvas.getBoundingClientRect()
     const dx = pointer.x - (rect.left + v.lensX * spec.unit)
     const dy = pointer.y - (rect.top + v.lensY * spec.unit)
+    const prox = proximityOf(dx, dy, v.lensHx * spec.unit, v.lensHy * spec.unit)
+    const mix = pointer.mix * prox
     const d = Math.hypot(dx, dy)
     // The light turns in half-degree steps (one step is less than a level of rim light on an
     // 8-bit screen): a cursor moving far from a control leaves it as it is.
-    const aim = d > 0.5 ? Math.round(Math.atan2(dy, dx) * (360 / Math.PI)) : v.aim
-    const mix = spec.cursorLight ? pointer.mix : 0
+    const aim = mix > 0 && d > 0.5 ? Math.round(Math.atan2(dy, dx) * (360 / Math.PI)) : v.aim
     const same = mix === v.u.lightMix && (mix === 0 || aim === v.aim)
-    if (aim !== v.aim) {
+    if (mix > 0 && aim !== v.aim) {
       v.aim = aim
       v.u.lightDir[0] = Math.cos((aim * Math.PI) / 360)
       v.u.lightDir[1] = Math.sin((aim * Math.PI) / 360)
@@ -829,13 +879,24 @@ async function createRuntime() {
     }
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
+    let anyCursorLight = false
+    for (const v of views) {
+      if (wantsCursorLight(v)) {
+        anyCursorLight = true
+        break
+      }
+    }
     const mixTarget = pointer.active ? 1 : 0
     const mixBefore = pointer.mix
-    pointer.mix = reducedMotion.matches ? mixTarget : pointer.mix + (mixTarget - pointer.mix) * Math.min(1, dt * 6)
-    if (Math.abs(pointer.mix - mixTarget) < 0.002) pointer.mix = mixTarget
-    const relight = pointer.moved || pointer.mix !== mixBefore
+    if (!anyCursorLight) {
+      pointer.mix = mixTarget
+    } else {
+      pointer.mix = reducedMotion.matches ? mixTarget : pointer.mix + (mixTarget - pointer.mix) * Math.min(1, dt * 6)
+      if (Math.abs(pointer.mix - mixTarget) < 0.002) pointer.mix = mixTarget
+    }
+    const relight = pointer.moved || (anyCursorLight && pointer.mix !== mixBefore)
     pointer.moved = false
-    let running = pointer.mix !== mixTarget
+    let running = anyCursorLight && pointer.mix !== mixTarget
     for (const v of views) {
       const spec = v.spec()
       const moving = spec.step?.(dt, reducedMotion.matches) ?? false
@@ -851,8 +912,7 @@ async function createRuntime() {
         if (spec.alwaysRender) running = true
       } else if (relight && v.devW > 0) {
         // Only the light moved: re-shade with the existing layers, no redraw or upload.
-        const spec = v.spec()
-        if ((spec.cursorLight && aimLight(v, spec)) || lit.changed) present(v)
+        if ((!isInert(v) && spec.cursorLight && aimLight(v, spec)) || lit.changed) present(v)
       } else if (lit.changed && v.devW > 0) {
         present(v)
       }
