@@ -11,10 +11,8 @@ import unicodedata
 from typing import Literal
 from urllib.parse import urlsplit
 
-import requests
 from pydantic import ConfigDict, Field, field_validator
 
-from live.model_transport import ModelSessions
 from live.store import require, uid
 from live.workbench_contracts import Contract
 
@@ -308,6 +306,7 @@ class DashScopeVocabularySync:
     _CACHE_MAX_ENTRIES = 128
 
     def __init__(self):
+        from live.model_transport import ModelSessions
         self._lock = threading.Lock()
         self._cache = {}
         self._cache_key = secrets.token_bytes(32)

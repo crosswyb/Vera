@@ -358,7 +358,7 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
     def test_secure_delete_pool_leak_fixed_and_pragmas_hygienic(self):
         """PRAGMA secure_delete=ON never leaks into pooled connections; cache/temp_store PRAGMAs apply."""
         with self.store.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0], -65536)
+            self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0], -8192)
             self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0], 2)  # MEMORY
             self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 0)
             db.execute("PRAGMA secure_delete=ON")

@@ -759,25 +759,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def state_etag(self, principal, scope, mid=None):
         store_ver = self.store.write_version
+        home_ver = self._home_version
         if mid is not None:
             cached_proj = None
-            cached_member = None
             with self._ephemeral_lock:
-                if self._etag_cache_version == store_ver:
+                if self._etag_cache_version == home_ver:
                     cached_proj = self._etag_meetings.get(mid)
-            with self.store._version_lock:
-                if self.store._auth_cache_version == store_ver:
-                    cached_member = self.store._member_acl_cache.get(principal["id"])
+            cached_member = self.store.cached_member(principal["id"])
             if cached_proj is not None and cached_member is not None:
                 require(cached_member["enabled"] and cached_member["project_id"] == cached_proj)
             else:
                 with self.store.read_transaction() as db:
                     m = self._meeting(db, principal, mid)
-                    if store_ver == self.store.write_version:
+                    if home_ver == self._home_version:
                         with self._ephemeral_lock:
-                            if self._etag_cache_version != store_ver:
+                            if self._etag_cache_version != home_ver:
                                 self._etag_meetings.clear()
-                                self._etag_cache_version = store_ver
+                                self._etag_cache_version = home_ver
                             self._etag_meetings[mid] = m["project_id"]
         ver = self._home_version if scope == "home" else store_ver
         ephem = 0
@@ -1024,8 +1022,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             else:
                 for kind in ("wb_segment", "wb_retranscript", SUMMARY_REVISION_RECORD):
                     db.execute(
-                        "DELETE FROM records WHERE kind=? AND ((id>=? AND id<?) OR json_extract(data,'$.meeting_id')=?)",
-                        (kind, mid + ":", mid + ";", mid),
+                        "DELETE FROM records WHERE kind=? AND id>=? AND id<?",
+                        (kind, mid + ":", mid + ";"),
+                    )
+                    db.execute(
+                        "DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?",
+                        (kind, mid),
                     )
                 # Use the same owner-scoped fence for any late job, not a broad
                 # cleanup by meeting id. This does not resurrect earlier receipts.
@@ -1090,45 +1092,117 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         require(isinstance(question_offset, int) and 0 <= question_offset <= 100000, "问题搜索分页位置无效", 400)
         with self.store.read_transaction() as db:
             self._meeting(db, principal, mid)
-            fts_query = self._search_fts_query(query)
-            use_fts = False
-            if fts_query:
-                has_any_dirty = db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone()
-                if not has_any_dirty or not db.execute(
-                    "SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 AND id>=? AND id<? LIMIT 1",
-                    (mid + ":", mid + ";"),
-                ).fetchone():
-                    use_fts = True
+            meeting_seg_count = db.execute(
+                "SELECT COUNT(*) FROM wb_segment_meta WHERE meeting_id=?",
+                (mid,),
+            ).fetchone()[0]
             rows = None
             segment_total = 0
-            if use_fts:
-                try:
-                    fts_filter = """FROM wb_segment_fts
-                        JOIN records AS s ON s.kind='wb_segment' AND s.id=wb_segment_fts.seg_key
-                        WHERE wb_segment_fts.tokens MATCH ? AND wb_segment_fts.mid=?
-                          AND json_extract(s.data,'$.type')='transcript.final'
-                          AND instr(lower(json_extract(s.data,'$.text')),lower(?))>0"""
+            if meeting_seg_count == 0:
+                rows = []
+                segment_total = 0
+            else:
+                fts_query = self._search_fts_query(query)
+                use_fts = False
+                dirty_for_mid = 0
+                if fts_query and meeting_seg_count > 3000:
+                    total_fts_count = db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0]
+                    if total_fts_count <= meeting_seg_count * 4:
+                        has_any_dirty = db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone()
+                        if not has_any_dirty:
+                            use_fts = True
+                        else:
+                            dirty_for_mid = db.execute(
+                                "SELECT COUNT(*) FROM wb_segment_fts_state WHERE dirty=1 AND id>=? AND id<?",
+                                (mid + ":", mid + ";"),
+                            ).fetchone()[0]
+                            if dirty_for_mid <= 256:
+                                use_fts = True
+                if use_fts:
+                    try:
+                        if dirty_for_mid == 0:
+                            fts_filter = """FROM wb_segment_fts
+                                JOIN records AS s ON s.kind='wb_segment' AND s.id=wb_segment_fts.seg_key
+                                WHERE wb_segment_fts.tokens MATCH ? AND wb_segment_fts.mid=?
+                                  AND json_extract(s.data,'$.type')='transcript.final'
+                                  AND instr(lower(json_extract(s.data,'$.text')),lower(?))>0"""
+                            rows = db.execute(
+                                "SELECT s.data " + fts_filter
+                                + " ORDER BY json_extract(s.data,'$.event_seq') DESC LIMIT 21 OFFSET ?",
+                                (fts_query, mid, query, segment_offset),
+                            ).fetchall()
+                            if len(rows) <= 20 and (rows or segment_offset == 0):
+                                segment_total = segment_offset + len(rows)
+                            else:
+                                segment_total = db.execute(
+                                    "SELECT COUNT(*) " + fts_filter,
+                                    (fts_query, mid, query),
+                                ).fetchone()[0]
+                        else:
+                            union_cte = """WITH matched AS (
+                                SELECT s.data AS data, json_extract(s.data,'$.event_seq') AS ev_seq
+                                FROM wb_segment_fts
+                                JOIN records AS s ON s.kind='wb_segment' AND s.id=wb_segment_fts.seg_key
+                                WHERE wb_segment_fts.tokens MATCH ? AND wb_segment_fts.mid=?
+                                  AND wb_segment_fts.seg_key NOT IN (
+                                      SELECT id FROM wb_segment_fts_state WHERE dirty=1 AND id>=? AND id<?
+                                  )
+                                  AND json_extract(s.data,'$.type')='transcript.final'
+                                  AND instr(lower(json_extract(s.data,'$.text')),lower(?))>0
+                                UNION ALL
+                                SELECT s.data AS data, json_extract(s.data,'$.event_seq') AS ev_seq
+                                FROM wb_segment_fts_state AS st
+                                JOIN records AS s ON s.kind='wb_segment' AND s.id=st.id
+                                WHERE st.dirty=1 AND st.id>=? AND st.id<?
+                                  AND json_extract(s.data,'$.type')='transcript.final'
+                                  AND instr(lower(json_extract(s.data,'$.text')),lower(?))>0
+                            ) """
+                            union_params = (fts_query, mid, mid + ":", mid + ";", query, mid + ":", mid + ";", query)
+                            rows = db.execute(
+                                union_cte + "SELECT data FROM matched ORDER BY ev_seq DESC LIMIT 21 OFFSET ?",
+                                (*union_params, segment_offset),
+                            ).fetchall()
+                            if len(rows) <= 20 and (rows or segment_offset == 0):
+                                segment_total = segment_offset + len(rows)
+                            else:
+                                segment_total = db.execute(
+                                    union_cte + "SELECT COUNT(*) FROM matched",
+                                    union_params,
+                                ).fetchone()[0]
+                    except sqlite3.OperationalError:
+                        rows = None
+                if rows is None:
+                    # Direct single-meeting PK range scan keeps literal punctuation/SQL wildcards
+                    # exact, avoids cross-meeting FTS5 scans (mid UNINDEXED), and prefilters raw
+                    # JSON bytes safely before JSON parsing when no JSON-escaped char is queried.
+                    can_raw_prefilter = not any(c in '"\\/\b\f\n\r\t' or ord(c) < 32 for c in query)
+                    if can_raw_prefilter:
+                        has_ascii_alpha = any("A" <= c <= "Z" or "a" <= c <= "z" for c in query)
+                        raw_match = (
+                            "(instr(data, '\\u') > 0 OR instr(lower(data), lower(?)) > 0)"
+                            if has_ascii_alpha
+                            else "(instr(data, '\\u') > 0 OR instr(data, ?) > 0)"
+                        )
+                        segment_filter = f"""FROM records WHERE kind='wb_segment'
+                            AND id>=? AND id<?
+                            AND {raw_match}
+                            AND json_extract(data,'$.type')='transcript.final'
+                            AND instr(lower(json_extract(data,'$.text')),lower(?))>0"""
+                        seg_params = (mid + ':', mid + ';', query, query)
+                    else:
+                        segment_filter = """FROM records WHERE kind='wb_segment'
+                            AND id>=? AND id<? AND json_extract(data,'$.type')='transcript.final'
+                            AND instr(lower(json_extract(data,'$.text')),lower(?))>0"""
+                        seg_params = (mid + ':', mid + ';', query)
                     rows = db.execute(
-                        "SELECT s.data " + fts_filter + " ORDER BY json_extract(s.data,'$.event_seq') DESC LIMIT 21 OFFSET ?",
-                        (fts_query, mid, query, segment_offset),
+                        "SELECT data " + segment_filter
+                        + " ORDER BY json_extract(data,'$.event_seq') DESC LIMIT 21 OFFSET ?",
+                        (*seg_params, segment_offset),
                     ).fetchall()
-                    segment_total = db.execute(
-                        "SELECT COUNT(*) " + fts_filter,
-                        (fts_query, mid, query),
-                    ).fetchone()[0]
-                except sqlite3.OperationalError:
-                    rows = None
-            if rows is None:
-                # Literal substring matching keeps punctuation and SQL wildcards
-                # meaningful, and only scans this meeting's saved final utterances.
-                segment_filter = """FROM records WHERE kind='wb_segment'
-                    AND id>=? AND id<? AND json_extract(data,'$.type')='transcript.final'
-                    AND instr(lower(json_extract(data,'$.text')),lower(?))>0"""
-                rows = db.execute("""SELECT data """ + segment_filter +
-                                   " ORDER BY json_extract(data,'$.event_seq') DESC LIMIT 21 OFFSET ?",
-                                   (mid + ':', mid + ';', query, segment_offset)).fetchall()
-                segment_total = db.execute("SELECT COUNT(*) """ + segment_filter,
-                                           (mid + ':', mid + ';', query)).fetchone()[0]
+                    if len(rows) <= 20 and (rows or segment_offset == 0):
+                        segment_total = segment_offset + len(rows)
+                    else:
+                        segment_total = db.execute("SELECT COUNT(*) " + segment_filter, seg_params).fetchone()[0]
             segments = [json.loads(row[0]) for row in rows[:20]]
             question_meta_filter = """FROM wb_question_meta AS qm
                 WHERE qm.meeting_id=? AND qm.state!='superseded'
@@ -1214,6 +1288,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
             raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
                                         if actor["role"] == "owner" else None)
+            bm_memo = None
+            bm_config = None
             for question in questions:
                 self._apply_ephemeral_question(question, consume=False)
                 if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
@@ -1222,8 +1298,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
                 if question.get("memory_used"):
                     selection = question["memory_used"]
-                    question["memory_used"] = (self.business_memory.public_entries(db, m["project_id"], selection)
-                                               if actor["role"] == "owner" else [])
+                    if actor["role"] == "owner":
+                        if bm_memo is None:
+                            bm_memo = self.business_memory._new_memo()
+                            bm_config = self.business_memory._config(db, m["project_id"])
+                        question["memory_used"] = self.business_memory.public_entries(
+                            db, m["project_id"], selection, config=bm_config, memo=bm_memo
+                        )
+                    else:
+                        question["memory_used"] = []
                 if actor["role"] != "owner":
                     question.pop("summary_term_correction", None)
             self._snapshot_failure_diagnostics(db, mid, questions)
@@ -1379,8 +1462,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return m
 
     def _audio_source(self, db, project, fingerprint, *, skip=None):
-        row = db.execute("""SELECT data FROM records WHERE kind='wb_meeting' AND id != ?
+        row = db.execute("""SELECT data FROM records INDEXED BY idx_wb_m_audio_digest
+            WHERE kind='wb_meeting' AND id != ?
             AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.audio_import.audio_digest')=?
+            AND json_extract(data,'$.audio_import.audio_digest') IS NOT NULL
             AND json_extract(data,'$.state') IN ('active','ended')
             AND (json_extract(data,'$.audio_import.original_state')='saved'
                  OR json_extract(data,'$.audio_import.state')='processing')
@@ -1628,7 +1713,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._finish_retranscription(db, meeting, principal, value)
         if replacement:
             self.archive_meeting(mid)
-            self.publish_index(mid)
             return self.snapshot(principal, mid)["meeting"]
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
@@ -1677,7 +1761,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["audio_import"].update(transcript_path=path, transcript_state=save_state)
             self._save(db, m)
         self.archive_meeting(mid)
-        self.publish_index(mid)
         return self.snapshot(principal, mid)["meeting"]
 
     def transcript(self, principal, mid):
@@ -1771,7 +1854,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.store.optimize_segment_fts(db, incremental=True)
                 self._save(db, meeting)
         self.archive_meeting(mid)
-        self.publish_index(mid)
         return self.transcript_source(principal, mid, sid)
 
     def _replace_utterance(self, db, meeting, previous, actor, **changes):
@@ -1824,9 +1906,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         changes = [{"epoch": epoch, "segment_id": sid, "revision": target_revisions[sid]}
                    for sid in revisions]
         meeting["transcript_revision_changes"] = (meeting.get("transcript_revision_changes", []) + changes)[-64:]
-        for sid, revision in revisions.items():
-            self.invalidate_detection_tasks(db, meeting, sid, target_revisions[sid])
-            if ask := getattr(self, "meeting_ask", None):
+        self.invalidate_detection_tasks_batch(db, meeting, target_revisions)
+        if ask := getattr(self, "meeting_ask", None):
+            for sid, revision in revisions.items():
                 ask.purge_segment(db, mid, meeting["project_id"], sid, revision)
         self.business_memory.invalidate_segments(db, meeting, revisions)
         affected_questions = []
@@ -2498,6 +2580,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                        if s["type"] == "transcript.final" and not s.get("transcript_disputed")),
                       key=lambda s: (s.get("transcript_order", s["event_seq"]), s["event_seq"]))
 
+    def _claim_window_segments(self, db, m, refs):
+        """Load bounded [-4, +1] non-disputed final neighborhoods for `refs` in canonical order."""
+        if not refs:
+            return []
+        from live.feishu_sync import _segment_sort_key, _window_segments_for_ref
+        mid = m["id"]
+        by_id = {}
+        seen_sids = set()
+        for ref in refs:
+            sid = ref["segment_id"]
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
+            target = self.store._get(db, "wb_segment", mid + ":" + sid)
+            for seg in _window_segments_for_ref(db, mid, target, include_disputed=False):
+                by_id[seg["id"]] = seg
+        return sorted(by_id.values(), key=_segment_sort_key)
+
     def _related_utterances(self, question, segments, context):
         terms = relevance_terms(question['title'] + ' ' + (question.get('grounding_quote') or ''))
         used = {s['segment_id'] for s in context}
@@ -3078,7 +3178,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         self.store._put(db, "wb_question", q["id"], q)
                     continue
                 self._refs(db, m, q["source_refs"])
-                segments = self._ordered_final_utterances(db, m)
+                local = needs_internal_records(q) and not q.get('web_search_requested')
+                segments = (
+                    self._ordered_final_utterances(db, m)
+                    if local
+                    else self._claim_window_segments(db, m, q["source_refs"])
+                )
                 restricted = m['data_scope'] == 'real' and restricted_meeting_context(segments, q['source_refs'])
                 if ((q.get('public_query_origin') == 'model' or q.get('auto_query_pending'))
                         and not q.get('web_search_requested')
@@ -3108,7 +3213,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 })
                 self._save(db, m)
                 context = self._discussion_context(db, m, q, segments=segments)
-                local = needs_internal_records(q) and not q.get('web_search_requested')
                 related = self._related_utterances(q, segments, context) if local else []
                 q["transcript_dependencies"] = [
                     {"segment_id": ref["segment_id"], "revision": ref["revision"]}
@@ -3701,7 +3805,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m = self.store._get(db, "wb_meeting", mid)
             if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
                 return
-            docs = sorted(self._items(db, "wb_document", mid), key=lambda d: d["created_at"])
+            doc_rows = db.execute(
+                """SELECT dm.path, dm.question_version, dm.state, dm.basis_stale, qm.title
+                   FROM wb_document_meta AS dm
+                   LEFT JOIN wb_question_meta AS qm ON qm.id = dm.question_id
+                   WHERE dm.meeting_id=?
+                   ORDER BY dm.created_at ASC, dm.id ASC""",
+                (mid,),
+            ).fetchall()
             lines = [f"# {m['title']}", "", f"会议 ID：{mid}", "", "本目录中的材料用于会议参考，最终判断由人确认。", ""]
             from urllib.parse import quote
             merged = m.get("merged_audio") or {}
@@ -3723,11 +3834,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             lines += [""]
             if m.get("audio_import", {}).get("transcript_state") == "saved":
                 lines += ["- [会议转写](" + m["audio_import"]["transcript_path"].split("/")[-1] + ")", ""]
-            for d in docs:
-                q = self.store._get(db, "wb_question", d["question_id"])
-                label = q["title"].replace("[", "（").replace("]", "）").replace("\n", " ")
-                from urllib.parse import quote
-                lines.append(f"- [{label}]({quote(d['path'].split('/')[-1])}) · v{d['question_version']} · {d['state']}" + (" · 依据已更正" if d["basis_stale"] else ""))
+            for d_path, d_qver, d_state, d_stale, q_title in doc_rows:
+                require(q_title is not None, "对象不存在", 404)
+                label = q_title.replace("[", "（").replace("]", "）").replace("\n", " ")
+                lines.append(
+                    f"- [{label}]({quote(d_path.split('/')[-1])}) · v{d_qver} · {d_state}"
+                    + (" · 依据已更正" if d_stale else "")
+                )
             content = "\n".join(lines) + "\n"
             content_hash = digest(content)
             existing_path = m.get("index_path")

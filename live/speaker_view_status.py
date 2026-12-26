@@ -58,8 +58,14 @@ def _install(db):
         # Stable windows are append-only, in chronological order; pre-existing labels cannot depend
         # on a strictly later window beyond the approved source. Covered gaps or overlap do invalidate.
         if op=="insert":
+            existing_ins = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (f"{TRIGGER_PREFIX}{op}",),
+            ).fetchone()
+            if existing_ins and "CROSS JOIN" not in (existing_ins[0] or ""):
+                db.execute(f"DROP TRIGGER IF EXISTS {TRIGGER_PREFIX}{op}")
             condition+= """ AND (NEW.kind!='wb_speaker_stable_window' OR EXISTS(
-              SELECT 1 FROM records l JOIN records s ON s.kind='wb_segment' AND s.id=l.id
+              SELECT 1 FROM records l CROSS JOIN records s ON s.kind='wb_segment' AND s.id=l.id
               WHERE l.kind='wb_speaker_local_label' AND l.id>=substr(NEW.id,1,instr(NEW.id,':'))
               AND l.id<substr(NEW.id,1,instr(NEW.id,':')-1)||';'
               AND json_extract(s.data,'$.capture_epoch')=json_extract(NEW.data,'$.capture_epoch')

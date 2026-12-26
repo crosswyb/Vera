@@ -141,7 +141,6 @@ def finish_relisten(wb, principal, mid, lease, text, provider=None):
         wb._refresh_transcript_dependents(db, meeting, [segment], reconsider=True)
         wb._save(db, meeting)
     wb.archive_meeting(mid)
-    wb.publish_index(mid)
     return {"resolved": True}
 
 

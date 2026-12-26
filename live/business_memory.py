@@ -37,25 +37,7 @@ class LearningPaused(LiveError):
     """The meeting gate returned the lease to the queue before sending."""
 
 
-FINISHED_MEMORY_ASK_DISABLE_ENV = "VERA_DISABLE_FINISHED_MEMORY_ASK"
-
-
-def validate_finished_memory_ask_env(environ=None):
-    """Validate VERA_DISABLE_FINISHED_MEMORY_ASK ('0', '1', or unset).
-
-    Returns True when finished-artifact Ask reuse is disabled ('1'), False when
-    normal authorization applies ('0' or unset), and raises ValueError on any
-    other explicit value so malformed configuration never silently opens egress.
-    """
-    source = os.environ if environ is None else environ
-    raw = source.get(FINISHED_MEMORY_ASK_DISABLE_ENV)
-    if raw is None or raw == "0":
-        return False
-    if raw == "1":
-        return True
-    raise ValueError(
-        f"配置错误：{FINISHED_MEMORY_ASK_DISABLE_ENV} 仅接受精确值 0 或 1。"
-    )
+from live.local_files import FINISHED_MEMORY_ASK_DISABLE_ENV, validate_finished_memory_ask_env
 
 
 _SETTINGS = "wb_business_memory_settings"
@@ -4991,17 +4973,25 @@ class BusinessMemory:
         for quote in selection["history_references"]:
             require(self._dependency(quote) in all_dependencies, message, 409)
 
-    def public_entries(self, db, project, selection):
+    def public_entries(self, db, project, selection, *, config=None, memo=None, as_of=None):
         """Resolve model inputs to local details, including still-valid evidence links."""
-        config = self._config(db, project)
-        memo = self._new_memo()
+        if config is None:
+            config = self._config(db, project)
+        if memo is None:
+            memo = self._new_memo()
+        if as_of is None:
+            as_of = _today()
+        entry_cache = memo.setdefault("entries", {})
         entries = []
         for name in ("entries", "conflicts"):
             for selected in selection.get(name, []):
-                entry = self._read(db, _ENTRY, _entry_key(project, selected["id"]))
+                ekey = _entry_key(project, selected["id"])
+                if ekey not in entry_cache:
+                    entry_cache[ekey] = self._read(db, _ENTRY, ekey)
+                entry = entry_cache[ekey]
                 if entry and entry["version"] == selected["version"]:
                     groups = self._valid_groups(db, project, entry, config, memo=memo)
-                    view = self._present(entry, groups, as_of=_today())
+                    view = self._present(entry, groups, as_of=as_of)
                     if view["text"] and self._whole_artifact_supported(entry, groups):
                         if name == "conflicts":
                             view["status"] = "conflict"

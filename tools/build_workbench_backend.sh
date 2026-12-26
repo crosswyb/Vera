@@ -65,4 +65,6 @@ fi
   --exclude-module livekit --exclude-module torch --exclude-module numpy \
   --exclude-module scipy --exclude-module grpc --exclude-module matplotlib \
   --exclude-module IPython --exclude-module pytest \
+  --exclude-module pygments --exclude-module setuptools --exclude-module rich \
+  --exclude-module markdown_it --exclude-module unittest \
   "$task_project_dir/tools/workbench_backend_entry.py"
