@@ -226,7 +226,8 @@ class SpeakerCleanup:
                 params,
             ).fetchone()
         except sqlite3.OperationalError as exc:
-            if "idx_wb_spk_owner_rec" not in str(exc):
+            msg = str(exc).lower()
+            if "idx_wb_spk_owner_rec" not in msg and "no query solution" not in msg:
                 raise
             return db.execute(
                 f"""SELECT 1 FROM records WHERE {WB_SPK_OWNER_REC_WHERE}

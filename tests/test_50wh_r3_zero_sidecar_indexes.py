@@ -1080,6 +1080,68 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
             self.assertEqual(after_art_cnt, before_art_cnt)
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
+    def test_07_owner_has_records_falls_back_on_incompatible_index_no_query_solution(self):
+        with self.store.transaction() as db:
+            self.store._put(
+                db,
+                SPEAKER_GRANT,
+                "m-incompat-1",
+                {"project_id": self.pid, "owner_id": self.uid, "enabled": True, "version": 1},
+            )
+            # Replace idx_wb_spk_owner_rec with an incompatible predicate so SQLite raises
+            # OperationalError("no query solution") whose message omits the index name.
+            db.execute("DROP INDEX IF EXISTS idx_wb_spk_owner_rec")
+            db.execute(
+                """CREATE INDEX idx_wb_spk_owner_rec
+                   ON records(json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'))
+                   WHERE kind='wb_speaker_grant' AND json_extract(data,'$.enabled')=1"""
+            )
+
+        with self.store.read_transaction() as db:
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                db.execute(
+                    f"""SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec
+                        WHERE {WB_SPK_OWNER_REC_WHERE}
+                        AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                        LIMIT 1""",
+                    (self.pid, self.uid),
+                ).fetchone()
+            err_msg = str(ctx.exception).lower()
+            self.assertIn("no query solution", err_msg)
+            self.assertNotIn("idx_wb_spk_owner_rec", err_msg)
+
+            self.assertIsNotNone(
+                SpeakerCleanup._owner_has_records(db, {"project_id": self.pid, "id": self.uid})
+            )
+            self.assertIsNone(
+                SpeakerCleanup._owner_has_records(db, {"project_id": self.pid, "id": "missing-owner"})
+            )
+
+        # End-to-end through owner_available() and /live/v2/home must succeed (no HTTP 500)
+        self.assertTrue(self.wb.speaker_cleanup.owner_available(self.owner))
+        resp = self.client.get("/live/v2/home", headers=self.owner_h, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["capabilities"].get("speaker_cleanup_available"))
+
+        # Missing index ("no such index: idx_wb_spk_owner_rec") also falls back cleanly
+        with self.store.transaction() as db:
+            db.execute("DROP INDEX IF EXISTS idx_wb_spk_owner_rec")
+        with self.store.read_transaction() as db:
+            self.assertIsNotNone(
+                SpeakerCleanup._owner_has_records(db, {"project_id": self.pid, "id": self.uid})
+            )
+            self.assertIsNone(
+                SpeakerCleanup._owner_has_records(db, {"project_id": self.pid, "id": "missing-owner"})
+            )
+
+        # Unrelated OperationalError (e.g., missing records table) must still propagate
+        mem = sqlite3.connect(":memory:")
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                SpeakerCleanup._owner_has_records(mem, {"project_id": self.pid, "id": self.uid})
+        finally:
+            mem.close()
+
 
 if __name__ == "__main__":
     unittest.main()
