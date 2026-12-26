@@ -52,6 +52,8 @@ export interface TranscriptPaneProps {
   followLatest: boolean
   focusedSegmentId: string | null
   pinnedSegmentId?: string | null
+  pendingLocateSegmentId?: string | null
+  pendingLocateSeq?: number
   focusRequestSeq?: number
   selectedQuestionId: string | null
   isOwner?: boolean
@@ -60,11 +62,12 @@ export interface TranscriptPaneProps {
   isImporting?: boolean
   onFollowLatestChange: (follow: boolean) => void
   onClearFocusedSegment?: () => void
+  onConsumePendingLocate?: (seq: number) => void
   onLoadOlder: () => void
   onReturnToLatest: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
   onSelectQuestion: (questionId: string) => void
-  onAddUtterance: (text: string) => Promise<void>
+  onAddUtterance: (meetingId: string, text: string) => Promise<void>
   onOpenQuestionFromComposer: (prefill: string) => void
   speakerLocalView?: SpeakerLocalMeetingView | null
   speakerProfiles?: SpeakerLocalProfile[]
@@ -78,13 +81,15 @@ export interface TranscriptPaneProps {
 }
 
 interface TranscriptComposerProps {
+  meetingId: string
   effectiveTheme: 'light' | 'dark'
   isEnded: boolean
-  onAddUtterance: (text: string) => Promise<void>
+  onAddUtterance: (meetingId: string, text: string) => Promise<void>
   onOpenQuestionFromComposer: (prefill: string) => void
 }
 
 const TranscriptComposer = React.memo(function TranscriptComposer({
+  meetingId,
   effectiveTheme,
   isEnded,
   onAddUtterance,
@@ -93,20 +98,40 @@ const TranscriptComposer = React.memo(function TranscriptComposer({
   const [draft, setDraft] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const submittingRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const handleSubmitUtterance = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    const clean = draft.trim()
-    if (!clean || submitting || isEnded) return
+    const clean = draftRef.current.trim()
+    if (!clean || submittingRef.current || isEnded) return
+    submittingRef.current = true
     setSubmitting(true)
     setSubmitError('')
+    const targetMeetingId = meetingId
     try {
-      await onAddUtterance(clean)
-      setDraft('')
+      await onAddUtterance(targetMeetingId, clean)
+      if (mountedRef.current) {
+        setDraft('')
+      }
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交讨论失败，请重试')
+      if (mountedRef.current) {
+        setSubmitError(err instanceof Error ? err.message : '提交讨论失败，请重试')
+      }
     } finally {
-      setSubmitting(false)
+      submittingRef.current = false
+      if (mountedRef.current) {
+        setSubmitting(false)
+      }
     }
   }
 
@@ -181,6 +206,8 @@ export const TranscriptPane = React.memo(function TranscriptPane({
   followLatest,
   focusedSegmentId,
   pinnedSegmentId = null,
+  pendingLocateSegmentId = null,
+  pendingLocateSeq = 0,
   focusRequestSeq = 0,
   selectedQuestionId,
   isOwner = false,
@@ -189,6 +216,7 @@ export const TranscriptPane = React.memo(function TranscriptPane({
   isImporting = false,
   onFollowLatestChange,
   onClearFocusedSegment,
+  onConsumePendingLocate,
   onLoadOlder,
   onReturnToLatest,
   onInspectSegment,
@@ -212,6 +240,7 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     Record<string, AutoExpandTriggers>
   >({})
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
   const lastScrolledFocusRef = useRef<string | null>(null)
   const openSpeakerSegIdRef = useRef<string | null>(null)
   openSpeakerSegIdRef.current = openSpeakerSegId
@@ -271,15 +300,21 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     : ''
   const focusKey = focusedSegmentId ? `${focusedSegmentId}:${focusRequestSeq}` : null
 
-  const pinnedTargetId = focusedSegmentId || pinnedSegmentId || openSpeakerSegId
-  const pinnedIndex = useMemo(() => {
-    if (!pinnedTargetId) return null
+  const activeLocateId = pendingLocateSegmentId || focusedSegmentId
+  const activeLocateKey = pendingLocateSegmentId
+    ? `pending:${pendingLocateSegmentId}:${pendingLocateSeq}`
+    : focusKey
+      ? `focus:${focusKey}`
+      : null
+
+  const activeLocateIndex = useMemo(() => {
+    if (!activeLocateId) return null
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i]
-      if ((s.segment_id || s.id) === pinnedTargetId) return i
+      if ((s.segment_id || s.id) === activeLocateId) return i
     }
     return null
-  }, [pinnedTargetId, segments])
+  }, [activeLocateId, segments])
 
   const getSegmentKey = useCallback(
     (index: number) => {
@@ -293,21 +328,31 @@ export const TranscriptPane = React.memo(function TranscriptPane({
   const virtual = useVirtualWindow({
     count: segments.length,
     estimateSize: 108,
+    itemGap: 12,
     scrollRef: scrollerRef,
+    listRef,
     overscan: 10,
     threshold: 80,
     resetKey: `${meeting.id}:${speakerFilterKey}`,
     measureVariable: true,
     getItemKey: getSegmentKey,
-    pinnedIndex,
+    locateIndex: activeLocateIndex,
+    locateKey: activeLocateKey,
+    locateAlign: 'center',
     initialAlign:
-      followLatest && !showingOlderPage && !focusedSegmentId && !pinnedSegmentId && speakerFilterKey === 'all'
+      followLatest && !showingOlderPage && !focusedSegmentId && !pinnedSegmentId && !pendingLocateSegmentId && speakerFilterKey === 'all'
         ? 'bottom'
         : 'top',
   })
 
   const scrollToIndexRef = useRef(virtual.scrollToIndex)
   scrollToIndexRef.current = virtual.scrollToIndex
+
+  // Consume one-shot cross-tab / post-filter locate request once target is located in current segment list
+  useEffect(() => {
+    if (!pendingLocateSegmentId || !pendingLocateSeq || activeLocateIndex === null) return
+    onConsumePendingLocate?.(pendingLocateSeq)
+  }, [pendingLocateSegmentId, pendingLocateSeq, activeLocateIndex, onConsumePendingLocate])
 
   // Synchronously reveal a segment for EvidenceNavigator `[data-segment-id]` focus jump
   useEffect(() => {
@@ -332,47 +377,68 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     return () => el.removeEventListener('vera-scroll-to-segment', onScrollToSegment)
   }, [])
 
-  // Scroll to top cleanly whenever the user switches to a specific speaker filter
-  useEffect(() => {
-    if (!speakerFilterKey || speakerFilterKey === 'all') return
-    if (scrollerRef.current) {
-      scrollerRef.current.scrollTop = 0
-    }
-  }, [speakerFilterKey])
-
   // Auto-scroll when following latest
   useEffect(() => {
-    if (!followLatest || showingOlderPage || focusedSegmentId || openSpeakerSegIdRef.current || speakerFilterKey !== 'all') return
+    if (!followLatest || showingOlderPage || focusedSegmentId || pendingLocateSegmentId || openSpeakerSegIdRef.current || speakerFilterKey !== 'all') return
     virtual.scrollToEnd()
-  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, speakerFilterKey, virtual.scrollToEnd])
+  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, pendingLocateSegmentId, speakerFilterKey, virtual.scrollToEnd])
 
-  // Scroll to located segment ONCE per focus request — never yank back on live transcript updates
+  // Two-phase convergent locate for focusedSegmentId:
+  // Phase 1 runs synchronously via one-shot locateIndex/locateKey in useVirtualWindow.
+  // Phase 2 refines alignment on the next animation frame with behavior: 'auto' (never 'smooth').
   useEffect(() => {
     if (!focusKey || !focusedSegmentId) {
       lastScrolledFocusRef.current = null
       return
     }
     if (lastScrolledFocusRef.current === focusKey || !scrollerRef.current) return
-    if (virtual.isVirtualized) {
-      let idx = -1
-      for (let i = 0; i < segments.length; i++) {
-        if ((segments[i].segment_id || segments[i].id) === focusedSegmentId) {
-          idx = i
+    if (!virtual.isVirtualized) {
+      const target = scrollerRef.current.querySelector<HTMLElement>(
+        `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
+      )
+      if (target) {
+        target.scrollIntoView?.({ behavior: 'auto', block: 'center' })
+        lastScrolledFocusRef.current = focusKey
+      }
+      return
+    }
+    let cancelled = false
+    const refine = () => {
+      if (cancelled || lastScrolledFocusRef.current === focusKey) return
+      const container = scrollerRef.current
+      if (!container) return
+      const cur = segmentsRef.current
+      let refinedIdx = -1
+      for (let i = 0; i < cur.length; i++) {
+        if ((cur[i].segment_id || cur[i].id) === focusedSegmentId) {
+          refinedIdx = i
           break
         }
       }
-      if (idx >= 0) {
-        virtual.scrollToIndex(idx, { align: 'center', sync: false })
+      if (refinedIdx >= 0) {
+        scrollToIndexRef.current(refinedIdx, { align: 'center', sync: false })
+      }
+      const target = container.querySelector<HTMLElement>(
+        `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
+      )
+      if (target) {
+        target.scrollIntoView?.({ behavior: 'auto', block: 'center' })
+        lastScrolledFocusRef.current = focusKey
       }
     }
-    const target = scrollerRef.current.querySelector<HTMLElement>(
-      `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
-    )
-    if (target) {
-      target.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-      lastScrolledFocusRef.current = focusKey
+    const rafId =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(refine)
+        : window.setTimeout(refine, 0)
+    return () => {
+      cancelled = true
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      } else {
+        clearTimeout(rafId)
+      }
     }
-  }, [focusKey, focusedSegmentId, segments, virtual.isVirtualized, virtual.scrollToIndex, virtual.startIndex, virtual.endIndex])
+  }, [focusKey, focusedSegmentId, segments, virtual.isVirtualized])
 
   // Map segment_id -> attached current questions (deduplicated by (meeting_id, question_id))
   const questionsBySegment = useMemo(() => {
@@ -534,10 +600,9 @@ export const TranscriptPane = React.memo(function TranscriptPane({
 
       {/* Transcript stream */}
       <div
-        ref={scrollerRef}
+        ref={virtual.scrollRef}
         id="transcript-list"
         data-transcript-scroller="true"
-        data-glass-skip=""
         tabIndex={0}
         aria-label="会议发言与查证便签"
         onWheel={(e) => {
@@ -549,7 +614,7 @@ export const TranscriptPane = React.memo(function TranscriptPane({
             onFollowLatestChange(false)
           }
         }}
-        className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 pt-4 pb-28 space-y-3"
+        className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 pt-4 pb-28"
       >
         {segments.length === 0 ? (
           speakerFilterLabel ? (
@@ -601,11 +666,12 @@ export const TranscriptPane = React.memo(function TranscriptPane({
             </div>
           )
         ) : (
-          <>
+          <div ref={listRef} className="flex flex-col">
             {virtual.paddingTop > 0 && (
               <div
                 aria-hidden="true"
-                style={{ height: virtual.paddingTop, marginTop: 0 }}
+                className="shrink-0"
+                style={{ height: virtual.paddingTop }}
               />
             )}
             {segments.slice(virtual.startIndex, virtual.endIndex).map((seg, offset) => {
@@ -652,11 +718,11 @@ export const TranscriptPane = React.memo(function TranscriptPane({
             return (
               <div
                 key={rowKey}
-                ref={virtual.isVirtualized ? (el) => virtual.measureItem(segId, el) : undefined}
+                ref={virtual.isVirtualized ? virtual.getItemRef(segId) : undefined}
                 data-segment-id={segId}
                 data-revision={seg.revision}
                 tabIndex={-1}
-                className={`group data-[evidence-focus=true]:ring-2 data-[evidence-focus=true]:ring-[var(--accent)] rounded-[14px] px-4 py-3 transition-colors duration-150 ${
+                className={`${idx < segments.length - 1 ? 'mb-3 ' : ''}group data-[evidence-focus=true]:ring-2 data-[evidence-focus=true]:ring-[var(--accent)] rounded-[14px] px-4 py-3 transition-colors duration-150 ${
                   isFocused
                     ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
                     : openSpeakerSegId === seg.segment_id
@@ -848,14 +914,16 @@ export const TranscriptPane = React.memo(function TranscriptPane({
             )
           })}
             {virtual.paddingBottom > 0 && (
-              <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+              <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
             )}
-          </>
+          </div>
         )}
       </div>
 
-      {/* Floating bottom composer (isolated draft state prevents full transcript re-renders) */}
+      {/* Floating bottom composer (keyed by meeting.id to isolate drafts across meeting switches) */}
       <TranscriptComposer
+        key={meeting.id}
+        meetingId={meeting.id}
         effectiveTheme={effectiveTheme}
         isEnded={isEnded}
         onAddUtterance={onAddUtterance}

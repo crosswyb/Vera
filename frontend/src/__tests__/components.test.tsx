@@ -3521,6 +3521,9 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       return json({})
     }) as typeof fetch
 
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 60_000 })
+
     try {
       const { unmount } = render(<App />)
 
@@ -3560,6 +3563,11 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
 
       unmount()
     } finally {
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      }
       globalThis.fetch = originalFetch
       window.location.hash = previousHash
       window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
@@ -3657,6 +3665,8 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
     }
 
     let unmount: ReturnType<typeof render>['unmount'] | undefined
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 60_000 })
     // Drive the App's real polling callback without waiting on the CI wall clock.
     // Keep timeouts real for the dirty-event refresh and Testing Library waits.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
@@ -3693,6 +3703,11 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
 
     } finally {
       unmount?.()
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      }
       vi.useRealTimers()
       globalThis.fetch = originalFetch
       window.location.hash = previousHash
@@ -3978,6 +3993,8 @@ describe('Build 77 exception-path regressions', () => {
     globalThis.fetch = mockedFetch
 
     let unmount: (() => void) | undefined
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 60_000 })
     try {
       ;({ unmount } = render(<App />))
 
@@ -4033,6 +4050,11 @@ describe('Build 77 exception-path regressions', () => {
     } finally {
       releaseFirstPage()
       unmount?.()
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      }
       if (globalThis.fetch === mockedFetch) {
         globalThis.fetch = originalFetch
         window.location.hash = previousHash

@@ -111,6 +111,7 @@ export interface VeraChatViewProps {
 interface VeraChatComposerHandle {
   getDraft: () => string
   setDraft: (value: string) => void
+  restoreDraftIfEmpty: (value: string) => void
 }
 
 interface VeraChatComposerProps {
@@ -156,15 +157,31 @@ const VeraChatComposer = React.memo(
     const [modelPickerOpen, setModelPickerOpen] = useState(false)
     const draftRef = useRef(draft)
     draftRef.current = draft
+    const submittingRef = useRef(false)
+    const mountedRef = useRef(true)
     const scopePopoverRef = useRef<HTMLDivElement | null>(null)
     const modelPopoverRef = useRef<HTMLDivElement | null>(null)
     const scopeListRef = useRef<HTMLDivElement | null>(null)
+    const scopeItemsRef = useRef<HTMLDivElement | null>(null)
+
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+      }
+    }, [])
 
     useImperativeHandle(
       ref,
       () => ({
         getDraft: () => draftRef.current,
-        setDraft: (value: string) => setDraft(value),
+        setDraft: (value: string) => {
+          if (mountedRef.current) setDraft(value)
+        },
+        restoreDraftIfEmpty: (value: string) => {
+          if (!mountedRef.current) return
+          setDraft((prev) => (prev.trim() === '' ? value : prev))
+        },
       }),
       [],
     )
@@ -203,8 +220,10 @@ const VeraChatComposer = React.memo(
 
     const scopeVirtual = useVirtualWindow({
       count: filteredScopeMeetings.length,
-      estimateSize: 32,
+      estimateSize: 30,
+      itemGap: 2,
       scrollRef: scopeListRef,
+      listRef: scopeItemsRef,
       overscan: 8,
       threshold: 80,
       resetKey: `${scopeOpen ? 1 : 0}:${scopeSearch}`,
@@ -219,10 +238,15 @@ const VeraChatComposer = React.memo(
 
     const handleSubmit = async (e?: React.FormEvent) => {
       e?.preventDefault()
-      const question = draft.trim()
-      if (!question || busy) return
+      const question = draftRef.current.trim()
+      if (!question || busy || submittingRef.current) return
+      submittingRef.current = true
       setDraft('')
-      await onSubmitQuestion(question)
+      try {
+        await onSubmitQuestion(question)
+      } finally {
+        submittingRef.current = false
+      }
     }
 
     return (
@@ -287,9 +311,8 @@ const VeraChatComposer = React.memo(
                       className="vera-field !py-1.5 text-[12.5px]"
                     />
                     <div
-                      ref={scopeListRef}
-                      data-glass-skip=""
-                      className="max-h-52 overflow-y-auto vera-scroll space-y-0.5"
+                      ref={scopeVirtual.scrollRef}
+                      className="max-h-52 overflow-y-auto vera-scroll"
                     >
                       <button
                         type="button"
@@ -297,7 +320,7 @@ const VeraChatComposer = React.memo(
                           onSelectScope('')
                           setScopeOpen(false)
                         }}
-                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
+                        className={`w-full mb-0.5 text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
                           !scopeMeetingId
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                             : 'hover:bg-[var(--hover)]'
@@ -305,31 +328,36 @@ const VeraChatComposer = React.memo(
                       >
                         全部会议
                       </button>
-                      {scopeVirtual.paddingTop > 0 && (
-                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingTop }} />
-                      )}
-                      {filteredScopeMeetings
-                        .slice(scopeVirtual.startIndex, scopeVirtual.endIndex)
-                        .map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              onSelectScope(m.id)
-                              setScopeOpen(false)
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
-                              scopeMeetingId === m.id
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                                : 'hover:bg-[var(--hover)]'
-                            }`}
-                          >
-                            {m.title}
-                          </button>
-                        ))}
-                      {scopeVirtual.paddingBottom > 0 && (
-                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingBottom }} />
-                      )}
+                      <div ref={scopeItemsRef} className="flex flex-col">
+                        {scopeVirtual.paddingTop > 0 && (
+                          <div aria-hidden="true" className="shrink-0" style={{ height: scopeVirtual.paddingTop }} />
+                        )}
+                        {filteredScopeMeetings
+                          .slice(scopeVirtual.startIndex, scopeVirtual.endIndex)
+                          .map((m, offset) => {
+                            const idx = scopeVirtual.startIndex + offset
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  onSelectScope(m.id)
+                                  setScopeOpen(false)
+                                }}
+                                className={`${idx < filteredScopeMeetings.length - 1 ? 'mb-0.5 ' : ''}w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
+                                  scopeMeetingId === m.id
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                                    : 'hover:bg-[var(--hover)]'
+                                }`}
+                              >
+                                {m.title}
+                              </button>
+                            )
+                          })}
+                        {scopeVirtual.paddingBottom > 0 && (
+                          <div aria-hidden="true" className="shrink-0" style={{ height: scopeVirtual.paddingBottom }} />
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -861,7 +889,7 @@ export function VeraChatView({
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
         if (opts.questionText && scopeEpoch===privacyEpoch.current && !document.hidden) {
-          composerRef.current?.setDraft(opts.questionText)
+          composerRef.current?.restoreDraftIfEmpty(opts.questionText)
         }
         if (opts.followupTurnId && !extra.cancel) {
           // Backend transitions choose/approve out of interactive state before failing; drop stale card.
@@ -1019,7 +1047,7 @@ export function VeraChatView({
         {/* Conversation stream */}
         <div
           id="ask-chat"
-          data-glass-skip=""
+          data-glass-skip={turns.length > 40 ? '' : undefined}
           role="region"
           aria-label="当前会话"
           className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-5"
