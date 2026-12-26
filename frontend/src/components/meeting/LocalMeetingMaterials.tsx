@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FileText, Plus, Search } from 'lucide-react'
 import { ApiError, type createApiClient } from '../../lib/api'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 
 export type LocalApi = ReturnType<typeof createApiClient>
 type Document = { doc_id: string; file_name: string; chunk_count: number; extraction_note?: string }
@@ -9,6 +11,91 @@ type Hit = Passage & Pick<Document, 'doc_id' | 'file_name'>
 type SearchResults = { hits: Hit[]; more: boolean; references: Document[] }
 const extensions = ['.pdf', '.pptx', '.docx', '.md', '.markdown', '.txt', '.html', '.htm']
 type Preview = { hit: Hit; chunks: Passage[] }
+const LOCAL_DOCS_VIRTUAL_THRESHOLD = 40
+
+const LocalDocumentList = memo(function LocalDocumentList({
+  documents,
+  removeId,
+  writing,
+  meetingId,
+  scrollContainerRef,
+  onStartRemove,
+  onCancelRemove,
+  onConfirmRemove,
+}: {
+  documents: Document[]
+  removeId: string
+  writing: boolean
+  meetingId: string
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
+  onStartRemove: (docId: string) => void
+  onCancelRemove: () => void
+  onConfirmRemove: (doc: Document) => void
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const getDocKey = useCallback((idx: number) => documents[idx]?.doc_id ?? String(idx), [documents])
+
+  const virtual = useVirtualWindow({
+    count: documents.length,
+    estimateSize: 28,
+    itemGap: 12,
+    listRef,
+    overscan: 8,
+    threshold: LOCAL_DOCS_VIRTUAL_THRESHOLD,
+    resetKey: meetingId,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey: getDocKey,
+  })
+
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target = scrollContainerRef?.current ?? findScrollableAncestor(listRef.current)
+    if (target) bindScroll(target)
+  }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
+
+  if (documents.length === 0) return null
+
+  const renderRow = (doc: Document, absIdx: number) => (
+    <div
+      key={doc.doc_id}
+      ref={virtual.isVirtualized ? virtual.getItemRef(doc.doc_id) : undefined}
+      className={`${absIdx < documents.length - 1 ? 'mb-3 ' : ''}flex items-center gap-2 text-[13px]`}
+    >
+      <FileText size={15} className="shrink-0 text-[var(--muted)]" />
+      <div className="min-w-0 flex-1">
+        <span className="block truncate" title={doc.file_name}>{doc.file_name}</span>
+        {doc.extraction_note && <p className="mt-1 text-xs text-[var(--muted)]">{doc.extraction_note}</p>}
+      </div>
+      {removeId === doc.doc_id ? <>
+        <button type="button" disabled={writing} onClick={onCancelRemove}>取消</button>
+        <button type="button" disabled={writing} className="mac-btn-danger !h-[26px]"
+          onClick={() => onConfirmRemove(doc)}>确认移除</button>
+      </> : (
+        <button type="button" disabled={writing} className="text-[var(--muted)] hover:underline"
+          aria-label={'移除 ' + doc.file_name} onClick={() => onStartRemove(doc.doc_id)}>移除</button>
+      )}
+    </div>
+  )
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized
+        ? documents.slice(virtual.startIndex, virtual.endIndex)
+        : documents
+      ).map((doc, offset) =>
+        renderRow(doc, virtual.isVirtualized ? virtual.startIndex + offset : offset),
+      )}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
 
 function highlight(text: string, query: string) {
   const pos = text.toLowerCase().indexOf(query.toLowerCase())
@@ -22,7 +109,15 @@ function excerpt(text: string, query: string) {
 }
 
 // Mounted with the meeting ID as its React key. Nothing here enters Ask, chat history or the general snapshot.
-export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meetingId: string }) {
+export function LocalMeetingMaterials({
+  api,
+  meetingId,
+  scrollContainerRef,
+}: {
+  api: LocalApi
+  meetingId: string
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
+}) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId) + '/references'
   const file = useRef<HTMLInputElement>(null)
   const pending = useRef<AbortController | null>(null)
@@ -170,6 +265,11 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
   function remove(doc: Document) {
     void write('移除中', signal => api(base + '/' + doc.doc_id, { method: 'DELETE', signal }))
   }
+  const removeRef = useRef(remove)
+  removeRef.current = remove
+  const handleStartRemove = useCallback((docId: string) => setRemoveId(docId), [])
+  const handleCancelRemove = useCallback(() => setRemoveId(''), [])
+  const handleConfirmRemove = useCallback((doc: Document) => removeRef.current(doc), [])
 
   function locate(hit: Hit) {
     setPreview(null)
@@ -203,23 +303,16 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
       ) : !busy && (
         <p className="text-[13px]">暂时无法确认检索范围。<button type="button" className="underline" onClick={() => refresh()}>刷新本场资料</button></p>
       )}
-      {documents.map(doc => (
-        <div key={doc.doc_id} className="flex items-center gap-2 text-[13px]">
-          <FileText size={15} className="shrink-0 text-[var(--muted)]" />
-          <div className="min-w-0 flex-1">
-            <span className="block truncate" title={doc.file_name}>{doc.file_name}</span>
-            {doc.extraction_note && <p className="mt-1 text-xs text-[var(--muted)]">{doc.extraction_note}</p>}
-          </div>
-          {removeId === doc.doc_id ? <>
-            <button type="button" disabled={writing} onClick={() => setRemoveId('')}>取消</button>
-            <button type="button" disabled={writing} className="mac-btn-danger !h-[26px]"
-              onClick={() => remove(doc)}>确认移除</button>
-          </> : (
-            <button type="button" disabled={writing} className="text-[var(--muted)] hover:underline"
-              aria-label={'移除 ' + doc.file_name} onClick={() => setRemoveId(doc.doc_id)}>移除</button>
-          )}
-        </div>
-      ))}
+      <LocalDocumentList
+        documents={documents}
+        removeId={removeId}
+        writing={writing}
+        meetingId={meetingId}
+        scrollContainerRef={scrollContainerRef}
+        onStartRemove={handleStartRemove}
+        onCancelRemove={handleCancelRemove}
+        onConfirmRemove={handleConfirmRemove}
+      />
       {documents.length > 0 && <form className="flex gap-2" onSubmit={e => {
         e.preventDefault()
         if (!query.trim() || writing) return

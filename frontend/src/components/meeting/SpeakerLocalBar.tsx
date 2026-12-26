@@ -157,8 +157,13 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     [profiles],
   )
 
+  const [pinnedEnrollSampleId, setPinnedEnrollSampleId] = useState<string | null>(null)
   const enrollPanelOpen = inlinePanel === 'enroll'
   const renamePanelOpen = inlinePanel === 'rename'
+
+  useEffect(() => {
+    if (!enrollPanelOpen) setPinnedEnrollSampleId(null)
+  }, [enrollPanelOpen, selectedGroupId])
 
   // Fast short-circuit check when a speaker group chip is selected without building/sorting
   // the entire 5,000-segment sample list until the user actually opens the enroll panel.
@@ -177,21 +182,39 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     return false
   }, [selectedGroupId, view?.segments, segments])
 
-  // Enrollment needs a visible utterance. Only collect & sort all candidates when enroll panel is open.
+  // Enrollment needs a visible utterance. Only collect & sort candidates when enroll panel is open,
+  // then cap to Top-60 clearest samples by voicedMs while always preserving the selected sample.
   const samples = useMemo(() => {
+    const MAX_TOP_SAMPLES = 60
     const candidates: SpeakerSample[] = []
     if (!enrollPanelOpen || !selectedGroupId || !view) return candidates
     const segMap = view.segments
+    let pinned: SpeakerSample | null = null
     for (let i = 0; i < segments.length; i++) {
       const segment = segments[i]
       const id = segment.segment_id
       if (!id || segment.interim || segment.retracted || segment.transcript_disputed) continue
       const info = segMap[id]
       if (info?.group !== selectedGroupId || !info.can_enroll || info.state === 'overlap') continue
-      candidates.push({ id, token: info.segment_state_token, voicedMs: info.voiced_ms, segment })
+      const candidate: SpeakerSample = {
+        id,
+        token: info.segment_state_token,
+        voicedMs: info.voiced_ms,
+        segment,
+      }
+      if (pinnedEnrollSampleId && id === pinnedEnrollSampleId) {
+        pinned = candidate
+      }
+      candidates.push(candidate)
     }
-    return candidates.sort((a, b) => b.voicedMs - a.voicedMs)
-  }, [enrollPanelOpen, selectedGroupId, view?.segments, segments])
+    candidates.sort((a, b) => b.voicedMs - a.voicedMs)
+    if (candidates.length <= MAX_TOP_SAMPLES) return candidates
+    const top = candidates.slice(0, MAX_TOP_SAMPLES)
+    if (pinned && !top.some((item) => item.id === pinned!.id)) {
+      top.push(pinned)
+    }
+    return top
+  }, [enrollPanelOpen, selectedGroupId, view?.segments, segments, pinnedEnrollSampleId])
 
   const preview = useMemo(() => {
     if (!renamePanelOpen || !selectedGroup || !view) return undefined
@@ -945,6 +968,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
             initialProfileId={selectedGroup.profile_id || selectedGroup.suggested_profile_id || ''}
             onEnroll={onEnrollVoiceprint}
             onApplyLabel={onApplyLabel}
+            onSelectedSampleChange={setPinnedEnrollSampleId}
             onClose={reason => {
               setInlinePanel(null)
               if (reason) setInlineError(reason)

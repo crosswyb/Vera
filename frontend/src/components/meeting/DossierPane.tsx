@@ -21,10 +21,75 @@ import {
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
 import { MarkdownView } from '../common/MarkdownView'
-import type { DetailTabKey, DocumentRecord, QuestionRecord, SummaryStatusInfo } from '../../lib/types'
+import type { DetailTabKey, DocumentRecord, QuestionRecord, QuestionResultPayload, SummaryStatusInfo } from '../../lib/types'
 import { isWorkingQuestion, meetingClock, safeURL } from '../../lib/format'
 import { downloadMarkdownFile } from '../../lib/nativeBridge'
 import { useLiveClock } from '../../hooks/useLiveClock'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
+
+const CLAIMS_VIRTUAL_THRESHOLD = 40
+
+const ClaimsList = memo(function ClaimsList({
+  claims,
+  resetKey,
+  scrollContainerRef,
+}: {
+  claims: NonNullable<QuestionResultPayload['claims']>
+  resetKey: string
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const virtual = useVirtualWindow({
+    count: claims.length,
+    estimateSize: 84,
+    itemGap: 8,
+    listRef,
+    overscan: 8,
+    threshold: CLAIMS_VIRTUAL_THRESHOLD,
+    resetKey,
+    resetScroll: false,
+    measureVariable: true,
+  })
+
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target = scrollContainerRef?.current ?? findScrollableAncestor(listRef.current)
+    if (target) bindScroll(target)
+  }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized
+        ? claims.slice(virtual.startIndex, virtual.endIndex)
+        : claims
+      ).map((c, offset) => {
+        const idx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+        return (
+          <div
+            key={idx}
+            ref={virtual.isVirtualized ? virtual.getItemRef(String(idx)) : undefined}
+            className={`${idx < claims.length - 1 ? 'mb-2 ' : ''}rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3 space-y-1.5`}
+          >
+            <div className="text-[13px] text-[var(--text)] font-medium">{c.text}</div>
+            {c.quote && (
+              <blockquote className="text-[12.5px] text-[var(--body-ink)] rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5">
+                「{c.quote}」
+              </blockquote>
+            )}
+          </div>
+        )
+      })}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
 
 export interface DossierPaneProps {
   question: QuestionRecord | null
@@ -135,6 +200,7 @@ export const DossierPane = memo(function DossierPane({
   const [originGroup, setOriginGroup] = useState<'meeting_evidence' | 'source_refs'>('meeting_evidence')
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
+  const dossierScrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     setMenuOpen(false)
@@ -301,7 +367,12 @@ export const DossierPane = memo(function DossierPane({
       )}
 
       {/* Independently scrollable reading body */}
-      <div id="dossier-reader" data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">
+      <div
+        ref={dossierScrollRef}
+        id="dossier-reader"
+        data-glass-skip=""
+        className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4"
+      >
         {/* Heading & badges */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -594,10 +665,14 @@ export const DossierPane = memo(function DossierPane({
             {/* Full Answer body */}
             {showFullAnswerBody && answerText && (
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4">
-                <MarkdownView content={answerText} literalText={[
-                  meetingTitle, question.title, result?.original_evidence?.title,
-                  ...(result?.sources ?? []).map((source) => source.title),
-                ]} />
+                <MarkdownView
+                  content={answerText}
+                  scrollContainerRef={dossierScrollRef}
+                  literalText={[
+                    meetingTitle, question.title, result?.original_evidence?.title,
+                    ...(result?.sources ?? []).map((source) => source.title),
+                  ]}
+                />
               </div>
             )}
 
@@ -607,21 +682,11 @@ export const DossierPane = memo(function DossierPane({
                 <h3 className="text-[12px] font-medium text-[var(--muted)]">
                   核验依据
                 </h3>
-                <div className="space-y-2">
-                  {claims.map((c, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3 space-y-1.5"
-                    >
-                      <div className="text-[13px] text-[var(--text)] font-medium">{c.text}</div>
-                      {c.quote && (
-                        <blockquote className="text-[12.5px] text-[var(--body-ink)] rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5">
-                          「{c.quote}」
-                        </blockquote>
-                      )}
-                    </div>
-                  ))}
-                </div>
+                <ClaimsList
+                  claims={claims}
+                  resetKey={`${question.id}:${question.version ?? 0}:${question.generation ?? 0}`}
+                  scrollContainerRef={dossierScrollRef}
+                />
               </div>
             )}
 
@@ -710,8 +775,13 @@ export const DossierPane = memo(function DossierPane({
         {/* Sources Tab */}
         {detailTab === 'sources' && (
           <div id="sources-panel" className="space-y-4">
-            <EvidenceNavigator key={evidenceScope(evidenceContext, question)}
-              context={evidenceContext} question={question} initialGroup={originGroup} />
+            <EvidenceNavigator
+              key={evidenceScope(evidenceContext, question)}
+              context={evidenceContext}
+              question={question}
+              initialGroup={originGroup}
+              scrollContainerRef={dossierScrollRef}
+            />
 
             {/* Business memory used by this question */}
             {usedMemory.length > 0 && (

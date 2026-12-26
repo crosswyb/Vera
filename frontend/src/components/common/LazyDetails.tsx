@@ -5,6 +5,8 @@ export interface LazyDetailsProps {
   summaryClassName?: string
   className?: string
   defaultOpen?: boolean
+  /** Mount children eagerly even while collapsed (e.g. tiny <=3-item banners). */
+  eager?: boolean
   children: () => ReactNode
 }
 
@@ -18,6 +20,7 @@ export function LazyDetails({
   summaryClassName,
   className,
   defaultOpen = false,
+  eager = false,
   children,
 }: LazyDetailsProps) {
   const [open, setOpen] = useState(defaultOpen)
@@ -39,7 +42,7 @@ export function LazyDetails({
       >
         {summary}
       </summary>
-      {open ? children() : null}
+      {open || eager ? children() : null}
     </details>
   )
 }

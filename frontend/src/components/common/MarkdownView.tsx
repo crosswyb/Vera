@@ -1,5 +1,7 @@
-import React, { useMemo } from 'react'
+import React, { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { safeURL } from '../../lib/format'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 
 type LiteralRange = [number, number]
 type GeneratedHeading = { titles: Array<string | undefined>; suffix?: string }
@@ -10,10 +12,13 @@ export interface MarkdownViewProps {
   literalRanges?: LiteralRange[]
   literalText?: Array<string | undefined>
   generatedHeading?: GeneratedHeading
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
 }
 
 const EMPTY_RANGES: LiteralRange[] = []
 const EMPTY_TEXT: Array<string | undefined> = []
+const MARKDOWN_VIRTUAL_THRESHOLD = 80
+const LARGE_LIST_CHUNK_SIZE = 20
 
 function equalRanges(a?: LiteralRange[], b?: LiteralRange[]): boolean {
   const la = a ?? EMPTY_RANGES
@@ -50,16 +55,35 @@ function areMarkdownViewPropsEqual(prev: MarkdownViewProps, next: MarkdownViewPr
   return (
     prev.content === next.content &&
     (prev.className ?? '') === (next.className ?? '') &&
+    prev.scrollContainerRef === next.scrollContainerRef &&
     equalRanges(prev.literalRanges, next.literalRanges) &&
     equalOptionalStrings(prev.literalText, next.literalText) &&
     equalGeneratedHeading(prev.generatedHeading, next.generatedHeading)
   )
 }
 
+/**
+ * Insert `[start, end]` into a sorted, non-overlapping interval list in O(log R)
+ * lookup time. Returns true if inserted, false if it overlaps any existing interval.
+ */
+function insertNonOverlapping(regions: LiteralRange[], start: number, end: number): boolean {
+  let lo = 0
+  let hi = regions.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (regions[mid][1] <= start) lo = mid + 1
+    else hi = mid
+  }
+  if (lo < regions.length && regions[lo][0] < end) return false
+  if (lo === regions.length) regions.push([start, end])
+  else regions.splice(lo, 0, [start, end])
+  return true
+}
+
 // Mark data (for example a local meeting title) before parsing Markdown,
 // then restore it only in JSX text nodes. This also protects legacy answers
 // when a known title is present but no stored range marker is available.
-function protectLiterals(
+export function protectLiterals(
   content: string,
   ranges: LiteralRange[],
   knownText: Array<string | undefined>,
@@ -67,11 +91,15 @@ function protectLiterals(
 ) {
   const offsets = [0]
   if (ranges.length > 0) {
-    for (const char of content) offsets.push(offsets[offsets.length - 1] + char.length)
+    for (let idx = 0; idx < content.length; ) {
+      const cp = content.codePointAt(idx)!
+      idx += cp > 0xffff ? 2 : 1
+      offsets.push(idx)
+    }
   }
   const regions: LiteralRange[] = []
   const add = (start: number, end: number) => {
-    if (regions.every(([a, b]) => end <= a || start >= b)) regions.push([start, end])
+    insertNonOverlapping(regions, start, end)
   }
   for (const [start, end] of ranges) {
     if (Number.isInteger(start) && Number.isInteger(end) && 0 <= start && start < end && end < offsets.length) {
@@ -88,8 +116,12 @@ function protectLiterals(
         if (!title) continue
         const heading = title + (generatedHeading.suffix ?? '')
         if (!content.startsWith(heading, start)) continue
-        const tail = content.slice(start + heading.length)
-        if (!tail || /^(\r?\n)/.test(tail)) {
+        const afterHeading = start + heading.length
+        if (
+          afterHeading >= content.length ||
+          content.charCodeAt(afterHeading) === 10 ||
+          (content.charCodeAt(afterHeading) === 13 && content.charCodeAt(afterHeading + 1) === 10)
+        ) {
           add(start, start + title.length)
           break
         }
@@ -104,9 +136,17 @@ function protectLiterals(
       const end = start + value.length
       // A known title can contain brackets inside an explicit link label.
       // Protect only its text; the parser still checks the surrounding href.
-      const linkLabel = start > 0 && content[start - 1] === '[' && content.startsWith('](', end)
-        ? /^\]\(([^)\r\n]+)\)/.exec(content.slice(end)) : null
-      const isKnownLinkLabel = !!safeURL(linkLabel?.[1])
+      let isKnownLinkLabel = false
+      if (start > 0 && content.charCodeAt(start - 1) === 91 && content.startsWith('](', end)) {
+        let lineEnd = content.indexOf('\n', end + 2)
+        if (lineEnd < 0) lineEnd = content.length
+        const crIdx = content.indexOf('\r', end + 2)
+        if (crIdx >= 0 && crIdx < lineEnd) lineEnd = crIdx
+        const closeIdx = content.indexOf(')', end + 2)
+        if (closeIdx > end + 2 && closeIdx < lineEnd) {
+          isKnownLinkLabel = Boolean(safeURL(content.slice(end + 2, closeIdx)))
+        }
+      }
       // Old replies have the exact saved title but not its source span.
       // Match a title position, not an incidental short name inside a URL.
       if (linkShapedTitle || isKnownLinkLabel || (start > 0 && /[《「【"']/.test(content[start - 1])) ||
@@ -119,14 +159,16 @@ function protectLiterals(
   let marker = '\uE000'
   while (content.includes(marker)) marker += '\uE000'
   const values: string[] = []
+  const parts: string[] = []
   let cursor = 0
-  let source = ''
-  for (const [start, end] of regions.sort(([a], [b]) => a - b)) {
-    source += content.slice(cursor, start) + marker + values.length + marker
+  for (let i = 0; i < regions.length; i++) {
+    const [start, end] = regions[i]
+    parts.push(content.slice(cursor, start), marker, String(values.length), marker)
     values.push(content.slice(start, end))
     cursor = end
   }
-  source += content.slice(cursor)
+  parts.push(content.slice(cursor))
+  const source = parts.join('')
   const token = new RegExp(marker + '(\\d+)' + marker, 'g')
   return { source, text: (value: string) => value.replace(token, (_, index) => values[Number(index)] ?? '') }
 }
@@ -192,18 +234,32 @@ function renderInline(text: string, literal: (value: string) => string): React.R
   return nodes
 }
 
-function parseMarkdownBlocks(
+export type MarkdownBlock =
+  | { kind: 'code'; code: string }
+  | { kind: 'heading'; level: 1 | 2 | 3 | 4; text: string }
+  | { kind: 'hr' }
+  | { kind: 'blockquote'; text: string }
+  | { kind: 'table'; header: string[]; rows: string[][] }
+  | { kind: 'ul'; items: string[] }
+  | { kind: 'ol'; items: string[]; start: number }
+  | { kind: 'p'; text: string }
+
+export interface ParsedMarkdownDocument {
+  blocks: MarkdownBlock[]
+  restoreLiteral: (value: string) => string
+}
+
+export function parseMarkdownBlocks(
   content: string,
-  literalRanges: LiteralRange[],
-  literalText: Array<string | undefined>,
+  literalRanges: LiteralRange[] = EMPTY_RANGES,
+  literalText: Array<string | undefined> = EMPTY_TEXT,
   generatedHeading?: GeneratedHeading,
-): React.ReactNode[] {
+): ParsedMarkdownDocument {
   const masked = protectLiterals(content || '', literalRanges, literalText, generatedHeading)
-  const inline = (value: string) => renderInline(value, masked.text)
   const lines = masked.source.replace(/\r\n/g, '\n').split('\n')
-  const blocks: React.ReactNode[] = []
+  const allowListChunking = lines.length > MARKDOWN_VIRTUAL_THRESHOLD
+  const blocks: MarkdownBlock[] = []
   let i = 0
-  let key = 0
 
   while (i < lines.length) {
     const line = lines[i]
@@ -221,30 +277,22 @@ function parseMarkdownBlocks(
         i++
       }
       i++
-      blocks.push(
-        <pre key={key++}>
-          <code>{masked.text(codeLines.join('\n'))}</code>
-        </pre>,
-      )
+      blocks.push({ kind: 'code', code: codeLines.join('\n') })
       continue
     }
 
     // Headings
     const heading = line.match(/^(#{1,4})\s+(.+)$/)
     if (heading) {
-      const level = heading[1].length
-      const body = inline(heading[2])
-      if (level === 1) blocks.push(<h1 key={key++}>{body}</h1>)
-      else if (level === 2) blocks.push(<h2 key={key++}>{body}</h2>)
-      else if (level === 3) blocks.push(<h3 key={key++}>{body}</h3>)
-      else blocks.push(<h4 key={key++}>{body}</h4>)
+      const level = heading[1].length as 1 | 2 | 3 | 4
+      blocks.push({ kind: 'heading', level, text: heading[2] })
       i++
       continue
     }
 
     // Horizontal rule
     if (/^---+$/.test(line.trim())) {
-      blocks.push(<hr key={key++} className="my-4 border-[var(--line)]" />)
+      blocks.push({ kind: 'hr' })
       i++
       continue
     }
@@ -256,7 +304,7 @@ function parseMarkdownBlocks(
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ''))
         i++
       }
-      blocks.push(<blockquote key={key++}>{inline(quoteLines.join(' '))}</blockquote>)
+      blocks.push({ kind: 'blockquote', text: quoteLines.join(' ') })
       continue
     }
 
@@ -276,28 +324,7 @@ function parseMarkdownBlocks(
         rows.push(parseRow(lines[i]))
         i++
       }
-      blocks.push(
-        <div key={key++} className="overflow-x-auto my-3">
-          <table>
-            <thead>
-              <tr>
-                {header.map((cell, idx) => (
-                  <th key={idx}>{inline(cell)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r, rIdx) => (
-                <tr key={rIdx}>
-                  {r.map((cell, cIdx) => (
-                    <td key={cIdx}>{inline(cell)}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
-      )
+      blocks.push({ kind: 'table', header, rows })
       continue
     }
 
@@ -308,13 +335,13 @@ function parseMarkdownBlocks(
         items.push(lines[i].replace(/^\s*[-*+]\s+/, ''))
         i++
       }
-      blocks.push(
-        <ul key={key++}>
-          {items.map((item, idx) => (
-            <li key={idx}>{inline(item)}</li>
-          ))}
-        </ul>,
-      )
+      if (allowListChunking && items.length > LARGE_LIST_CHUNK_SIZE * 2) {
+        for (let offset = 0; offset < items.length; offset += LARGE_LIST_CHUNK_SIZE) {
+          blocks.push({ kind: 'ul', items: items.slice(offset, offset + LARGE_LIST_CHUNK_SIZE) })
+        }
+      } else {
+        blocks.push({ kind: 'ul', items })
+      }
       continue
     }
 
@@ -325,13 +352,17 @@ function parseMarkdownBlocks(
         items.push(lines[i].replace(/^\s*\d+\.\s+/, ''))
         i++
       }
-      blocks.push(
-        <ol key={key++}>
-          {items.map((item, idx) => (
-            <li key={idx}>{inline(item)}</li>
-          ))}
-        </ol>,
-      )
+      if (allowListChunking && items.length > LARGE_LIST_CHUNK_SIZE * 2) {
+        for (let offset = 0; offset < items.length; offset += LARGE_LIST_CHUNK_SIZE) {
+          blocks.push({
+            kind: 'ol',
+            items: items.slice(offset, offset + LARGE_LIST_CHUNK_SIZE),
+            start: offset + 1,
+          })
+        }
+      } else {
+        blocks.push({ kind: 'ol', items, start: 1 })
+      }
       continue
     }
 
@@ -345,10 +376,78 @@ function parseMarkdownBlocks(
       paraLines.push(lines[i])
       i++
     }
-    blocks.push(<p key={key++}>{inline(paraLines.join(' '))}</p>)
+    blocks.push({ kind: 'p', text: paraLines.join(' ') })
   }
 
-  return blocks
+  return { blocks, restoreLiteral: masked.text }
+}
+
+function renderMarkdownBlock(
+  block: MarkdownBlock,
+  key: number,
+  restoreLiteral: (value: string) => string,
+): React.ReactNode {
+  const inline = (value: string) => renderInline(value, restoreLiteral)
+  switch (block.kind) {
+    case 'code':
+      return (
+        <pre key={key}>
+          <code>{restoreLiteral(block.code)}</code>
+        </pre>
+      )
+    case 'heading': {
+      const body = inline(block.text)
+      if (block.level === 1) return <h1 key={key}>{body}</h1>
+      if (block.level === 2) return <h2 key={key}>{body}</h2>
+      if (block.level === 3) return <h3 key={key}>{body}</h3>
+      return <h4 key={key}>{body}</h4>
+    }
+    case 'hr':
+      return <hr key={key} className="my-4 border-[var(--line)]" />
+    case 'blockquote':
+      return <blockquote key={key}>{inline(block.text)}</blockquote>
+    case 'table':
+      return (
+        <div key={key} className="overflow-x-auto my-3">
+          <table>
+            <thead>
+              <tr>
+                {block.header.map((cell, idx) => (
+                  <th key={idx}>{inline(cell)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((r, rIdx) => (
+                <tr key={rIdx}>
+                  {r.map((cell, cIdx) => (
+                    <td key={cIdx}>{inline(cell)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )
+    case 'ul':
+      return (
+        <ul key={key}>
+          {block.items.map((item, idx) => (
+            <li key={idx}>{inline(item)}</li>
+          ))}
+        </ul>
+      )
+    case 'ol':
+      return (
+        <ol key={key} start={block.start > 1 ? block.start : undefined}>
+          {block.items.map((item, idx) => (
+            <li key={idx}>{inline(item)}</li>
+          ))}
+        </ol>
+      )
+    case 'p':
+      return <p key={key}>{inline(block.text)}</p>
+  }
 }
 
 export const MarkdownView = React.memo(function MarkdownView({
@@ -357,10 +456,63 @@ export const MarkdownView = React.memo(function MarkdownView({
   literalRanges = EMPTY_RANGES,
   literalText = EMPTY_TEXT,
   generatedHeading,
+  scrollContainerRef,
 }: MarkdownViewProps) {
-  const blocks = useMemo(
-    () => parseMarkdownBlocks(content, literalRanges, literalText, generatedHeading),
-    [content, literalRanges, literalText, generatedHeading],
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const docVersionRef = useRef(0)
+
+  const parsed = useMemo(() => {
+    docVersionRef.current += 1
+    return {
+      ...parseMarkdownBlocks(content, literalRanges, literalText, generatedHeading),
+      version: docVersionRef.current,
+    }
+  }, [content, literalRanges, literalText, generatedHeading])
+
+  const getBlockKey = useCallback((idx: number) => `${parsed.version}:${idx}`, [parsed.version])
+
+  const virtual = useVirtualWindow({
+    count: parsed.blocks.length,
+    estimateSize: 44,
+    listRef: rootRef,
+    overscan: 12,
+    threshold: MARKDOWN_VIRTUAL_THRESHOLD,
+    resetKey: parsed.version,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey: getBlockKey,
+  })
+
+  const bindScrollRef = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target = scrollContainerRef?.current ?? findScrollableAncestor(rootRef.current)
+    if (target) bindScrollRef(target)
+  }, [virtual.isVirtualized, scrollContainerRef, bindScrollRef])
+
+  if (!virtual.isVirtualized) {
+    return (
+      <div ref={rootRef} className={`vera-md ${className}`}>
+        {parsed.blocks.map((block, idx) => renderMarkdownBlock(block, idx, parsed.restoreLiteral))}
+      </div>
+    )
+  }
+
+  const visibleBlocks: React.ReactNode[] = []
+  for (let idx = virtual.startIndex; idx < virtual.endIndex; idx++) {
+    const key = `${parsed.version}:${idx}`
+    visibleBlocks.push(
+      <div key={key} ref={virtual.getItemRef(key)}>
+        {renderMarkdownBlock(parsed.blocks[idx], idx, parsed.restoreLiteral)}
+      </div>,
+    )
+  }
+
+  return (
+    <div ref={rootRef} className={`vera-md ${className}`}>
+      {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop }} />}
+      {visibleBlocks}
+      {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+    </div>
   )
-  return <div className={`vera-md ${className}`}>{blocks}</div>
 }, areMarkdownViewPropsEqual)

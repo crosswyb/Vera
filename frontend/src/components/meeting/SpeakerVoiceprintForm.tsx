@@ -1,7 +1,9 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SpeakerLocalGroup, SpeakerLocalProfile, TranscriptSegment } from '../../lib/types'
 import type { SpeakerEnrollPayload, SpeakerEnrollResult, SpeakerLabelPayload } from './SpeakerSegmentControl'
 import { audioWindow, excerptSource, GroupChangeNotice, groupChanged, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
+
+const MAX_SELECTABLE_SAMPLES = 60
 
 export interface SpeakerSample {
   id: string
@@ -19,12 +21,17 @@ interface Props {
   initialProfileId: string
   onEnroll: (payload: SpeakerEnrollPayload) => Promise<SpeakerEnrollResult>
   onApplyLabel?: (payload: SpeakerLabelPayload) => Promise<void>
+  onSelectedSampleChange?: (sampleId: string) => void
   onClose: (reason?: string) => void
 }
 
 interface EnrollmentScope {
   group?: SpeakerLocalGroup
   sample: SpeakerSample
+}
+
+function normalizeSpeakerName(s: string): string {
+  return s.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
 function nameAction({ sample, group }: EnrollmentScope, displayName: string, profileId?: string): SpeakerLabelPayload {
@@ -34,13 +41,130 @@ function nameAction({ sample, group }: EnrollmentScope, displayName: string, pro
     : { ...name, action: 'name_segment', segment_id: sample.id, expected_segment_token: sample.token }
 }
 
+const SampleSelect = memo(function SampleSelect({
+  samples,
+  selectedId,
+  onSelect,
+}: {
+  samples: SpeakerSample[]
+  selectedId: string
+  onSelect: (sampleId: string) => void
+}) {
+  return (
+    <label className="flex items-center gap-2 min-w-0">
+      <span className="shrink-0">选择采样原话</span>
+      <select
+        aria-label="选择采样原话"
+        className="mac-select !h-[30px] !pr-8 truncate text-[12px] min-w-0 flex-1"
+        value={selectedId}
+        onChange={e => onSelect(e.target.value)}
+      >
+        {samples.map(item => {
+          const rawText = item.segment?.text ?? ''
+          const snippet = rawText.length > 20 ? `${rawText.slice(0, 20)}…` : rawText
+          return (
+            <option key={item.id} value={item.id}>
+              {item.segment && excerptSource(item.segment)} · {(item.voicedMs / 1000).toFixed(1)} 秒 · {snippet}
+            </option>
+          )
+        })}
+      </select>
+    </label>
+  )
+})
+
+const ProfileSelect = memo(function ProfileSelect({
+  ariaLabel,
+  profiles,
+  selectedProfileId,
+  hasSelectedProfile,
+  onSelect,
+}: {
+  ariaLabel: string
+  profiles: SpeakerLocalProfile[]
+  selectedProfileId: string
+  hasSelectedProfile: boolean
+  onSelect: (profileId: string) => void
+}) {
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={hasSelectedProfile ? selectedProfileId : ''}
+      onChange={e => onSelect(e.target.value)}
+      className="mac-select flex-1 min-w-[140px] !h-[30px] text-[12px]"
+    >
+      {!hasSelectedProfile && <option value="">请重新选择档案</option>}
+      {profiles.map(profile => (
+        <option key={profile.profile_id} value={profile.profile_id}>
+          {profile.display_name}（已存 {profile.active_samples} 条）
+        </option>
+      ))}
+    </select>
+  )
+})
+
 // Mount once for each selected meeting and entry point. A row only authorizes its own segment.
 export function SpeakerVoiceprintForm({
-  meetingId, group, samples, profiles, initialName, initialProfileId, onEnroll, onApplyLabel, onClose,
+  meetingId, group, samples, profiles, initialName, initialProfileId, onEnroll, onApplyLabel, onSelectedSampleChange, onClose,
 }: Props) {
   const [original, setOriginal] = useState<EnrollmentScope>(() => ({ group, sample: samples[0] }))
-  const sample = samples.find(candidate => candidate.id === original.sample?.id)
-  const matchingProfile = profiles.find(p => p.profile_id === initialProfileId)
+  const sampleById = useMemo(() => {
+    const map = new Map<string, SpeakerSample>()
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i]
+      if (!map.has(s.id)) map.set(s.id, s)
+    }
+    return map
+  }, [samples])
+  const profileById = useMemo(() => {
+    const map = new Map<string, SpeakerLocalProfile>()
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i]
+      if (!map.has(p.profile_id)) map.set(p.profile_id, p)
+    }
+    return map
+  }, [profiles])
+  const duplicateByNormName = useMemo(() => {
+    const map = new Map<string, SpeakerLocalProfile>()
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i]
+      if (p.state === 'paused' || p.active_samples > 0 || p.pending_samples > 0) {
+        const key = normalizeSpeakerName(p.display_name)
+        if (!map.has(key)) map.set(key, p)
+      }
+    }
+    return map
+  }, [profiles])
+
+  const sample = original.sample ? sampleById.get(original.sample.id) : undefined
+  const selectedSampleId = sample?.id
+  const selectableSamples = useMemo(() => {
+    if (samples.length <= MAX_SELECTABLE_SAMPLES) return samples
+    const top: SpeakerSample[] = []
+    let selectedItem: SpeakerSample | undefined
+    for (let i = 0; i < samples.length; i++) {
+      const candidate = samples[i]
+      if (selectedSampleId && candidate.id === selectedSampleId) {
+        selectedItem = candidate
+      }
+      if (top.length < MAX_SELECTABLE_SAMPLES) {
+        let pos = top.length
+        while (pos > 0 && candidate.voicedMs > top[pos - 1].voicedMs) pos--
+        top.splice(pos, 0, candidate)
+      } else if (candidate.voicedMs > top[MAX_SELECTABLE_SAMPLES - 1].voicedMs) {
+        let pos = MAX_SELECTABLE_SAMPLES - 1
+        while (pos > 0 && candidate.voicedMs > top[pos - 1].voicedMs) pos--
+        top.splice(pos, 0, candidate)
+        top.length = MAX_SELECTABLE_SAMPLES
+      }
+    }
+    if (selectedItem && !top.some(item => item.id === selectedItem!.id)) {
+      top.push(selectedItem)
+    }
+    return top
+  }, [samples, selectedSampleId])
+
+  const matchingProfile = profileById.get(initialProfileId)
   const modeName = useId()
   const [existing, setExisting] = useState(Boolean(matchingProfile))
   const [name, setName] = useState(initialName)
@@ -59,11 +183,25 @@ export function SpeakerVoiceprintForm({
     return () => { mounted.current = false }
   }, [expired, onClose])
 
+  useLayoutEffect(() => {
+    if (selectedSampleId) onSelectedSampleChange?.(selectedSampleId)
+  }, [selectedSampleId, onSelectedSampleChange])
+
   const windowKey = audioWindow(sample?.segment)
   useLayoutEffect(() => {
     setConsent(false)
     setAlsoLabel(false)
   }, [sample?.id, sample?.token, windowKey, existing, profileId, expiry])
+
+  const handleSelectSample = useCallback((nextId: string) => {
+    const chosen = sampleById.get(nextId)
+    if (chosen) setOriginal(prev => ({ ...prev, sample: chosen }))
+    setError('')
+  }, [sampleById])
+
+  const handleSelectProfile = useCallback((nextProfileId: string) => {
+    setProfileId(nextProfileId)
+  }, [])
 
   if (!sample || expired) return null
   const groupUpdated = group && original.group && groupChanged(original.group, group)
@@ -74,15 +212,10 @@ export function SpeakerVoiceprintForm({
   const latest: EnrollmentScope = { group, sample }
   const scope = changed ? latest : original
   const count = group?.segment_count ?? 1
-  const selectedProfile = profiles.find(p => p.profile_id === profileId)
+  const selectedProfile = profileById.get(profileId)
   const displayName = existing ? selectedProfile?.display_name ?? '' : name.trim()
-  const normName = (s: string) => s.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
   const duplicateProfile = !retry && !existing && name.trim()
-    ? profiles.find(
-        p =>
-          (p.state === 'paused' || p.active_samples > 0 || p.pending_samples > 0) &&
-          normName(p.display_name) === normName(name),
-      )
+    ? duplicateByNormName.get(normalizeSpeakerName(name))
     : undefined
 
   async function save() {
@@ -143,30 +276,12 @@ export function SpeakerVoiceprintForm({
         <p>仅重试将{group ? `本组（${count} 句）` : '这一句'}标注为「{retry.name}」，不会重复登记声纹。</p>
       ) : (
         <fieldset disabled={busy} className="space-y-1.5 min-w-0">
-          {group && samples.length > 1 && (
-            <label className="flex items-center gap-2 min-w-0">
-              <span className="shrink-0">选择采样原话</span>
-              <select
-                aria-label="选择采样原话"
-                className="mac-select !h-[30px] !pr-8 truncate text-[12px] min-w-0 flex-1"
-                value={sample.id}
-                onChange={e => {
-                  const chosen = samples.find(item => item.id === e.target.value)
-                  if (chosen) setOriginal({ ...original, sample: chosen })
-                  setError('')
-                }}
-              >
-                {samples.map(item => {
-                  const rawText = item.segment?.text ?? ''
-                  const snippet = rawText.length > 20 ? `${rawText.slice(0, 20)}…` : rawText
-                  return (
-                    <option key={item.id} value={item.id}>
-                      {item.segment && excerptSource(item.segment)} · {(item.voicedMs / 1000).toFixed(1)} 秒 · {snippet}
-                    </option>
-                  )
-                })}
-              </select>
-            </label>
+          {group && selectableSamples.length > 1 && (
+            <SampleSelect
+              samples={selectableSamples}
+              selectedId={sample.id}
+              onSelect={handleSelectSample}
+            />
           )}
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex gap-3">
@@ -182,19 +297,13 @@ export function SpeakerVoiceprintForm({
               )}
             </div>
             {existing ? (
-              <select
-                aria-label={group ? '选择已有声纹档案' : '目标声纹档案'}
-                value={selectedProfile ? profileId : ''}
-                onChange={e => setProfileId(e.target.value)}
-                className="mac-select flex-1 min-w-[140px] !h-[30px] text-[12px]"
-              >
-                {!selectedProfile && <option value="">请重新选择档案</option>}
-                {profiles.map(profile => (
-                  <option key={profile.profile_id} value={profile.profile_id}>
-                    {profile.display_name}（已存 {profile.active_samples} 条）
-                  </option>
-                ))}
-              </select>
+              <ProfileSelect
+                ariaLabel={group ? '选择已有声纹档案' : '目标声纹档案'}
+                profiles={profiles}
+                selectedProfileId={profileId}
+                hasSelectedProfile={Boolean(selectedProfile)}
+                onSelect={handleSelectProfile}
+              />
             ) : (
               <input
                 type="text"

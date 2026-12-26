@@ -1,10 +1,12 @@
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, X } from 'lucide-react'
 import { SpeakerEvidenceName } from './SpeakerOutputs'
 import { ApiError } from '../../lib/api'
 import { formatShortClock, safeURL, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import type { QuestionResultPayload, QuestionRecord, TranscriptReference } from '../../lib/types'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 
 import { issue, loaded, questionPresentation, type Kind, type EvidenceContext } from './questionPresentation'
 export { evidenceScope, type EvidenceContext } from './questionPresentation'
@@ -12,36 +14,114 @@ export { evidenceScope, type EvidenceContext } from './questionPresentation'
 type Group = Kind | 'sources'
 type Selection = { kind: Kind; index: number; ref: TranscriptReference }
 type Preview = Selection & { text?: string; error?: string; located?: boolean }
+const EVIDENCE_VIRTUAL_THRESHOLD = 40
 const groups = [
   ['meeting_evidence', '本场证据', '回答没有引用本场发言。'],
   ['sources', '外部来源', '回答未列出外部来源，不代表没有本场证据。'],
   ['source_refs', '提问出处', '未关联提问片段。'],
 ] as const
 
-function SourceCards({ answer }: { answer: QuestionResultPayload | null }) {
+const SourceCards = memo(function SourceCards({
+  answer,
+  scrollContainerRef,
+}: {
+  answer: QuestionResultPayload | null
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
+}) {
   const { sources: records, claims, original_evidence: original } = answer ?? {}
-  if (!Array.isArray(records)) return null
-  return records.map((source, index) => {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const sourceList = Array.isArray(records) ? records : null
+
+  const { idCounts, quotesById } = useMemo(() => {
+    const counts = new Map<string, number>()
+    if (sourceList) {
+      for (let i = 0; i < sourceList.length; i++) {
+        const id = sourceList[i]?.id || sourceList[i]?.source_id
+        if (typeof id === 'string' && id) {
+          counts.set(id, (counts.get(id) ?? 0) + 1)
+        }
+      }
+    }
+    const quotes = new Map<string, string[]>()
+    if (!original && Array.isArray(claims)) {
+      const seenBySource = new Map<string, Set<string>>()
+      for (let i = 0; i < claims.length; i++) {
+        const claim = claims[i]
+        const sid = claim?.source_id
+        if (typeof sid !== 'string' || !sid || typeof claim.quote !== 'string' || !claim.quote.trim()) {
+          continue
+        }
+        let seen = seenBySource.get(sid)
+        let arr = quotes.get(sid)
+        if (!seen || !arr) {
+          seen = new Set<string>()
+          arr = []
+          seenBySource.set(sid, seen)
+          quotes.set(sid, arr)
+        }
+        if (!seen.has(claim.quote)) {
+          seen.add(claim.quote)
+          arr.push(claim.quote)
+        }
+      }
+    }
+    return { idCounts: counts, quotesById: quotes }
+  }, [sourceList, claims, original])
+
+  const virtual = useVirtualWindow({
+    count: sourceList ? sourceList.length : 0,
+    estimateSize: 108,
+    itemGap: 12,
+    listRef,
+    overscan: 8,
+    threshold: EVIDENCE_VIRTUAL_THRESHOLD,
+    resetScroll: false,
+    measureVariable: true,
+  })
+
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target =
+      scrollContainerRef?.current ??
+      findScrollableAncestor(listRef.current) ??
+      document.getElementById('dossier-reader')
+    if (target) bindScroll(target)
+  }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
+
+  if (!sourceList) return null
+
+  const renderCard = (source: NonNullable<QuestionResultPayload['sources']>[number], index: number) => {
     const href = safeURL(source?.url)
     const id = source?.id || source?.source_id
     const link = href && !href.username && !href.password ? href : null
-    const readable = link && typeof id === 'string' && id.trim() && source.read_status === 'read' &&
-      records.filter(item => (item?.id || item?.source_id) === id).length === 1
-    const verified = readable && original?.source_id === id && original.state === 'verified' &&
-      original.url === source.url
+    const readable = Boolean(
+      link &&
+        typeof id === 'string' &&
+        id.trim() &&
+        source.read_status === 'read' &&
+        idCounts.get(id) === 1,
+    )
+    const verified = Boolean(
+      readable &&
+        original &&
+        original.source_id === id &&
+        original.state === 'verified' &&
+        original.url === source.url,
+    )
 
     // Ordinary citations are validated against the read text. Only a separate
     // official-document lookup can confirm a particular original or clause.
-    const quotes = readable && !original && Array.isArray(claims)
-      ? claims
-          .filter(claim => claim?.source_id === id && typeof claim.quote === 'string' && claim.quote.trim())
-          .map(claim => claim.quote)
-      : []
+    const quotes = readable && !original && typeof id === 'string' ? quotesById.get(id) ?? [] : []
     let status = '已列入回答，原文未核实'
     if (verified) status = '已找到对应原文'
     else if (quotes.length) status = '已引用正文片段'
     return (
-      <div key={index} className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3 space-y-1.5 break-words">
+      <div
+        key={index}
+        ref={virtual.isVirtualized ? virtual.getItemRef(String(index)) : undefined}
+        className={`${index < sourceList.length - 1 ? 'mb-3 ' : ''}rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3 space-y-1.5 break-words`}
+      >
         <div className="flex items-center justify-between gap-2">
           <strong className="text-[13px]">{source?.title || source?.domain || '来源 ' + (index + 1)}</strong>
           {link && (
@@ -54,16 +134,112 @@ function SourceCards({ answer }: { answer: QuestionResultPayload | null }) {
         <p className="text-xs text-[var(--muted)]">{status}</p>
         <p className="text-xs text-[var(--muted)]">{[source?.domain, source?.published_at].filter(Boolean).join(' · ')}</p>
         <div className="text-[12.5px] text-[var(--body-ink)]">
-          {quotes.length ? [...new Set(quotes)].map(quote => <p key={quote}>{quote}</p>)
+          {quotes.length ? quotes.map(quote => <p key={quote}>{quote}</p>)
             : source?.quote || source?.snippet || source?.excerpt}
         </div>
       </div>
     )
-  })
-}
+  }
 
-export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
-  question: QuestionRecord; context?: EvidenceContext; initialGroup: Group
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized
+        ? sourceList.slice(virtual.startIndex, virtual.endIndex)
+        : sourceList
+      ).map((source, offset) =>
+        renderCard(source, virtual.isVirtualized ? virtual.startIndex + offset : offset),
+      )}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
+
+const ReferenceCards = memo(function ReferenceCards({
+  refs,
+  group,
+  question,
+  ctx,
+  scrollContainerRef,
+  onSelect,
+}: {
+  refs: TranscriptReference[]
+  group: Kind
+  question: QuestionRecord
+  ctx?: EvidenceContext
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
+  onSelect: (button: HTMLElement, selection: Selection) => void
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const virtual = useVirtualWindow({
+    count: refs.length,
+    estimateSize: 80,
+    itemGap: 12,
+    listRef,
+    overscan: 8,
+    threshold: EVIDENCE_VIRTUAL_THRESHOLD,
+    resetKey: `${question.id}:${group}`,
+    resetScroll: false,
+    measureVariable: true,
+  })
+
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!virtual.isVirtualized) return
+    const target =
+      scrollContainerRef?.current ??
+      findScrollableAncestor(listRef.current) ??
+      document.getElementById('dossier-reader')
+    if (target) bindScroll(target)
+  }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized
+        ? refs.slice(virtual.startIndex, virtual.endIndex)
+        : refs
+      ).map((ref, offset) => {
+        const index = virtual.isVirtualized ? virtual.startIndex + offset : offset
+        const problem = issue(ctx, question, group, ref)
+        const anchor = !problem && group === 'source_refs' && question.anchor_ref?.segment_id === ref.segment_id &&
+          question.anchor_ref.revision === ref.revision && (question.anchor_ref.meeting_id ?? ctx?.meetingId) === ctx?.meetingId
+        const segment = !problem && ctx && loaded(ctx, ref)
+        return (
+          <button
+            type="button"
+            key={index}
+            ref={virtual.isVirtualized ? virtual.getItemRef(String(index)) : undefined}
+            disabled={!!problem}
+            className={`${index < refs.length - 1 ? 'mb-3 ' : ''}w-full rounded-xl border border-[var(--line)] p-3 text-left space-y-1.5 enabled:hover:bg-[var(--panel)] disabled:text-[var(--muted)]`}
+            onClick={event => onSelect(event.currentTarget, { kind: group, index, ref })}
+          >
+            <span className="block text-xs text-[var(--muted)]">{index + 1} · {anchor ? '提问锚点' : group === 'source_refs' ? '提问出处' : '本场证据'}</span>
+            {segment && <span className="block text-[13px] font-medium">
+              {formatShortClock(segmentTime(segment))} · {segment.speaker || SPEECH_SOURCE_LABELS[segment.source] || '本场发言'}
+            </span>}
+            <span className="block text-[12px]">{problem || (segment ? '查看原话' : '只读预览')}</span>
+          </button>
+        )
+      })}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
+
+export function EvidenceNavigator({ question: q, context: ctx, initialGroup, scrollContainerRef }: {
+  question: QuestionRecord
+  context?: EvidenceContext
+  initialGroup: Group
+  scrollContainerRef?: React.RefObject<HTMLElement | null>
 }) {
   const { answer } = questionPresentation(ctx, q)
   const lists = { meeting_evidence: answer?.meeting_evidence, sources: answer?.sources, source_refs: q.source_refs }
@@ -183,6 +359,13 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
     }
   }
 
+  const checkRef = useRef(check)
+  checkRef.current = check
+  const handleSelectRef = useCallback((button: HTMLElement, selection: Selection) => {
+    origin.current = { button, dossierTop: document.getElementById('dossier-reader')?.scrollTop ?? 0 }
+    void checkRef.current(selection)
+  }, [])
+
   const quote = preview?.ref?.quote
   const text = preview?.text
   const start = quote && text ? text.indexOf(quote) : -1
@@ -203,30 +386,18 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
       ) : list.length === 0 ? (
         <p className="text-[var(--muted)]">{groups.find(([key]) => key === group)?.[2]}</p>
       ) : group === 'sources' ? (
-        <SourceCards answer={answer} />
+        <SourceCards answer={answer} scrollContainerRef={scrollContainerRef} />
       ) : (
         <>
           <p className="text-xs text-[var(--muted)]">{group === 'source_refs' ? '提问关联的发言，不计入回答证据。' : '回答采用的本场引文，点开核对当前原话。'}</p>
-          {lists[group]?.map((ref, index) => {
-            const problem = issue(ctx, q, group, ref)
-            const anchor = !problem && group === 'source_refs' && q.anchor_ref?.segment_id === ref.segment_id &&
-              q.anchor_ref.revision === ref.revision && (q.anchor_ref.meeting_id ?? ctx?.meetingId) === ctx?.meetingId
-            const segment = !problem && ctx && loaded(ctx, ref)
-            return (
-              <button type="button" key={index} disabled={!!problem}
-                className="w-full rounded-xl border border-[var(--line)] p-3 text-left space-y-1.5 enabled:hover:bg-[var(--panel)] disabled:text-[var(--muted)]"
-                onClick={event => {
-                  origin.current = { button: event.currentTarget, dossierTop: document.getElementById('dossier-reader')?.scrollTop ?? 0 }
-                  void check({ kind: group, index, ref })
-                }}>
-                <span className="block text-xs text-[var(--muted)]">{index + 1} · {anchor ? '提问锚点' : group === 'source_refs' ? '提问出处' : '本场证据'}</span>
-                {segment && <span className="block text-[13px] font-medium">
-                  {formatShortClock(segmentTime(segment))} · {segment.speaker || SPEECH_SOURCE_LABELS[segment.source] || '本场发言'}
-                </span>}
-                <span className="block text-[12px]">{problem || (segment ? '查看原话' : '只读预览')}</span>
-              </button>
-            )
-          })}
+          <ReferenceCards
+            refs={lists[group] ?? []}
+            group={group}
+            question={q}
+            ctx={ctx}
+            scrollContainerRef={scrollContainerRef}
+            onSelect={handleSelectRef}
+          />
         </>
       )}
       {preview && !preview.located && (

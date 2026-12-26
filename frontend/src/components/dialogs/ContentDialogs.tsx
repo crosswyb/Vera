@@ -282,6 +282,44 @@ export function ActivityDialog(props: React.ComponentProps<typeof ActivityDialog
   return props.open ? <ActivityDialogInner {...props} /> : null
 }
 
+type EditableSummaryItem = {
+  anchor: string
+  section: string
+  originalText: string
+  currentText: string
+  revision: number
+  hasRevision: boolean
+  stale: boolean
+}
+
+const SummaryAnchorSelect = React.memo(function SummaryAnchorSelect({
+  items,
+  value,
+  disabled,
+  onSelect,
+}: {
+  items: EditableSummaryItem[]
+  value: string
+  disabled: boolean
+  onSelect: (anchor: string) => void
+}) {
+  return (
+    <select
+      id="summary-revision-select"
+      disabled={disabled}
+      value={value}
+      onChange={(e) => onSelect(e.target.value)}
+      className="mac-select w-full !border-[var(--border-strong)]"
+    >
+      {items.map((item) => (
+        <option key={item.anchor} value={item.anchor}>
+          {item.hasRevision ? '【已修订】' : ''}[{SECTION_LABELS[item.section] ?? '已修订'}] {item.currentText.slice(0, 44)}
+        </option>
+      ))}
+    </select>
+  )
+})
+
 function SummaryRevisionDialogInner({
   open,
   effectiveTheme = 'light',
@@ -302,6 +340,7 @@ function SummaryRevisionDialogInner({
   const [listing, setListing] = useState<SummaryRevisionsResponse | null>(null)
   const [anchor, setAnchor] = useState('')
   const [draft, setDraft] = useState('')
+  const deferredDraft = React.useDeferredValue(draft)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -311,34 +350,33 @@ function SummaryRevisionDialogInner({
   const focusRef = useQuietDialogFocus(open)
 
   // Backend moves revised anchors from `points` into `revisions` (mutually exclusive) — combine both!
-  const allEditableItems: Array<{
-    anchor: string
-    section: string
-    originalText: string
-    currentText: string
-    revision: number
-    hasRevision: boolean
-    stale: boolean
-  }> = [
-    ...(listing?.revisions ?? []).map((rev) => ({
-      anchor: rev.anchor,
-      section: rev.section || '已修订',
-      originalText: rev.original_text ?? rev.text,
-      currentText: rev.text,
-      revision: rev.revision,
-      hasRevision: true,
-      stale: rev.current_basis === false || Boolean(rev.stale),
-    })),
-    ...(listing?.points ?? []).map((pt) => ({
-      anchor: pt.anchor,
-      section: pt.section,
-      originalText: pt.original_text ?? pt.text,
-      currentText: pt.current_text ?? pt.text,
-      revision: pt.revision ?? 0,
-      hasRevision: false,
-      stale: Boolean(pt.stale),
-    })),
-  ]
+  const { allEditableItems, editableByAnchor } = useMemo(() => {
+    const items: EditableSummaryItem[] = [
+      ...(listing?.revisions ?? []).map((rev) => ({
+        anchor: rev.anchor,
+        section: rev.section || '已修订',
+        originalText: rev.original_text ?? rev.text,
+        currentText: rev.text,
+        revision: rev.revision,
+        hasRevision: true,
+        stale: rev.current_basis === false || Boolean(rev.stale),
+      })),
+      ...(listing?.points ?? []).map((pt) => ({
+        anchor: pt.anchor,
+        section: pt.section,
+        originalText: pt.original_text ?? pt.text,
+        currentText: pt.current_text ?? pt.text,
+        revision: pt.revision ?? 0,
+        hasRevision: false,
+        stale: Boolean(pt.stale),
+      })),
+    ]
+    const byAnchor = new Map<string, EditableSummaryItem>()
+    for (let i = 0; i < items.length; i++) {
+      if (!byAnchor.has(items[i].anchor)) byAnchor.set(items[i].anchor, items[i])
+    }
+    return { allEditableItems: items, editableByAnchor: byAnchor }
+  }, [listing])
 
   const loadListing = async (id: number) => {
     setListing(null)
@@ -382,7 +420,7 @@ function SummaryRevisionDialogInner({
     return () => { session.current += 1 }
   }, [open, meetingId, initialAnchor])
 
-  const selectedItem = allEditableItems.find((item) => item.anchor === anchor)
+  const selectedItem = editableByAnchor.get(anchor)
   const originalText = selectedItem?.originalText ?? ''
   const baselineText = selectedItem?.currentText ?? originalText
   const isStale = Boolean(selectedItem?.stale)
@@ -390,12 +428,12 @@ function SummaryRevisionDialogInner({
   const hasChangedFromBaseline = draft.trim() !== baselineText.trim()
   const hasChangedFromOriginal = draft.trim() !== originalText.trim()
 
-  const handleSelectAnchor = (nextAnchor: string) => {
+  const handleSelectAnchor = React.useCallback((nextAnchor: string) => {
     setAnchor(nextAnchor)
     setError('')
-    const item = allEditableItems.find((c) => c.anchor === nextAnchor)
+    const item = editableByAnchor.get(nextAnchor)
     setDraft(item?.currentText ?? '')
-  }
+  }, [editableByAnchor])
 
   const handleSave = async (onlyThis = false) => {
     const id = session.current
@@ -514,19 +552,12 @@ function SummaryRevisionDialogInner({
                   >
                     选择段落
                   </label>
-                  <select
-                    id="summary-revision-select"
-                    disabled={busy}
+                  <SummaryAnchorSelect
+                    items={allEditableItems}
                     value={anchor}
-                    onChange={(e) => handleSelectAnchor(e.target.value)}
-                    className="mac-select w-full !border-[var(--border-strong)]"
-                  >
-                    {allEditableItems.map((item) => (
-                      <option key={item.anchor} value={item.anchor}>
-                        {item.hasRevision ? '【已修订】' : ''}[{SECTION_LABELS[item.section] ?? '已修订'}] {item.currentText.slice(0, 44)}
-                      </option>
-                    ))}
-                  </select>
+                    disabled={busy}
+                    onSelect={handleSelectAnchor}
+                  />
                 </div>
 
                 <div className="space-y-1.5">
@@ -557,7 +588,7 @@ function SummaryRevisionDialogInner({
                     <span>{hasChangedFromOriginal ? '已修改' : '未改动'}</span>
                   </div>
                   <div className="text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--body-ink)] max-h-36 overflow-y-auto vera-scroll">
-                    <RevisionDiff before={originalText} after={draft} />
+                    <RevisionDiff before={originalText} after={deferredDraft} />
                   </div>
                 </div>
               </div>

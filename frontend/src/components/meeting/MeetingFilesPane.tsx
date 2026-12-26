@@ -1,6 +1,6 @@
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { LocalMeetingMaterials, type LocalApi } from './LocalMeetingMaterials'
-import { useState } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AudioLines,
   Download,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
 import { SummaryAction } from './SummaryAction'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { CapabilitiesInfo, MeetingRecord, MergedAudioInfo, RecordingInfo } from '../../lib/types'
 import {
   formatBytes,
@@ -168,7 +169,10 @@ export interface MeetingFilesPaneProps {
   onOpenSummaryFeedback: () => void
 }
 
-export function MeetingFilesPane({
+const RECORDINGS_VIRTUAL_THRESHOLD = 40
+const EMPTY_RECORDINGS: RecordingInfo[] = []
+
+export const MeetingFilesPane = memo(function MeetingFilesPane({
   namedReading,
   localApi,
   meeting,
@@ -198,28 +202,90 @@ export function MeetingFilesPane({
 }: MeetingFilesPaneProps) {
   const [merging, setMerging] = useState(false)
   const [retryingArchive, setRetryingArchive] = useState(false)
+  const panelScrollRef = useRef<HTMLElement | null>(null)
+  const recordingsListRef = useRef<HTMLDivElement | null>(null)
 
-  const recordings = meeting.recordings ?? []
-  const playableLiveRecordings = recordings.filter(
-    (r) =>
-      ['saved', 'partial'].includes(r.state || '') &&
-      (!r.source || r.source === 'system' || r.source === 'microphone'),
-  )
-  const hasActiveTrackCapture = recordings.some(
-    (r) => r.state === 'recording' || r.state === 'copying',
-  )
+  const recordings = meeting.recordings ?? EMPTY_RECORDINGS
+  const meetingEnded = meeting.state === 'ended'
   const merged = meeting.merged_audio
+
+  const { playableLiveCount, hasActiveTrackCapture, recordingItems } = useMemo(() => {
+    let playableCount = 0
+    let activeCapture = false
+    const items = new Array<{
+      rec: RecordingInfo
+      playable: boolean
+      sourceName: string
+      metaText: string
+    }>(recordings.length)
+    for (let i = 0; i < recordings.length; i++) {
+      const rec = recordings[i]
+      const state = rec.state || ''
+      const playable = state === 'saved' || state === 'partial'
+      if (playable && (!rec.source || rec.source === 'system' || rec.source === 'microphone')) {
+        playableCount += 1
+      }
+      if (state === 'recording' || state === 'copying') {
+        activeCapture = true
+      }
+      const sourceName = rec.source
+        ? SPEECH_SOURCE_LABELS[rec.source] || rec.source
+        : (rec.sources || []).map((s) => SPEECH_SOURCE_LABELS[s] || s).join('＋') || '录音轨'
+      const parts: string[] = [recordingStatusText(rec, meetingEnded)]
+      if (rec.duration_ms) parts.push(meetingDurationText(Math.round(rec.duration_ms / 1000)))
+      if (rec.bytes) parts.push(formatBytes(rec.bytes))
+      items[i] = {
+        rec,
+        playable,
+        sourceName,
+        metaText: parts.join(' · '),
+      }
+    }
+    return {
+      playableLiveCount: playableCount,
+      hasActiveTrackCapture: activeCapture,
+      recordingItems: items,
+    }
+  }, [recordings, meetingEnded])
+
+  const getRecordingKey = useCallback(
+    (idx: number) => recordingItems[idx]?.rec.id ?? String(idx),
+    [recordingItems],
+  )
+
+  const recordingsVirtual = useVirtualWindow({
+    count: recordingItems.length,
+    estimateSize: 60,
+    itemGap: 8,
+    listRef: recordingsListRef,
+    overscan: 8,
+    threshold: RECORDINGS_VIRTUAL_THRESHOLD,
+    resetKey: meeting.id,
+    resetScroll: false,
+    getItemKey: getRecordingKey,
+  })
+
+  const bindRecordingsScroll = recordingsVirtual.scrollRef
+  useLayoutEffect(() => {
+    if (recordingsVirtual.isVirtualized && panelScrollRef.current) {
+      bindRecordingsScroll(panelScrollRef.current)
+    }
+  }, [recordingsVirtual.isVirtualized, bindRecordingsScroll])
+
   const canTriggerMerge =
     isOwner &&
-    meeting.state === 'ended' &&
+    meetingEnded &&
     meeting.input_kind !== 'audio_file' &&
     !hasActiveTrackCapture &&
     merged?.state !== 'saved' &&
     merged?.state !== 'merging' &&
     merged?.state !== 'pending' &&
-    playableLiveRecordings.length >= 2
-  const summary = summaryPresentation(meeting, capabilities)
-  const archiveError = resolveArchiveError(meeting, recordings, merged, isOwner)
+    playableLiveCount >= 2
+  const summary = useMemo(() => summaryPresentation(meeting, capabilities), [meeting, capabilities])
+  const archiveError = useMemo(
+    () => resolveArchiveError(meeting, recordings, merged, isOwner),
+    [meeting, recordings, merged, isOwner],
+  )
 
   const handleMerge = async () => {
     setMerging(true)
@@ -245,6 +311,7 @@ export function MeetingFilesPane({
 
   return (
     <section
+      ref={panelScrollRef}
       id="meeting-files-panel"
       aria-labelledby="meeting-files-heading"
       data-glass-skip=""
@@ -295,7 +362,12 @@ export function MeetingFilesPane({
       )}
 
       {localApi && isOwner && (
-        <LocalMeetingMaterials key={meeting.id} api={localApi} meetingId={meeting.id} />
+        <LocalMeetingMaterials
+          key={meeting.id}
+          api={localApi}
+          meetingId={meeting.id}
+          scrollContainerRef={panelScrollRef}
+        />
       )}
 
       {/* Primary document cards: Summary & Full Transcript */}
@@ -453,18 +525,23 @@ export function MeetingFilesPane({
             </div>
           )}
 
-          {recordings.length > 0 && (
-            <div className="space-y-2">
-              {recordings.map((rec) => {
-                const playable = ['saved', 'partial'].includes(rec.state || '')
-                const sourceName =
-                  rec.source
-                    ? SPEECH_SOURCE_LABELS[rec.source] || rec.source
-                    : (rec.sources || []).map((s) => SPEECH_SOURCE_LABELS[s] || s).join('＋') || '录音轨'
+          {recordingItems.length > 0 && (
+            <div ref={recordingsListRef} className="flex flex-col">
+              {recordingsVirtual.paddingTop > 0 && (
+                <div aria-hidden="true" className="shrink-0" style={{ height: recordingsVirtual.paddingTop }} />
+              )}
+              {(recordingsVirtual.isVirtualized
+                ? recordingItems.slice(recordingsVirtual.startIndex, recordingsVirtual.endIndex)
+                : recordingItems
+              ).map((item, offset) => {
+                const absIdx = recordingsVirtual.isVirtualized
+                  ? recordingsVirtual.startIndex + offset
+                  : offset
+                const { rec, playable, sourceName, metaText } = item
                 return (
                   <div
                     key={rec.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5"
+                    className={`${absIdx < recordingItems.length - 1 ? 'mb-2 ' : ''}flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <FileAudio className="w-4 h-4 text-[var(--muted)] shrink-0" />
@@ -473,15 +550,7 @@ export function MeetingFilesPane({
                           {sourceName}
                         </div>
                         <div className="text-[11.5px] text-[var(--muted)] mono-num">
-                          {[
-                            recordingStatusText(rec, meeting.state === 'ended'),
-                            rec.duration_ms
-                              ? meetingDurationText(Math.round(rec.duration_ms / 1000))
-                              : '',
-                            rec.bytes ? formatBytes(rec.bytes) : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
+                          {metaText}
                         </div>
                       </div>
                     </div>
@@ -509,6 +578,9 @@ export function MeetingFilesPane({
                   </div>
                 )
               })}
+              {recordingsVirtual.paddingBottom > 0 && (
+                <div aria-hidden="true" className="shrink-0" style={{ height: recordingsVirtual.paddingBottom }} />
+              )}
             </div>
           )}
         </div>
@@ -565,11 +637,15 @@ export function MeetingFilesPane({
                 </button>
               </div>
             ) : previewContent ? (
-              <MarkdownView content={previewContent} generatedHeading={{
-                titles: previewKind === 'summary'
-                  ? [meeting.title, meeting.summary?.visible_title] : [meeting.title],
-                suffix: previewKind === 'summary' ? ' · 会议纪要' : ' · 全量转录',
-              }} />
+              <MarkdownView
+                content={previewContent}
+                scrollContainerRef={panelScrollRef}
+                generatedHeading={{
+                  titles: previewKind === 'summary'
+                    ? [meeting.title, meeting.summary?.visible_title] : [meeting.title],
+                  suffix: previewKind === 'summary' ? ' · 会议纪要' : ' · 全量转录',
+                }}
+              />
             ) : (
               <p className="text-[13px] text-[var(--muted)]">暂无可展示的文件内容。</p>
             )}
@@ -578,4 +654,4 @@ export function MeetingFilesPane({
       )}
     </section>
   )
-}
+})
