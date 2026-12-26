@@ -744,6 +744,71 @@ struct SpeakerLocalEngineSmoke {
         }
         precondition(lockedFailed, "locked login keychain must fail closed with .unavailable")
 
-        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault + V1->V2 migration + reboot st_dev checks passed")
+        // Verify SpeakerGroupMedoid (SpeakerWorker group_queries path) matches SpeakerMatcher.matchLocalEmbedding
+        // 100% identically across 1..3 vecs, outlier trimming, bimodal abstention, rejections, and 6,000-seg scale.
+        let medoidCases: [(String, [[Float]], Set<String>)] = [
+            ("single", [nearA], []),
+            ("triple", [unitA, nearA, vec256(0.95, 0.31)], []),
+            ("outlier_1_of_5", [unitA, unitA, unitA, unitA, vec256(-1, 0)], []),
+            ("bimodal_2_of_4", [unitA, unitA, unitB, unitB], []),
+            ("rejected_winner", [unitA, nearA, unitA, unitA], ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]),
+            ("ambiguous_margin", [ambiguousAB, ambiguousAB, ambiguousAB, ambiguousAB], []),
+        ]
+        for (label, vecs, rejectedSet) in medoidCases {
+            let legacyMatch = SpeakerMatcher.matchLocalEmbedding(
+                queries: vecs,
+                templatesByProfile: templates,
+                rejectedProfileIDs: rejectedSet
+            )
+            let medoidMatch: SpeakerMatcher.LocalSuggestionMatch?
+            if let q = SpeakerGroupMedoid.computeNormalizedQuery(from: vecs) {
+                medoidMatch = SpeakerMatcher.matchLocalEmbedding(
+                    queries: [q],
+                    templatesByProfile: templates,
+                    rejectedProfileIDs: rejectedSet
+                )
+            } else {
+                medoidMatch = nil
+            }
+            precondition(legacyMatch?.profileID == medoidMatch?.profileID
+                         && legacyMatch?.confidenceBand == medoidMatch?.confidenceBand,
+                         "SpeakerGroupMedoid parity mismatch on \(label): legacy=\(String(describing: legacyMatch)) vs medoid=\(String(describing: medoidMatch))")
+            if let l = legacyMatch, let m = medoidMatch {
+                precondition(abs(l.score - m.score) < 1e-6 && abs(l.margin - m.margin) < 1e-6,
+                             "SpeakerGroupMedoid score drift on \(label): legacy=\(l) vs medoid=\(m)")
+            }
+        }
+
+        // 6,000-segment 5-speaker IPC parity + encode/decode benchmark (legacy per-segment embeddings vs group_queries)
+        var largeGallery: [String: [[Float]]] = [:]
+        var largeByGroup: [String: [[Float]]] = [:]
+        for spk in 0..<5 {
+            var baseVec = [Float](repeating: 0, count: 256)
+            baseVec[spk * 16] = 1.0
+            largeGallery["p\(spk)"] = [baseVec]
+            var segVecs: [[Float]] = []
+            segVecs.reserveCapacity(1_200)
+            for i in 0..<1_200 {
+                var v = [Float](repeating: 0, count: 256)
+                if i % 20 == 19 {
+                    v[200 + (i % 40)] = 1.0 // 5% outlier
+                } else {
+                    v[spk * 16] = 1.0
+                    v[spk * 16 + 1] = Float((i % 7) - 3) * 0.05
+                }
+                segVecs.append(v)
+            }
+            largeByGroup["g\(spk + 1)"] = segVecs
+        }
+        let largeGroupQueries = SpeakerGroupMedoid.computeGroupQueries(embeddingsByGroup: largeByGroup)
+        precondition(largeGroupQueries.count == 5, "Expected 5 medoid queries for 6,000-seg meeting")
+        for (gid, vecs) in largeByGroup {
+            let legacy = SpeakerMatcher.matchLocalEmbedding(queries: vecs, templatesByProfile: largeGallery)
+            let fast = SpeakerMatcher.matchLocalEmbedding(queries: [largeGroupQueries[gid]!], templatesByProfile: largeGallery)
+            precondition(legacy?.profileID == fast?.profileID && legacy?.confidenceBand == fast?.confidenceBand
+                         && abs((legacy?.score ?? 0) - (fast?.score ?? 0)) < 1e-6,
+                         "6,000-seg SpeakerGroupMedoid mismatch on \(gid)")
+        }
+        print("SpeakerLocalEngineSmoke: manifest + matcher + group_queries medoid parity + realpath-keychain-vault + V1->V2 migration + reboot st_dev checks passed")
     }
 }

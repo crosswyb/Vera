@@ -167,6 +167,163 @@ private extension LiveAudioState {
     }
 }
 
+private extension ProductionLSEEND {
+    static func verifyPeekBufferedMasksBitExactAndSpeed(modelDir: URL) throws {
+        // Generate deterministic 6.4s 8kHz multi-tone audio split into 3 chunks so we test
+        // peeking at BOTH parity==0 and parity==1, repeated peeks, and post-peek push() continuity!
+        func synth8k(start: Int, count: Int) -> [Float] {
+            (0..<count).map { i in
+                let t = Double(start + i) / 8_000.0
+                let env = 0.5 + 0.5 * sin(2 * .pi * 1.7 * t)
+                let f = ((start + i) / 16_000) % 2 == 0 ? 290.0 : 480.0
+                return Float(0.18 * env * sin(2 * .pi * f * t))
+            }
+        }
+        let c1 = synth8k(start: 0, count: 16_000)       // 2.0s (20 steps -> parity flips evenly)
+        let c2 = synth8k(start: 16_000, count: 8_800)   // 1.1s (11 steps -> flips parity to opposite!)
+        let c3 = synth8k(start: 24_800, count: 16_000)  // 2.0s
+
+        let clean = try ProductionLSEEND(modelDir: modelDir)
+        let peeked = try ProductionLSEEND(modelDir: modelDir)
+        let refAtC1 = try ProductionLSEEND(modelDir: modelDir)
+        let refAtC2 = try ProductionLSEEND(modelDir: modelDir)
+
+        var cleanOut: [UInt16] = []
+        var peekedOut: [UInt16] = []
+
+        cleanOut.append(contentsOf: try clean.push(c1))
+        peekedOut.append(contentsOf: try peeked.push(c1))
+        _ = try refAtC1.push(c1)
+        let expectedTail1 = try refAtC1.finish()
+
+        // Peek multiple depths consecutively (1 twice -> zero-snapshot path, then 2, 5, 12 -> active-bank snapshot)
+        let p1a = peeked.peekBufferedMasks(maxSteps: 1)
+        let p1b = peeked.peekBufferedMasks(maxSteps: 1)
+        let p2 = peeked.peekBufferedMasks(maxSteps: 2)
+        let p5 = peeked.peekBufferedMasks(maxSteps: 5)
+        let p12 = peeked.peekBufferedMasks(maxSteps: 12)
+        precondition(p1a == Array(expectedTail1.prefix(1)) && p1b == p1a, "peek(1) parity mismatch at c1")
+        precondition(p2 == Array(expectedTail1.prefix(2)), "peek(2) parity mismatch at c1")
+        precondition(p5 == Array(expectedTail1.prefix(5)), "peek(5) parity mismatch at c1")
+        precondition(p12 == Array(expectedTail1.prefix(12)), "peek(12) parity mismatch at c1")
+
+        cleanOut.append(contentsOf: try clean.push(c2))
+        peekedOut.append(contentsOf: try peeked.push(c2))
+        _ = try refAtC2.push(c1)
+        _ = try refAtC2.push(c2)
+        let expectedTail2 = try refAtC2.finish()
+
+        // Now test at opposite parity!
+        let q1 = peeked.peekBufferedMasks(maxSteps: 1)
+        let q3 = peeked.peekBufferedMasks(maxSteps: 3)
+        let q1Again = peeked.peekBufferedMasks(maxSteps: 1)
+        precondition(q1 == Array(expectedTail2.prefix(1)) && q1Again == q1, "peek(1) opposite-parity mismatch at c2")
+        precondition(q3 == Array(expectedTail2.prefix(3)), "peek(3) opposite-parity mismatch at c2")
+
+        cleanOut.append(contentsOf: try clean.push(c3))
+        peekedOut.append(contentsOf: try peeked.push(c3))
+        cleanOut.append(contentsOf: try clean.finish())
+        peekedOut.append(contentsOf: try peeked.finish())
+        precondition(cleanOut == peekedOut, "Post-peek push/finish output diverged from clean reference!")
+
+        // Benchmark: peek(1) zero-snapshot vs legacy full 8000-zero push+restore (simulated by peek(12))
+        let iters = 20
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<iters { _ = peeked.peekBufferedMasks(maxSteps: 1) }
+        let peek1MS = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000.0 / Double(iters)
+        let t12 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<iters { _ = peeked.peekBufferedMasks(maxSteps: 12) }
+        let peek12MS = Double(DispatchTime.now().uptimeNanoseconds - t12) / 1_000_000.0 / Double(iters)
+        print(String(format: "ProductionLSEEND peekBufferedMasks bit-exact PASS (both parities + post-peek push): peek(1)=%.2fms, peek(12)=%.2fms",
+                     peek1MS, peek12MS))
+    }
+}
+
+private extension Community1Embedder {
+    static func verifyAnalyticalFBankVsRealCoreML(modelDir: URL) throws {
+        // Compare AnalyticalFBank + Embedding.mlmodelc vs CoreML FBank.mlmodelc + Embedding.mlmodelc
+        let analyticalEmbedder = try Community1Embedder(modelDir: modelDir)
+        precondition(analyticalEmbedder.usesAnalyticalFBank, "Expected default Community1Embedder to use AnalyticalFBank")
+
+        let fLoaded = try SpeakerPinnedCoreML.loadIsolated(
+            modelDir.appendingPathComponent("FBank.mlmodelc", isDirectory: true),
+            files: SpeakerModelManifest.fbankFiles
+        )
+        defer { fLoaded.cleanup() }
+        let fModel = fLoaded.model
+        guard let cAudio = fModel.modelDescription.inputDescriptionsByName["audio"]?.multiArrayConstraint else {
+            fatalError("Missing audio input on FBank.mlmodelc")
+        }
+        let audioArr = try MLMultiArray(shape: cAudio.shape, dataType: cAudio.dataType)
+        let fProvider = try MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audioArr)])
+
+        func synthSpeechLike(_ count: Int, f0: Double, amp: Float) -> [Float] {
+            (0..<count).map { i in
+                let t = Double(i) / 16_000.0
+                let env = 0.4 + 0.6 * abs(sin(2 * .pi * 3.1 * t))
+                let s = 0.50 * sin(2 * .pi * f0 * t)
+                    + 0.30 * sin(2 * .pi * (f0 * 2.7) * t)
+                    + 0.15 * sin(2 * .pi * (f0 * 5.3) * t)
+                    + 0.05 * sin(2 * .pi * (f0 * 11.1) * t)
+                return Float(env * s) * amp
+            }
+        }
+        let clips: [(String, [Float])] = [
+            ("short_3s_normal", synthSpeechLike(48_000, f0: 165.0, amp: 0.18)),
+            ("exact_10s_bright", synthSpeechLike(160_000, f0: 245.0, amp: 0.22)),
+            ("long_14s_cropped", synthSpeechLike(224_000, f0: 130.0, amp: 0.15)),
+            ("far_field_minus46dbfs", synthSpeechLike(64_000, f0: 195.0, amp: 0.005)),
+        ]
+
+        var scratch = AnalyticalFBank.Scratch()
+        var minCosine = 1.0
+        var coreMLFBankTotalMS = 0.0
+        var analyticalSingleTotalMS = 0.0
+
+        for (label, clip) in clips {
+            // Prepare tiled/cropped audio identically for CoreML FBank.mlmodelc
+            let slice: ArraySlice<Float> = clip.count > 160_000
+                ? clip[(clip.count - 160_000) / 2 ..< (clip.count - 160_000) / 2 + 160_000]
+                : clip[...]
+            let outPtr = audioArr.dataPointer.assumingMemoryBound(to: Float.self)
+            var off = 0
+            slice.withUnsafeBufferPointer { src in
+                while off < 160_000 {
+                    let take = min(slice.count, 160_000 - off)
+                    memcpy(outPtr.advanced(by: off), src.baseAddress!, take * MemoryLayout<Float>.size)
+                    off += take
+                }
+            }
+            let tC0 = DispatchTime.now().uptimeNanoseconds
+            guard let fOut = try fModel.prediction(from: fProvider).featureValue(for: "fbank_features")?.multiArrayValue else {
+                fatalError("FBank.mlmodelc returned nil")
+            }
+            coreMLFBankTotalMS += Double(DispatchTime.now().uptimeNanoseconds - tC0) / 1_000_000.0
+            let refFeatures = MultiArrayFastIO.readFloats(fOut, count: AnalyticalFBank.featureCount)
+
+            let tA0 = DispatchTime.now().uptimeNanoseconds
+            let anaFeatures = AnalyticalFBank.shared.computeFeatures(samples16k: clip[...], scratch: &scratch)
+            analyticalSingleTotalMS += Double(DispatchTime.now().uptimeNanoseconds - tA0) / 1_000_000.0
+
+            let refEmb = try analyticalEmbedder.extract(precomputedFBank: refFeatures)
+            let anaEmb = try analyticalEmbedder.extract(precomputedFBank: anaFeatures)
+            let cos = cosineSimilarity(refEmb, anaEmb)
+            minCosine = min(minCosine, cos)
+            precondition(cos >= 0.99999, "AnalyticalFBank vs FBank.mlmodelc embedding cosine too low on \(label): \(cos)")
+        }
+
+        // Benchmark 32 segments: CoreML FBank vs Analytical single-core vs Analytical parallel
+        let benchSlices = (0..<32).map { clips[$0 % clips.count].1[...] }
+        let tPar0 = DispatchTime.now().uptimeNanoseconds
+        _ = AnalyticalFBank.shared.computeFeaturesBatchParallel(benchSlices)
+        let parPerSegMS = Double(DispatchTime.now().uptimeNanoseconds - tPar0) / 1_000_000.0 / 32.0
+        let corePerSegMS = coreMLFBankTotalMS / Double(clips.count)
+        let anaPerSegMS = analyticalSingleTotalMS / Double(clips.count)
+        print(String(format: "AnalyticalFBank vs real FBank.mlmodelc+Embedding.mlmodelc PASS: min_cosine=%.6f (>=0.99999), CoreML=%.2fms/seg, Analytical1C=%.2fms/seg (%.1fx), AnalyticalParallel=%.2fms/seg (%.1fx)",
+                     minCosine, corePerSegMS, anaPerSegMS, corePerSegMS / max(0.01, anaPerSegMS), parPerSegMS, corePerSegMS / max(0.01, parPerSegMS)))
+    }
+}
+
 @main
 private struct SpeakerWindowSmoke {
     static func verifyOnlineClustererAndCompaction() {
@@ -462,5 +619,7 @@ private struct SpeakerWindowSmoke {
         state.verifyCoveragePrecedesOverlap()
         let realState = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))
         realState.verifyRealModelShortWindowsAndResidualCap()
+        try ProductionLSEEND.verifyPeekBufferedMasksBitExactAndSpeed(modelDir: models)
+        try Community1Embedder.verifyAnalyticalFBankVsRealCoreML(modelDir: models)
     }
 }
