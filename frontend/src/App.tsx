@@ -186,7 +186,17 @@ function parseHash(raw: string): ParsedHash {
   }
   if (head === 'settings') {
     const sub = parts[1] as SettingsTabKey | undefined
-    const valid: SettingsTabKey[] = ['start', 'audio', 'ai', 'memory', 'speaker', 'output', 'feishu', 'general']
+    const valid: SettingsTabKey[] = [
+      'start',
+      'audio',
+      'ai',
+      'memory',
+      'speaker',
+      'obsidian',
+      'feishu',
+      'general',
+      'output',
+    ]
     return {
       route: 'settings',
       meetingId: '',
@@ -2867,6 +2877,7 @@ export function App() {
               onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
               onOpenFeishuSettings={() => navigateTo('settings', 'feishu')}
+              onOpenObsidianSettings={() => navigateTo('settings', 'obsidian')}
               onFocusSegmentOnly={(sid) => {
                 setFollowLatest(false)
                 setFocusedSegmentId(sid)
@@ -3022,7 +3033,7 @@ export function App() {
 
           {route === 'vera' && isOwner && (
             <VeraChatView
-              allowLocalVault={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.minutes_v2===true}
+              allowLocalVault={false}
               api={api}
               meetings={knownMeetings}
               initialSessionId={veraSessionId || null}

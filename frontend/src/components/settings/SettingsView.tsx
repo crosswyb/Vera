@@ -1,7 +1,7 @@
 import {SpeakerCleanup} from '../meeting/SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { useEffect, useState } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
 import { AudioSettingsTab, MAX_CUSTOM_HOTWORDS, parseCustomHotwordInput } from './AudioSettingsTab'
 import { AiSettingsTab } from './AiSettingsTab'
@@ -67,6 +67,24 @@ export function SettingsView(props: SettingsViewProps) {
 
   const [reloadError, setReloadError] = useState('')
   const [focusHotwordsSeq, setFocusHotwordsSeq] = useState(0)
+  const [outputPrefsOpen, setOutputPrefsOpen] = useState(activeTab === 'output')
+  const obsidianAvailable = Boolean(
+    isOwner &&
+      nativeAvailable &&
+      (props.minutesV2Enabled === true || settings?.capabilities?.minutes_v2 === true),
+  )
+  const effectiveTab: SettingsTabKey =
+    activeTab === 'output'
+      ? 'memory'
+      : activeTab === 'obsidian' && !obsidianAvailable
+        ? 'start'
+        : activeTab
+
+  useEffect(() => {
+    if (activeTab === 'output') {
+      setOutputPrefsOpen(true)
+    }
+  }, [activeTab])
 
   useEffect(() => {
     if (isOwner && !settings) {
@@ -142,10 +160,10 @@ export function SettingsView(props: SettingsViewProps) {
             设置
           </h1>
           <GlassTabs
-            key={`settings-tabs-${effectiveTheme}-${isOwner}`}
+            key={`settings-tabs-${effectiveTheme}-${isOwner}-${obsidianAvailable}`}
             aria-label="设置分类"
             size="sm"
-            value={activeTab}
+            value={effectiveTab}
             onValueChange={(v) => onTabChange(v)}
             className="vera-glass-tabs w-full [&_[role=radio]]:flex-1"
             highlightClassName="bg-white dark:bg-[#364156] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
@@ -162,7 +180,9 @@ export function SettingsView(props: SettingsViewProps) {
                             label: (props.speakerProfiles || props.speakerCleanup) ? '发言人记忆' : '发言人识别',
                           }]
                         : []),
-                      { value: 'output' as SettingsTabKey, label: '输出样式' },
+                      ...(obsidianAvailable
+                        ? [{ value: 'obsidian' as SettingsTabKey, label: 'Obsidian' }]
+                        : []),
                       { value: 'feishu' as SettingsTabKey, label: '飞书同步' },
                     ]
                   : []),
@@ -172,13 +192,13 @@ export function SettingsView(props: SettingsViewProps) {
           {reloadError && <p className="text-[12.5px] text-[var(--danger)]">{reloadError}</p>}
         </header>
 
-        {activeTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}
-        {activeTab === 'speaker' && isOwner && nativeAvailable && props.speakerProfiles?.current() && (
+        {effectiveTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}
+        {effectiveTab === 'speaker' && isOwner && nativeAvailable && props.speakerProfiles?.current() && (
           <SpeakerViewFence preserveShell api={api}>
             <SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/>
           </SpeakerViewFence>
         )}
-        {activeTab === 'speaker' && isOwner && nativeAvailable && props.speakerLocalAvailable && (
+        {effectiveTab === 'speaker' && isOwner && nativeAvailable && props.speakerLocalAvailable && (
           <SpeakerLocalSettingsTab
             api={api}
             effectiveTheme={effectiveTheme}
@@ -188,10 +208,10 @@ export function SettingsView(props: SettingsViewProps) {
             onOpenTranscriptSource={props.onOpenTranscriptSource}
           />
         )}
-        {activeTab === 'speaker' && !(isOwner && nativeAvailable && (props.speakerProfiles?.current() || props.speakerCleanup?.current() || props.speakerLocalAvailable)) && (
+        {effectiveTab === 'speaker' && !(isOwner && nativeAvailable && (props.speakerProfiles?.current() || props.speakerCleanup?.current() || props.speakerLocalAvailable)) && (
           <p>当前无可用的本机发言人档案权限。</p>
         )}
-        {activeTab === 'start' && (
+        {effectiveTab === 'start' && (
           <div className="space-y-3">
             <div>
               <h2 className="text-[15.5px] font-semibold text-[var(--text)]">你想怎样使用真实交互？</h2>
@@ -233,6 +253,17 @@ export function SettingsView(props: SettingsViewProps) {
                       },
                     ]
                   : []),
+                ...(obsidianAvailable
+                  ? [
+                      {
+                        tab: 'obsidian' as SettingsTabKey,
+                        title: '把会议纪要同步到 Obsidian',
+                        desc: '连接你的本机 Obsidian 笔记库，自动或一键沉淀干净的会议纪要，保留手写修改不覆盖。',
+                        status: '按需开启',
+                        ready: false,
+                      },
+                    ]
+                  : []),
                 ...(isOwner
                   ? [
                       {
@@ -249,7 +280,7 @@ export function SettingsView(props: SettingsViewProps) {
                   key={item.title}
                   type="button"
                   onClick={() => onTabChange(item.tab)}
-                  className="w-full text-left px-4 py-3.5 hover:bg-[var(--nav-hover)] flex items-center justify-between gap-4 transition cursor-pointer"
+                  className="w-full text-left px-4 py-3.5 hover:bg-[var(--nav-hover)] flex items-center justify-between gap-4 transition-colors cursor-pointer"
                 >
                   <div className="min-w-0">
                     <div className="text-[14px] font-semibold text-[var(--text)]">{item.title}</div>
@@ -273,7 +304,7 @@ export function SettingsView(props: SettingsViewProps) {
           </div>
         )}
 
-        {activeTab === 'audio' && (
+        {effectiveTab === 'audio' && (
           <AudioSettingsTab
             api={api}
             settings={settings}
@@ -286,7 +317,7 @@ export function SettingsView(props: SettingsViewProps) {
           />
         )}
 
-        {activeTab === 'ai' && (
+        {effectiveTab === 'ai' && (
           <AiSettingsTab
             api={api}
             settings={settings}
@@ -296,30 +327,57 @@ export function SettingsView(props: SettingsViewProps) {
           />
         )}
 
-        {activeTab === 'memory' && isOwner && (
-          <MemorySettingsTab
-            api={api}
-            effectiveTheme={effectiveTheme}
-            customHotwords={settings?.speech?.custom_hotwords ?? []}
-            customHotwordCount={settings?.speech?.custom_hotwords?.length ?? 0}
-            onPromoteCustomHotwords={handlePromoteCustomHotwords}
-            onOpenCustomHotwords={() => {
-              onTabChange('audio')
-              setFocusHotwordsSeq((s) => s + 1)
-            }}
-            onOpenTranscriptSource={props.onOpenTranscriptSource}
-            onOpenSummaryRevision={props.onOpenSummaryRevision}
-          />
+        {effectiveTab === 'memory' && isOwner && (
+          <div className="space-y-5">
+            <MemorySettingsTab
+              api={api}
+              effectiveTheme={effectiveTheme}
+              customHotwords={settings?.speech?.custom_hotwords ?? []}
+              customHotwordCount={settings?.speech?.custom_hotwords?.length ?? 0}
+              onPromoteCustomHotwords={handlePromoteCustomHotwords}
+              onOpenCustomHotwords={() => {
+                onTabChange('audio')
+                setFocusHotwordsSeq((s) => s + 1)
+              }}
+              onOpenTranscriptSource={props.onOpenTranscriptSource}
+              onOpenSummaryRevision={props.onOpenSummaryRevision}
+            />
+            <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={outputPrefsOpen}
+                onClick={() => setOutputPrefsOpen((v) => !v)}
+                className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-[var(--nav-hover)] transition-colors cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-[14.5px] font-semibold text-[var(--text)]">写作偏好与习惯</div>
+                  <p className="text-[12.5px] text-[var(--muted)] mt-0.5">
+                    管理传统纪要写法与问答项目别名、固定用词偏好
+                  </p>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-[var(--muted)] shrink-0 transition-transform duration-150 ${
+                    outputPrefsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {outputPrefsOpen && (
+                <div className="px-5 pb-5 pt-1 border-t border-[var(--line)]">
+                  <OutputSettingsTab api={api} isOwner={isOwner} />
+                </div>
+              )}
+            </section>
+          </div>
         )}
 
-        {activeTab === 'output' && isOwner && <OutputSettingsTab api={api} isOwner={isOwner} />}
-
-        {activeTab === 'output' && isOwner && nativeAvailable && (props.minutesV2Enabled === true || settings?.capabilities?.minutes_v2 === true) && <VaultSettings api={api}/>}
-        {activeTab === 'feishu' && isOwner && (
+        {effectiveTab === 'obsidian' && obsidianAvailable && (
+          <VaultSettings api={api} effectiveTheme={effectiveTheme} />
+        )}
+        {effectiveTab === 'feishu' && isOwner && (
           <FeishuSettingsTab api={api} onSettingsSaved={props.onFeishuSettingsSaved} />
         )}
 
-        {activeTab === 'general' && (
+        {effectiveTab === 'general' && (
           <GeneralSettingsTab
             api={api}
             isOwner={isOwner}

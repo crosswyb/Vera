@@ -1,5 +1,5 @@
 export type RouteKind = 'meetings' | 'materials' | 'meeting' | 'vera' | 'guide' | 'settings'
-export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'speaker' | 'output' | 'feishu' | 'general'
+export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'speaker' | 'obsidian' | 'feishu' | 'general' | 'output'
 export type MeetingTabKey = 'transcript' | 'summary' | 'questions' | 'files'
 export type DetailTabKey = 'answer' | 'sources' | 'document'
 export type ThemePreference = 'system' | 'light' | 'dark'
