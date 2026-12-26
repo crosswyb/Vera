@@ -70,10 +70,38 @@ _vera_cache_unlock() {
   rm -rf -- "$lock_dir" 2>/dev/null || true
 }
 
+# A caller that just built AudioCore with SwiftPM can reuse that exact module.
+# Key objects and binaries by the actual build products, never by the source
+# hash of the separate, prewarmed dylib.
+_vera_use_swiftpm_audiocore() {
+  local bin_dir="$VERA_NATIVE_DIR/.build/debug"
+  local module="$bin_dir/Modules/AudioCore.swiftmodule"
+  [[ -f "$module" ]] || module="$bin_dir/AudioCore.swiftmodule"
+  [[ -f "$module" ]] || return 1
+  local -a products
+  if [[ -f "$bin_dir/libAudioCore.a" ]]; then
+    products=("$bin_dir/libAudioCore.a")
+  elif [[ -f "$bin_dir/libAudioCore.dylib" ]]; then
+    products=("$bin_dir/libAudioCore.dylib")
+  elif [[ -f "$bin_dir/AudioCore.o" ]]; then
+    products=("$bin_dir/AudioCore.o")
+  else
+    products=("$bin_dir"/AudioCore.build/*.swift.o(N))
+  fi
+  (( ${#products} > 0 )) || return 1
+  VERA_AUDIOCORE_KEY="$(_vera_cache_hash "audiocore-swiftpm" "$bin_dir" "$module" "${products[@]}")" || return 1
+  VERA_AUDIOCORE_DIR="$bin_dir"
+  VERA_AUDIOCORE_INCLUDE_FLAGS=(-I "$bin_dir" -I "$bin_dir/Modules")
+  VERA_AUDIOCORE_LINK_FLAGS=("${products[@]}" -Xlinker -rpath -Xlinker "$bin_dir")
+}
+
 # Build or reuse libAudioCore.dylib + AudioCore.swiftmodule (with -enable-testing for @testable import AudioCore).
 vera_ensure_audiocore() {
   local native_dir="$1"
   vera_smoke_cache_init "$native_dir"
+  if [[ "${VERA_SKIP_SWIFTPM_BUILD:-0}" == 1 ]] && _vera_use_swiftpm_audiocore; then
+    return 0
+  fi
   local -a audio_sources
   audio_sources=("$VERA_NATIVE_DIR"/Sources/AudioCore/*.swift(N))
   (( ${#audio_sources} > 0 )) || _vera_cache_die "No Sources/AudioCore/*.swift found"
@@ -531,7 +559,8 @@ if [[ "${ZSH_EVAL_CONTEXT:-}" == "toplevel" ]]; then
       vera_smoke_cache_prewarm "$_self_native_dir"
       ;;
     --audiocore-dir)
-      vera_ensure_audiocore "$_self_native_dir"
+      # The Python caller needs a standalone dylib and swiftmodule.
+      VERA_SKIP_SWIFTPM_BUILD=0 vera_ensure_audiocore "$_self_native_dir"
       print -r -- "$VERA_AUDIOCORE_DIR"
       ;;
     *)
