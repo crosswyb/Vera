@@ -1,6 +1,6 @@
 import {SpeakerEpoch} from '../meeting/SpeakerViewFence'
 import {SpeakerProfileDetails} from './SpeakerProfileDetails'
-import { useCallback, useContext, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { LocalApi } from '../meeting/LocalMeetingMaterials'
 import { formatTime } from '../../lib/format'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
@@ -36,10 +36,12 @@ export function SpeakerSettingsSession(p:SettingsProps){
 export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}:SettingsProps&{resume?:boolean;onInspect?:()=>void}) {
   const [items,setItems]=useState<Item[]|null>(null), [status,setStatus]=useState(''),[busy,setBusy]=useState(false)
   const [pending,setPending]=useState<{id:string;version:number;action:Action}|null>(null)
+  const [pinnedProfileIds,setPinnedProfileIds]=useState<Set<string>>(()=>new Set())
+  const [noScrollContainer,setNoScrollContainer]=useState(false)
   const inFlight=useRef<AbortController|null>(null),active=useRef(true), can=useRef(current);can.current=current
   const generation=useRef(0)
   function clear() {generation.current++;inFlight.current?.abort();inFlight.current=null
-    if(active.current){setItems(null);setPending(null);setBusy(false);setStatus('')}}
+    if(active.current){setItems(null);setPending(null);setBusy(false);setStatus('');setPinnedProfileIds(prev=>prev.size?new Set():prev)}}
   useLayoutEffect(()=>{active.current=true
     const hidden=()=>{if(document.hidden)clear()}
     window.addEventListener('blur',clear);document.addEventListener('visibilitychange',hidden)
@@ -51,7 +53,7 @@ export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}
     const c=new AbortController(), n=generation.current; inFlight.current=c
     const good=()=>active.current&&can.current()&&n===generation.current&&!c.signal.aborted&&!document.hidden
     const options={fresh:true,signal:c.signal,isCurrent:good}
-    const target=pending; setItems(null);setPending(null);setBusy(true);setStatus('')
+    const target=pending; setItems(null);setPending(null);setPinnedProfileIds(prev=>prev.size?new Set():prev);setBusy(true);setStatus('')
     const timer=window.setTimeout(()=>{if(inFlight.current===c){clear();setStatus('核对超时，未确认操作结果。')}},5500)
     try {
       if(change&&target)await api(roots+'/'+target.id+'/control',{...options,method:'POST',body:{action:target.action,expected_profile_version:target.version}})
@@ -65,9 +67,21 @@ export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}
   }
   const listRef = useRef<HTMLDivElement | null>(null)
   const itemList = items ?? []
+  const visibleCount = items && current() ? items.length : 0
+  const wantsVirtualization = visibleCount > PROFILE_VIRTUAL_THRESHOLD
   const getProfileKey = useCallback((idx: number) => itemList[idx]?.profile_id ?? String(idx), [itemList])
+  const handleDetailsActiveChange = useCallback((profileId: string, isActive: boolean) => {
+    setPinnedProfileIds((prev) => {
+      const has = prev.has(profileId)
+      if (has === isActive) return prev
+      const next = new Set(prev)
+      if (isActive) next.add(profileId)
+      else next.delete(profileId)
+      return next
+    })
+  }, [])
   const virtual = useVirtualWindow({
-    count: items && current() ? items.length : 0,
+    count: wantsVirtualization && !noScrollContainer ? visibleCount : 0,
     estimateSize: 132,
     itemGap: 8,
     listRef,
@@ -79,10 +93,42 @@ export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}
   })
   const bindScroll = virtual.scrollRef
   useLayoutEffect(() => {
-    if (!virtual.isVirtualized) return
+    if (!wantsVirtualization) {
+      setNoScrollContainer(false)
+      return
+    }
     const target = findScrollableAncestor(listRef.current)
-    if (target) bindScroll(target)
-  }, [virtual.isVirtualized, bindScroll])
+    bindScroll(target)
+    setNoScrollContainer(target === null)
+  }, [wantsVirtualization, bindScroll])
+
+  const renderedRows = useMemo(() => {
+    if (!items || !items.length) return [] as Array<{ item: Item; index: number; offscreen: boolean }>
+    if (!virtual.isVirtualized) {
+      return items.map((item, index) => ({ item, index, offscreen: false }))
+    }
+    const rows: Array<{ item: Item; index: number; offscreen: boolean }> = []
+    if (pinnedProfileIds.size > 0) {
+      for (let i = 0; i < virtual.startIndex; i++) {
+        const item = items[i]
+        if (pinnedProfileIds.has(item.profile_id)) {
+          rows.push({ item, index: i, offscreen: true })
+        }
+      }
+    }
+    for (let i = virtual.startIndex; i < virtual.endIndex; i++) {
+      rows.push({ item: items[i], index: i, offscreen: false })
+    }
+    if (pinnedProfileIds.size > 0) {
+      for (let i = virtual.endIndex; i < items.length; i++) {
+        const item = items[i]
+        if (pinnedProfileIds.has(item.profile_id)) {
+          rows.push({ item, index: i, offscreen: true })
+        }
+      }
+    }
+    return rows
+  }, [items, virtual.isVirtualized, virtual.startIndex, virtual.endIndex, pinnedProfileIds])
 
   return <section aria-label="发言人记忆管理" data-glass-skip="" className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--raised)] p-4">
     <h2 className="font-semibold">发言人记忆 · 本机</h2>
@@ -91,18 +137,20 @@ export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}
     {status&&<p role="status" className="text-xs text-[var(--muted)]">{status}</p>}
     {items&&current()&& <div ref={listRef} className="flex flex-col">{!items.length&&<p>尚无声音档案。</p>}
       {virtual.paddingTop > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />}
-      {(virtual.isVirtualized ? items.slice(virtual.startIndex, virtual.endIndex) : items).map((p,offset)=>{
-        const i = virtual.isVirtualized ? virtual.startIndex + offset : offset
+      {renderedRows.map(({ item: p, index: i, offscreen })=>{
         return <section
           key={p.profile_id}
-          ref={virtual.isVirtualized ? virtual.getItemRef(p.profile_id) : undefined}
-          className={`${i < items.length - 1 ? 'mb-2 ' : ''}space-y-2 rounded border border-[var(--line)] p-3`}
+          ref={virtual.isVirtualized && !offscreen ? virtual.getItemRef(p.profile_id) : undefined}
+          hidden={offscreen || undefined}
+          aria-hidden={offscreen || undefined}
+          data-virtual-pinned-offscreen={offscreen ? 'true' : undefined}
+          className={`${offscreen ? 'hidden ' : ''}${i < items.length - 1 ? 'mb-2 ' : ''}space-y-2 rounded border border-[var(--line)] p-3`}
         >
         <strong>{typeof p.display_name==='string'&&p.display_name.trim()?p.display_name:'未命名档案'} · 档案 {i+1} · {states[p.state]}</strong>
         <p className="text-xs">{STAGE_ENTRIES.map(([s,label])=>label+' '+p.samples[s]).join(' · ')}</p>
         {Number.isSafeInteger(p.identity_version)&&p.identity_version!>=0&&<>
           <p className="text-xs">{Number.isSafeInteger(p.current_valid_sample_count)?'当前有效样本 '+p.current_valid_sample_count+' · ':''}{Number.isSafeInteger(p.source_meeting_count)?'可核对来源会议 '+p.source_meeting_count+' 场':''}{p.next_expiry&&Number.isFinite(p.next_expiry)?' · 最近到期 '+formatTime(p.next_expiry, true):''}</p>
-          <SpeakerProfileDetails key={JSON.stringify([p.profile_id,p.identity_version,p.version])} api={api} id={p.profile_id} current={current} openSource={openSource}/></>}
+          <SpeakerProfileDetails key={JSON.stringify([p.profile_id,p.identity_version,p.version])} api={api} id={p.profile_id} current={current} openSource={openSource} onActiveChange={handleDetailsActiveChange}/></>}
         <div className="flex flex-wrap gap-2">{p.state!=='forgotten'&&[p.state==='paused'?'resume':'pause','forget_voice'].map(value=>{
           const action=value as Action
           return <button key={action} className={speakerToolsButton} onClick={()=>setPending({id:p.profile_id,version:p.version,action})}>{actions[action]}</button>

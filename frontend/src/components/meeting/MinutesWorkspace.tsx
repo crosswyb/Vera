@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
@@ -6,6 +6,7 @@ import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { Vault, VaultIndex } from '../../lib/vaultTypes'
@@ -2384,9 +2385,11 @@ const PersonalBriefSectionList = memo(function PersonalBriefSectionList({
   onLocate: (sid: string, revision?: number) => void
 }) {
   const listRef = useRef<HTMLDivElement | null>(null)
+  const [noScrollContainer, setNoScrollContainer] = useState(false)
+  const wantsVirtualization = items.length > PERSONAL_BRIEF_VIRTUAL_THRESHOLD
   const getItemKey = useCallback((idx: number) => items[idx]?.id ?? String(idx), [items])
   const virtual = useVirtualWindow({
-    count: items.length,
+    count: wantsVirtualization && !noScrollContainer ? items.length : 0,
     estimateSize: 34,
     listRef,
     overscan: 8,
@@ -2397,21 +2400,15 @@ const PersonalBriefSectionList = memo(function PersonalBriefSectionList({
     getItemKey,
   })
   const bindScroll = virtual.scrollRef
-  useEffect(() => {
-    if (!virtual.isVirtualized) return
-    let cur = listRef.current?.parentElement ?? null
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (
-        cur.classList.contains('overflow-y-auto') ||
-        cur.classList.contains('overflow-auto') ||
-        cur.classList.contains('vera-scroll')
-      ) {
-        bindScroll(cur)
-        return
-      }
-      cur = cur.parentElement
+  useLayoutEffect(() => {
+    if (!wantsVirtualization) {
+      setNoScrollContainer(false)
+      return
     }
-  }, [virtual.isVirtualized, bindScroll])
+    const target = findScrollableAncestor(listRef.current)
+    bindScroll(target)
+    setNoScrollContainer(target === null)
+  }, [wantsVirtualization, bindScroll])
 
   return (
     <div ref={listRef} className="flex flex-col">

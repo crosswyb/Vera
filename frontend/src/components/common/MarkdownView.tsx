@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { safeURL } from '../../lib/format'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { findScrollableAncestor } from '../../lib/scrollAncestor'
@@ -13,6 +13,7 @@ export interface MarkdownViewProps {
   literalText?: Array<string | undefined>
   generatedHeading?: GeneratedHeading
   scrollContainerRef?: React.RefObject<HTMLElement | null>
+  virtualize?: boolean
 }
 
 const EMPTY_RANGES: LiteralRange[] = []
@@ -56,6 +57,7 @@ function areMarkdownViewPropsEqual(prev: MarkdownViewProps, next: MarkdownViewPr
     prev.content === next.content &&
     (prev.className ?? '') === (next.className ?? '') &&
     prev.scrollContainerRef === next.scrollContainerRef &&
+    (prev.virtualize ?? true) === (next.virtualize ?? true) &&
     equalRanges(prev.literalRanges, next.literalRanges) &&
     equalOptionalStrings(prev.literalText, next.literalText) &&
     equalGeneratedHeading(prev.generatedHeading, next.generatedHeading)
@@ -457,9 +459,11 @@ export const MarkdownView = React.memo(function MarkdownView({
   literalText = EMPTY_TEXT,
   generatedHeading,
   scrollContainerRef,
+  virtualize = true,
 }: MarkdownViewProps) {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const docVersionRef = useRef(0)
+  const [noScrollContainer, setNoScrollContainer] = useState(false)
 
   const parsed = useMemo(() => {
     docVersionRef.current += 1
@@ -469,11 +473,13 @@ export const MarkdownView = React.memo(function MarkdownView({
     }
   }, [content, literalRanges, literalText, generatedHeading])
 
+  const wantsVirtualization = virtualize && parsed.blocks.length > MARKDOWN_VIRTUAL_THRESHOLD
   const getBlockKey = useCallback((idx: number) => `${parsed.version}:${idx}`, [parsed.version])
 
   const virtual = useVirtualWindow({
-    count: parsed.blocks.length,
+    count: wantsVirtualization && !noScrollContainer ? parsed.blocks.length : 0,
     estimateSize: 44,
+    scrollRef: wantsVirtualization && !noScrollContainer ? scrollContainerRef : undefined,
     listRef: rootRef,
     overscan: 12,
     threshold: MARKDOWN_VIRTUAL_THRESHOLD,
@@ -485,10 +491,32 @@ export const MarkdownView = React.memo(function MarkdownView({
 
   const bindScrollRef = virtual.scrollRef
   useLayoutEffect(() => {
-    if (!virtual.isVirtualized) return
+    if (!wantsVirtualization) {
+      setNoScrollContainer(false)
+      return
+    }
     const target = scrollContainerRef?.current ?? findScrollableAncestor(rootRef.current)
-    if (target) bindScrollRef(target)
-  }, [virtual.isVirtualized, scrollContainerRef, bindScrollRef])
+    if (target) {
+      if (!scrollContainerRef || target === scrollContainerRef.current) {
+        bindScrollRef(target)
+      }
+      setNoScrollContainer(false)
+    } else {
+      if (!scrollContainerRef) bindScrollRef(null)
+      setNoScrollContainer(true)
+    }
+  }, [wantsVirtualization, scrollContainerRef, bindScrollRef, parsed.version])
+
+  useEffect(() => {
+    if (!wantsVirtualization || !scrollContainerRef) return
+    const target = scrollContainerRef.current ?? findScrollableAncestor(rootRef.current)
+    if (target) {
+      bindScrollRef(target)
+      setNoScrollContainer(false)
+    } else {
+      setNoScrollContainer(true)
+    }
+  }, [wantsVirtualization, scrollContainerRef, bindScrollRef, parsed.version])
 
   if (!virtual.isVirtualized) {
     return (
@@ -502,7 +530,7 @@ export const MarkdownView = React.memo(function MarkdownView({
   for (let idx = virtual.startIndex; idx < virtual.endIndex; idx++) {
     const key = `${parsed.version}:${idx}`
     visibleBlocks.push(
-      <div key={key} ref={virtual.getItemRef(key)}>
+      <div key={key} ref={virtual.getItemRef(key)} className="vera-md-block flow-root">
         {renderMarkdownBlock(parsed.blocks[idx], idx, parsed.restoreLiteral)}
       </div>,
     )

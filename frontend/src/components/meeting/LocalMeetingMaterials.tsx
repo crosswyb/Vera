@@ -39,6 +39,7 @@ const LocalDocumentList = memo(function LocalDocumentList({
     count: documents.length,
     estimateSize: 28,
     itemGap: 12,
+    scrollRef: scrollContainerRef,
     listRef,
     overscan: 8,
     threshold: LOCAL_DOCS_VIRTUAL_THRESHOLD,
@@ -52,7 +53,9 @@ const LocalDocumentList = memo(function LocalDocumentList({
   useLayoutEffect(() => {
     if (!virtual.isVirtualized) return
     const target = scrollContainerRef?.current ?? findScrollableAncestor(listRef.current)
-    if (target) bindScroll(target)
+    if (target && (!scrollContainerRef || target === scrollContainerRef.current)) {
+      bindScroll(target)
+    }
   }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
 
   if (documents.length === 0) return null

@@ -257,6 +257,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
     count: recordingItems.length,
     estimateSize: 60,
     itemGap: 8,
+    scrollRef: panelScrollRef,
     listRef: recordingsListRef,
     overscan: 8,
     threshold: RECORDINGS_VIRTUAL_THRESHOLD,

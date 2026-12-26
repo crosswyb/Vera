@@ -44,6 +44,7 @@ const ClaimsList = memo(function ClaimsList({
     count: claims.length,
     estimateSize: 84,
     itemGap: 8,
+    scrollRef: scrollContainerRef,
     listRef,
     overscan: 8,
     threshold: CLAIMS_VIRTUAL_THRESHOLD,
@@ -56,7 +57,9 @@ const ClaimsList = memo(function ClaimsList({
   useLayoutEffect(() => {
     if (!virtual.isVirtualized) return
     const target = scrollContainerRef?.current ?? findScrollableAncestor(listRef.current)
-    if (target) bindScroll(target)
+    if (target && (!scrollContainerRef || target === scrollContainerRef.current)) {
+      bindScroll(target)
+    }
   }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
 
   return (

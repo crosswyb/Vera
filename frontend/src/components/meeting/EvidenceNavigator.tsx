@@ -72,6 +72,7 @@ const SourceCards = memo(function SourceCards({
     count: sourceList ? sourceList.length : 0,
     estimateSize: 108,
     itemGap: 12,
+    scrollRef: scrollContainerRef,
     listRef,
     overscan: 8,
     threshold: EVIDENCE_VIRTUAL_THRESHOLD,
@@ -86,7 +87,9 @@ const SourceCards = memo(function SourceCards({
       scrollContainerRef?.current ??
       findScrollableAncestor(listRef.current) ??
       document.getElementById('dossier-reader')
-    if (target) bindScroll(target)
+    if (target && (!scrollContainerRef || target === scrollContainerRef.current)) {
+      bindScroll(target)
+    }
   }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
 
   if (!sourceList) return null
@@ -179,6 +182,7 @@ const ReferenceCards = memo(function ReferenceCards({
     count: refs.length,
     estimateSize: 80,
     itemGap: 12,
+    scrollRef: scrollContainerRef,
     listRef,
     overscan: 8,
     threshold: EVIDENCE_VIRTUAL_THRESHOLD,
@@ -194,7 +198,9 @@ const ReferenceCards = memo(function ReferenceCards({
       scrollContainerRef?.current ??
       findScrollableAncestor(listRef.current) ??
       document.getElementById('dossier-reader')
-    if (target) bindScroll(target)
+    if (target && (!scrollContainerRef || target === scrollContainerRef.current)) {
+      bindScroll(target)
+    }
   }, [virtual.isVirtualized, scrollContainerRef, bindScroll])
 
   return (

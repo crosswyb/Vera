@@ -1,6 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useLayoutEffect, useRef } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MarkdownView, parseMarkdownBlocks, protectLiterals } from '../components/common/MarkdownView'
+import { useVirtualWindow } from '../hooks/useVirtualWindow'
+import { VeraChatView } from '../components/views/VeraChatView'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { LocalMeetingMaterials, type LocalApi } from '../components/meeting/LocalMeetingMaterials'
@@ -1125,6 +1128,372 @@ describe('50WH Round 6: Frontend Untouched Giants (MarkdownView, MeetingView, Fi
       })
       expect(screen.queryByText('旧结果不应出现')).toBeNull()
       expect((input as HTMLInputElement).value).toBe('二次修正查询')
+    } finally {
+      restoreViewport()
+    }
+  })
+
+  it('9. P1-1: Virtualized MarkdownView wraps blocks in BFC (flow-root / vera-md-block) so measured height matches rendered stride', async () => {
+    const restoreViewport = mockViewportHeight(640)
+    const observers = new Map<ResizeObserver, ResizeObserverCallback>()
+    class MockRO implements ResizeObserver {
+      targets = new Set<Element>()
+      constructor(cb: ResizeObserverCallback) {
+        observers.set(this, cb)
+      }
+      observe(el: Element) { this.targets.add(el) }
+      unobserve(el: Element) { this.targets.delete(el) }
+      disconnect() { this.targets.clear() }
+    }
+    vi.stubGlobal('ResizeObserver', MockRO)
+    try {
+      const md200 = Array.from({ length: 200 }, (_, i) => `Paragraph block #${i + 1} with text.`).join('\n\n')
+      const { container } = render(
+        <div id="bfc-scroller" className="h-[640px] overflow-y-auto vera-scroll">
+          <MarkdownView content={md200} />
+        </div>,
+      )
+      const scroller = container.querySelector('#bfc-scroller') as HTMLDivElement
+      const wrappers = Array.from(container.querySelectorAll('.vera-md > div.vera-md-block'))
+      expect(wrappers.length).toBeGreaterThan(5)
+      expect(wrappers.length).toBeLessThan(60)
+      for (const wrapper of wrappers) {
+        expect(wrapper.classList.contains('flow-root')).toBe(true)
+        expect(wrapper.classList.contains('vera-md-block')).toBe(true)
+      }
+
+      // Simulate ResizeObserver reporting exact borderBoxSize (including child margins inside flow-root BFC)
+      const measuredStride = 64
+      await act(async () => {
+        for (const [ro, cb] of observers) {
+          const entries: ResizeObserverEntry[] = []
+          for (const w of wrappers) {
+            if ((ro as MockRO).targets.has(w)) {
+              entries.push({
+                target: w,
+                contentRect: new DOMRect(0, 0, 720, measuredStride),
+                borderBoxSize: [{ blockSize: measuredStride, inlineSize: 720 }],
+              } as unknown as ResizeObserverEntry)
+            }
+          }
+          if (entries.length) cb(entries, ro)
+        }
+      })
+
+      // After flushing measured 64px BFC heights, scrolling past 15 measured blocks yields exact 15*64 stride
+      scroller.scrollTop = 15 * measuredStride
+      fireEvent.scroll(scroller)
+      const topSpacer = container.querySelector('.vera-md > div[aria-hidden="true"]:first-child') as HTMLElement | null
+      expect(topSpacer).not.toBeNull()
+      // startIndex = 15 - overscan(12) = 3, paddingTop = 3 * 64 = 192 (exact measured BFC stride, not 3 * 44 = 132!)
+      expect(parseFloat(topSpacer!.style.height)).toBe(3 * measuredStride)
+
+      // Small (<=80) document renders flat without .vera-md-block wrappers
+      const { container: smallBox } = render(
+        <div className="h-[640px] overflow-y-auto vera-scroll">
+          <MarkdownView content={'# Title\n\nParagraph one.\n\nParagraph two.'} />
+        </div>,
+      )
+      expect(smallBox.querySelectorAll('.vera-md-block')).toHaveLength(0)
+    } finally {
+      vi.unstubAllGlobals()
+      restoreViewport()
+    }
+  })
+
+  it('10. P1-2: Shrinking an upper shared-scroller list with resetScroll=false bound via callback scrollRef never clamps el.scrollTop', () => {
+    const restoreViewport = mockViewportHeight(600)
+    try {
+      function SharedScrollerHarness({ upperCount }: { upperCount: number }) {
+        const scrollerRef = useRef<HTMLDivElement | null>(null)
+        const upperListRef = useRef<HTMLDivElement | null>(null)
+        const lowerListRef = useRef<HTMLDivElement | null>(null)
+
+        // Intentionally omit scrollRef option and bind imperatively via virtual.scrollRef(el),
+        // mirroring the shared-scroller lists that rely on findScrollableAncestor.
+        const upper = useVirtualWindow({
+          count: upperCount,
+          estimateSize: 100,
+          listRef: upperListRef,
+          overscan: 4,
+          threshold: 40,
+          resetScroll: false,
+          viewportHeightOverride: 600,
+        })
+        const lower = useVirtualWindow({
+          count: 200,
+          estimateSize: 100,
+          listRef: lowerListRef,
+          overscan: 4,
+          threshold: 40,
+          resetScroll: false,
+          viewportHeightOverride: 600,
+        })
+
+        const bindUpper = upper.scrollRef
+        const bindLower = lower.scrollRef
+        useLayoutEffect(() => {
+          if (scrollerRef.current) {
+            bindUpper(scrollerRef.current)
+            bindLower(scrollerRef.current)
+          }
+        }, [bindUpper, bindLower])
+
+        return (
+          <div ref={scrollerRef} data-testid="shared-scroller" className="h-[600px] overflow-y-auto">
+            <div ref={upperListRef} data-testid="upper-list">
+              {upper.paddingTop > 0 && <div style={{ height: upper.paddingTop }} />}
+              {Array.from({ length: upper.endIndex - upper.startIndex }, (_, o) => (
+                <div key={upper.startIndex + o}>upper-{upper.startIndex + o}</div>
+              ))}
+              {upper.paddingBottom > 0 && <div style={{ height: upper.paddingBottom }} />}
+            </div>
+            <div ref={lowerListRef} data-testid="lower-list">
+              {lower.paddingTop > 0 && <div style={{ height: lower.paddingTop }} />}
+              {Array.from({ length: lower.endIndex - lower.startIndex }, (_, o) => (
+                <div key={lower.startIndex + o}>lower-{lower.startIndex + o}</div>
+              ))}
+              {lower.paddingBottom > 0 && <div style={{ height: lower.paddingBottom }} />}
+            </div>
+          </div>
+        )
+      }
+
+      const { rerender, getByTestId } = render(<SharedScrollerHarness upperCount={200} />)
+      const scroller = getByTestId('shared-scroller') as HTMLDivElement
+      const upperList = getByTestId('upper-list') as HTMLDivElement
+      const lowerList = getByTestId('lower-list') as HTMLDivElement
+      let lowerOffset = 20_000
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this === scroller) return new DOMRect(0, 0, 720, 600)
+        if (this === upperList) return new DOMRect(0, -scroller.scrollTop, 720, lowerOffset)
+        if (this === lowerList) return new DOMRect(0, lowerOffset - scroller.scrollTop, 720, 20_000)
+        return new DOMRect(0, 0, 720, 100)
+      })
+
+      // Reader scrolls deep into the lower list (scrollTop = 26,000 > upper list's 20,000 height)
+      scroller.scrollTop = 26_000
+      fireEvent.scroll(scroller)
+      expect(screen.getByText('lower-60')).toBeInTheDocument()
+
+      // Shrink upper list from 200 -> 90 (still virtualized): shared scroller MUST NOT clamp scrollTop!
+      lowerOffset = 9_000
+      rerender(<SharedScrollerHarness upperCount={90} />)
+      expect(scroller.scrollTop).toBe(26_000)
+    } finally {
+      restoreViewport()
+    }
+  })
+
+  it('11. P1-3: MarkdownView & PersonalBriefSectionList render all blocks without a scrollable ancestor, and VeraChatView disables nested MarkdownView virtualization', async () => {
+    const restoreViewport = mockViewportHeight(640)
+    try {
+      // 11a. MarkdownView with 120 blocks and NO scrollable ancestor -> renders ALL 120 blocks (0 truncation)
+      const md120 = Array.from({ length: 120 }, (_, i) => `Unscrolled markdown paragraph #${i + 1}`).join('\n\n')
+      const { container: noScrollMd } = render(
+        <div style={{ overflow: 'visible' }}>
+          <MarkdownView content={md120} />
+        </div>,
+      )
+      expect(noScrollMd.querySelectorAll('.vera-md p')).toHaveLength(120)
+      expect(noScrollMd.querySelectorAll('.vera-md-block')).toHaveLength(0)
+      expect(noScrollMd.textContent).toContain('Unscrolled markdown paragraph #1')
+      expect(noScrollMd.textContent).toContain('Unscrolled markdown paragraph #120')
+
+      // 11b. PersonalBriefSectionList with 120 items and NO scrollable ancestor -> renders ALL 120 items (0 truncation)
+      const briefItems120 = Array.from({ length: 120 }, (_, i) => ({
+        id: `pb-noscroll-${i + 1}`,
+        section: 'focus',
+        text: `无滚槽要点-${i + 1}`,
+        source_refs: [{ segment_id: `seg-ns-${i + 1}`, revision: 1 }],
+      }))
+      const minutesApi = vi.fn(async (path: string) => {
+        if (path.endsWith('/personal-brief')) {
+          return { complete: true, sections: { focus: briefItems120 } }
+        }
+        return { enabled: true, complete: true, revision: 1, items: [], counts: { focus: 0 } }
+      })
+      const { container: noScrollBrief, unmount: unmountNoScrollBrief } = render(
+        <div style={{ overflow: 'visible' }}>
+          <MinutesWorkspace
+            api={minutesApi as unknown as LocalApi}
+            meetingId="syn-min-noscroll"
+            native={false}
+            onLocate={vi.fn()}
+          />
+        </div>,
+      )
+      fireEvent.click(await screen.findByRole('button', { name: /个人会议笔记/ }))
+      await screen.findByText('无滚槽要点-1')
+      expect(screen.getByText('无滚槽要点-120')).toBeInTheDocument()
+      const noScrollCites = Array.from(noScrollBrief.querySelectorAll('button')).filter((b) => b.textContent === '出处')
+      expect(noScrollCites).toHaveLength(120)
+      unmountNoScrollBrief()
+
+      // 11c. PersonalBriefSectionList inside inline overflowY:auto (no Tailwind class) discovers ancestor & virtualizes
+      const { container: inlineScrollBrief, unmount: unmountInlineBrief } = render(
+        <div style={{ height: 640, overflowY: 'auto' }}>
+          <MinutesWorkspace
+            api={minutesApi as unknown as LocalApi}
+            meetingId="syn-min-inline-scroll"
+            native={false}
+            onLocate={vi.fn()}
+          />
+        </div>,
+      )
+      fireEvent.click(await screen.findByRole('button', { name: /个人会议笔记/ }))
+      await screen.findByText('无滚槽要点-1')
+      const inlineCites = Array.from(inlineScrollBrief.querySelectorAll('button')).filter((b) => b.textContent === '出处')
+      expect(inlineCites.length).toBeGreaterThan(5)
+      expect(inlineCites.length).toBeLessThan(60)
+      unmountInlineBrief()
+
+      // 11d. VeraChatView passes virtualize={false} to MarkdownView inside #ask-chat (no competing nested virtualization)
+      const sid = 'e'.repeat(32)
+      const chatApi = vi.fn(async (path: string) => {
+        if (path === '/live/v2/ask/models') return { profiles: [] }
+        if (path === '/live/v2/ask/sessions') return { sessions: [{ session_id: sid }] }
+        if (path === '/live/v2/ask/session/' + sid) {
+          return {
+            session_id: sid,
+            turns: [{
+              turn_id: 'f'.repeat(32),
+              status: 'answered',
+              answer: md120,
+              citations: [],
+              coverage: [],
+            }],
+          }
+        }
+        return {}
+      })
+      const { container: chatBox } = render(
+        <VeraChatView
+          api={chatApi as never}
+          meetings={[]}
+          onNotify={vi.fn()}
+          onOpenSettingsAI={vi.fn()}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+          onOpenAnswerFeedback={vi.fn()}
+        />,
+      )
+      await screen.findByText('Unscrolled markdown paragraph #1')
+      const chatMd = chatBox.querySelector('#ask-chat .vera-md')!
+      expect(chatMd.querySelectorAll('p')).toHaveLength(120)
+      expect(chatMd.querySelectorAll('.vera-md-block')).toHaveLength(0)
+      expect(chatMd.textContent).toContain('Unscrolled markdown paragraph #120')
+    } finally {
+      restoreViewport()
+    }
+  })
+
+  it('12. P1-4: SpeakerProfileSettings preserves expanded/editing drafts and in-flight requests of SpeakerProfileDetails across virtual scroll-away', async () => {
+    const restoreViewport = mockViewportHeight(640)
+    try {
+      const profiles = Array.from({ length: 120 }, (_, i) => ({
+        profile_id: `${(i + 1).toString(16).padStart(32, '0')}`,
+        display_name: `合成人员-${i + 1}`,
+        identity_version: 1,
+        current_valid_sample_count: 1,
+        source_meeting_count: 1,
+        next_expiry: 1_800_000_000 + i * 60,
+        version: 1,
+        state: 'available' as const,
+        samples: { waiting_vault: 0, prepared: 0, active: 1, cleanup_pending: 0, removed: 0 },
+        matching_available: false as const,
+      }))
+      const pid1 = profiles[0].profile_id
+      const pid2 = profiles[1].profile_id
+      let resolvePid2Details!: (val: unknown) => void
+      let pid2Signal: AbortSignal | undefined
+
+      const api = vi.fn((path: string, opts?: { signal?: AbortSignal }) => {
+        if (path === '/live/v2/speaker-profiles') {
+          return Promise.resolve({ voice_matching: 'not_validated', profiles })
+        }
+        if (path === `/live/v2/speaker-profiles/${pid1}/details`) {
+          return Promise.resolve({
+            profile_id: pid1,
+            state: 'available',
+            identity_version: 1,
+            identity: { version: 1, display_name: '合成人员-1', alias: null, organization: null, is_self: false },
+            sources: [],
+          })
+        }
+        if (path === `/live/v2/speaker-profiles/${pid2}/details`) {
+          pid2Signal = opts?.signal
+          return new Promise((resolve) => {
+            resolvePid2Details = resolve
+          })
+        }
+        return Promise.resolve({})
+      })
+
+      const { container } = render(
+        <div id="speaker-settings-scroller" className="h-[640px] overflow-y-auto vera-scroll">
+          <SpeakerProfileSettings api={api as unknown as LocalApi} current={() => true} />
+        </div>,
+      )
+      const scroller = container.querySelector('#speaker-settings-scroller') as HTMLDivElement
+
+      fireEvent.click(screen.getByRole('button', { name: '查看本机档案状态' }))
+      await screen.findByText(/合成人员-1 · 档案 1/)
+
+      // 12a. Expand profile #1, enter edit mode, type an unsaved draft
+      const section1 = screen.getByText(/合成人员-1 · 档案 1/).closest('section')!
+      fireEvent.click(within(section1).getByRole('button', { name: '核对身份和样本来源' }))
+      await within(section1).findByText(/所有者手工填写：合成人员-1/)
+      fireEvent.click(within(section1).getByRole('button', { name: '编辑本机档案身份' }))
+      const draftInput = within(section1).getByLabelText('档案显示称呼') as HTMLInputElement
+      fireEvent.change(draftInput, { target: { value: '未保存合成草稿' } })
+      expect(draftInput.value).toBe('未保存合成草稿')
+
+      // 12b. Start an in-flight details request on profile #2
+      const section2 = screen.getByText(/合成人员-2 · 档案 2/).closest('section')!
+      fireEvent.click(within(section2).getByRole('button', { name: '核对身份和样本来源' }))
+      await waitFor(() => expect(pid2Signal).toBeDefined())
+      expect(pid2Signal!.aborted).toBe(false)
+
+      // 12c. Scroll far past the virtual window (to profile ~100)
+      scroller.scrollTop = 100 * 140
+      fireEvent.scroll(scroller)
+      expect(screen.getByText(/合成人员-101 · 档案 101/)).toBeInTheDocument()
+
+      // Profile #1 and #2 stay mounted (pinned offscreen) -> draft intact & in-flight AbortController NEVER aborted!
+      expect(section1.isConnected).toBe(true)
+      expect(section1.hidden).toBe(true)
+      expect(section1.getAttribute('data-virtual-pinned-offscreen')).toBe('true')
+      expect((within(section1).getByLabelText('档案显示称呼') as HTMLInputElement).value).toBe('未保存合成草稿')
+      expect(section2.isConnected).toBe(true)
+      expect(section2.hidden).toBe(true)
+      expect(pid2Signal!.aborted).toBe(false)
+
+      // Resolve profile #2's in-flight request while scrolled offscreen
+      await act(async () => {
+        resolvePid2Details({
+          profile_id: pid2,
+          state: 'available',
+          identity_version: 1,
+          identity: { version: 1, display_name: '离屏加载完成人员', alias: null, organization: null, is_self: false },
+          sources: [],
+        })
+      })
+
+      // 12d. Scroll back to top -> both rows unhide seamlessly with intact draft & loaded details
+      scroller.scrollTop = 0
+      fireEvent.scroll(scroller)
+      expect(section1.hidden).toBe(false)
+      expect((within(section1).getByLabelText('档案显示称呼') as HTMLInputElement).value).toBe('未保存合成草稿')
+      expect(section2.hidden).toBe(false)
+      expect(within(section2).getByText(/所有者手工填写：离屏加载完成人员/)).toBeVisible()
+
+      // 12e. Closing details releases the pin -> scrolling away now unmounts profile #2 cleanly
+      fireEvent.click(within(section2).getByRole('button', { name: '关闭详情' }))
+      scroller.scrollTop = 100 * 140
+      fireEvent.scroll(scroller)
+      expect(section2.isConnected).toBe(false)
+      expect(section1.isConnected).toBe(true)
     } finally {
       restoreViewport()
     }

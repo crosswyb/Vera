@@ -897,8 +897,9 @@ export function useVirtualWindow({
     if ((!shrank && !restore) || !isVirtualized || pendingLayoutLocateRef.current || pendingScrollResetRef.current) return
     const el = scrollEl ?? externalScrollRef?.current
     if (!el) return
-    // An earlier group cannot clamp a reader in a later group to its own end.
-    if (!restore && externalScrollRef && !resetScroll) return
+    // A list with resetScroll=false shares a scroll container with siblings and
+    // must never clamp the shared scroller to its own end when it shrinks.
+    if (!restore && !resetScroll) return
     const limit = Math.max(0, listOffsetRef.current + totalHeight - effectiveViewport)
     const target = Math.min(scrollTopRef.current, limit)
     if (restore || el.scrollTop > limit) el.scrollTop = target
