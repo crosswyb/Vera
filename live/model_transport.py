@@ -4,7 +4,6 @@ import hashlib
 import json
 import threading
 import time
-import weakref
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
@@ -29,17 +28,21 @@ PARAMETERS = {"model": "模型名称", "max_tokens": "单次输出上限", "max_
 
 
 class ModelSessions:
-    """Reuse urllib3 connections per worker; never share mutable Sessions.
+    """Bounded LIFO pool of urllib3 Sessions; never share mutable Sessions concurrently.
 
-    Retiring a configuration closes idle pools immediately. A pinned in-flight
-    task may still finish its calls, with its sessions closed on release.
-    Short-lived threads also auto-release their Session on thread GC.
+    Idle sessions are reused across short-lived and pooled threads so TCP/TLS
+    connections survive thread turnover. Retiring a configuration closes idle
+    pools immediately. A pinned in-flight task may still finish its calls, with
+    its sessions closed on release.
     """
-    def __init__(self):
-        self.local = threading.local()
+
+    DEFAULT_MAX_IDLE = 16
+
+    def __init__(self, max_idle=DEFAULT_MAX_IDLE):
         self.lock = threading.Lock()
+        self.max_idle = max(1, int(max_idle))
         self.sessions, self.busy = set(), set()
-        self._thread_refs = set()
+        self._idle = []
         self.retired = False
         self._in_flight = 0
 
@@ -53,9 +56,9 @@ class ModelSessions:
             if self._in_flight > 0:
                 self._in_flight -= 1
             if self.retired and self._in_flight == 0:
-                idle = self.sessions - self.busy
+                idle = tuple(self._idle)
+                self._idle.clear()
                 self.sessions.difference_update(idle)
-                self._thread_refs.clear()
         for session in idle:
             session.close()
 
@@ -64,43 +67,36 @@ class ModelSessions:
         with self.lock:
             self.retired = True
             if self._in_flight == 0:
-                idle = self.sessions - self.busy
+                idle = tuple(self._idle)
+                self._idle.clear()
                 self.sessions.difference_update(idle)
-                self._thread_refs.clear()
         for session in idle:
             session.close()
-
-    def _evict_dead_thread_session(self, session, ref):
-        with self.lock:
-            self._thread_refs.discard(ref)
-            if session in self.busy or session not in self.sessions:
-                return
-            self.sessions.discard(session)
-        session.close()
 
     @contextmanager
     def acquire(self):
         with self.lock:
-            session = getattr(self.local, "session", None)
-            if session not in self.sessions or (self.retired and self._in_flight == 0):
+            if self._idle and (not self.retired or self._in_flight > 0):
+                session = self._idle.pop()
+            else:
                 session = requests.Session()
                 session.trust_env = False
                 # Adapter defaults disable implicit retries of paid POSTs.
                 self.sessions.add(session)
-                self.local.session = session
-                current = threading.current_thread()
-                ref = weakref.ref(current, lambda r, s=session: self._evict_dead_thread_session(s, r))
-                self._thread_refs.add(ref)
             self.busy.add(session)
         session.cookies.clear()
         try:
             yield session
         finally:
+            session.cookies.clear()
+            closing = False
             with self.lock:
                 self.busy.discard(session)
-                closing = self.retired and self._in_flight == 0
-                if closing:
+                if (self.retired and self._in_flight == 0) or len(self._idle) >= self.max_idle:
                     self.sessions.discard(session)
+                    closing = True
+                else:
+                    self._idle.append(session)
             if closing:
                 session.close()
 

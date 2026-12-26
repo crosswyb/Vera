@@ -272,22 +272,31 @@ class AuditFixTest(unittest.TestCase):
         self.assertTrue(self.wb.writer.path(doc["path"]).is_file())
 
     def test_summary_revocation_stops_next_batch_and_rejects_late_result(self):
-        for n in range(8):
+        from live.minutes_pipeline import DEFAULT_MINUTES_MAX_WORKERS
+
+        for n in range(36):
             self.wb.utterance(self.owner, self.mid, Utterance(text="合成讨论。" * 800, segment_id=f"s{n}"))
         self.wb.control(self.owner, self.mid, "end")
         work = self.wb.summary_work(self.agent)
         calls = []
+        calls_lock = threading.Lock()
+        revoked = threading.Event()
+
         def response(system, content, **kwargs):
-            calls.append(content)
-            self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=False, search=False, auto_search=False))
+            with calls_lock:
+                calls.append(content)
+            if not revoked.is_set():
+                revoked.set()
+                self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=False, search=False, auto_search=False))
             first = content["segments"][0]
-            return {"overview": "合成摘要", "topics": [{"text": "合成议题", "source_refs": [
-                {"segment_id": first["segment_id"], "revision": first["revision"]}]}],
+            return {"overview": "合成摘要", "topics": [{"text": "合成议题", "evidence_ids": [first["evidence_id"]]}],
                 "decisions": [], "actions": [], "open_questions": []}
         model = TextModel(None)
         with patch.object(model, "call", side_effect=response):
             self.runtime()._summarize(self.agent, work, model)
-        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertLessEqual(len(calls), DEFAULT_MINUTES_MAX_WORKERS)
+        self.assertFalse(any("chunk_notes" in content for content in calls))
         self.assertEqual(self.meeting()["summary"]["state"], "permission_revoked")
         self.assertIn("已停止后续总结请求", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
 

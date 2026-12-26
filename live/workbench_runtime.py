@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -27,6 +27,7 @@ from live.business_memory import (
 from live.meeting_references import has_local_material
 from live.model_budget import ModelBudget, ModelBudgetExhausted
 from live.model_transport import ModelHTTPError, ModelSessions, model_headers, model_http_error, retry_after_seconds
+from live.search_providers import install_keepalive_adapter
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.detection import DetectionBatch, normalize_question_reference, parse_detection, quote_options, utterance_spans
@@ -180,6 +181,20 @@ MODEL_SLOTS = threading.BoundedSemaphore(3)
 # Acquire this before the shared semaphore so waiting background threads never
 # hold the remaining slot. Total model HTTP concurrency remains at most three.
 BACKGROUND_MODEL_SLOTS = threading.BoundedSemaphore(2)
+# Post-meeting summary fan-out (v1 map-reduce and v2 minutes pipeline) runs one
+# meeting at a time on summary_pool(1). Bounding it in its own semaphore keeps
+# realtime detection/ask slots untouched while unlocking multi-worker throughput.
+from live.minutes_pipeline import (
+    DEFAULT_RATE_LIMIT_BASE_DELAY as _MINUTES_RATE_LIMIT_BASE_DELAY,
+    DEFAULT_RATE_LIMIT_MAX_RETRIES as _MINUTES_RATE_LIMIT_MAX_RETRIES,
+    _RateLimitGate,
+    _StageCancelled,
+    _guard_stage_check,
+    _is_transient_rate_limit,
+    parallel_map_ordered,
+    resolve_max_workers as _resolve_minutes_max_workers,
+)
+SUMMARY_MODEL_SLOTS = threading.BoundedSemaphore(max(8, _resolve_minutes_max_workers()))
 COORDINATOR_DETAILED_QUESTIONS = 50
 LOGGER = logging.getLogger(__name__)
 REVIEW_REPAIR_FIELDS = {
@@ -666,10 +681,12 @@ class TextModel:
         endpoint = self.config.base_url
         if progress:
             progress("model_queued", {})
-        with (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS), MODEL_SLOTS:
+        is_summary = system.startswith(SUMMARY_ROLE)
+        slot_ctx = SUMMARY_MODEL_SLOTS if is_summary else (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS)
+        shared_ctx = nullcontext() if is_summary else MODEL_SLOTS
+        with slot_ctx, shared_ctx:
             if before_request:
                 preflight(before_request)
-            is_summary = system.startswith(SUMMARY_ROLE)
             payload = self.config.payload(system, content, summary=is_summary,
                                           detection=detection, routing=routing, memory_phase=memory_phase,
                                           audit=audit)
@@ -694,6 +711,7 @@ class TextModel:
             meter, cost_ticket = minutes_meter.get(), None
             response_received, size = False, 0
             with self.sessions.acquire() as session:
+                install_keepalive_adapter(session)
                 endpoint += "/chat/completions"
                 transport = {"stream": True, "timeout": (connect_timeout, timeout), "allow_redirects": False}
                 prepared = None
@@ -733,6 +751,8 @@ class TextModel:
                             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
                                                           routing=routing, memory_phase=memory_phase, audit=audit)
                             self.budget.record(reservation, {**usage_meta, "http_status": response.status_code, "diagnostic": error.diagnostic})
+                            if cost_ticket and _is_transient_rate_limit(error):
+                                meter.unused(cost_ticket)
                             raise error
                         streaming = "text/event-stream" in getattr(response, "headers", {}).get("Content-Type", "").lower()
                         wire_limit = STREAM_WIRE_LIMIT if streaming else 1_000_000
@@ -812,16 +832,15 @@ class TextModel:
     def _structured(self, system, content, contract, validate=None, *, parse=None, conversation_id=None, progress=None,
                     detection=False, routing=False, before_request=None, before_dispatch=None, realtime=False,
                     observe_dispatch=None, on_correction=None, memory_phase=None, on_response=None, usage_stage=None,
-                    audit=False, correction_instruction=None):
+                    audit=False, correction_instruction=None, request_runner=None):
         system += "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n" + _contract_json_schema_text(contract)
         prompt = content
         for attempt in range(2):
-            raw = None
-            try:
+            def request_once():
                 if before_request:
                     before_request()
                 with self._usage_scope(usage_stage, correction=bool(attempt)):
-                    raw = self.call(system, prompt, **({"conversation_id": conversation_id} if conversation_id else {}),
+                    return self.call(system, prompt, **({"conversation_id": conversation_id} if conversation_id else {}),
                                     **({"progress": progress} if progress else {}), **({"detection": True} if detection else {}),
                                     **({"routing": True} if routing else {}),
                                     **({"audit": True} if audit else {}),
@@ -831,6 +850,12 @@ class TextModel:
                                     **({"observe_dispatch": observe_dispatch} if observe_dispatch else {}),
                                     **({"on_response": on_response} if on_response else {}),
                                     **({"before_request": before_request} if before_request and not before_dispatch else {}))
+            raw = None
+            try:
+                if request_runner is None:
+                    raw = request_once()
+                else:
+                    raw = request_runner(request_once, prompt, correction=bool(attempt))
                 if progress:
                     progress("model_validating", {})
                 if contract is MeetingSummaryDraft:
@@ -1417,10 +1442,21 @@ class TextModel:
                 return self._structured(SUMMARY_ROLE + system, content, contract, validate, **kwargs)
             from live.minutes_budget import use as use_minutes_meter
             with use_minutes_meter(work.get("minutes_cost_guard")):
-                return generate(structured, work)
+                return generate(structured, work, per_request=True)
+        cancel_event = threading.Event()
+        external_cancel = work.get("cancel_event")
+
+        def _is_cancelled():
+            return cancel_event.is_set() or (external_cancel is not None and external_cancel.is_set())
+
+        if _is_cancelled():
+            raise LiveError("本场生成已中止", 409)
         guard = work.get("before_request")
         on_phase = work.get("on_phase")
         callbacks = {"before_request": guard, "before_dispatch": work.get("before_dispatch", guard)}
+        for key in ("before_request", "before_dispatch"):
+            if callbacks[key]:
+                callbacks[key] = _guard_stage_check(callbacks[key], _is_cancelled)
         if work.get("on_response"):
             callbacks["on_response"] = work["on_response"]
 
@@ -1452,11 +1488,16 @@ class TextModel:
             system, content = with_preferences(SUMMARY_OVERVIEW_SYSTEM, content)
             if on_phase:
                 on_phase("overview", correction=False)
-            overview = self._structured(system, content, MeetingOverview,
-                lambda value: validate_overview(value.overview, segments),
-                conversation_id=work["meeting"].get("id"),
-                on_correction=(lambda: on_phase("overview", correction=True)) if on_phase else None,
-                usage_stage="summary_overview", **callbacks)
+            try:
+                overview = self._structured(system, content, MeetingOverview,
+                    lambda value: validate_overview(value.overview, segments),
+                    conversation_id=work["meeting"].get("id"),
+                    on_correction=(lambda: on_phase("overview", correction=True)) if on_phase else None,
+                    usage_stage="summary_overview", **callbacks)
+            except _StageCancelled:
+                raise LiveError("本场生成已中止", 409) from None
+            if _is_cancelled():
+                raise LiveError("本场生成已中止", 409)
             return {**draft, "overview": overview}
 
         # Long meetings are mapped in bounded batches, then reduced. The archive
@@ -1479,6 +1520,17 @@ class TextModel:
             size += len(original)
         if batch:
             batches.append(batch)
+
+        workers = _resolve_minutes_max_workers(work.get("max_workers"))
+        gate = (
+            _RateLimitGate(
+                workers,
+                base_delay=work.get("rate_limit_base_delay", _MINUTES_RATE_LIMIT_BASE_DELAY),
+                max_retries=work.get("rate_limit_max_retries", _MINUTES_RATE_LIMIT_MAX_RETRIES),
+            )
+            if workers > 1 and len(batches) > 1
+            else None
+        )
 
         def summarize_part(system, content, allowed_ids, *, phase="extract"):
             def validate(draft):
@@ -1504,12 +1556,24 @@ class TextModel:
                     ],
                 }
             system, content = with_preferences(system, content)
-            if on_phase:
-                on_phase(phase, correction=False)
+
+            def run_request(send, _prompt, *, correction):
+                def invoke():
+                    if _is_cancelled():
+                        raise _StageCancelled()
+                    if on_phase:
+                        on_phase(phase, correction=correction)
+                    return send()
+
+                if gate is not None:
+                    return gate.run(invoke, _is_cancelled, external_cancel=external_cancel)
+                return invoke()
+
+            if _is_cancelled():
+                raise _StageCancelled()
             return self._structured(system, content, MeetingSummaryDraft, validate,
                                     conversation_id=work["meeting"].get("id"),
-                                    on_correction=(lambda: on_phase(phase, correction=True)) if on_phase else None,
-                                    usage_stage=f"summary_{phase}", **callbacks)
+                                    request_runner=run_request, usage_stage=f"summary_{phase}", **callbacks)
 
         def review(group):
             cited = {ref for note in group for section in SUMMARY_SECTIONS
@@ -1520,8 +1584,8 @@ class TextModel:
                     {"evidence_id": ref, "text": evidence[ref]["quote"]} for ref in sorted(visible)]}, visible,
                 phase="review")
 
-        notes = []
-        for batch_index, batch in enumerate(batches, 1):
+        def _map_batch(batch_pair):
+            batch_index, batch = batch_pair
             ids_by_segment = {}
             for ref in batch:
                 source = evidence[ref]
@@ -1537,14 +1601,39 @@ class TextModel:
             if follow_ups:
                 content["follow_up_candidates"] = follow_ups
                 content["instruction"] = "按原话核对待办候选，有依据的行动写入actions，保留时间和条件。"
-            notes.append(summarize_part(SUMMARY_SYSTEM, content, set(batch), phase="extract"))
+            return summarize_part(SUMMARY_SYSTEM, content, set(batch), phase="extract")
+
+        notes = parallel_map_ordered(
+            list(enumerate(batches, 1)),
+            _map_batch,
+            max_workers=workers,
+            cancel_event=cancel_event,
+            external_cancel=external_cancel,
+            gate=gate,
+            thread_name_prefix="vera-sum-map",
+        )
         if len(notes) == 1:
             notes = [review(notes)]
         while len(notes) > 1:
-            reduced = []
-            for start in range(0, len(notes), 4):
-                group = notes[start:start + 4]
-                reduced.append(group[0] if len(group) == 1 else review(group))
+            groups = [notes[start:start + 4] for start in range(0, len(notes), 4)]
+            reduced = [None] * len(groups)
+            review_jobs = []
+            for group_idx, group in enumerate(groups):
+                if len(group) == 1:
+                    reduced[group_idx] = group[0]
+                else:
+                    review_jobs.append((group_idx, group))
+            reviewed_groups = parallel_map_ordered(
+                [group for _, group in review_jobs],
+                review,
+                max_workers=workers,
+                cancel_event=cancel_event,
+                external_cancel=external_cancel,
+                gate=gate,
+                thread_name_prefix="vera-sum-reduce",
+            )
+            for (group_idx, _group), reduced_note in zip(review_jobs, reviewed_groups, strict=True):
+                reduced[group_idx] = reduced_note
             notes = reduced
         draft = notes[0]
         result = {"overview": draft["overview"]}
@@ -1717,6 +1806,8 @@ class WorkbenchRuntime:
         self.audio_pool.shutdown(wait=False, cancel_futures=True)
         self.refiner_pool.shutdown(wait=False, cancel_futures=True)
         self.retire_configuration((self.model, self.researcher))
+        if close_vocab := getattr(self.wb, "close_vocab_sync", None):
+            close_vocab()
         if self.lock.is_locked:
             self.lock.release()
 
@@ -1742,9 +1833,17 @@ class WorkbenchRuntime:
         if self.stop_event.is_set() or not settings.current.model.enabled or getattr(service, 'config', None) != settings.current.model:
             return ""
         if readonly:
-            with closing(sqlite3.connect(self.wb.store.path.as_uri() + "?mode=ro", uri=True, timeout=.008)) as db:
-                recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
-                return recipient["recipient_id"] if recipient is not None else ""
+            with self.wb.store.read_transaction() as db:
+                prev_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                db.execute("PRAGMA busy_timeout=8")
+                try:
+                    recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
+                    return recipient["recipient_id"] if recipient is not None else ""
+                finally:
+                    try:
+                        db.execute(f"PRAGMA busy_timeout={int(prev_timeout)}")
+                    except sqlite3.Error:
+                        pass
         return self.wb.meeting_ask.current_recipient()["recipient_id"]
 
     def _run_learning(self, actor, work, service):
@@ -2510,21 +2609,44 @@ class WorkbenchRuntime:
             return
         try:
             service = model or self.model
-            summary_ctx = {"phase": None, "correction": False}
+            summary_ctx = threading.local()
+            in_flight_dispatches = 0
 
             def set_phase(phase, *, correction=False):
-                summary_ctx["phase"] = phase
-                summary_ctx["correction"] = bool(correction)
+                summary_ctx.phase = phase
+                summary_ctx.correction = bool(correction)
 
             def authorize(dispatch=None):
+                nonlocal in_flight_dispatches
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)
-                    if dispatch:
+                    if dispatch == "unknown":
+                        in_flight_dispatches += 1
+                        try:
+                            self.wb.check_summary_work(
+                                actor, work, dispatch=dispatch,
+                                model=getattr(getattr(service, "config", None), "provider", None),
+                                request_phase=getattr(summary_ctx, "phase", None),
+                                is_correction=bool(getattr(summary_ctx, "correction", False)),
+                            )
+                        except BaseException:
+                            in_flight_dispatches = max(0, in_flight_dispatches - 1)
+                            raise
+                    elif dispatch == "dispatched":
+                        in_flight_dispatches = max(0, in_flight_dispatches - 1)
                         self.wb.check_summary_work(
                             actor, work, dispatch=dispatch,
                             model=getattr(getattr(service, "config", None), "provider", None),
-                            request_phase=summary_ctx["phase"],
-                            is_correction=summary_ctx["correction"],
+                            request_phase=getattr(summary_ctx, "phase", None),
+                            is_correction=bool(getattr(summary_ctx, "correction", False)),
+                            still_in_flight=in_flight_dispatches > 0,
+                        )
+                    elif dispatch:
+                        self.wb.check_summary_work(
+                            actor, work, dispatch=dispatch,
+                            model=getattr(getattr(service, "config", None), "provider", None),
+                            request_phase=getattr(summary_ctx, "phase", None),
+                            is_correction=bool(getattr(summary_ctx, "correction", False)),
                         )
                     else:
                         self.wb.check_summary_work(actor, work)
@@ -2534,7 +2656,8 @@ class WorkbenchRuntime:
             guarded = {**work, "before_request": authorize,
                        "before_dispatch": lambda: authorize("unknown"),
                        "on_response": lambda: authorize("dispatched"),
-                       "on_phase": set_phase}
+                       "on_phase": set_phase,
+                       "cancel_event": self.stop_event}
             # A run may contain several paid requests. Losing any response does
             # not prove that this request or an earlier batch was never processed.
             # Without a resumable checkpoint, only an owner may start a new run.
@@ -2553,7 +2676,7 @@ class WorkbenchRuntime:
                     from live.minutes_service import notify_vault
                     notify_vault(self.wb, minutes_owner, work["meeting"]["id"], "after_minutes")
         except Exception as exc:
-            code = "outcome_unknown" if isinstance(exc, OutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
+            code = "outcome_unknown" if isinstance(exc, RequestOutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = describe_failure(exc, "summarizing")
             from live.minutes_pipeline import IncompleteSlice
             if isinstance(exc,IncompleteSlice):

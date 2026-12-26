@@ -541,16 +541,15 @@ class FiftyWinHuntRound5LivePollingInterimTest(unittest.TestCase):
         )
 
         # Verify ZERO stale fields: cached /home matches cold DB rebuild verbatim!
-        cached_home = self.client.get("/live/v2/home", headers=self.owner_h).json
-        with self.wb._home_cache_lock:
-            self.wb._home_cache.clear()
+        with patch.object(self.wb, "home", side_effect=AssertionError("unchanged home should reuse JSON bytes")):
+            cached_home = self.client.get("/live/v2/home", headers=self.owner_h).json
+        self.wb.store.bump_write_version(external=True)  # Clear both the object and HTTP bytes caches.
         cold_home = self.client.get("/live/v2/home", headers=self.owner_h).json
         self.assertEqual(cached_home, cold_home)
 
         # HTTP /live/v2/home route MUST invoke _clone_json ZERO times on both miss and hit!
         with patch.object(Workbench, "_clone_json", side_effect=AssertionError("_clone_json must not run on HTTP /home")):
-            with self.wb._home_cache_lock:
-                self.wb._home_cache.clear()
+            self.wb.store.bump_write_version(external=True)
             r_miss = self.client.get("/live/v2/home", headers=self.owner_h)
             r_hit = self.client.get("/live/v2/home", headers=self.owner_h)
             self.assertEqual(r_miss.status_code, 200)
@@ -1079,7 +1078,8 @@ class FiftyWinHuntRound5LivePollingInterimTest(unittest.TestCase):
             res = orig_mfd(db, principal, target_mid)
             if target_mid == mid2 and res.get("state") == "deleting":
                 with self.wb._ephemeral_lock:
-                    tx2_entry_seen.append(mid2 in self.wb._ephemeral_interims)
+                    read_only = bool(db.execute("PRAGMA query_only").fetchone()[0])
+                    tx2_entry_seen.append((read_only, mid2 in self.wb._ephemeral_interims))
             return res
 
         t2 = threading.Thread(
@@ -1094,7 +1094,8 @@ class FiftyWinHuntRound5LivePollingInterimTest(unittest.TestCase):
         self.assertTrue(del_res["deleted"])
         self.assertIsNone(sneak2.get("error"))
         self.assertTrue(sneak2.get("present_before_commit"))
-        self.assertEqual(tx2_entry_seen, [False])
+        # Neither the read-only path check nor the final write may see a late interim.
+        self.assertEqual(tx2_entry_seen, [(True, False), (False, False)])
         with self.wb._ephemeral_lock:
             self.assertNotIn(mid2, self.wb._ephemeral_interims)
             self.assertNotIn(mid2, self.wb._ephemeral_levels)

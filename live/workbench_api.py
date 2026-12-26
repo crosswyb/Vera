@@ -4,6 +4,7 @@ import os
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from typing import Literal
 
 from flask import Response, g, jsonify, render_template, request
@@ -587,6 +588,20 @@ def register_workbench(app, store):
             return None
         return etag_before if etag_after == etag_before else None
 
+    home_json_cache_lock = threading.Lock()
+    home_json_cache = OrderedDict()
+    home_json_cache_version = wb._home_page_version
+    HOME_JSON_CACHE_MAXSIZE = 16
+
+    def _clear_home_json_cache(external=False):
+        nonlocal home_json_cache_version
+        with home_json_cache_lock:
+            if external or home_json_cache_version != wb._home_page_version:
+                home_json_cache.clear()
+                home_json_cache_version = wb._home_page_version
+
+    store.add_invalidation_listener(_clear_home_json_cache)
+
     @app.get("/live/v2/home")
     def workbench_home():
         profiles = getattr(wb, "speaker_profiles", None)
@@ -597,31 +612,48 @@ def register_workbench(app, store):
         speaker_local = getattr(wb, "speaker_local", None)
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
-        if review:
-            payload = wb.home(g.member, copy=False)
-            payload["capabilities"]["speaker_profiles_review"] = True
-            if cleanup_available:
-                payload["capabilities"]["speaker_cleanup_available"] = True
-            if speaker_local_available:
-                payload["capabilities"]["speaker_local_available"] = True
-                payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
-            return jsonify(payload), 200, {"Cache-Control": "no-store"}
         extra_tag = ""
         if local_owner:
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "home")
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
-            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+        if not review:
+            if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+        # The home ETag already tracks public capabilities, role, member and
+        # page version. Transcript-only commits must not evict these bytes.
+        home_ver = wb._home_page_version
+        cache_key = (g.member["project_id"], etag_before, review)
+        with home_json_cache_lock:
+            cached_bytes = home_json_cache.get(cache_key)
+            if cached_bytes is not None:
+                home_json_cache.move_to_end(cache_key)
+        if cached_bytes is not None and _verified_etag(etag_base, "home"):
+            response = Response(cached_bytes, status=200, mimetype="application/json")
+            response.headers["Cache-Control"] = "no-store"
+            if not review:
+                response.headers["ETag"] = etag_before
+            return response
         payload = wb.home(g.member, copy=False)
+        if review:
+            payload["capabilities"]["speaker_profiles_review"] = True
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:
             payload["capabilities"]["speaker_local_available"] = True
             payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
         response = jsonify(payload)
-        if etag := _verified_etag(etag_base, "home"):
-            response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
+        response.headers["Cache-Control"] = "no-store"
+        if _verified_etag(etag_base, "home"):
+            raw_bytes = response.get_data()
+            with home_json_cache_lock:
+                if wb._home_page_version == home_ver:
+                    home_json_cache[cache_key] = raw_bytes
+                    home_json_cache.move_to_end(cache_key)
+                    while len(home_json_cache) > HOME_JSON_CACHE_MAXSIZE:
+                        home_json_cache.popitem(last=False)
+            if not review:
+                response.headers["ETag"] = etag_before
         return response
 
     @app.get("/live/v2/update-readiness")
@@ -955,6 +987,16 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/files/<kind>")
     def workbench_meeting_file(mid, kind):
+        if kind == "summary":
+            payload, etag, not_modified = wb.meeting_file_summary_with_etag(
+                g.member, mid, if_none_match=request.headers.get("If-None-Match")
+            )
+            if not_modified:
+                return "", 304, {"ETag": etag, "Cache-Control": "no-store"}
+            response = jsonify(payload)
+            if etag:
+                response.headers["ETag"] = etag
+            return response
         return jsonify(wb.meeting_file(g.member, mid, kind))
 
     @app.post("/live/v2/meetings/<mid>/files/retry")
@@ -1040,7 +1082,16 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/claim-audit")
     def workbench_get_claim_audit(mid):
-        return jsonify(wb.get_claim_audit(g.member, mid)), 200, {"Cache-Control": "no-store"}
+        payload, etag, not_modified = wb.get_claim_audit_with_etag(
+            g.member, mid, if_none_match=request.headers.get("If-None-Match")
+        )
+        if not_modified:
+            return "", 304, {"ETag": etag, "Cache-Control": "no-store"}
+        response = jsonify(payload)
+        if etag:
+            response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/speaker-binding", methods=["GET", "POST"])
     def workbench_claim_audit_speaker_binding(mid, item_id):
