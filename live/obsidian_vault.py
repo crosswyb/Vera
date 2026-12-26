@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 import unicodedata
@@ -30,7 +31,9 @@ from live.obsidian_render import (
     options,
     render,
     taskid,
+    text as rendered_text,
 )
+from live.obsidian_suppression import normalized
 from live.store import (
     JSON_IDENTIFIER_CANDIDATE,
     LiveError,
@@ -129,22 +132,59 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _published_task_blocks(receipt, content, wanted):
-    """Distinguish old plain-list reservations from checkboxes edited in Obsidian."""
-    from live.obsidian_query import body_lines
-    from live.obsidian_suppression import normalized
+def _task_body_lines(content):
+    """Keep Markdown indentation and the full opening fence when proving task ownership."""
+    header = False
+    fence = comment = ""
+    for index, raw in enumerate(content.decode("utf-8-sig", errors="replace").splitlines()):
+        line = raw.rstrip()
+        if index == 0 and line == "---":
+            header = True
+            continue
+        if header:
+            header = line not in ("---", "...")
+            continue
+        if not line or line.startswith(("    ", "\t")):
+            continue
+        trimmed = line.lstrip()
+        if fence:
+            if trimmed.startswith(fence) and not trimmed.strip(fence[0]):
+                fence = ""
+            continue
+        if not comment and trimmed.startswith(("~~~", "```")):
+            fence = trimmed[: len(trimmed) - len(trimmed.lstrip(trimmed[0]))]
+            continue
+        if comment or "%%" in line or "<!--" in line:
+            for token in re.finditer(r"<!--|-->|%%", line):
+                if token[0] == comment:
+                    comment = ""
+                elif not comment and token[0] != "-->":
+                    comment = "-->" if token[0] == "<!--" else "%%"
+            continue
+        yield line
 
-    # Old receipts hash both the original line (including ^tid) and a stripped
-    # copy without the block ID. Only the former can prove a plain publication.
-    by_block, checkboxes = {}, set()
-    for _, line in body_lines(content):
+
+def _task_blocks(content, known, checked_ids, unkeyed):
+    by_block = {}
+    for line in _task_body_lines(content):
         body, sep, block = line.rpartition(" ^")
         label = body if sep else line
-        checkbox = label.startswith(("- [", "* [", "+ [")) and label[4:6] == "] "
+        checkbox = re.match(r"(?:[-+*]|\d{1,9}[.)])[ \t]+\[.\][ \t]+(.+)", label.lstrip(" >\t"))
         if checkbox:
-            checkboxes.add(normalized(label[6:]))
-        if sep and block in wanted:
-            by_block[block] = (line, checkbox) if block not in by_block else (None, False)
+            if sep and block in known:
+                checked_ids.add(block)
+            else:
+                caption = normalized(checkbox[1])
+                unkeyed.add(caption)
+                unkeyed.add(caption.partition(" ✅")[0])
+        if sep and block in known:
+            by_block[block] = (line, bool(checkbox)) if block not in by_block else (None, False)
+    return by_block
+
+
+def _published_task_blocks(receipt, content, wanted, by_block):
+    # Old receipts hash both the original line (including ^tid) and a stripped
+    # copy without the block ID. Only the former can prove a plain publication.
     hashes = set(receipt.get("line_hashes") or ())
     digest = fingerprint(content)
     for tid in wanted:
@@ -156,11 +196,12 @@ def _published_task_blocks(receipt, content, wanted):
             plain = (
                 line.startswith("- ")
                 and not line.startswith("- [")
-                and normalized(line[2:].rpartition(" ^")[0]) not in checkboxes
                 and (digest == receipt["hash"] or fingerprint(normalized(line).encode()) in hashes)
             )
-            usable = plain
-        yield tid, {**target, "missing": not usable}, digest if plain else None
+        # A proven plain reservation may be transferred to a new checkbox.
+        # It is never itself a valid link for an inherited or pending task.
+        proof = (digest, normalized(line[2:].rpartition(" ^")[0])) if plain else None
+        yield tid, {**target, "missing": not (usable and checkbox)}, proof
 
 
 class VaultService:
@@ -1231,7 +1272,7 @@ class VaultService:
             pending = next(
                 (r for r in reversed(same) if r["state"] in ("intent", "blocked")), None
             )
-            edited = False
+            edited = None
             if latest and kind == "knowledge" and "group_id" in note:
                 from live.obsidian_relations import accessible
 
@@ -1242,8 +1283,6 @@ class VaultService:
                         accessible(self, db, p, origin, v)
                 except LiveError:
                     latest = None
-            if latest:
-                edited, _ = self._file_state(v, latest)
             wanted = {
                 taskid(vid, mid, str(fid))
                 for entries in (note.get("sections") or {}).values()
@@ -1253,24 +1292,52 @@ class VaultService:
                 if fid
             }
             anchors = {}
-            plain, plain_pages = {}, {}
+            plain, plain_pages, old_labels = {}, {}, {}
+            checked_ids, unkeyed, scanned = set(), set(), {}
+            task_pages = {
+                old["id"]: old
+                for old in rows
+                if old["state"] == "written"
+                and old["meeting_id"] == mid
+                and old["kind"] in ("minutes", "personal")
+                and old["kind"] in v["outputs"]
+            }
+            known = {tid for old in task_pages.values() for tid in old.get("anchors", {})}
+            owner_pages = {key for key, page in task_pages.items() if wanted.intersection(page.get("anchors", {}))}
+            sibling_stamps = {}
+
+            def read_task_page(page):
+                nonlocal edited
+                # The sole original owner is rehashed at commit. For siblings,
+                # take a cheap stamp *before* reading to catch concurrent edits.
+                if page["id"] in task_pages and owner_pages != {page["id"]}:
+                    fs = VaultFS(v["root"], v["identity"])
+                    sibling_stamps[page["path"]] = fs.file_stamp(page["path"])
+                changed, raw = self._file_state(v, page)
+                if page is latest:
+                    edited = changed
+                return changed, raw
+
             for old in rows:
                 relevant = wanted.intersection(old.get("anchors", {}))
                 if old["state"] != "written" or not relevant:
                     continue
-                allowed = old["kind"] in v["outputs"] and old["meeting_id"] == mid
                 try:
-                    old_bytes = self._file_state(v, old)[1] if allowed else b""
+                    old_bytes = read_task_page(old)[1] if old["id"] in task_pages else b""
                 except (OSError, LiveError):
                     old_bytes = b""
-                for tid, target, digest in _published_task_blocks(old, old_bytes, relevant):
+                scanned[old["id"]] = bool(old_bytes)
+                blocks = _task_blocks(old_bytes, known, checked_ids, unkeyed)
+                for tid, target, proof in _published_task_blocks(old, old_bytes, relevant, blocks):
                     if tid in anchors:
                         plain.pop(tid, None)
                         target["missing"] = True
-                    elif digest and old["kind"] in ("minutes", "personal"):
+                    elif proof and old["kind"] in ("minutes", "personal"):
+                        digest, old_labels[tid] = proof
                         plain[tid] = old["id"]
                         plain_pages[old["id"]] = (old, digest)
                     anchors[tid] = target
+            candidates = {}
             if (
                 plain
                 and kind in ("minutes", "personal")
@@ -1284,8 +1351,32 @@ class VaultService:
                         and not row.get("requires_rebind")
                     ):
                         tid = taskid(vid, mid, str(row["id"]))
-                        if tid in plain:
-                            anchors.pop(tid, None)
+                        if tid in plain and tid not in (overlay or {}) and tid not in checked_ids:
+                            label = normalized(rendered_text(row.get("text")))
+                            if label and label not in unkeyed and old_labels[tid] not in unkeyed:
+                                candidates[tid] = label
+            if candidates:
+                # Only proven migration candidates require checking sibling pages.
+                # Publication time cannot exclude subsequent edits to an older
+                # revision. Read each authorized page once, parse only edits.
+                for old in task_pages.values():
+                    if old["id"] in scanned:
+                        if not scanned[old["id"]]:
+                            candidates.clear()
+                            break
+                        continue
+                    try:
+                        changed, raw = read_task_page(old)
+                    except (OSError, LiveError):
+                        candidates.clear()
+                        break
+                    if changed:
+                        _task_blocks(raw, known, checked_ids, unkeyed)
+                for tid, label in candidates.items():
+                    if tid not in checked_ids and label not in unkeyed and old_labels[tid] not in unkeyed:
+                        anchors.pop(tid, None)
+            if edited is None:
+                edited = self._file_state(v, latest)[0] if latest else False
             if overlay is not None:
                 anchors.update(overlay)
             rev = latest["rev"] + 1 if latest else 1
@@ -1649,6 +1740,12 @@ class VaultService:
             require(r["phase"] == "publishing", "发布状态需要人工核对", 409)
             # Relinquish only the proven plain block in the transaction that
             # verifies the new file. Failed writes retain the original receipt.
+            if transfers:
+                for sibling, stamp in sibling_stamps.items():
+                    try:
+                        require(fs.file_stamp(sibling) == stamp, "相关任务页已变化，请重新预览", 409)
+                    except OSError as exc:
+                        raise LiveError("相关任务页已变化，请重新预览", 409) from exc
             for old_id, blocks in transfers.items():
                 previous = self.store._get(db, ART, old_id)
                 observed, digest = plain_pages[old_id]

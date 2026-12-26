@@ -1091,7 +1091,7 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
 
 
 class LegacyPlainTaskTests(unittest.TestCase):
-    def _fixture(self, *, stale_links=False, legacy_plain=True):
+    def _fixture(self, *, stale_links=False, legacy_plain=True, tasks=None, earlier_page=False):
         from live.obsidian_files import fingerprint
         from live.obsidian_query import body_lines
         from live.obsidian_suppression import line_hashes
@@ -1102,6 +1102,14 @@ class LegacyPlainTaskTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         case.setUp()
         case.configure(enabled=True, outputs=["minutes", "personal"], ack_local_visibility=True)
+        if tasks is not None:
+            case.tasks = tasks
+        if earlier_page:
+            saved, case.tasks = case.tasks, []
+            with patch("live.obsidian_vault.timestamp", return_value="2025-12-26T00:00:00+00:00"):
+                case.publish(kinds=["personal"])
+            case.tasks = saved
+            case.rev += 1
         first = case.publish(kinds=["minutes"])[0]
         original = case.vault / first["path"]
         case.title += " · 修订版"
@@ -1164,6 +1172,124 @@ class LegacyPlainTaskTests(unittest.TestCase):
                 self.assertNotIn("- [ ] ", note)
                 self.assertIn("首次任务位置" if mode == "completed" else "请重新绑定", note)
                 self.assertEqual(original.read_bytes(), before)
+
+    def _assert_rebind(self, case):
+        before = {p: p.read_bytes() for p in case.vault.rglob("*.md")}
+        preview = case.publish(mode="preview", kinds=["minutes"])[0]
+        self.assertIn("请重新绑定", preview["content"])
+        result = case.publish(kinds=["minutes"])[0]
+        body = (case.vault / result["path"]).read_text()
+        self.assertIn("请重新绑定", body)
+        self.assertNotIn("#^t-", body)
+        self.assertNotIn("- [ ] ", body)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        self.assertEqual(case.publish(kinds=["minutes"])[0]["state"], "unchanged")
+
+    def test_legacy_plain_is_not_a_task_link_or_code_example(self):
+        for mode in ("indented", "fenced", "comment", "html-comment", "parent"):
+            with self.subTest(mode=mode):
+                case, original = self._fixture()
+                page = original.read_text()
+                line = next(x for x in page.splitlines() if " ^t-" in x)
+                if mode == "parent":
+                    case.tasks = [{"id": "after", "text": "复核", "task_anchor_fid": "T1"}]
+                else:
+                    replacement = {
+                        "indented": "    " + line,
+                        "fenced": "~~~~\n~~~\n" + line + "\n~~~\n~~~~",
+                        "comment": "%%\n" + line + "\n%%",
+                        "html-comment": "<!-- 暂存示例\n" + line + "\n-->",
+                    }[mode]
+                    original.write_text(page.replace(line, replacement))
+                self._assert_rebind(case)
+
+    def test_legacy_plain_respects_checked_tasks_on_subsequent_authorized_pages(self):
+        from live.obsidian_vault import ART
+
+        for kind, keep_tid in (("minutes", True), ("personal", True), ("personal", False)):
+            with self.subTest(kind=kind, keep_tid=keep_tid):
+                case, original = self._fixture(stale_links=True)
+                with case.store.read_transaction() as db:
+                    later = next(case.vault / a["path"] for a in case.store._all(db, ART)
+                                 if a["kind"] == kind and case.vault / a["path"] != original)
+                line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
+                checked = line.replace("- ", "- [x] ", 1)
+                link = next(x for x in later.read_text().splitlines() if "首次任务位置" in x)
+                later.write_text(later.read_text().replace(link, checked if keep_tid else checked.split(" ^t-", 1)[0]))
+                self._assert_rebind(case)
+
+    def test_legacy_checks_user_edits_on_older_unrelated_revision(self):
+        case, original = self._fixture(earlier_page=True)
+        earlier = next(p for p in case.vault.rglob("*.md") if p != original)
+        line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
+        earlier.write_text(earlier.read_text() + "\n" + line.replace("- ", "- [x] ", 1) + "\n")
+        self._assert_rebind(case)
+
+    def test_legacy_checks_unkeyed_tasks_against_both_labels(self):
+        for pattern in ("> - [x] {}", "1. [x] {}", "- [x] {} ✅ 2026-12-26", "-  [x] {}", "- [x] 改后复查"):
+            with self.subTest(pattern=pattern):
+                case, original = self._fixture()
+                page = original.read_text()
+                label = next(x[2:].split(" ^t-", 1)[0] for x in page.splitlines() if " ^t-" in x)
+                case.tasks = [{"id": "T1", "text": "改后复查"}]
+                original.write_text(page + "\n" + pattern.format(label) + "\n")
+                self._assert_rebind(case)
+
+    def test_legacy_preview_only_reads_authorized_pages_once(self):
+        case, original = self._fixture(stale_links=True)
+        with patch.object(case.service, "_file_state", wraps=case.service._file_state) as read:
+            case.publish(mode="preview", kinds=["minutes"])
+            pages = [call.args[1]["path"] for call in read.call_args_list]
+            self.assertCountEqual(pages, [str(p.relative_to(case.vault)) for p in case.vault.rglob("*.md")])
+            read.reset_mock()
+            case.configure(enabled=True, outputs=["minutes"], ack_local_visibility=True)
+            case.publish(mode="preview", kinds=["minutes"])
+            self.assertEqual([call.args[1]["kind"] for call in read.call_args_list], ["minutes", "minutes"])
+        case.publish(kinds=["minutes"])
+        with patch.object(case.service, "_file_state", wraps=case.service._file_state) as read:
+            case.publish(mode="preview", kinds=["minutes"])
+            self.assertEqual(read.call_count, 1)
+            self.assertNotEqual(case.vault / read.call_args.args[1]["path"], original)
+
+    def test_legacy_rechecks_link_page_edited_during_publish(self):
+        from live.obsidian_files import VaultFS
+        from live.obsidian_vault import ART
+        from live.store import LiveError
+
+        case, original = self._fixture(stale_links=True)
+        with case.store.read_transaction() as db:
+            page = next(case.vault / a["path"] for a in case.store._all(db, ART) if a["kind"] == "personal")
+        line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
+        checked = line.replace("- ", "- [x] ", 1)
+        saved = page.read_text()
+        before = set(case.vault.rglob("*.md"))
+        fill_stage = VaultFS.fill_stage
+
+        def edit_link_page(fs, *args, **kwargs):
+            fill_stage(fs, *args, **kwargs)
+            page.write_text(saved + "\n" + checked + "\n")
+
+        with patch.object(VaultFS, "fill_stage", edit_link_page), self.assertRaises(LiveError):
+            case.publish(kinds=["minutes"])
+        with self.assertRaises(LiveError):
+            case.publish(kinds=["minutes"])
+        self.assertEqual(set(case.vault.rglob("*.md")), before)
+        self.assertIn(checked, page.read_text())
+
+    def test_legacy_same_label_with_distinct_task_ids_keeps_checked_one(self):
+        case, original = self._fixture(tasks=[{"id": fid, "text": "复查"} for fid in ("T1", "T2")])
+        page = original.read_text()
+        first, second = [x for x in page.splitlines() if " ^t-" in x]
+        original.write_text(page.replace(first, first.replace("- ", "- [x] ", 1)))
+        before = original.read_bytes()
+        result = case.publish(kinds=["minutes"])[0]
+        body = (case.vault / result["path"]).read_text()
+        self.assertIn("#" + first.split(" ", 2)[-1], body)
+        self.assertIn(second.replace("- ", "- [ ] ", 1), body)
+        self.assertEqual(body.count("- [ ] "), 1)
+        self.assertNotIn("请重新绑定", body)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(case.publish(kinds=["minutes"])[0]["state"], "unchanged")
 
     def test_rechecks_legacy_ownership_before_publish_and_on_resume(self):
         from live.store import LiveError
