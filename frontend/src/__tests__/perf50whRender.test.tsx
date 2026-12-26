@@ -570,21 +570,30 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
         />,
       )
       await waitFor(() => expect(lruFetch).toHaveBeenCalledWith('lru-1', expect.any(AbortSignal)))
+      // Scope each lookup to one row. Asking jsdom to recalculate every button's
+      // accessible name for every click dominates the LRU test under parallel load.
+      const index = within(screen.getByRole('region', { name: '资料列表' }))
+      const chooseMaterial = (i: number) => {
+        const button = index.getByText(`LRU Material [${i}]`).closest('button')
+        if (!button) throw new Error(`Missing material button ${i}`)
+        expect(button).toHaveAccessibleName(new RegExp(`LRU Material \\[${i}\\]`))
+        fireEvent.click(button)
+      }
       // Load lru-2 .. lru-35 (35 distinct entries > 32 LRU capacity)
       for (let i = 2; i <= 35; i++) {
-        fireEvent.click(screen.getByRole('button', { name: new RegExp(`LRU Material \\[${i}\\]`) }))
+        chooseMaterial(i)
         await waitFor(() => expect(screen.getByText(`Body for lru-${i}`)).toBeInTheDocument())
       }
       const callsBeforeRevisit = lruFetch.mock.calls.filter(([id]) => id === 'lru-1').length
       expect(callsBeforeRevisit).toBe(1)
       // Revisiting evicted lru-1 must re-fetch (proving cache size is bounded at 32)
-      fireEvent.click(screen.getByRole('button', { name: /LRU Material \[1\]/ }))
+      chooseMaterial(1)
       await waitFor(() => {
         expect(lruFetch.mock.calls.filter(([id]) => id === 'lru-1').length).toBe(2)
       })
       // Revisiting recent lru-35 must hit LRU cache without re-fetching
       const calls35Before = lruFetch.mock.calls.filter(([id]) => id === 'lru-35').length
-      fireEvent.click(screen.getByRole('button', { name: /LRU Material \[35\]/ }))
+      chooseMaterial(35)
       await waitFor(() => expect(screen.getByText('Body for lru-35')).toBeInTheDocument())
       expect(lruFetch.mock.calls.filter(([id]) => id === 'lru-35').length).toBe(calls35Before)
     } finally {
