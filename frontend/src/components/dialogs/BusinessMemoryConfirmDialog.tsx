@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { X } from 'lucide-react'
 import {
   GlassDialog,
@@ -9,8 +9,15 @@ import {
 import { ApiError } from '../../lib/api'
 import type { BusinessMemorySnapshot } from '../../lib/types'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 
 export type MemoryConfirmMode = { kind: 'enable'; futureRecipient?: string } | { kind: 'backfill' }
+
+function eligibleMeetings(snapshot: BusinessMemorySnapshot | null) {
+  return (snapshot?.meetings ?? snapshot?.sources ?? []).filter(
+    (meeting) => !meeting.excluded && !meeting.requires_source_authorization,
+  )
+}
 
 function BusinessMemoryConfirmDialogInner({
   open,
@@ -38,13 +45,28 @@ function BusinessMemoryConfirmDialogInner({
   const [search, setSearch] = useState('')
   const recipientId = snapshot?.recipient?.recipient_id || snapshot?.recipient?.id || ''
   const [selection, setSelection] = useState<{ recipientId: string; ids: string[] }>({ recipientId: '', ids: [] })
-  const selectedIds = selection.recipientId === recipientId ? selection.ids : []
   const setSelectedIds = (ids: string[]) => setSelection({ recipientId, ids })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
 
-  const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded && !m.requires_source_authorization)
+  const candidateMeetings = useMemo(
+    () => eligibleMeetings(snapshot),
+    [snapshot?.meetings, snapshot?.sources],
+  )
+
+  const candidateIds = useMemo(() => new Set(candidateMeetings.map((m) => m.meeting_id)), [candidateMeetings])
+  const selectedIds = useMemo(
+    () => selection.recipientId === recipientId ? selection.ids.filter((id) => candidateIds.has(id)) : [],
+    [candidateIds, recipientId, selection],
+  )
+  // Losing eligibility withdraws this selection, even if a later poll adds
+  // the meeting back. Hiding it by typing a search is not a withdrawal.
+  useEffect(() => {
+    if (selection.recipientId === recipientId && selectedIds.length !== selection.ids.length) {
+      setSelection({ recipientId, ids: selectedIds })
+    }
+  }, [recipientId, selectedIds, selection])
 
   const requestedFuture = mode?.kind === 'enable' && mode.futureRecipient === recipientId
   const existingFuture = mode?.kind === 'enable' && snapshot?.recipient_match === true && snapshot.learning_consent === true
@@ -63,16 +85,38 @@ function BusinessMemoryConfirmDialogInner({
     }
   }, [open, mode?.kind, recipientId, requestedFuture, existingFuture, existingArchive, existingHistory])
 
-  const filtered = candidateMeetings.filter(
-    (m) => !search.trim() || m.title.toLowerCase().includes(search.trim().toLowerCase()),
+  const trimmedSearch = search.trim().toLowerCase()
+  const filtered = useMemo(
+    () => (trimmedSearch ? candidateMeetings.filter((m) => m.title.toLowerCase().includes(trimmedSearch)) : candidateMeetings),
+    [candidateMeetings, trimmedSearch],
   )
 
-  const selectedWords = candidateMeetings
-    .filter((m) => selectedIds.includes(m.meeting_id))
-    .reduce((sum, m) => sum + (m.words ?? m.transcript_chars ?? 0), 0)
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+
+  const selectedWords = useMemo(() => {
+    if (selectedSet.size === 0) return 0
+    let sum = 0
+    for (let i = 0; i < candidateMeetings.length; i++) {
+      const m = candidateMeetings[i]
+      if (selectedSet.has(m.meeting_id)) {
+        sum += m.words ?? m.transcript_chars ?? 0
+      }
+    }
+    return sum
+  }, [candidateMeetings, selectedSet])
+
+  const virtual = useVirtualWindow({
+    count: filtered.length,
+    estimateSize: 30,
+    itemGap: 2,
+    overscan: 8,
+    threshold: 40,
+    resetKey: `${recipientId}:${trimmedSearch}`,
+    viewportHeightOverride: 176,
+  })
 
   const toggleId = (id: string) => {
-    setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id])
+    setSelectedIds(selectedSet.has(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id])
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -94,6 +138,13 @@ function BusinessMemoryConfirmDialogInner({
           },
         })
         if (selectedIds.length > 0) {
+          const confirmedRecipient = res.recipient?.recipient_id || res.recipient?.id
+          const confirmedIds = new Set(eligibleMeetings(res).map((meeting) => meeting.meeting_id))
+          if ((confirmedRecipient && confirmedRecipient !== recipientId) ||
+              ((res.meetings || res.sources) && selectedIds.some((id) => !confirmedIds.has(id)))) {
+            onUpdated(res, '业务记忆已启用。补学范围已变化，未提交往期补学，请重新选择。')
+            return
+          }
           try {
             res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/backfill', {
               method: 'POST',
@@ -249,21 +300,31 @@ function BusinessMemoryConfirmDialogInner({
                     placeholder="筛选往期会议名称…"
                     className="mac-field"
                   />
-                  <div className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5">
-                    {filtered.map((m) => (
+                  <div
+                    ref={virtual.scrollRef}
+                    data-glass-skip=""
+                    className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5"
+                  >
+                    {virtual.paddingTop > 0 && (
+                      <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />
+                    )}
+                    {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => (
                       <label
                         key={m.meeting_id}
                         className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--nav-hover)] cursor-pointer text-[12.5px] select-none"
                       >
                         <input
                           type="checkbox"
-                          checked={selectedIds.includes(m.meeting_id)}
+                          checked={selectedSet.has(m.meeting_id)}
                           onChange={() => toggleId(m.meeting_id)}
                           className="mac-checkbox"
                         />
                         <span className="truncate flex-1 text-[var(--text)]">{m.title}</span>
                       </label>
                     ))}
+                    {virtual.paddingBottom > 0 && (
+                      <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+                    )}
                   </div>
                   <p className="text-[12px] text-[var(--muted)] tabular">
                     已选 {selectedIds.length} 场{selectedWords > 0 ? ` · 约 ${selectedWords} 字` : ''}

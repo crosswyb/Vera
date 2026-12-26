@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
 import { VaultMeetingTools } from './VaultMeetingTools'
+import { LazyDetails } from '../common/LazyDetails'
+import { createDraft } from '../../lib/viewDraft'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { Vault, VaultIndex } from '../../lib/vaultTypes'
@@ -334,7 +337,7 @@ function BasisStaleBadge() {
   )
 }
 
-export function MinutesWorkspace({
+export const MinutesWorkspace = memo(function MinutesWorkspace({
   api,
   meetingId,
   onLocate,
@@ -573,6 +576,45 @@ export function MinutesWorkspace({
     }
   }, [meetingId, page?.revision, pendingConflict])
 
+  // A card may unmount while an edit is in flight. Reuse the same draft and
+  // pending flag on return, but never across sections, meetings or revisions.
+  const editorFor = useMemo(() => {
+    const drafts = new Map<string, ReturnType<typeof createMinuteEditor>>()
+    return (id: string) => {
+      let editor = drafts.get(id)
+      if (!editor) {
+        editor = createMinuteEditor()
+        drafts.set(id, editor)
+      }
+      return editor
+    }
+  }, [path, page?.run, page?.revision, page?.read_only, forceReadOnly])
+  const handleCardChange = useCallback(() => setReload((n) => n + 1), [])
+  const items = page?.items ?? []
+  const clipped = section === 'focus' && !expanded
+  const displayItems = useMemo(
+    () => (clipped ? items.slice(0, 2) : items),
+    [clipped, items],
+  )
+  const getFactItemKey = useCallback(
+    (index: number) => displayItems[index]?.id ?? String(index),
+    [displayItems],
+  )
+  const jsdomFallbackViewport =
+    typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) === 0
+      ? 600
+      : undefined
+  const factVirtual = useVirtualWindow({
+    count: displayItems.length,
+    estimateSize: 128,
+    overscan: 6,
+    threshold: 40,
+    measureVariable: true,
+    getItemKey: getFactItemKey,
+    resetKey: `${meetingId}:${section}:${filter}:${role}:${clipped ? 1 : 0}`,
+    viewportHeightOverride: jsdomFallbackViewport,
+  })
+
   if (page?.enabled === false) return null
   if (!page && !error) {
     return (
@@ -630,8 +672,6 @@ export function MinutesWorkspace({
 
   const readOnly = forceReadOnly || page?.read_only === true
   const pageState = page?.state ?? ''
-  const items = page?.items ?? []
-  const clipped = section === 'focus' && !expanded
   const basisStale = Boolean(page?.basis_stale || pageState === 'stale')
   const submitting = ['running', 'building', 'queued', 'pending'].includes(pageState)
   const issue = page?.generation_issue?.code ? page.generation_issue : undefined
@@ -934,6 +974,7 @@ export function MinutesWorkspace({
   return (
     <section
       aria-label="纪要工作区"
+      data-glass-skip=""
       className="mb-5 rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden"
     >
       {/* Header bar */}
@@ -1277,37 +1318,57 @@ export function MinutesWorkspace({
               </span>
             </h4>
             {typeof page.coverage?.expected === 'number' && (
-              <details className="text-[12px] text-[var(--muted)]">
-                <summary className="cursor-pointer hover:text-[var(--text)]">原文覆盖情况</summary>
-                <p className="mt-1">
-                  共 {readable(page.coverage.segments)} 个定稿段，拆为{' '}
-                  {readable(page.coverage.expected)} 个核对单元。已提取{' '}
-                  {readable(page.coverage.extract)}，独立查漏已覆盖{' '}
-                  {readable(page.coverage.review)}。覆盖统计不等同于事实准确率。
-                </p>
-              </details>
+              <LazyDetails
+                className="text-[12px] text-[var(--muted)]"
+                summaryClassName="cursor-pointer hover:text-[var(--text)]"
+                summary="原文覆盖情况"
+              >
+                {() => (
+                  <p className="mt-1">
+                    共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
+                    {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
+                    {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
+                    {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
+                  </p>
+                )}
+              </LazyDetails>
             )}
           </div>
 
-          <div className="divide-y divide-[var(--line)]">
+          <div
+            ref={factVirtual.scrollRef}
+            className={
+              displayItems.length > 40
+                ? 'divide-y divide-[var(--line)] max-h-[68vh] overflow-y-auto vera-scroll'
+                : 'divide-y divide-[var(--line)]'
+            }
+          >
             {!items.length && (
               <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
                 {page.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
               </p>
             )}
-            {(clipped ? items.slice(0, 2) : items).map((f) => (
-              <MinuteCard
-                compact={clipped}
-                readOnly={readOnly}
-                key={f.id}
-                fact={f}
-                revision={page.revision}
-                api={api}
-                base={base}
-                onLocate={onLocate}
-                onChange={() => setReload((n) => n + 1)}
-              />
+            {factVirtual.paddingTop > 0 && (
+              <div aria-hidden="true" className="!border-0" style={{ height: factVirtual.paddingTop }} />
+            )}
+            {displayItems.slice(factVirtual.startIndex, factVirtual.endIndex).map((f) => (
+              <div key={f.id} ref={factVirtual.getItemRef(f.id)}>
+                <MinuteCard
+                  compact={clipped}
+                  editor={editorFor(f.id)}
+                  readOnly={readOnly}
+                  fact={f}
+                  revision={page.revision}
+                  api={api}
+                  base={base}
+                  onLocate={onLocate}
+                  onChange={handleCardChange}
+                />
+              </div>
             ))}
+            {factVirtual.paddingBottom > 0 && (
+              <div aria-hidden="true" style={{ height: factVirtual.paddingBottom }} />
+            )}
           </div>
 
           {(clipped && items.length > 2) || page.next_cursor ? (
@@ -1408,9 +1469,9 @@ export function MinutesWorkspace({
       )}
     </section>
   )
-}
+})
 
-function FactSearch({
+const FactSearch = memo(function FactSearch({
   api,
   base,
   onLocate,
@@ -1426,6 +1487,22 @@ function FactSearch({
   const [busy, setBusy] = useState(false)
   const seq = useRef(0)
   const pending = useRef<AbortController | null>(null)
+  const noopChange = useCallback(() => {}, [])
+  const matchItems = match?.items ?? []
+  const getMatchKey = useCallback(
+    (index: number) => matchItems[index]?.id ?? String(index),
+    [matchItems],
+  )
+  const matchVirtual = useVirtualWindow({
+    count: matchItems.length,
+    estimateSize: 120,
+    overscan: 6,
+    threshold: 40,
+    measureVariable: true,
+    getItemKey: getMatchKey,
+    resetKey: `${base}:${query.trim()}:${match?.revision ?? 0}`,
+    viewportHeightOverride: 420,
+  })
 
   function clear() {
     ++seq.current
@@ -1549,19 +1626,33 @@ function FactSearch({
               <p role="status" className="text-[12px] text-[var(--muted)]">
                 本场事实匹配 {match.total} 项；已显示 {match.items.length} 项。未查询个人手记或笔记库。
               </p>
-              <div className="divide-y divide-[var(--line)] rounded-lg border border-[var(--line)]">
-                {match.items.map((f) => (
-                  <MinuteCard
-                    key={f.id}
-                    readOnly
-                    fact={f}
-                    revision={match.revision}
-                    api={api}
-                    base={base}
-                    onLocate={onLocate}
-                    onChange={() => {}}
-                  />
+              <div
+                ref={matchVirtual.scrollRef}
+                className={
+                  matchItems.length > 40
+                    ? 'divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] max-h-[420px] overflow-y-auto vera-scroll'
+                    : 'divide-y divide-[var(--line)] rounded-lg border border-[var(--line)]'
+                }
+              >
+                {matchVirtual.paddingTop > 0 && (
+                  <div aria-hidden="true" className="!border-0" style={{ height: matchVirtual.paddingTop }} />
+                )}
+                {matchItems.slice(matchVirtual.startIndex, matchVirtual.endIndex).map((f) => (
+                  <div key={f.id} ref={matchVirtual.getItemRef(f.id)}>
+                    <MinuteCard
+                      readOnly
+                      fact={f}
+                      revision={match.revision}
+                      api={api}
+                      base={base}
+                      onLocate={onLocate}
+                      onChange={noopChange}
+                    />
+                  </div>
                 ))}
+                {matchVirtual.paddingBottom > 0 && (
+                  <div aria-hidden="true" style={{ height: matchVirtual.paddingBottom }} />
+                )}
               </div>
               {match.next_cursor && (
                 <button
@@ -1579,10 +1670,18 @@ function FactSearch({
       )}
     </div>
   )
+})
+
+function createMinuteEditor() {
+  return createDraft({
+    edit: false, field: 'condition', sourceIndex: '', value: '',
+    message: '', busy: false, lineage: '',
+  })
 }
 
-function MinuteCard({
+const MinuteCard = memo(function MinuteCard({
   fact: f,
+  editor: providedEditor,
   readOnly,
   compact = false,
   revision,
@@ -1592,6 +1691,7 @@ function MinuteCard({
   onChange,
 }: {
   fact: MinuteItem
+  editor?: ReturnType<typeof createMinuteEditor>
   compact?: boolean
   readOnly: boolean
   revision: number
@@ -1600,13 +1700,10 @@ function MinuteCard({
   onLocate: (id: string, revision?: number) => void
   onChange: () => void
 }) {
-  const [edit, setEdit] = useState(false)
-  const [field, setField] = useState('condition')
-  const [sourceIndex, setSourceIndex] = useState('')
-  const [value, setValue] = useState('')
-  const [message, setMessage] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [lineage, setLineage] = useState('')
+  const editor = useMemo(() => providedEditor ?? createMinuteEditor(), [providedEditor])
+  const { edit, field, sourceIndex, value, message, busy, lineage } = useSyncExternalStore(
+    editor.subscribe, editor.read,
+  )
   const refs = f.source_refs ?? []
   const event = f.revisions?.at(-1)?.id ?? ''
   const baseline = getFactFieldValue(f, field, sourceIndex).trim()
@@ -1616,13 +1713,12 @@ function MinuteCard({
   async function apply(undo = false) {
     if (
       readOnly ||
-      busy ||
+      editor.read().busy ||
       (!undo && (!trimmedValue || !hasFieldChange || (field === 'speaker' && sourceIndex === '')))
     ) {
       return
     }
-    setBusy(true)
-    setMessage('')
+    editor.update({ busy: true, message: '' })
     try {
       const result = await api<{ event_id?: string }>(base + '/minutes/events', {
         method: 'POST',
@@ -1638,22 +1734,21 @@ function MinuteCard({
         },
       })
       if (result.event_id) {
-        setEdit(false)
+        editor.update({ edit: false })
         onChange()
       } else {
-        setMessage('修改尚未取得回执，请刷新核对。')
+        editor.update({ message: '修改尚未取得回执，请刷新核对。' })
       }
     } catch (e) {
-      setMessage(errorMessage(e))
+      editor.update({ message: errorMessage(e) })
     } finally {
-      setBusy(false)
+      editor.update({ busy: false })
     }
   }
 
   async function decide(key: string, index?: number) {
-    if (readOnly || busy) return
-    setBusy(true)
-    setMessage('')
+    if (readOnly || editor.read().busy) return
+    editor.update({ busy: true, message: '' })
     try {
       const out = await api<{ event_id?: string }>(base + '/minutes/events', {
         method: 'POST',
@@ -1668,24 +1763,23 @@ function MinuteCard({
       })
       if (out.event_id) onChange()
     } catch (e) {
-      setMessage(errorMessage(e))
+      editor.update({ message: errorMessage(e) })
     } finally {
-      setBusy(false)
+      editor.update({ busy: false })
     }
   }
 
   async function rebind() {
     if (
       readOnly ||
-      busy ||
+      editor.read().busy ||
       !f.requires_rebind ||
       !lineage ||
       (lineage !== 'new' && !f.ancestor_options?.some((o) => o.id === lineage))
     ) {
       return
     }
-    setBusy(true)
-    setMessage('')
+    editor.update({ busy: true, message: '' })
     try {
       const r = await api<{ event_id: string }>(base + '/minutes/events', {
         method: 'POST',
@@ -1699,16 +1793,15 @@ function MinuteCard({
         },
       })
       if (r.event_id) {
-        setLineage('')
+        editor.update({ lineage: '' })
         onChange()
       } else {
-        setMessage('没有收到确认回执，请重新核对后再继续。')
+        editor.update({ message: '没有收到确认回执，请重新核对后再继续。' })
       }
     } catch (e) {
-      setLineage('')
-      setMessage(errorMessage(e))
+      editor.update({ lineage: '', message: errorMessage(e) })
     } finally {
-      setBusy(false)
+      editor.update({ busy: false })
     }
   }
 
@@ -1759,22 +1852,25 @@ function MinuteCard({
         <p className="text-[13.5px] font-medium text-[var(--text)] whitespace-pre-wrap leading-relaxed">
           {headline}
         </p>
-        <details>
-          <summary className="text-[12px] text-[var(--accent-ink)] cursor-pointer">
-            完整事实、限定与原话
-          </summary>
-          <div className="mt-2 rounded-xl border border-[var(--line)] bg-[var(--panel)]/45">
-            <MinuteCard
-              fact={f}
-              readOnly={readOnly}
-              revision={revision}
-              api={api}
-              base={base}
-              onChange={onChange}
-              onLocate={onLocate}
-            />
-          </div>
-        </details>
+        <LazyDetails
+          summary="完整事实、限定与原话"
+          summaryClassName="text-[12px] text-[var(--accent-ink)] cursor-pointer"
+        >
+          {() => (
+            <div className="mt-2 rounded-xl border border-[var(--line)] bg-[var(--panel)]/45">
+              <MinuteCard
+                fact={f}
+                editor={editor}
+                readOnly={readOnly}
+                revision={revision}
+                api={api}
+                base={base}
+                onChange={onChange}
+                onLocate={onLocate}
+              />
+            </div>
+          )}
+        </LazyDetails>
       </article>
     )
   }
@@ -1844,47 +1940,52 @@ function MinuteCard({
       )}
 
       {f.requires_rebind && (
-        <details className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] p-3 text-[12.5px]">
-          <summary className="font-medium text-[var(--warning)] cursor-pointer">
-            任务来源有变动，尚未确认是否延续
-          </summary>
-          <p className="mt-1.5 text-[var(--body-ink)]">
-            未确认时不新增待办勾选框。只确认工作沿革，不导入旧勾选或负责人。
-          </p>
-          {!readOnly && (
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-2">
-                <span>任务沿革</span>
-                <select
-                  className="vera-select !h-[30px] !text-[12px]"
-                  value={lineage}
-                  disabled={busy}
-                  onChange={(e) => setLineage(e.target.value)}
-                >
-                  <option value="">先核对具体工作，再选择</option>
-                  {(f.ancestor_options ?? [])
-                    .filter((o) => o.id && o.text)
-                    .map((o) => (
-                      <option key={o.id} value={o.id}>
-                        延续：{o.text}
-                        {o.scope ? ' · ' + o.scope : ''}
-                        {o.deliverable ? ' · 交付：' + o.deliverable : ''}
-                      </option>
-                    ))}
-                  <option value="new">确认为独立新任务，不沿用旧任务</option>
-                </select>
-              </label>
-              <button
-                type="button"
-                className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                disabled={busy || !lineage}
-                onClick={() => void rebind()}
-              >
-                确认这项任务的沿革
-              </button>
-            </div>
+        <LazyDetails
+          className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] p-3 text-[12.5px]"
+          summaryClassName="font-medium text-[var(--warning)] cursor-pointer"
+          summary="任务来源有变动，尚未确认是否延续"
+        >
+          {() => (
+            <>
+              <p className="mt-1.5 text-[var(--body-ink)]">
+                未确认时不新增待办勾选框。只确认工作沿革，不导入旧勾选或负责人。
+              </p>
+              {!readOnly && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-2">
+                    <span>任务沿革</span>
+                    <select
+                      className="vera-select !h-[30px] !text-[12px]"
+                      value={lineage}
+                      disabled={busy}
+                      onChange={(e) => editor.update({ lineage: e.target.value })}
+                    >
+                      <option value="">先核对具体工作，再选择</option>
+                      {(f.ancestor_options ?? [])
+                        .filter((o) => o.id && o.text)
+                        .map((o) => (
+                          <option key={o.id} value={o.id}>
+                            延续：{o.text}
+                            {o.scope ? ' · ' + o.scope : ''}
+                            {o.deliverable ? ' · 交付：' + o.deliverable : ''}
+                          </option>
+                        ))}
+                      <option value="new">确认为独立新任务，不沿用旧任务</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+                    disabled={busy || !lineage}
+                    onClick={() => void rebind()}
+                  >
+                    确认这项任务的沿革
+                  </button>
+                </div>
+              )}
+            </>
           )}
-        </details>
+        </LazyDetails>
       )}
 
       {f.replaces && (
@@ -1902,71 +2003,79 @@ function MinuteCard({
       ) : null}
 
       {!!f.verified_sources?.length && (
-        <details className="text-[12.5px]">
-          <summary className="cursor-pointer text-[var(--accent-ink)]">外部核验来源与日期</summary>
-          <div className="mt-1.5 space-y-1 pl-2 text-[var(--body-ink)]">
-            {f.verified_sources.map((src, i) => (
-              <div key={i} className="break-all">
-                <p>
-                  {src.title || '已核对来源'} · {src.retrieved_at}
-                </p>
-                <p className="text-[12px] text-[var(--muted)]">{src.url}</p>
-              </div>
-            ))}
-          </div>
-        </details>
+        <LazyDetails
+          className="text-[12.5px]"
+          summaryClassName="cursor-pointer text-[var(--accent-ink)]"
+          summary="外部核验来源与日期"
+        >
+          {() => (
+            <div className="mt-1.5 space-y-1 pl-2 text-[var(--body-ink)]">
+              {f.verified_sources?.map((src, i) => (
+                <div key={i} className="break-all">
+                  <p>
+                    {src.title || '已核对来源'} · {src.retrieved_at}
+                  </p>
+                  <p className="text-[12px] text-[var(--muted)]">{src.url}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </LazyDetails>
       )}
 
       {fieldSourceKeys.length > 0 && (
-        <details className="text-[12px]">
-          <summary className="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]">
-            逐字段核对依据
-          </summary>
-          <div className="mt-1.5 space-y-2 pl-2">
-            {fieldSourceKeys.map((k) => {
-              const rev = f.field_revisions?.[k]
-              const rows =
-                (Array.isArray(f.field_sources?.[k]) && f.field_sources![k].length > 0
-                  ? f.field_sources![k]
-                  : rev?.original_source_refs) ?? []
-              const currentRaw =
-                k === 'status'
-                  ? f.status
-                  : k === 'text'
-                    ? f.text
-                    : (editableRoleFields.has(k) ? f.roles?.[k] : f.fields?.[k]) ?? rev?.revised_value
-              const currentText = readable(currentRaw)
-              const originalText = rev ? readable(rev.original_value) : ''
-              return (
-                <div key={k} className="text-[12.5px] space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="text-[var(--text)]">{labels[k]}</strong>
-                    {rev && (
-                      <span className="text-[12px] text-[var(--muted)]">
-                        {currentText ? `现行值：${currentText} · ` : ''}
-                        来源：{rev.source_label || '会后修订'}
-                        {originalText ? ` · 原话提取值：${originalText}` : ''}
-                      </span>
-                    )}
+        <LazyDetails
+          className="text-[12px]"
+          summaryClassName="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]"
+          summary="逐字段核对依据"
+        >
+          {() => (
+            <div className="mt-1.5 space-y-2 pl-2">
+              {fieldSourceKeys.map((k) => {
+                const rev = f.field_revisions?.[k]
+                const rows =
+                  (Array.isArray(f.field_sources?.[k]) && f.field_sources![k].length > 0
+                    ? f.field_sources![k]
+                    : rev?.original_source_refs) ?? []
+                const currentRaw =
+                  k === 'status'
+                    ? f.status
+                    : k === 'text'
+                      ? f.text
+                      : (editableRoleFields.has(k) ? f.roles?.[k] : f.fields?.[k]) ?? rev?.revised_value
+                const currentText = readable(currentRaw)
+                const originalText = rev ? readable(rev.original_value) : ''
+                return (
+                  <div key={k} className="text-[12.5px] space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="text-[var(--text)]">{labels[k]}</strong>
+                      {rev && (
+                        <span className="text-[12px] text-[var(--muted)]">
+                          {currentText ? `现行值：${currentText} · ` : ''}
+                          来源：{rev.source_label || '会后修订'}
+                          {originalText ? ` · 原话提取值：${originalText}` : ''}
+                        </span>
+                      )}
+                    </div>
+                    {rows.map((r, i) => (
+                      <p key={i} className="text-[var(--body-ink)]">
+                        {rev ? '原话记录：' : ''}
+                        {r.quote}{' '}
+                        <button
+                          type="button"
+                          className="text-[12px] text-[var(--accent-ink)] hover:underline"
+                          onClick={() => onLocate(r.segment_id, r.revision)}
+                        >
+                          查看原话
+                        </button>
+                      </p>
+                    ))}
                   </div>
-                  {rows.map((r, i) => (
-                    <p key={i} className="text-[var(--body-ink)]">
-                      {rev ? '原话记录：' : ''}
-                      {r.quote}{' '}
-                      <button
-                        type="button"
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                        onClick={() => onLocate(r.segment_id, r.revision)}
-                      >
-                        查看原话
-                      </button>
-                    </p>
-                  ))}
-                </div>
-              )
-            })}
-          </div>
-        </details>
+                )
+              })}
+            </div>
+          )}
+        </LazyDetails>
       )}
 
       {Object.entries(f.variants ?? {})
@@ -2035,56 +2144,62 @@ function MinuteCard({
           </span>
         )}
         {!!f.mention_sources?.length && (
-          <details className="inline">
-            <summary className="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]">
-              查看计数依据
-            </summary>
-            <div className="mt-1 space-y-1 pl-2">
-              {f.mention_sources.map((r, i) => (
-                <p key={i} className="text-[12.5px]">
-                  {r.quote}{' '}
-                  <button
-                    type="button"
-                    className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                    onClick={() => onLocate(r.segment_id, r.revision)}
-                  >
-                    定位
-                  </button>
-                </p>
-              ))}
-            </div>
-          </details>
-        )}
-        {!!refs.length && (
-          <details className="w-full">
-            <summary className="cursor-pointer text-[12px] text-[var(--accent-ink)] font-medium">
-              出处 · {refs.length} 条
-            </summary>
-            <ul className="mt-2 space-y-2 pl-3">
-              {refs.map((r, i) => (
-                <li
-                  key={r.segment_id + '-' + i}
-                  className="rounded-lg border border-[var(--line)] bg-[var(--panel)]/65 p-2.5 space-y-1"
-                >
-                  <blockquote className="text-[12.5px] text-[var(--body-ink)] whitespace-pre-wrap">
-                    {r.quote}
-                  </blockquote>
-                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--muted)]">
-                    {r.confirmed_speaker && <span>本条已确认的发言人：{r.confirmed_speaker}</span>}
-                    {r.disputed && <span>有转录分歧</span>}
-                    {r.relation && labels[r.relation] && <span>{labels[r.relation]}</span>}
+          <LazyDetails
+            className="inline"
+            summaryClassName="cursor-pointer text-[var(--muted)] hover:text-[var(--text)]"
+            summary="查看计数依据"
+          >
+            {() => (
+              <div className="mt-1 space-y-1 pl-2">
+                {f.mention_sources?.map((r, i) => (
+                  <p key={i} className="text-[12.5px]">
+                    {r.quote}{' '}
                     <button
                       type="button"
-                      className="text-[var(--accent-ink)] font-medium hover:underline cursor-pointer tabular"
+                      className="text-[12px] text-[var(--accent-ink)] hover:underline"
                       onClick={() => onLocate(r.segment_id, r.revision)}
                     >
-                      定位原话{typeof r.start_ms === 'number' ? ' · ' + time(r.start_ms) : ''}
+                      定位
                     </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </details>
+                  </p>
+                ))}
+              </div>
+            )}
+          </LazyDetails>
+        )}
+        {!!refs.length && (
+          <LazyDetails
+            className="w-full"
+            summaryClassName="cursor-pointer text-[12px] text-[var(--accent-ink)] font-medium"
+            summary={`出处 · ${refs.length} 条`}
+          >
+            {() => (
+              <ul className="mt-2 space-y-2 pl-3">
+                {refs.map((r, i) => (
+                  <li
+                    key={r.segment_id + '-' + i}
+                    className="rounded-lg border border-[var(--line)] bg-[var(--panel)]/65 p-2.5 space-y-1"
+                  >
+                    <blockquote className="text-[12.5px] text-[var(--body-ink)] whitespace-pre-wrap">
+                      {r.quote}
+                    </blockquote>
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--muted)]">
+                      {r.confirmed_speaker && <span>本条已确认的发言人：{r.confirmed_speaker}</span>}
+                      {r.disputed && <span>有转录分歧</span>}
+                      {r.relation && labels[r.relation] && <span>{labels[r.relation]}</span>}
+                      <button
+                        type="button"
+                        className="text-[var(--accent-ink)] font-medium hover:underline cursor-pointer tabular"
+                        onClick={() => onLocate(r.segment_id, r.revision)}
+                      >
+                        定位原话{typeof r.start_ms === 'number' ? ' · ' + time(r.start_ms) : ''}
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </LazyDetails>
         )}
         {!readOnly && f.kind !== 'source' && (
           <button
@@ -2092,9 +2207,7 @@ function MinuteCard({
             className="text-[12px] text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
             onClick={() => {
               const next = !edit
-              setEdit(next)
-              setMessage('')
-              if (next) setValue(getFactFieldValue(f, field, sourceIndex))
+              editor.update({ edit: next, message: '', value: next ? getFactFieldValue(f, field, sourceIndex) : '' })
             }}
           >
             {edit ? '跳过确认' : '会后确认或更正'}
@@ -2125,9 +2238,7 @@ function MinuteCard({
                 value={field}
                 onChange={(e) => {
                   const nextField = e.target.value
-                  setField(nextField)
-                  setSourceIndex('')
-                  setValue(getFactFieldValue(f, nextField, ''))
+                  editor.update({ field: nextField, sourceIndex: '', value: getFactFieldValue(f, nextField, '') })
                 }}
               >
                 {Object.entries({
@@ -2162,10 +2273,10 @@ function MinuteCard({
                   onChange={(e) => {
                     const nextIdx = e.target.value
                     const prevDefault = getFactFieldValue(f, 'speaker', sourceIndex)
-                    setSourceIndex(nextIdx)
-                    if (!value.trim() || value === prevDefault) {
-                      setValue(getFactFieldValue(f, 'speaker', nextIdx))
-                    }
+                    editor.update({
+                      sourceIndex: nextIdx,
+                      value: !value.trim() || value === prevDefault ? getFactFieldValue(f, 'speaker', nextIdx) : value,
+                    })
                   }}
                 >
                   <option value="">请明确选择一条原话</option>
@@ -2186,7 +2297,7 @@ function MinuteCard({
                 aria-label="确认内容"
                 className="vera-select !h-[32px] !text-[12.5px]"
                 value={value}
-                onChange={(e) => setValue(e.target.value)}
+                onChange={(e) => editor.update({ value: e.target.value })}
               >
                 <option value="">选择状态</option>
                 {[
@@ -2210,7 +2321,7 @@ function MinuteCard({
                 className="vera-field !h-[32px] !w-[200px]"
                 aria-label="确认内容"
                 value={value}
-                onChange={(e) => setValue(e.target.value)}
+                onChange={(e) => editor.update({ value: e.target.value })}
                 placeholder={field === 'speaker' ? '本人或有依据的发言人' : '填写有依据的值'}
               />
             )}
@@ -2238,7 +2349,7 @@ function MinuteCard({
       )}
     </article>
   )
-}
+})
 
 export function LivePersonalNotes({ api, meetingId }: { api: LocalApi; meetingId: string }) {
   const [open, setOpen] = useState(false)
@@ -2312,34 +2423,39 @@ function PersonalBrief({
       </p>
       {!data.complete && <p className="text-[12.5px] text-[var(--warning)]">个人会议笔记尚未完整生成。</p>}
       {Object.entries(data.sections ?? {}).map(([k, items]) => (
-        <details key={k} open={k === 'focus' || k === 'personal'} className="space-y-1.5">
-          <summary className="text-[13px] font-semibold text-[var(--text)] cursor-pointer">
-            {sections[k as Section] ?? (k === 'personal' ? '与我相关' : '其他')} ·{' '}
-            {Array.isArray(items) ? items.length : 0} 项
-          </summary>
-          {Array.isArray(items) &&
-            items.map((row) => (
-              <div
-                key={row.id}
-                className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
-              >
-                <span>
-                  {row.text}
-                  {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
-                </span>
-                {row.basis_stale && <BasisStaleBadge />}
-                {row.source_refs?.[0] && (
-                  <button
-                    type="button"
-                    className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                    onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
+        <LazyDetails
+          key={k}
+          defaultOpen={k === 'focus' || k === 'personal'}
+          className="space-y-1.5"
+          summaryClassName="text-[13px] font-semibold text-[var(--text)] cursor-pointer"
+          summary={`${sections[k as Section] ?? (k === 'personal' ? '与我相关' : '其他')} · ${Array.isArray(items) ? items.length : 0} 项`}
+        >
+          {() =>
+            Array.isArray(items)
+              ? items.map((row) => (
+                  <div
+                    key={row.id}
+                    className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
                   >
-                    出处
-                  </button>
-                )}
-              </div>
-            ))}
-        </details>
+                    <span>
+                      {row.text}
+                      {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
+                    </span>
+                    {row.basis_stale && <BasisStaleBadge />}
+                    {row.source_refs?.[0] && (
+                      <button
+                        type="button"
+                        className="text-[12px] text-[var(--accent-ink)] hover:underline"
+                        onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
+                      >
+                        出处
+                      </button>
+                    )}
+                  </div>
+                ))
+              : null
+          }
+        </LazyDetails>
       ))}
     </div>
   )
@@ -2431,61 +2547,63 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
         这是你写的手记，默认不导出，也不计入会议原话。
       </p>
       {notes.map((n) => (
-        <details
+        <LazyDetails
           key={n.id}
           className="rounded-lg border border-[var(--line)] bg-[var(--raised)] px-3 py-2"
+          summaryClassName="cursor-pointer font-medium text-[var(--text)]"
+          summary={`${n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}${n.text.split('\n')[0]}`}
         >
-          <summary className="cursor-pointer font-medium text-[var(--text)]">
-            {n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}
-            {n.text.split('\n')[0]}
-          </summary>
-          <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{n.text}</p>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-              disabled={!!draft}
-              onClick={() => {
-                setSelected(n)
-                setDraft(n.text)
-                setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
-                setMessage('')
-              }}
-            >
-              编辑这条手记
-            </button>
-            <button
-              type="button"
-              className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-              disabled={!!draft || busy}
-              onClick={() => setRemoveId(n.id)}
-            >
-              删除这条手记…
-            </button>
-          </div>
-          {removeId === n.id && (
-            <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
-              <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
-              <div className="flex items-center gap-2">
+          {() => (
+            <>
+              <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{n.text}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
-                  disabled={busy}
-                  onClick={() => void remove(n)}
+                  className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                  disabled={!!draft}
+                  onClick={() => {
+                    setSelected(n)
+                    setDraft(n.text)
+                    setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
+                    setMessage('')
+                  }}
                 >
-                  确认删除本机手记
+                  编辑这条手记
                 </button>
                 <button
                   type="button"
                   className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                  onClick={() => setRemoveId('')}
+                  disabled={!!draft || busy}
+                  onClick={() => setRemoveId(n.id)}
                 >
-                  保留
+                  删除这条手记…
                 </button>
               </div>
-            </div>
+              {removeId === n.id && (
+                <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
+                  <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
+                      disabled={busy}
+                      onClick={() => void remove(n)}
+                    >
+                      确认删除本机手记
+                    </button>
+                    <button
+                      type="button"
+                      className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                      onClick={() => setRemoveId('')}
+                    >
+                      保留
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
-        </details>
+        </LazyDetails>
       ))}
       <label className="block space-y-1">
         <span className="text-[12.5px] font-medium text-[var(--body-ink)]">

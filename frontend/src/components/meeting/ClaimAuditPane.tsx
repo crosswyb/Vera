@@ -422,7 +422,7 @@ export function ClaimAuditPane({
   }
 
   return (
-    <div className="space-y-4">
+    <div data-glass-skip="" className="space-y-4">
       <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-[12px] text-[var(--body-ink)]">
         <div className="flex items-center gap-2 min-w-0">
           <ShieldAlert className="w-4 h-4 shrink-0 text-[var(--accent-ink)]" />

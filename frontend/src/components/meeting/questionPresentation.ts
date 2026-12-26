@@ -885,38 +885,255 @@ function resolveClusterTopicLabel(rows: PresentedQuestionRow[]): string {
   return best.length > 14 ? `${best.slice(0, 14)}…` : best
 }
 
-function questionsClusterRelated(
-  a: QuestionRecord,
-  b: QuestionRecord,
-  tokensA: Set<string>,
-  tokensB: Set<string>,
+interface TimeBucketRange {
+  min: number
+  max: number
+}
+
+interface ClusterTermMeta {
+  timeBuckets180: Map<number, TimeBucketRange>
+  segIndices: Set<number>
+}
+
+interface ActiveClusterIndex {
+  meetingId: string
+  eligible: boolean
+  rows: PresentedQuestionRow[]
+  segIds: Set<string>
+  segIdxTimeBuckets60: Map<number, Map<number, TimeBucketRange>>
+  termMeta: Map<string, ClusterTermMeta>
+  pendingTrigramTokens: string[]
+  byAnchor3: Map<string, Set<string>>
+  byTrigram: Map<string, Set<string>>
+}
+
+interface PreparedClusterRow {
+  row: PresentedQuestionRow
+  meetingId: string
+  eligible: boolean
+  segIds: string[]
+  segIndices: number[]
+  createdAt: number | null
+  tokens: Set<string>
+}
+
+function addTimeBucket(buckets: Map<number, TimeBucketRange>, time: number, windowSec: number) {
+  const b = Math.floor(time / windowSec)
+  const existing = buckets.get(b)
+  if (existing) {
+    if (time < existing.min) existing.min = time
+    if (time > existing.max) existing.max = time
+  } else {
+    buckets.set(b, { min: time, max: time })
+  }
+}
+
+function hasTimeWithin(buckets: Map<number, TimeBucketRange>, time: number, windowSec: number): boolean {
+  if (buckets.size === 0) return false
+  const b = Math.floor(time / windowSec)
+  if (buckets.has(b)) return true
+  const prev = buckets.get(b - 1)
+  if (prev && time - prev.max <= windowSec) return true
+  const next = buckets.get(b + 1)
+  if (next && next.min - time <= windowSec) return true
+  return false
+}
+
+function hasNearSegIndex(set: Set<number>, segIndices: number[]): boolean {
+  if (set.size === 0 || segIndices.length === 0) return false
+  for (let i = 0; i < segIndices.length; i++) {
+    const idx = segIndices[i]
+    for (let d = -6; d <= 6; d++) {
+      if (set.has(idx + d)) return true
+    }
+  }
+  return false
+}
+
+function prepareClusterRow(
+  row: PresentedQuestionRow,
   segIndexById: Map<string, number>,
-): boolean {
-  if (!a.meeting_id || a.meeting_id !== b.meeting_id) return false
-  if (['cancelled', 'superseded'].includes(a.state) || ['cancelled', 'superseded'].includes(b.state)) return false
-  const segIdsA = new Set((a.source_refs ?? []).map((r) => r.segment_id).filter(Boolean))
-  const segIdsB = (b.source_refs ?? []).map((r) => r.segment_id).filter(Boolean)
-  const sharesSegment = segIdsB.some((id) => segIdsA.has(id))
-  const idxA = [...segIdsA].map((id) => segIndexById.get(id)).filter((v): v is number => v !== undefined)
-  let nearSegments = false
-  if (!sharesSegment && idxA.length > 0) {
-    for (const sid of segIdsB) {
+): PreparedClusterRow {
+  const q = row.q
+  const meetingId = q.meeting_id || ''
+  const eligible = Boolean(meetingId) && q.state !== 'cancelled' && q.state !== 'superseded'
+  const segIds: string[] = []
+  const segIndices: number[] = []
+  if (eligible && q.source_refs && q.source_refs.length > 0) {
+    const seenSeg = new Set<string>()
+    const seenIdx = new Set<number>()
+    for (let i = 0; i < q.source_refs.length; i++) {
+      const sid = q.source_refs[i]?.segment_id
+      if (!sid || seenSeg.has(sid)) continue
+      seenSeg.add(sid)
+      segIds.push(sid)
       const idx = segIndexById.get(sid)
-      if (idx !== undefined && idxA.some((tIdx) => Math.abs(tIdx - idx) <= 6)) {
-        nearSegments = true
-        break
+      if (idx !== undefined && !seenIdx.has(idx)) {
+        seenIdx.add(idx)
+        segIndices.push(idx)
       }
     }
   }
-  const timeDelta =
-    typeof a.created_at === 'number' && typeof b.created_at === 'number'
-      ? Math.abs(a.created_at - b.created_at)
-      : Number.POSITIVE_INFINITY
-  const closeInTime = timeDelta <= 180
-  const sharesTerm = hasSharedTerm(tokensA, tokensB)
-  if (sharesSegment) return true
-  if (sharesTerm && (closeInTime || nearSegments)) return true
-  if (nearSegments && timeDelta <= 60) return true
+  const createdAt =
+    typeof q.created_at === 'number' && Number.isFinite(q.created_at) ? q.created_at : null
+  const tokens = eligible ? questionTermTokens(q) : new Set<string>()
+  return { row, meetingId, eligible, segIds, segIndices, createdAt, tokens }
+}
+
+function flushPendingTrigrams(cluster: ActiveClusterIndex) {
+  const pending = cluster.pendingTrigramTokens
+  if (pending.length === 0) return
+  for (let i = 0; i < pending.length; i++) {
+    const token = pending[i]
+    let bestAnchor = token.slice(0, 3)
+    let bestAnchorSize = cluster.byAnchor3.get(bestAnchor)?.size ?? 0
+    for (let p = 0; p <= token.length - 3; p++) {
+      const tri = token.slice(p, p + 3)
+      let triSet = cluster.byTrigram.get(tri)
+      if (!triSet) {
+        triSet = new Set<string>()
+        cluster.byTrigram.set(tri, triSet)
+      }
+      triSet.add(token)
+
+      if (bestAnchorSize > 0) {
+        const anchorSize = cluster.byAnchor3.get(tri)?.size ?? 0
+        if (anchorSize < bestAnchorSize) {
+          bestAnchor = tri
+          bestAnchorSize = anchorSize
+        }
+      }
+    }
+    let anchorSet = cluster.byAnchor3.get(bestAnchor)
+    if (!anchorSet) {
+      anchorSet = new Set<string>()
+      cluster.byAnchor3.set(bestAnchor, anchorSet)
+    }
+    anchorSet.add(token)
+  }
+  pending.length = 0
+}
+
+function addPreparedRowToCluster(cluster: ActiveClusterIndex, item: PreparedClusterRow) {
+  cluster.rows.push(item.row)
+  if (!cluster.eligible) return
+  for (let i = 0; i < item.segIds.length; i++) {
+    cluster.segIds.add(item.segIds[i])
+  }
+  if (item.createdAt !== null) {
+    for (let i = 0; i < item.segIndices.length; i++) {
+      const idx = item.segIndices[i]
+      let buckets = cluster.segIdxTimeBuckets60.get(idx)
+      if (!buckets) {
+        buckets = new Map<number, TimeBucketRange>()
+        cluster.segIdxTimeBuckets60.set(idx, buckets)
+      }
+      addTimeBucket(buckets, item.createdAt, 60)
+    }
+  }
+  for (const token of item.tokens) {
+    let meta = cluster.termMeta.get(token)
+    if (!meta) {
+      meta = { timeBuckets180: new Map(), segIndices: new Set() }
+      cluster.termMeta.set(token, meta)
+      if (token.length >= 3) {
+        cluster.pendingTrigramTokens.push(token)
+      }
+    }
+    if (item.createdAt !== null) {
+      addTimeBucket(meta.timeBuckets180, item.createdAt, 180)
+    }
+    for (let i = 0; i < item.segIndices.length; i++) {
+      meta.segIndices.add(item.segIndices[i])
+    }
+  }
+}
+
+function matchesTermMeta(meta: ClusterTermMeta, item: PreparedClusterRow): boolean {
+  if (item.createdAt !== null && hasTimeWithin(meta.timeBuckets180, item.createdAt, 180)) {
+    return true
+  }
+  return hasNearSegIndex(meta.segIndices, item.segIndices)
+}
+
+function preparedRowJoinsCluster(cluster: ActiveClusterIndex, item: PreparedClusterRow): boolean {
+  if (!cluster.eligible || !item.eligible || cluster.meetingId !== item.meetingId) {
+    return false
+  }
+  // 1. sharesSegment: O(|segIds|)
+  for (let i = 0; i < item.segIds.length; i++) {
+    if (cluster.segIds.has(item.segIds[i])) return true
+  }
+  // 2. nearSegments && timeDelta <= 60: O(|segIndices|)
+  if (item.createdAt !== null && item.segIndices.length > 0 && cluster.segIdxTimeBuckets60.size > 0) {
+    for (let i = 0; i < item.segIndices.length; i++) {
+      const idx = item.segIndices[i]
+      for (let d = -6; d <= 6; d++) {
+        const buckets = cluster.segIdxTimeBuckets60.get(idx + d)
+        if (buckets && hasTimeWithin(buckets, item.createdAt, 60)) {
+          return true
+        }
+      }
+    }
+  }
+  // 3. sharesTerm && (closeInTime || nearSegments):
+  //    Pass 1 checks all O(1) exact token matches first; Pass 2 runs trigram substring lookups
+  //    only when no exact token matched, using rarest-trigram pruning to avoid prefix collisions.
+  if (item.tokens.size > 0 && cluster.termMeta.size > 0 && (item.createdAt !== null || item.segIndices.length > 0)) {
+    for (const token of item.tokens) {
+      const exactMeta = cluster.termMeta.get(token)
+      if (exactMeta && matchesTermMeta(exactMeta, item)) {
+        return true
+      }
+    }
+    flushPendingTrigrams(cluster)
+    let checkedTokens: Set<string> | null = null
+    for (const token of item.tokens) {
+      if (token.length < 3) continue
+      // Substring direction A: existing token `u` contains `token` => `u` contains EVERY trigram of `token`.
+      // Pick the rarest trigram of `token` in `byTrigram`; if any trigram is absent, 0 candidates exist.
+      let rarestSuperSet: Set<string> | undefined
+      let missingTrigram = false
+      for (let p = 0; p <= token.length - 3; p++) {
+        const set = cluster.byTrigram.get(token.slice(p, p + 3))
+        if (!set) {
+          missingTrigram = true
+          break
+        }
+        if (!rarestSuperSet || set.size < rarestSuperSet.size) {
+          rarestSuperSet = set
+          if (set.size <= 1) break
+        }
+      }
+      if (!missingTrigram && rarestSuperSet) {
+        for (const u of rarestSuperSet) {
+          if (u === token || u.length < token.length) continue
+          if (checkedTokens?.has(u)) continue
+          if (u.includes(token)) {
+            const meta = cluster.termMeta.get(u)
+            if (meta && matchesTermMeta(meta, item)) return true
+            if (!checkedTokens) checkedTokens = new Set<string>()
+            checkedTokens.add(u)
+          }
+        }
+      }
+      // Substring direction B: `token` contains existing token `u` => `u`'s chosen anchor trigram is in `token`.
+      for (let p = 0; p <= token.length - 3; p++) {
+        const subCandidates = cluster.byAnchor3.get(token.slice(p, p + 3))
+        if (!subCandidates) continue
+        for (const u of subCandidates) {
+          if (u === token || u.length > token.length) continue
+          if (checkedTokens?.has(u)) continue
+          if (token.includes(u)) {
+            const meta = cluster.termMeta.get(u)
+            if (meta && matchesTermMeta(meta, item)) return true
+            if (!checkedTokens) checkedTokens = new Set<string>()
+            checkedTokens.add(u)
+          }
+        }
+      }
+    }
+  }
   return false
 }
 
@@ -933,23 +1150,27 @@ export function groupPresentedQuestionClusters(
     return rows.map((row) => ({ id: row.q.id, topicLabel: '', rows: [row] }))
   }
   const segIndexById = getSegmentIndex(segments).indexById
-  const tokensByRow = rows.map((row) => questionTermTokens(row.q))
-  const clusters: Array<{ rows: PresentedQuestionRow[]; tokenSets: Set<string>[] }> = []
+  const clusters: ActiveClusterIndex[] = []
 
   for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]
-    const tokens = tokensByRow[i]
+    const prepared = prepareClusterRow(rows[i], segIndexById)
     const prev = clusters[clusters.length - 1]
-    const joinsPrev =
-      prev !== undefined &&
-      prev.rows.some((member, idx) =>
-        questionsClusterRelated(member.q, row.q, prev.tokenSets[idx], tokens, segIndexById),
-      )
-    if (joinsPrev) {
-      prev.rows.push(row)
-      prev.tokenSets.push(tokens)
+    if (prev !== undefined && preparedRowJoinsCluster(prev, prepared)) {
+      addPreparedRowToCluster(prev, prepared)
     } else {
-      clusters.push({ rows: [row], tokenSets: [tokens] })
+      const nextCluster: ActiveClusterIndex = {
+        meetingId: prepared.meetingId,
+        eligible: prepared.eligible,
+        rows: [],
+        segIds: new Set(),
+        segIdxTimeBuckets60: new Map(),
+        termMeta: new Map(),
+        pendingTrigramTokens: [],
+        byAnchor3: new Map(),
+        byTrigram: new Map(),
+      }
+      addPreparedRowToCluster(nextCluster, prepared)
+      clusters.push(nextCluster)
     }
   }
 

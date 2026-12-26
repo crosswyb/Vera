@@ -1,6 +1,6 @@
 import {LocalVaultLookup} from './LocalVaultLookup'
 import type {VaultApi} from '../../lib/vaultTypes'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import {
   buildQuestionQueueView,
@@ -15,6 +15,7 @@ import {
 } from './questionPresentation'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { QuestionRecord } from '../../lib/types'
 import { formatShortClock } from '../../lib/format'
 
@@ -26,6 +27,7 @@ export interface QuestionsPaneProps {
   meetingId?: string
   evidenceContext?: EvidenceContext
   selectedQuestionId: string | null
+  questionLocateSeq?: number
   filter: QueueFilterKind
   isEnded: boolean
   isOwner?: boolean
@@ -116,12 +118,203 @@ function emptyQueueStatusCopy(opts: {
   }
 }
 
+const QuestionCard = memo(function QuestionCard({
+  row,
+  active,
+  isOwner,
+  onSelectQuestion,
+}: {
+  row: PresentedQuestionRow
+  active: boolean
+  isOwner: boolean
+  onSelectQuestion: (id: string) => void
+}) {
+  const { q, state, shortAnswer, evidenceStatus, invalid, feishuPendingJobs } = row
+  const hasFeishuUnknown = feishuPendingJobs.some((job) => job.state === 'unknown')
+  const showFeishuBadge = isOwner && feishuPendingJobs.length > 0
+  const showPriorityBadge = typeof q.priority === 'number' && q.priority > 0
+
+  return (
+    <button
+      type="button"
+      data-question-id={q.id}
+      data-question-state={state}
+      data-collapsible={row.canCollapse ? 'true' : 'false'}
+      onClick={() => onSelectQuestion(q.id)}
+      className={`w-full text-left rounded-[12px] border p-3 transition-colors duration-150 cursor-pointer ${
+        active
+          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+          : 'border-[var(--line)] bg-[var(--raised)] hover:bg-[var(--nav-hover)]'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <QuestionStateBadge state={state} />
+          {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
+          {showPriorityBadge && (
+            <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] whitespace-nowrap">
+              优先
+            </span>
+          )}
+          {showFeishuBadge && (
+            <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] whitespace-nowrap">
+              {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
+            </span>
+          )}
+        </div>
+        <span className="text-[12px] text-[var(--muted)] mono-num tabular-nums shrink-0">
+          {formatShortClock(q.created_at)}
+        </span>
+      </div>
+      <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
+        {q.title}
+      </div>
+      {shortAnswer && (
+        <p className="text-[12px] text-[var(--body-ink)] line-clamp-2 mt-1">
+          {shortAnswer}
+        </p>
+      )}
+    </button>
+  )
+})
+
+const QuestionClusterItem = memo(function QuestionClusterItem({
+  cluster,
+  selectedIdInCluster,
+  locateKey,
+  isOwner,
+  manualCollapsed,
+  hasSearch,
+  scrollRef,
+  resetKey,
+  onToggleCluster,
+  onSelectQuestion,
+}: {
+  cluster: QuestionDisplayCluster
+  selectedIdInCluster: string | null
+  locateKey: string | null
+  isOwner: boolean
+  manualCollapsed: boolean
+  hasSearch: boolean
+  scrollRef: React.RefObject<HTMLElement | null>
+  resetKey: string
+  onToggleCluster: (clusterId: string) => void
+  onSelectQuestion: (id: string) => void
+}) {
+  const innerListRef = useRef<HTMLDivElement | null>(null)
+  const isExpanded = !manualCollapsed || hasSearch
+  const selectedRowIdx = useMemo(() => {
+    if (!selectedIdInCluster) return null
+    const idx = cluster.rows.findIndex((r) => r.q.id === selectedIdInCluster)
+    return idx >= 0 ? idx : null
+  }, [cluster.rows, selectedIdInCluster])
+
+  const getRowKey = useCallback(
+    (index: number) => {
+      const r = cluster.rows[index]
+      return r ? `${r.q.meeting_id ?? ''}:${r.q.id}` : String(index)
+    },
+    [cluster.rows],
+  )
+
+  const jsdomFallbackViewport =
+    typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) === 0
+      ? 600
+      : undefined
+
+  const innerVirtual = useVirtualWindow({
+    count: isExpanded && cluster.rows.length > 1 ? cluster.rows.length : 0,
+    estimateSize: 96,
+    itemGap: 6,
+    scrollRef,
+    listRef: innerListRef,
+    overscan: 6,
+    threshold: 50,
+    measureVariable: true,
+    getItemKey: getRowKey,
+    locateIndex: selectedRowIdx,
+    locateKey: isExpanded && cluster.rows.length > 50 ? locateKey : null,
+    resetKey: `${resetKey}:${cluster.id}`,
+    resetScroll: false,
+    viewportHeightOverride: jsdomFallbackViewport,
+  })
+
+  const selectedMember = selectedRowIdx !== null ? cluster.rows[selectedRowIdx] : undefined
+  const leadRow = selectedMember ?? cluster.rows[0]
+  const hiddenCount = cluster.rows.length - 1
+  const renderedRows = innerVirtual.isVirtualized
+    ? cluster.rows.slice(innerVirtual.startIndex, innerVirtual.endIndex)
+    : cluster.rows
+
+  return (
+    <div
+      data-question-cluster={cluster.id}
+      data-cluster-size={cluster.rows.length}
+      data-cluster-expanded={isExpanded ? 'true' : 'false'}
+      className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)]/55 p-1.5 space-y-1.5"
+    >
+      <button
+        type="button"
+        aria-expanded={isExpanded}
+        onClick={() => onToggleCluster(cluster.id)}
+        className="w-full px-2 py-1 rounded-[9px] hover:bg-[var(--nav-hover)] transition-colors flex items-center justify-between gap-2 text-[11.5px] cursor-pointer"
+      >
+        <span className="inline-flex items-center gap-1.5 min-w-0 font-medium text-[var(--body-ink)]">
+          {isExpanded ? (
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+          )}
+          <span className="truncate">同议题 · {cluster.topicLabel}</span>
+          <span className="text-[var(--muted)] font-normal mono-num tabular-nums shrink-0">
+            {cluster.rows.length} 项
+          </span>
+        </span>
+        <span className="text-[var(--accent-ink)] shrink-0 whitespace-nowrap">
+          {isExpanded ? '收起' : `展开其余 ${hiddenCount} 项`}
+        </span>
+      </button>
+      {isExpanded ? (
+        <div ref={innerListRef} className="space-y-1.5">
+          {innerVirtual.paddingTop > 0 && (
+            <div aria-hidden="true" style={{ height: innerVirtual.paddingTop, marginBlockEnd: 0 }} />
+          )}
+          {renderedRows.map((row) => {
+            const key = `${row.q.meeting_id ?? ''}:${row.q.id}`
+            return (
+              <div key={key} ref={innerVirtual.getItemRef(key)}>
+                <QuestionCard
+                  row={row}
+                  active={selectedIdInCluster === row.q.id}
+                  isOwner={isOwner}
+                  onSelectQuestion={onSelectQuestion}
+                />
+              </div>
+            )
+          })}
+          {innerVirtual.paddingBottom > 0 && (
+            <div aria-hidden="true" style={{ height: innerVirtual.paddingBottom }} />
+          )}
+        </div>
+      ) : (
+        <QuestionCard
+          row={leadRow}
+          active={selectedIdInCluster === leadRow.q.id}
+          isOwner={isOwner}
+          onSelectQuestion={onSelectQuestion}
+        />
+      )}
+    </div>
+  )
+})
+
 export const QuestionsPane = memo(function QuestionsPane({
   vaultApi,
   questions,
   meetingId,
   evidenceContext,
   selectedQuestionId,
+  questionLocateSeq = 0,
   filter,
   isEnded,
   isOwner = false,
@@ -143,6 +336,8 @@ export const QuestionsPane = memo(function QuestionsPane({
   const [dismissedAuto, setDismissedAuto] = useState<AutoExpandTriggers>({ sel: '', search: '' })
   const [collapsedClusters, setCollapsedClusters] = useState<Record<string, boolean>>({})
   const listRef = useRef<HTMLDivElement | null>(null)
+  const visibleListRef = useRef<HTMLDivElement | null>(null)
+  const collapsedListRef = useRef<HTMLDivElement | null>(null)
   const trimmedSearch = searchQuery.trim()
 
   // Reset manual/temporary collapse state whenever the active meeting changes.
@@ -187,7 +382,7 @@ export const QuestionsPane = memo(function QuestionsPane({
       `[data-question-id="${CSS.escape(selectedQuestionId)}"]`,
     )
     target?.scrollIntoView?.({ block: 'nearest' })
-  }, [meetingScopeKey, selectedQuestionId, isCollapsedExpanded, selectedInCollapsed])
+  }, [meetingScopeKey, selectedQuestionId, questionLocateSeq, isCollapsedExpanded, selectedInCollapsed])
 
   const handleToggleCollapsed = () => {
     if (isCollapsedExpanded) {
@@ -215,109 +410,87 @@ export const QuestionsPane = memo(function QuestionsPane({
     snapshotFailed,
   })
 
-  const renderCard = (row: PresentedQuestionRow) => {
-    const { q, state, shortAnswer, evidenceStatus, invalid, feishuPendingJobs } = row
-    const active = selectedQuestionId === q.id
-    const hasFeishuUnknown = feishuPendingJobs.some((job) => job.state === 'unknown')
-    const showFeishuBadge = isOwner && feishuPendingJobs.length > 0
-    const showPriorityBadge = typeof q.priority === 'number' && q.priority > 0
-
-    return (
-      <button
-        key={`${q.meeting_id ?? ''}:${q.id}`}
-        type="button"
-        data-question-id={q.id}
-        data-question-state={state}
-        data-collapsible={row.canCollapse ? 'true' : 'false'}
-        onClick={() => onSelectQuestion(q.id)}
-        className={`w-full text-left rounded-[12px] border p-3 transition-colors duration-150 cursor-pointer ${
-          active
-            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-            : 'border-[var(--line)] bg-[var(--raised)] hover:bg-[var(--nav-hover)]'
-        }`}
-      >
-        <div className="flex items-center justify-between gap-2 mb-1.5">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <QuestionStateBadge state={state} />
-            {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
-            {showPriorityBadge && (
-              <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)] whitespace-nowrap">
-                优先
-              </span>
-            )}
-            {showFeishuBadge && (
-              <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] whitespace-nowrap">
-                {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
-              </span>
-            )}
-          </div>
-          <span className="text-[12px] text-[var(--muted)] mono-num tabular-nums shrink-0">
-            {formatShortClock(q.created_at)}
-          </span>
-        </div>
-        <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
-          {q.title}
-        </div>
-        {shortAnswer && (
-          <p className="text-[12px] text-[var(--body-ink)] line-clamp-2 mt-1">
-            {shortAnswer}
-          </p>
-        )}
-      </button>
-    )
-  }
-
-  const toggleCluster = (clusterId: string) => {
+  const toggleCluster = useCallback((clusterId: string) => {
     setCollapsedClusters((prev) => ({ ...prev, [clusterId]: !prev[clusterId] }))
-  }
+  }, [])
 
-  const renderCluster = (cluster: QuestionDisplayCluster) => {
-    if (cluster.rows.length <= 1) {
-      return renderCard(cluster.rows[0])
+  const selectedClusterIdx = useMemo(() => {
+    if (!selectedQuestionId) return null
+    for (let i = 0; i < visibleClusters.length; i++) {
+      const rows = visibleClusters[i].rows
+      for (let j = 0; j < rows.length; j++) {
+        if (rows[j].q.id === selectedQuestionId) return i
+      }
     }
-    const manualCollapsed = Boolean(collapsedClusters[cluster.id])
-    const selectedMember = cluster.rows.find((row) => row.q.id === selectedQuestionId)
-    const isExpanded = !manualCollapsed || Boolean(trimmedSearch)
-    const leadRow = selectedMember ?? cluster.rows[0]
-    const hiddenCount = cluster.rows.length - 1
+    return null
+  }, [visibleClusters, selectedQuestionId])
 
-    return (
-      <div
-        key={`cluster:${cluster.id}`}
-        data-question-cluster={cluster.id}
-        data-cluster-size={cluster.rows.length}
-        data-cluster-expanded={isExpanded ? 'true' : 'false'}
-        className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)]/55 p-1.5 space-y-1.5"
-      >
-        <button
-          type="button"
-          aria-expanded={isExpanded}
-          onClick={() => toggleCluster(cluster.id)}
-          className="w-full px-2 py-1 rounded-[9px] hover:bg-[var(--nav-hover)] transition-colors flex items-center justify-between gap-2 text-[11.5px] cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1.5 min-w-0 font-medium text-[var(--body-ink)]">
-            {isExpanded ? (
-              <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
-            ) : (
-              <ChevronRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
-            )}
-            <span className="truncate">同议题 · {cluster.topicLabel}</span>
-            <span className="text-[var(--muted)] font-normal mono-num tabular-nums shrink-0">
-              {cluster.rows.length} 项
-            </span>
-          </span>
-          <span className="text-[var(--accent-ink)] shrink-0 whitespace-nowrap">
-            {isExpanded ? '收起' : `展开其余 ${hiddenCount} 项`}
-          </span>
-        </button>
-        {isExpanded ? (
-          <div className="space-y-1.5">{cluster.rows.map(renderCard)}</div>
-        ) : (
-          renderCard(leadRow)
-        )}
-      </div>
-    )
-  }
+  const selectedCollapsedIdx = useMemo(() => {
+    if (!selectedQuestionId || !isCollapsedExpanded) return null
+    const idx = view.collapsed.findIndex((r) => r.q.id === selectedQuestionId)
+    return idx >= 0 ? idx : null
+  }, [view.collapsed, selectedQuestionId, isCollapsedExpanded])
+
+  const queueResetKey = `${meetingScopeKey}:${filter}:${trimmedSearch}`
+  const selectionKey = selectedQuestionId ? `${questionLocateSeq}:${selectedQuestionId}` : null
+
+  const getClusterKey = useCallback(
+    (index: number) => visibleClusters[index]?.id ?? String(index),
+    [visibleClusters],
+  )
+  const getCollapsedKey = useCallback(
+    (index: number) => {
+      const r = view.collapsed[index]
+      return r ? `${r.q.meeting_id ?? ''}:${r.q.id}` : String(index)
+    },
+    [view.collapsed],
+  )
+
+  const jsdomFallbackViewport =
+    typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) === 0
+      ? 600
+      : undefined
+
+  const visibleVirtual = useVirtualWindow({
+    count: visibleClusters.length,
+    estimateSize: 100,
+    itemGap: 8,
+    scrollRef: listRef,
+    listRef: visibleListRef,
+    overscan: 6,
+    threshold: 50,
+    measureVariable: true,
+    getItemKey: getClusterKey,
+    locateIndex: selectedClusterIdx,
+    locateKey: visibleClusters.length > 50 && selectedClusterIdx !== null ? selectionKey : null,
+    resetKey: queueResetKey,
+    resetScroll: selectedClusterIdx === null && selectedCollapsedIdx === null,
+    viewportHeightOverride: jsdomFallbackViewport,
+  })
+
+  const collapsedVirtual = useVirtualWindow({
+    count: isCollapsedExpanded ? view.collapsed.length : 0,
+    estimateSize: 96,
+    itemGap: 8,
+    scrollRef: listRef,
+    listRef: collapsedListRef,
+    overscan: 6,
+    threshold: 50,
+    measureVariable: true,
+    getItemKey: getCollapsedKey,
+    locateIndex: selectedCollapsedIdx,
+    locateKey: view.collapsed.length > 50 && selectedCollapsedIdx !== null ? selectionKey : null,
+    resetKey: `${queueResetKey}:collapsed`,
+    resetScroll: false,
+    viewportHeightOverride: jsdomFallbackViewport,
+  })
+
+  const renderedVisibleClusters = visibleVirtual.isVirtualized
+    ? visibleClusters.slice(visibleVirtual.startIndex, visibleVirtual.endIndex)
+    : visibleClusters
+  const renderedCollapsedRows = collapsedVirtual.isVirtualized
+    ? view.collapsed.slice(collapsedVirtual.startIndex, collapsedVirtual.endIndex)
+    : view.collapsed
 
   const renderedCardCount =
     visibleClusters.reduce(
@@ -409,7 +582,47 @@ export const QuestionsPane = memo(function QuestionsPane({
           </div>
         ) : (
           <>
-            {visibleClusters.map(renderCluster)}
+            <div ref={visibleListRef} className="space-y-2">
+              {visibleVirtual.paddingTop > 0 && (
+                <div aria-hidden="true" style={{ height: visibleVirtual.paddingTop, marginBlockEnd: 0 }} />
+              )}
+              {renderedVisibleClusters.map((cluster, offset) => {
+                const absIdx = visibleVirtual.isVirtualized ? visibleVirtual.startIndex + offset : offset
+                const selectedInThis = selectedClusterIdx === absIdx ? selectedQuestionId : null
+                const key = cluster.rows.length <= 1
+                  ? `${cluster.rows[0].q.meeting_id ?? ''}:${cluster.rows[0].q.id}`
+                  : `cluster:${cluster.id}`
+                const itemNode = cluster.rows.length === 1 ? (
+                  <QuestionCard
+                    row={cluster.rows[0]}
+                    active={selectedInThis !== null}
+                    isOwner={isOwner}
+                    onSelectQuestion={onSelectQuestion}
+                  />
+                ) : (
+                  <QuestionClusterItem
+                    cluster={cluster}
+                    selectedIdInCluster={selectedInThis}
+                    locateKey={selectedInThis ? selectionKey : null}
+                    isOwner={isOwner}
+                    manualCollapsed={Boolean(collapsedClusters[cluster.id])}
+                    hasSearch={Boolean(trimmedSearch)}
+                    scrollRef={listRef}
+                    resetKey={queueResetKey}
+                    onToggleCluster={toggleCluster}
+                    onSelectQuestion={onSelectQuestion}
+                  />
+                )
+                return (
+                  <div key={key} ref={visibleVirtual.getItemRef(cluster.id)}>
+                    {itemNode}
+                  </div>
+                )
+              })}
+              {visibleVirtual.paddingBottom > 0 && (
+                <div aria-hidden="true" style={{ height: visibleVirtual.paddingBottom }} />
+              )}
+            </div>
 
             {view.collapsed.length > 0 && (
               <div
@@ -467,7 +680,27 @@ export const QuestionsPane = memo(function QuestionsPane({
                 </button>
 
                 {isCollapsedExpanded && (
-                  <div className="space-y-2">{view.collapsed.map(renderCard)}</div>
+                  <div ref={collapsedListRef} className="space-y-2">
+                    {collapsedVirtual.paddingTop > 0 && (
+                      <div aria-hidden="true" style={{ height: collapsedVirtual.paddingTop, marginBlockEnd: 0 }} />
+                    )}
+                    {renderedCollapsedRows.map((row) => {
+                      const key = `${row.q.meeting_id ?? ''}:${row.q.id}`
+                      return (
+                        <div key={key} ref={collapsedVirtual.getItemRef(key)}>
+                          <QuestionCard
+                            row={row}
+                            active={selectedQuestionId === row.q.id}
+                            isOwner={isOwner}
+                            onSelectQuestion={onSelectQuestion}
+                          />
+                        </div>
+                      )
+                    })}
+                    {collapsedVirtual.paddingBottom > 0 && (
+                      <div aria-hidden="true" style={{ height: collapsedVirtual.paddingBottom }} />
+                    )}
+                  </div>
                 )}
               </div>
             )}

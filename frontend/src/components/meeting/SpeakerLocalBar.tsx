@@ -397,6 +397,7 @@ export function SpeakerLocalBar({
     <div
       ref={barRef}
       id="speaker-local-bar"
+      data-glass-skip=""
       className="relative border-b border-[var(--line)] bg-[var(--surface)] shrink-0 z-20"
     >
       {/* Primary Single Row (~40px) */}

@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Check, ChevronRight, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
+import { LazyDetails } from '../common/LazyDetails'
+import { createDraft } from '../../lib/viewDraft'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { BusinessMemoryEntry, BusinessMemorySnapshot } from '../../lib/types'
 import { formatTime } from '../../lib/format'
 import {
@@ -25,6 +28,22 @@ interface MemoryEditDraft {
   effective_on: string
   text: string
 }
+
+type ManualDraft = Omit<MemoryEditDraft, 'id' | 'version' | 'pinned'>
+
+const EMPTY_MANUAL_DRAFT: ManualDraft = {
+  kind: 'term', subject: '', key: '', scope: '', aliasesText: '', effective_on: '', text: '',
+}
+
+function createSettingsDrafts() {
+  return {
+    manual: createDraft(EMPTY_MANUAL_DRAFT),
+    exclusions: createDraft({ filter: '', status: 'all' as 'all' | 'included' | 'excluded' }),
+    history: createDraft({ filter: '', status: 'all' as 'all' | 'allowed' | 'excluded' | 'ask' }),
+  }
+}
+
+type SettingsDrafts = ReturnType<typeof createSettingsDrafts>
 
 const MEMORY_KIND_LABELS: Record<string, string> = {
   term: '术语',
@@ -209,7 +228,419 @@ interface HistoryGrantItem {
   excluded?: boolean
 }
 
-export function MemorySettingsTab({
+interface LearningJobRow {
+  id: string
+  meeting_id?: string
+  meeting_title?: string
+  status?: string
+  state?: string
+  paused_by_user?: boolean
+  error?: string
+  retryable?: boolean
+  partial?: boolean
+}
+
+const LearningRecordsList = memo(function LearningRecordsList({
+  jobs,
+  snap,
+  recipientId,
+  retryMeeting,
+  busy,
+  api,
+  onSelectRetryMeeting,
+}: {
+  jobs: LearningJobRow[]
+  snap: BusinessMemorySnapshot | null
+  recipientId: string
+  retryMeeting: string | null
+  busy: boolean
+  api: MemorySettingsTabProps['api']
+  onSelectRetryMeeting: (meetingId: string) => void
+}) {
+  const virtual = useVirtualWindow({
+    count: jobs.length,
+    estimateSize: 56,
+    itemGap: 8,
+    measureVariable: true,
+    getItemKey: (i) => jobs[i].id,
+    overscan: 6,
+    threshold: 40,
+    resetKey: recipientId,
+    viewportHeightOverride: 320,
+  })
+  const visibleJobs = virtual.isVirtualized
+    ? jobs.slice(virtual.startIndex, virtual.endIndex)
+    : jobs
+
+  return (
+    <div
+      ref={virtual.scrollRef}
+      className={
+        jobs.length > 40
+          ? 'mt-2.5 space-y-2 max-h-80 overflow-y-auto vera-scroll'
+          : 'mt-2.5 space-y-2'
+      }
+    >
+      {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
+      {visibleJobs.map((job) => {
+        const jobStatus = job.status || job.state
+        const jobStatusLabel =
+          jobStatus === 'paused' && !canResumePausedJob(job, snap)
+            ? !snap?.enabled
+              ? '记忆已停用 · 已暂停'
+              : '自动学习已关闭 · 已暂停'
+            : jobStatus === 'needs_source_authorization'
+              ? '等待本场授权'
+              : formatLearningJobStatus(jobStatus)
+        return (
+          <div
+            key={job.id}
+            ref={virtual.getItemRef(job.id)}
+            className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 flex items-center justify-between gap-2"
+          >
+            <div className="min-w-0">
+              <div className="font-medium text-[var(--text)] truncate">
+                {job.meeting_title || job.meeting_id || '学习任务'}
+              </div>
+              <div className="text-[11.5px] text-[var(--muted)]">
+                {jobStatusLabel}
+                {job.error ? ` · ${formatLearningError(job.error)}` : ''}
+              </div>
+            </div>
+            {(job.retryable || job.partial) && job.meeting_id && (
+              retryMeeting === job.meeting_id ? (
+                <MeetingLearning key={recipientId + ':' + job.meeting_id} meetingId={job.meeting_id} api={api} />
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onSelectRetryMeeting(job.meeting_id!)}
+                  className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+                >
+                  {jobStatus === 'needs_source_authorization' ? '核对本场学习授权' : '查看重试范围'}
+                </button>
+              )
+            )}
+          </div>
+        )
+      })}
+      {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+    </div>
+  )
+})
+
+const ExcludedMeetingsList = memo(function ExcludedMeetingsList({
+  draftStore,
+  meetingsList,
+  busy,
+  onToggleExclusion,
+}: {
+  draftStore: SettingsDrafts['exclusions']
+  meetingsList: Array<{ meeting_id: string; title: string; excluded?: boolean }>
+  busy: boolean
+  onToggleExclusion: (meetingId: string, excluded: boolean) => Promise<void>
+}) {
+  const { filter: exclFilter, status: exclStatus } = useSyncExternalStore(draftStore.subscribe, draftStore.read)
+  const trimmed = exclFilter.trim().toLowerCase()
+
+  const filteredExclMeetings = useMemo(
+    () =>
+      meetingsList.filter((m) => {
+        if (exclStatus === 'included' && m.excluded) return false
+        if (exclStatus === 'excluded' && !m.excluded) return false
+        if (trimmed && !m.title.toLowerCase().includes(trimmed)) return false
+        return true
+      }),
+    [meetingsList, exclStatus, trimmed],
+  )
+
+  const virtual = useVirtualWindow({
+    count: filteredExclMeetings.length,
+    estimateSize: 30,
+    itemGap: 4,
+    overscan: 8,
+    threshold: 40,
+    resetKey: `${exclStatus}:${trimmed}`,
+    viewportHeightOverride: 192,
+  })
+  const visible = virtual.isVirtualized
+    ? filteredExclMeetings.slice(virtual.startIndex, virtual.endIndex)
+    : filteredExclMeetings
+
+  return (
+    <div className="mt-2.5 space-y-2">
+      <div className="flex gap-2">
+        <select
+          value={exclStatus}
+          onChange={(e) => draftStore.update({ status: e.target.value as typeof exclStatus })}
+          className="vera-select"
+        >
+          <option value="all">全部会议</option>
+          <option value="included">参与学习</option>
+          <option value="excluded">已排除</option>
+        </select>
+        <input
+          type="search"
+          value={exclFilter}
+          onChange={(e) => draftStore.update({ filter: e.target.value })}
+          placeholder="筛选会议名称…"
+          className="vera-field !py-1.5 flex-1 text-[12.5px]"
+        />
+      </div>
+      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll space-y-1">
+        {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
+        {visible.map((m) => (
+          <div
+            key={m.meeting_id}
+            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
+          >
+            <span className="truncate text-[var(--text)]">{m.title}</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onToggleExclusion(m.meeting_id, !m.excluded)}
+              className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+            >
+              {m.excluded ? '取消排除' : '排除学习'}
+            </button>
+          </div>
+        ))}
+        {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+      </div>
+    </div>
+  )
+})
+
+const HistoryGrantsList = memo(function HistoryGrantsList({
+  draftStore,
+  historyGrants,
+  busy,
+  onHistoryGrant,
+}: {
+  draftStore: SettingsDrafts['history']
+  historyGrants: HistoryGrantItem[]
+  busy: boolean
+  onHistoryGrant: (meetingId: string, allowed: boolean, excluded?: boolean) => Promise<void>
+}) {
+  const { filter: histFilter, status: histStatus } = useSyncExternalStore(draftStore.subscribe, draftStore.read)
+  const trimmed = histFilter.trim().toLowerCase()
+
+  const filteredHistGrants = useMemo(
+    () =>
+      historyGrants.filter((h) => {
+        if (histStatus === 'allowed' && !h.allowed) return false
+        if (histStatus === 'excluded' && !h.excluded) return false
+        if (histStatus === 'ask' && (h.allowed || h.excluded)) return false
+        if (trimmed && !h.title.toLowerCase().includes(trimmed)) return false
+        return true
+      }),
+    [historyGrants, histStatus, trimmed],
+  )
+
+  const virtual = useVirtualWindow({
+    count: filteredHistGrants.length,
+    estimateSize: 30,
+    itemGap: 4,
+    overscan: 8,
+    threshold: 40,
+    resetKey: `${histStatus}:${trimmed}`,
+    viewportHeightOverride: 192,
+  })
+  const visible = virtual.isVirtualized
+    ? filteredHistGrants.slice(virtual.startIndex, virtual.endIndex)
+    : filteredHistGrants
+
+  return (
+    <div className="mt-2.5 space-y-2">
+      <div className="flex gap-2">
+        <select
+          value={histStatus}
+          onChange={(e) => draftStore.update({ status: e.target.value as typeof histStatus })}
+          className="vera-select"
+        >
+          <option value="all">全部会议</option>
+          <option value="allowed">已允许</option>
+          <option value="excluded">已排除</option>
+          <option value="ask">逐次确认</option>
+        </select>
+        <input
+          type="search"
+          value={histFilter}
+          onChange={(e) => draftStore.update({ filter: e.target.value })}
+          placeholder="筛选会议…"
+          className="vera-field !py-1.5 flex-1 text-[12.5px]"
+        />
+      </div>
+      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll space-y-1">
+        {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
+        {visible.map((h) => (
+          <div
+            key={h.meeting_id}
+            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
+          >
+            <span className="truncate text-[var(--text)]">{h.title}</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onHistoryGrant(h.meeting_id, !h.allowed, Boolean(h.allowed))}
+              className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+            >
+              {h.allowed ? '撤回授权' : '允许往期问答'}
+            </button>
+          </div>
+        ))}
+        {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+      </div>
+    </div>
+  )
+})
+
+const ManualMemoryEntryForm = memo(function ManualMemoryEntryForm({
+  draftStore,
+  busy,
+  promotingHotword,
+  effectiveHotwords,
+  remainingHotwordSlots,
+  hasPromoteHandler,
+  onPromoteTerms,
+  onSubmitEntry,
+}: {
+  draftStore: SettingsDrafts['manual']
+  busy: boolean
+  promotingHotword: boolean
+  effectiveHotwords: string[]
+  remainingHotwordSlots: number
+  hasPromoteHandler: boolean
+  onPromoteTerms: (terms: string[]) => Promise<void>
+  onSubmitEntry: (draft: ManualDraft) => Promise<boolean>
+}) {
+  const draft = useSyncExternalStore(draftStore.subscribe, draftStore.read)
+  const { kind: entryKind, subject: entrySubject, key: entryKey, scope: entryScope,
+    aliasesText: entryAliases, effective_on: entryEffective, text: entryText } = draft
+
+  const manualHotwordCandidates = useMemo(
+    () =>
+      entrySubject.trim().length >= 2 || entryAliases.trim().length >= 2
+        ? extractDraftHotwordCandidates(
+            {
+              kind: entryKind,
+              subject: entrySubject,
+              key: entryKey,
+              aliases: parseAliasesInput(entryAliases),
+              text: entryText,
+            },
+            effectiveHotwords,
+          )
+        : null,
+    [entryKind, entrySubject, entryKey, entryAliases, entryText, effectiveHotwords],
+  )
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const ok = await onSubmitEntry(draft)
+    if (ok && draftStore.read() === draft) {
+      draftStore.update({ ...EMPTY_MANUAL_DRAFT, kind: entryKind })
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="mt-3 space-y-2.5">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        <select
+          value={entryKind}
+          onChange={(e) => draftStore.update({ kind: e.target.value as MemoryEntryKind })}
+          className="vera-select"
+        >
+          <option value="term">术语</option>
+          <option value="rule">业务口径</option>
+          <option value="verification">查证依据</option>
+        </select>
+        <input
+          required
+          minLength={2}
+          maxLength={80}
+          value={entrySubject}
+          onChange={(e) => draftStore.update({ subject: e.target.value })}
+          placeholder="项目或对象"
+          className="vera-field !py-1.5 text-[12.5px]"
+        />
+        <input
+          required
+          minLength={2}
+          maxLength={80}
+          value={entryKey}
+          onChange={(e) => draftStore.update({ key: e.target.value })}
+          placeholder="记忆名称"
+          className="vera-field !py-1.5 text-[12.5px]"
+        />
+        <input
+          maxLength={120}
+          value={entryScope}
+          onChange={(e) => draftStore.update({ scope: e.target.value })}
+          placeholder="适用范围（可选）"
+          className="vera-field !py-1.5 text-[12.5px]"
+        />
+        <input
+          maxLength={240}
+          value={entryAliases}
+          onChange={(e) => draftStore.update({ aliasesText: e.target.value })}
+          placeholder="别名，逗号分隔"
+          className="vera-field !py-1.5 text-[12.5px]"
+        />
+        <input
+          type="date"
+          value={entryEffective}
+          onChange={(e) => draftStore.update({ effective_on: e.target.value })}
+          className="vera-field !py-1.5 text-[12.5px]"
+        />
+      </div>
+      <textarea
+        required
+        minLength={4}
+        maxLength={400}
+        rows={2}
+        value={entryText}
+        onChange={(e) => draftStore.update({ text: e.target.value })}
+        placeholder="记忆内容（4-400 字）"
+        className="mac-textarea text-[12.5px]"
+      />
+      {hasPromoteHandler &&
+        manualHotwordCandidates &&
+        remainingHotwordSlots > 0 &&
+        manualHotwordCandidates.toAdd.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+            <span className="text-[var(--muted)]">顺手加入常驻热词：</span>
+            {manualHotwordCandidates.toAdd.slice(0, remainingHotwordSlots).map((term) => (
+              <button
+                key={term}
+                type="button"
+                disabled={promotingHotword || busy}
+                onClick={() => void onPromoteTerms([term])}
+                className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--panel)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3 h-3" />
+                <span>{term}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      <div className="flex items-center gap-2">
+        <button
+          type="submit"
+          disabled={busy}
+          className="mac-btn-primary !h-[32px] !px-3.5 text-[12px]"
+        >
+          添加记忆
+        </button>
+      </div>
+    </form>
+  )
+})
+
+const EMPTY_HOTWORDS: string[] = []
+const EMPTY_ENTRIES: BusinessMemoryEntry[] = []
+
+export const MemorySettingsTab = memo(function MemorySettingsTab({
   api,
   effectiveTheme = 'light',
   customHotwords,
@@ -226,19 +657,6 @@ export function MemorySettingsTab({
   const [dirQuery, setDirQuery] = useState('')
   const [dirMeeting, setDirMeeting] = useState('')
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
-  const [exclFilter, setExclFilter] = useState('')
-  const [exclStatus, setExclStatus] = useState<'all' | 'included' | 'excluded'>('all')
-  const [histFilter, setHistFilter] = useState('')
-  const [histStatus, setHistStatus] = useState<'all' | 'allowed' | 'excluded' | 'ask'>('all')
-
-  // Manual entry form (create new)
-  const [entryKind, setEntryKind] = useState<MemoryEntryKind>('term')
-  const [entrySubject, setEntrySubject] = useState('')
-  const [entryKey, setEntryKey] = useState('')
-  const [entryScope, setEntryScope] = useState('')
-  const [entryAliases, setEntryAliases] = useState('')
-  const [entryEffective, setEntryEffective] = useState('')
-  const [entryText, setEntryText] = useState('')
 
   // In-place editor for selected entry in library view
   const [inlineDraft, setInlineDraft] = useState<MemoryEditDraft | null>(null)
@@ -250,11 +668,11 @@ export function MemorySettingsTab({
   const [promotingHotword, setPromotingHotword] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
 
-  const effectiveHotwords = customHotwords ?? []
+  const effectiveHotwords = customHotwords ?? EMPTY_HOTWORDS
   const effectiveHotwordCount = customHotwords ? customHotwords.length : customHotwordCount
   const remainingHotwordSlots = Math.max(0, MAX_CUSTOM_HOTWORDS - effectiveHotwordCount)
 
-  const handlePromoteTerms = async (terms: string[]) => {
+  const handlePromoteTerms = useCallback(async (terms: string[]) => {
     if (!onPromoteCustomHotwords || promotingHotword || terms.length === 0) return
     setPromotingHotword(true)
     setStatusMsg('')
@@ -271,7 +689,7 @@ export function MemorySettingsTab({
     } finally {
       setPromotingHotword(false)
     }
-  }
+  }, [onPromoteCustomHotwords, promotingHotword])
 
   const loadAll = async () => {
     try {
@@ -300,46 +718,80 @@ export function MemorySettingsTab({
   }, [])
 
   // Derive active learning progress and job records from backend sources[] (plus optional progress/jobs)
-  const sourceJobs = (snap?.sources ?? []).filter((s) =>
-    ['queued', 'running', 'processing', 'paused', 'failed', 'partial', 'interrupted'].includes(
-      s.status || s.state || '',
-    ) || s.partial || s.requires_source_authorization || Boolean(s.error),
+  const sourceJobs = useMemo(
+    () =>
+      (snap?.sources ?? []).filter(
+        (s) =>
+          ['queued', 'running', 'processing', 'paused', 'failed', 'partial', 'interrupted'].includes(
+            s.status || s.state || '',
+          ) ||
+          s.partial ||
+          s.requires_source_authorization ||
+          Boolean(s.error),
+      ),
+    [snap?.sources],
   )
-  const activeSourceJob =
-    sourceJobs.find((s) => ['running', 'processing'].includes(s.status || s.state || '')) ??
-    sourceJobs.find((s) => (s.status || s.state) === 'queued') ??
-    sourceJobs.find((s) => (s.status || s.state) === 'paused' && canResumePausedJob(s, snap)) ??
-    sourceJobs.find((s) => (s.status || s.state) === 'paused')
+  const activeSourceJob = useMemo(
+    () =>
+      sourceJobs.find((s) => ['running', 'processing'].includes(s.status || s.state || '')) ??
+      sourceJobs.find((s) => (s.status || s.state) === 'queued') ??
+      sourceJobs.find((s) => (s.status || s.state) === 'paused' && canResumePausedJob(s, snap)) ??
+      sourceJobs.find((s) => (s.status || s.state) === 'paused'),
+    [sourceJobs, snap],
+  )
   const isActiveJobPaused = Boolean(
     activeSourceJob &&
       (snap?.learning_paused || (activeSourceJob.status || activeSourceJob.state) === 'paused'),
   )
   const canResumeActivePausedJob = isActiveJobPaused && canResumePausedJob(activeSourceJob, snap)
   const isMemoryDisabledPause = Boolean(isActiveJobPaused && !canResumeActivePausedJob && !snap?.enabled)
-  const derivedProgress = snap?.progress ?? (activeSourceJob
-    ? {
-        active: true,
-        paused: isActiveJobPaused,
-        interrupted: false,
-        phase: isActiveJobPaused
-          ? canResumeActivePausedJob
-            ? '已暂停'
-            : isMemoryDisabledPause
-              ? '业务记忆已停用'
-              : '自动学习已关闭'
-          : formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state),
-        message: isActiveJobPaused
-          ? canResumeActivePausedJob
-            ? `学习已暂停：${activeSourceJob.title}`
-            : isMemoryDisabledPause
-              ? `业务记忆已停用，任务已暂停：${activeSourceJob.title}`
-              : `自动学习已关闭，任务已暂停：${activeSourceJob.title}`
-          : `${formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state)}：${activeSourceJob.title}`,
-        meeting_title: activeSourceJob.title,
-        current: activeSourceJob.review_completed ?? 0,
-        total: (activeSourceJob.review_completed ?? 0) + (activeSourceJob.review_pending ?? 0),
-      }
-    : null)
+  const derivedProgress = useMemo(
+    () =>
+      snap?.progress ??
+      (activeSourceJob
+        ? {
+            active: true,
+            paused: isActiveJobPaused,
+            interrupted: false,
+            phase: isActiveJobPaused
+              ? canResumeActivePausedJob
+                ? '已暂停'
+                : isMemoryDisabledPause
+                  ? '业务记忆已停用'
+                  : '自动学习已关闭'
+              : formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state),
+            message: isActiveJobPaused
+              ? canResumeActivePausedJob
+                ? `学习已暂停：${activeSourceJob.title}`
+                : isMemoryDisabledPause
+                  ? `业务记忆已停用，任务已暂停：${activeSourceJob.title}`
+                  : `自动学习已关闭，任务已暂停：${activeSourceJob.title}`
+              : `${formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state)}：${activeSourceJob.title}`,
+            meeting_title: activeSourceJob.title,
+            current: activeSourceJob.review_completed ?? 0,
+            total: (activeSourceJob.review_completed ?? 0) + (activeSourceJob.review_pending ?? 0),
+          }
+        : null),
+    [snap?.progress, activeSourceJob, isActiveJobPaused, canResumeActivePausedJob, isMemoryDisabledPause],
+  )
+
+  const learningJobRows = useMemo<LearningJobRow[]>(
+    () =>
+      snap?.jobs && snap.jobs.length > 0
+        ? snap.jobs
+        : sourceJobs.map((s) => ({
+            id: s.meeting_id,
+            meeting_id: s.meeting_id,
+            meeting_title: s.title,
+            status: s.status || s.state,
+            state: s.state,
+            paused_by_user: s.paused_by_user,
+            error: s.error || undefined,
+            retryable: Boolean(s.error || s.partial || s.requires_source_authorization),
+            partial: s.partial,
+          })),
+    [snap?.jobs, sourceJobs],
+  )
 
   // Poll while learning is active
   useEffect(() => {
@@ -351,6 +803,7 @@ export function MemorySettingsTab({
   }, [derivedProgress?.active, derivedProgress?.paused])
 
   const recipientId = snap?.recipient?.recipient_id || snap?.recipient?.id || historyRecipient.id || ''
+  const settingsDrafts = useMemo(createSettingsDrafts, [recipientId])
   const recipientMismatch = Boolean(snap?.enabled && snap?.recipient_match === false)
 
   const handleToggleMaster = async (next: boolean) => {
@@ -391,7 +844,7 @@ export function MemorySettingsTab({
     }
   }
 
-  const handleToggleMeetingExclusion = async (meetingId: string, excluded: boolean) => {
+  const handleToggleMeetingExclusion = useCallback(async (meetingId: string, excluded: boolean) => {
     setBusy(true)
     try {
       const res = await api<BusinessMemorySnapshot>(
@@ -405,9 +858,9 @@ export function MemorySettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [api])
 
-  const handleHistoryGrant = async (meetingId: string, allowed: boolean, excluded = false) => {
+  const handleHistoryGrant = useCallback(async (meetingId: string, allowed: boolean, excluded = false) => {
     setBusy(true)
     try {
       await api(`/live/v2/settings/memory/history/${encodeURIComponent(meetingId)}`, {
@@ -420,7 +873,7 @@ export function MemorySettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [api, historyRecipient.id, recipientId])
 
   const handleEntryAction = async (entry: BusinessMemoryEntry, action: 'forget' | 'only_meeting') => {
     setBusy(true)
@@ -510,32 +963,24 @@ export function MemorySettingsTab({
     }
   }
 
-  const handleSaveManualEntry = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (busy) return
-    const validationError = validateMemoryDraft({
-      subject: entrySubject,
-      key: entryKey,
-      scope: entryScope,
-      aliasesText: entryAliases,
-      effective_on: entryEffective,
-      text: entryText,
-    })
+  const handleSaveManualEntry = useCallback(async (draft: ManualDraft): Promise<boolean> => {
+    if (busy) return false
+    const validationError = validateMemoryDraft(draft)
     if (validationError) {
       setStatusMsg(validationError)
-      return
+      return false
     }
     setBusy(true)
     setStatusMsg('')
     try {
       const body = {
-        kind: entryKind,
-        subject: entrySubject.trim(),
-        key: entryKey.trim(),
-        scope: entryScope.trim(),
-        aliases: parseAliasesInput(entryAliases),
-        effective_on: entryEffective.trim() || null,
-        text: entryText.trim(),
+        kind: draft.kind,
+        subject: draft.subject.trim(),
+        key: draft.key.trim(),
+        scope: draft.scope.trim(),
+        aliases: parseAliasesInput(draft.aliasesText),
+        effective_on: draft.effective_on.trim() || null,
+        text: draft.text.trim(),
         pinned: true,
       }
       const res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/entries', {
@@ -543,45 +988,74 @@ export function MemorySettingsTab({
         body,
       })
       setSnap(res)
-      setEntrySubject('')
-      setEntryKey('')
-      setEntryScope('')
-      setEntryAliases('')
-      setEntryEffective('')
-      setEntryText('')
       setStatusMsg('记忆条目已保存。')
+      return true
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : '保存记忆条目失败')
+      return false
     } finally {
       setBusy(false)
     }
-  }
+  }, [api, busy])
 
-  const entries = snap?.entries ?? []
-  const meetingTitleMap = new Map<string, string>()
-  for (const src of snap?.sources ?? []) {
-    if (src.meeting_id && src.title) meetingTitleMap.set(src.meeting_id, src.title)
-  }
-  for (const m of snap?.meetings ?? []) {
-    if (m.meeting_id && m.title && !meetingTitleMap.has(m.meeting_id)) {
-      meetingTitleMap.set(m.meeting_id, m.title)
+  const entries = snap?.entries ?? EMPTY_ENTRIES
+  const meetingTitleMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const src of snap?.sources ?? []) {
+      if (src.meeting_id && src.title) map.set(src.meeting_id, src.title)
     }
-  }
-  const filteredEntries = entries.filter((ent) => {
-    if (dirMeeting) {
-      const entrySources = getEntrySources(ent, meetingTitleMap)
-      const matchesMeeting =
-        ent.meeting_id === dirMeeting || entrySources.some((src) => src.meeting_id === dirMeeting)
-      if (!matchesMeeting) return false
+    for (const m of snap?.meetings ?? []) {
+      if (m.meeting_id && m.title && !map.has(m.meeting_id)) {
+        map.set(m.meeting_id, m.title)
+      }
     }
-    if (dirQuery.trim()) {
-      const hay = `${ent.subject} ${ent.key} ${ent.text} ${(ent.aliases || []).join(' ')}`.toLowerCase()
-      return hay.includes(dirQuery.trim().toLowerCase())
-    }
-    return true
+    return map
+  }, [snap?.sources, snap?.meetings])
+
+  const filteredEntries = useMemo(() => {
+    if (view !== 'library') return entries
+    const q = dirQuery.trim().toLowerCase()
+    if (!dirMeeting && !q) return entries
+    return entries.filter((ent) => {
+      if (dirMeeting) {
+        const entrySources = getEntrySources(ent, meetingTitleMap)
+        const matchesMeeting =
+          ent.meeting_id === dirMeeting || entrySources.some((src) => src.meeting_id === dirMeeting)
+        if (!matchesMeeting) return false
+      }
+      if (q) {
+        const hay = `${ent.subject} ${ent.key} ${ent.text} ${(ent.aliases || []).join(' ')}`.toLowerCase()
+        return hay.includes(q)
+      }
+      return true
+    })
+  }, [view, entries, dirMeeting, dirQuery, meetingTitleMap])
+
+  const selectedEntryIdx = useMemo(() => {
+    if (filteredEntries.length === 0) return -1
+    if (!selectedEntryId) return 0
+    const idx = filteredEntries.findIndex((e) => e.id === selectedEntryId)
+    return idx >= 0 ? idx : 0
+  }, [filteredEntries, selectedEntryId])
+
+  const selectedEntry = selectedEntryIdx >= 0 ? filteredEntries[selectedEntryIdx] : null
+  const selectedEntrySources = useMemo(
+    () => (selectedEntry ? getEntrySources(selectedEntry, meetingTitleMap) : []),
+    [selectedEntry, meetingTitleMap],
+  )
+  const libraryVirtual = useVirtualWindow({
+    count: view === 'library' ? filteredEntries.length : 0,
+    estimateSize: 52,
+    itemGap: 4,
+    measureVariable: true,
+    getItemKey: (i) => filteredEntries[i].id,
+    overscan: 8,
+    threshold: 40,
+    locateIndex: selectedEntryIdx,
+    locateKey: filteredEntries.length > 40 ? selectedEntry?.id : null,
+    resetKey: `${view}:${dirQuery}:${dirMeeting}`,
+    viewportHeightOverride: 380,
   })
-  const selectedEntry = filteredEntries.find((e) => e.id === selectedEntryId) ?? filteredEntries[0] ?? null
-  const selectedEntrySources = selectedEntry ? getEntrySources(selectedEntry, meetingTitleMap) : []
   const activeInlineDraft =
     inlineDraft && selectedEntry && inlineDraft.id === selectedEntry.id ? inlineDraft : null
   const inlineChangedFields =
@@ -590,10 +1064,9 @@ export function MemorySettingsTab({
   const canEditSelectedEntry = Boolean(
     selectedEntry && selectedEntry.status !== 'forgotten' && selectedEntry.status !== 'unavailable',
   )
-  const curatedHotwordSuggestions = collectCuratedMemoryHotwordSuggestions(
-    entries,
-    effectiveHotwords,
-    8,
+  const curatedHotwordSuggestions = useMemo(
+    () => collectCuratedMemoryHotwordSuggestions(entries, effectiveHotwords, 8),
+    [entries, effectiveHotwords],
   )
   const inlineHotwordCandidates = activeInlineDraft
     ? extractDraftHotwordCandidates(
@@ -625,39 +1098,23 @@ export function MemorySettingsTab({
           effectiveHotwords,
         )
       : null
-  const manualHotwordCandidates =
-    entrySubject.trim().length >= 2 || entryAliases.trim().length >= 2
-      ? extractDraftHotwordCandidates(
-          {
-            kind: entryKind,
-            subject: entrySubject,
-            key: entryKey,
-            aliases: parseAliasesInput(entryAliases),
-            text: entryText,
-          },
-          effectiveHotwords,
-        )
-      : null
 
-  const meetingsList = snap?.meetings ?? snap?.sources ?? []
-  const filteredExclMeetings = meetingsList.filter((m) => {
-    if (exclStatus === 'included' && m.excluded) return false
-    if (exclStatus === 'excluded' && !m.excluded) return false
-    if (exclFilter.trim() && !m.title.toLowerCase().includes(exclFilter.trim().toLowerCase())) return false
-    return true
-  })
-
-  const filteredHistGrants = historyGrants.filter((h) => {
-    if (histStatus === 'allowed' && !h.allowed) return false
-    if (histStatus === 'excluded' && !h.excluded) return false
-    if (histStatus === 'ask' && (h.allowed || h.excluded)) return false
-    if (histFilter.trim() && !h.title.toLowerCase().includes(histFilter.trim().toLowerCase())) return false
-    return true
-  })
+  const meetingsList = useMemo(
+    () => snap?.meetings ?? snap?.sources ?? [],
+    [snap?.meetings, snap?.sources],
+  )
+  const excludedMeetingCount = useMemo(() => {
+    let count = 0
+    for (let i = 0; i < meetingsList.length; i++) {
+      if (meetingsList[i].excluded) count += 1
+    }
+    return count
+  }, [meetingsList])
 
   return (
     <section
       id="memory-view"
+      data-glass-skip=""
       className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-5"
     >
       {/* Header + Master WebGL2 Switch */}
@@ -937,281 +1394,123 @@ export function MemorySettingsTab({
           )}
 
           {/* Learning records (from explicit jobs or sources[]) */}
-          {((snap?.jobs?.length ?? 0) > 0 || sourceJobs.length > 0) && (
-            <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]">
-              <summary className="cursor-pointer font-medium text-[var(--text)] select-none">
-                学习记录 ({(snap?.jobs?.length ?? 0) || sourceJobs.length})
-              </summary>
-              <div className="mt-2.5 space-y-2">
-                {(snap?.jobs && snap.jobs.length > 0
-                  ? snap.jobs
-                  : sourceJobs.map((s) => ({
-                      id: s.meeting_id,
-                      meeting_id: s.meeting_id,
-                      meeting_title: s.title,
-                      status: s.status || s.state,
-                      state: s.state,
-                      paused_by_user: s.paused_by_user,
-                      error: s.error || undefined,
-                      retryable: Boolean(s.error || s.partial || s.requires_source_authorization),
-                      partial: s.partial,
-                    }))
-                ).map((job) => {
-                  const jobStatus = job.status || job.state
-                  const jobStatusLabel =
-                    jobStatus === 'paused' && !canResumePausedJob(job, snap)
-                      ? !snap?.enabled
-                        ? '记忆已停用 · 已暂停'
-                        : '自动学习已关闭 · 已暂停'
-                      : jobStatus === 'needs_source_authorization' ? '等待本场授权' : formatLearningJobStatus(jobStatus)
-                  return (
-                  <div
-                    key={job.id}
-                    className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-[var(--text)] truncate">
-                        {job.meeting_title || job.meeting_id || '学习任务'}
-                      </div>
-                      <div className="text-[11.5px] text-[var(--muted)]">
-                        {jobStatusLabel}
-                        {job.error ? ` · ${formatLearningError(job.error)}` : ''}
-                      </div>
-                    </div>
-                    {(job.retryable || job.partial) && job.meeting_id && (
-                      retryMeeting === job.meeting_id ? (
-                        <MeetingLearning key={recipientId + ':' + job.meeting_id} meetingId={job.meeting_id} api={api} />
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setRetryMeeting(job.meeting_id!)}
-                          className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                        >
-                          {jobStatus === 'needs_source_authorization' ? '核对本场学习授权' : '查看重试范围'}
-                        </button>
-                      )
-                    )}
-                  </div>
-                  )
-                })}
-              </div>
-            </details>
-          )}
+          {learningJobRows.length > 0 &&
+            (learningJobRows.length > 20 ? (
+              <LazyDetails
+                className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]"
+                summaryClassName="cursor-pointer font-medium text-[var(--text)] select-none"
+                summary={`学习记录 (${learningJobRows.length})`}
+              >
+                {() => (
+                  <LearningRecordsList
+                    jobs={learningJobRows}
+                    snap={snap}
+                    recipientId={recipientId}
+                    retryMeeting={retryMeeting}
+                    busy={busy}
+                    api={api}
+                    onSelectRetryMeeting={setRetryMeeting}
+                  />
+                )}
+              </LazyDetails>
+            ) : (
+              <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]">
+                <summary className="cursor-pointer font-medium text-[var(--text)] select-none">
+                  学习记录 ({learningJobRows.length})
+                </summary>
+                <LearningRecordsList
+                  jobs={learningJobRows}
+                  snap={snap}
+                  recipientId={recipientId}
+                  retryMeeting={retryMeeting}
+                  busy={busy}
+                  api={api}
+                  onSelectRetryMeeting={setRetryMeeting}
+                />
+              </details>
+            ))}
 
           {/* Memory Settings Fold */}
-          <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-4 space-y-3 text-[13px]">
-            <summary className="cursor-pointer font-medium text-[var(--text)] select-none">
-              记忆设置与授权管理
-            </summary>
-
-            <div className="pt-2 flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={!snap?.enabled}
-                onClick={() => setConfirmMode({ kind: 'backfill' })}
-                className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
-              >
-                选择往期会议加入学习
-              </button>
-              <button
-                type="button"
-                onClick={() => void loadAll()}
-                className="mac-btn-ghost !h-[32px] !px-3 text-[12.5px]"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                刷新
-              </button>
-            </div>
-
-            {/* Excluded meetings */}
-            <details className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3">
-              <summary className="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]">
-                排除学习的会议 ({meetingsList.filter((m) => m.excluded).length})
-              </summary>
-              <div className="mt-2.5 space-y-2">
-                <div className="flex gap-2">
-                  <select
-                    value={exclStatus}
-                    onChange={(e) => setExclStatus(e.target.value as typeof exclStatus)}
-                    className="vera-select"
-                  >
-                    <option value="all">全部会议</option>
-                    <option value="included">参与学习</option>
-                    <option value="excluded">已排除</option>
-                  </select>
-                  <input
-                    type="search"
-                    value={exclFilter}
-                    onChange={(e) => setExclFilter(e.target.value)}
-                    placeholder="筛选会议名称…"
-                    className="vera-field !py-1.5 flex-1 text-[12.5px]"
-                  />
-                </div>
-                <div className="max-h-48 overflow-y-auto vera-scroll space-y-1">
-                  {filteredExclMeetings.map((m) => (
-                    <div
-                      key={m.meeting_id}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
-                    >
-                      <span className="truncate text-[var(--text)]">{m.title}</span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleToggleMeetingExclusion(m.meeting_id, !m.excluded)}
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                      >
-                        {m.excluded ? '取消排除' : '排除学习'}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </details>
-
-            {/* History Ask Grants */}
-            <details className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3">
-              <summary className="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]">
-                往期问答授权范围 ({historyGrants.length})
-              </summary>
-              <div className="mt-2.5 space-y-2">
-                <div className="flex gap-2">
-                  <select
-                    value={histStatus}
-                    onChange={(e) => setHistStatus(e.target.value as typeof histStatus)}
-                    className="vera-select"
-                  >
-                    <option value="all">全部会议</option>
-                    <option value="allowed">已允许</option>
-                    <option value="excluded">已排除</option>
-                    <option value="ask">逐次确认</option>
-                  </select>
-                  <input
-                    type="search"
-                    value={histFilter}
-                    onChange={(e) => setHistFilter(e.target.value)}
-                    placeholder="筛选会议…"
-                    className="vera-field !py-1.5 flex-1 text-[12.5px]"
-                  />
-                </div>
-                <div className="max-h-48 overflow-y-auto vera-scroll space-y-1">
-                  {filteredHistGrants.map((h) => (
-                    <div
-                      key={h.meeting_id}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
-                    >
-                      <span className="truncate text-[var(--text)]">{h.title}</span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleHistoryGrant(h.meeting_id, !h.allowed, Boolean(h.allowed))}
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                      >
-                        {h.allowed ? '撤回授权' : '允许往期问答'}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </details>
-
-            {/* Manual Entry Form */}
-            <details className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3">
-              <summary className="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]">
-                手动添加记忆
-              </summary>
-              <form onSubmit={handleSaveManualEntry} className="mt-3 space-y-2.5">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                  <select
-                    value={entryKind}
-                    onChange={(e) => setEntryKind(e.target.value as MemoryEntryKind)}
-                    className="vera-select"
-                  >
-                    <option value="term">术语</option>
-                    <option value="rule">业务口径</option>
-                    <option value="verification">查证依据</option>
-                  </select>
-                  <input
-                    required
-                    minLength={2}
-                    maxLength={80}
-                    value={entrySubject}
-                    onChange={(e) => setEntrySubject(e.target.value)}
-                    placeholder="项目或对象"
-                    className="vera-field !py-1.5 text-[12.5px]"
-                  />
-                  <input
-                    required
-                    minLength={2}
-                    maxLength={80}
-                    value={entryKey}
-                    onChange={(e) => setEntryKey(e.target.value)}
-                    placeholder="记忆名称"
-                    className="vera-field !py-1.5 text-[12.5px]"
-                  />
-                  <input
-                    maxLength={120}
-                    value={entryScope}
-                    onChange={(e) => setEntryScope(e.target.value)}
-                    placeholder="适用范围（可选）"
-                    className="vera-field !py-1.5 text-[12.5px]"
-                  />
-                  <input
-                    maxLength={240}
-                    value={entryAliases}
-                    onChange={(e) => setEntryAliases(e.target.value)}
-                    placeholder="别名，逗号分隔"
-                    className="vera-field !py-1.5 text-[12.5px]"
-                  />
-                  <input
-                    type="date"
-                    value={entryEffective}
-                    onChange={(e) => setEntryEffective(e.target.value)}
-                    className="vera-field !py-1.5 text-[12.5px]"
-                  />
-                </div>
-                <textarea
-                  required
-                  minLength={4}
-                  maxLength={400}
-                  rows={2}
-                  value={entryText}
-                  onChange={(e) => setEntryText(e.target.value)}
-                  placeholder="记忆内容（4-400 字）"
-                  className="mac-textarea text-[12.5px]"
-                />
-                {onPromoteCustomHotwords &&
-                  manualHotwordCandidates &&
-                  remainingHotwordSlots > 0 &&
-                  manualHotwordCandidates.toAdd.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                      <span className="text-[var(--muted)]">顺手加入常驻热词：</span>
-                      {manualHotwordCandidates.toAdd.slice(0, remainingHotwordSlots).map((term) => (
-                        <button
-                          key={term}
-                          type="button"
-                          disabled={promotingHotword || busy}
-                          onClick={() => void handlePromoteTerms([term])}
-                          className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--panel)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
-                        >
-                          <Plus className="w-3 h-3" />
-                          <span>{term}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                <div className="flex items-center gap-2">
+          <LazyDetails
+            className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-4 space-y-3 text-[13px]"
+            summaryClassName="cursor-pointer font-medium text-[var(--text)] select-none"
+            summary="记忆设置与授权管理"
+          >
+            {() => (
+              <>
+                <div className="pt-2 flex flex-wrap gap-2">
                   <button
-                    type="submit"
-                    disabled={busy}
-                    className="mac-btn-primary !h-[32px] !px-3.5 text-[12px]"
+                    type="button"
+                    disabled={!snap?.enabled}
+                    onClick={() => setConfirmMode({ kind: 'backfill' })}
+                    className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
                   >
-                    添加记忆
+                    选择往期会议加入学习
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadAll()}
+                    className="mac-btn-ghost !h-[32px] !px-3 text-[12.5px]"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    刷新
                   </button>
                 </div>
-              </form>
-            </details>
-          </details>
+
+                {/* Excluded meetings */}
+                <LazyDetails
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+                  summaryClassName="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]"
+                  summary={`排除学习的会议 (${excludedMeetingCount})`}
+                >
+                  {() => (
+                    <ExcludedMeetingsList
+                      draftStore={settingsDrafts.exclusions}
+                      meetingsList={meetingsList}
+                      busy={busy}
+                      onToggleExclusion={handleToggleMeetingExclusion}
+                    />
+                  )}
+                </LazyDetails>
+
+                {/* History Ask Grants */}
+                <LazyDetails
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+                  summaryClassName="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]"
+                  summary={`往期问答授权范围 (${historyGrants.length})`}
+                >
+                  {() => (
+                    <HistoryGrantsList
+                      draftStore={settingsDrafts.history}
+                      historyGrants={historyGrants}
+                      busy={busy}
+                      onHistoryGrant={handleHistoryGrant}
+                    />
+                  )}
+                </LazyDetails>
+
+                {/* Manual Entry Form */}
+                <LazyDetails
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+                  summaryClassName="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]"
+                  summary="手动添加记忆"
+                >
+                  {() => (
+                    <ManualMemoryEntryForm
+                      draftStore={settingsDrafts.manual}
+                      busy={busy}
+                      promotingHotword={promotingHotword}
+                      effectiveHotwords={effectiveHotwords}
+                      remainingHotwordSlots={remainingHotwordSlots}
+                      hasPromoteHandler={Boolean(onPromoteCustomHotwords)}
+                      onPromoteTerms={handlePromoteTerms}
+                      onSubmitEntry={handleSaveManualEntry}
+                    />
+                  )}
+                </LazyDetails>
+              </>
+            )}
+          </LazyDetails>
         </div>
       ) : (
         /* Library Sub-View */
@@ -1256,10 +1555,20 @@ export function MemorySettingsTab({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)] gap-3 min-h-[300px]">
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-2 space-y-1 max-h-[380px] overflow-y-auto vera-scroll">
-              {filteredEntries.map((ent) => (
+            <div
+              ref={libraryVirtual.scrollRef}
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-2 space-y-1 max-h-[380px] overflow-y-auto vera-scroll"
+            >
+              {libraryVirtual.paddingTop > 0 && (
+                <div aria-hidden="true" style={{ height: libraryVirtual.paddingTop, marginBlockEnd: 0 }} />
+              )}
+              {(libraryVirtual.isVirtualized
+                ? filteredEntries.slice(libraryVirtual.startIndex, libraryVirtual.endIndex)
+                : filteredEntries
+              ).map((ent) => (
                 <button
                   key={ent.id}
+                  ref={libraryVirtual.getItemRef(ent.id)}
                   type="button"
                   onClick={() => {
                     if (inlineDraft && inlineDraft.id !== ent.id) cancelInlineEdit()
@@ -1275,6 +1584,9 @@ export function MemorySettingsTab({
                   <div className="text-[11px] text-[var(--muted)] truncate mt-0.5">{ent.text}</div>
                 </button>
               ))}
+              {libraryVirtual.paddingBottom > 0 && (
+                <div aria-hidden="true" style={{ height: libraryVirtual.paddingBottom }} />
+              )}
             </div>
 
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4">
@@ -1664,4 +1976,4 @@ export function MemorySettingsTab({
       />
     </section>
   )
-}
+})

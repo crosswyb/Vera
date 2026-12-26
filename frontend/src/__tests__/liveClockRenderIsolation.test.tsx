@@ -22,6 +22,23 @@ describe('useLiveClockMs render isolation and visibility pause', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
   })
 
+  it('uses one shared timer and keeps it paused for subscriptions added while hidden', () => {
+    vi.useFakeTimers()
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    const first = render(<ClockLeaf active />)
+    const second = render(<ClockLeaf active />)
+    expect(vi.getTimerCount()).toBe(0)
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(vi.getTimerCount()).toBe(1)
+    act(() => { vi.advanceTimersByTime(4000) })
+    expect(first.container.textContent).toBe(second.container.textContent)
+    first.unmount()
+    expect(vi.getTimerCount()).toBe(1)
+    second.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('ticks leaf component without re-rendering parent and pauses when document is hidden', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-26T00:00:00.000Z'))

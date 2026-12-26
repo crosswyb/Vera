@@ -1466,6 +1466,38 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
     }))
   })
 
+  it('drops withdrawn meetings from backfill without dropping a valid choice hidden by the filter', async () => {
+    const before = { enabled: true, recipient: { recipient_id: 'public-fixture' },
+      meetings: [{ meeting_id: 'kept', title: '保留合成会议' }, { meeting_id: 'removed', title: '已撤销合成会议' }] }
+    const after = { ...before, meetings: [before.meetings[0], { ...before.meetings[1], excluded: true }] }
+    const api = vi.fn().mockResolvedValue(after)
+    const props = { open: true, mode: { kind: 'backfill' } as const, api, onClose: vi.fn(), onUpdated: vi.fn() }
+    const view = render(<BusinessMemoryConfirmDialog {...props} snapshot={before as never} />)
+    fireEvent.click(screen.getByRole('button', { name: '全选' }))
+    fireEvent.change(screen.getByPlaceholderText('筛选往期会议名称…'), { target: { value: '隐藏全部' } })
+    view.rerender(<BusinessMemoryConfirmDialog {...props} snapshot={after as never} />)
+    view.rerender(<BusinessMemoryConfirmDialog {...props} snapshot={before as never} />)
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(1))
+    expect(api.mock.calls[0][1].body.meeting_ids).toEqual(['kept'])
+  })
+
+  it('does not submit stale historical choices when the enable receipt changes eligibility', async () => {
+    const before = { enabled: false, recipient: { recipient_id: 'public-fixture' },
+      meetings: [{ meeting_id: 'removed', title: '待重核合成会议' }] }
+    const changed = { ...before, enabled: true,
+      meetings: [{ ...before.meetings[0], requires_source_authorization: true }] }
+    const api = vi.fn().mockResolvedValue(changed)
+    const updated = vi.fn()
+    render(<BusinessMemoryConfirmDialog open mode={{ kind: 'enable' }}
+      snapshot={before as never} api={api} onClose={vi.fn()} onUpdated={updated} />)
+    fireEvent.click(screen.getByRole('checkbox', { name: '待重核合成会议' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(updated).toHaveBeenCalledOnce())
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(updated.mock.calls[0][1]).toMatch(/业务记忆已启用.*重新选择/)
+  })
+
   it('does not use historical suggestions or a previous recipient selection as backfill consent', async () => {
     const base = { enabled: true, reauth_candidate_ids: ['synthetic-old'],
       meetings: [{ meeting_id: 'synthetic-old', title: '合成往期会议' }] }
