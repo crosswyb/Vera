@@ -464,6 +464,225 @@ class Test50WHR6MinutesPageCacheAndEdits(unittest.TestCase):
                 _, cards1, _ = snapshot(wb, db, m_now)
                 self.assertEqual(len(cards1), 1)
 
+    def test_03b_atomic_db_inode_replace_never_poisons_source_cache_and_reopens_probe(self):
+        """Atomic os.replace of DB inode while pooled conn + _probe_conn are open must never poison snapshot_src, must reopen _probe_conn on I2, and must invalidate on subsequent external commits to I2."""
+        with tempfile.TemporaryDirectory(prefix="vera-r6-min-ino-") as td:
+            root = Path(td).resolve()
+            _app, wb, owner, _agent, _owner_h = self._setup_app(root)
+            mid = self._seed_meeting_with_segments(wb, owner, 10)
+            db_path = Path(wb.store._resolved_path)
+
+            # Checkpoint WAL so the main DB file contains all committed pages before snapshotting.
+            with closing(sqlite3.connect(db_path)) as ckpt:
+                ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            wb.store.sync_external_version()
+
+            # Warm pooled fenced read connection, _probe_conn, and snapshot_src / transcript_digest_src on inode I1.
+            with wb.store.read_transaction(fenced=True) as db:
+                m_now = wb.store._get(db, "wb_meeting", mid)
+                orig_witness = db.execute("SELECT token FROM wb_minutes_witness WHERE singleton=1").fetchone()[0]
+                seq_i1 = _read_source_seq(db)
+                segs_i1, _, digest_i1 = snapshot(wb, db, m_now)
+                tdigest_i1 = transcript_digest(wb, db, m_now)
+                self.assertEqual(segs_i1[0]["text"], "合成讨论片段00000，用于核验纪要分页缓存与修订。")
+
+            st_i1 = os.stat(db_path)
+            stat_i1 = (st_i1.st_dev, st_i1.st_ino)
+            old_probe_conn = wb.store._probe_conn
+            ext_ver_before = wb.store.external_version
+            self.assertIsNotNone(old_probe_conn)
+            self.assertEqual(wb.store._probe_conn_file_id, stat_i1)
+            self.assertTrue(wb.store._fenced_read_pool)
+            self.assertEqual(wb.store._fenced_read_pool[0].file_identity, stat_i1)
+            cache = wb.store._minutes_query_cache
+            self.assertTrue(cache._buckets["snapshot_src"])
+            self.assertTrue(cache._buckets["transcript_digest_src"])
+
+            def _build_replacement_db(target_tmp: Path, new_text: str):
+                with closing(sqlite3.connect(db_path)) as src, closing(sqlite3.connect(target_tmp)) as dst:
+                    src.backup(dst)
+                with closing(sqlite3.connect(target_tmp)) as dst:
+                    with dst:
+                        raw = dst.execute(
+                            "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                            (f"{mid}:seg-00000",),
+                        ).fetchone()[0]
+                        seg_obj = json.loads(raw)
+                        seg_obj["text"] = new_text
+                        dst.execute(
+                            "UPDATE records SET data=? WHERE kind='wb_segment' AND id=?",
+                            (encode(seg_obj), f"{mid}:seg-00000"),
+                        )
+                        # Keep identical witness token & source_seq (worst-case cache key collision across inodes).
+                        dst.execute("UPDATE wb_minutes_witness SET token=? WHERE singleton=1", (orig_witness,))
+                        dst.execute("UPDATE wb_minutes_source_seq SET seq=? WHERE singleton=1", (seq_i1,))
+                    dst.execute("PRAGMA journal_mode=WAL")
+                    dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            # Atomically replace db_path (I1 -> I2) while pooled conn AND _probe_conn remain open on unlinked I1!
+            replacement_i2 = db_path.with_name("wb-replacement-i2.sqlite3")
+            _build_replacement_db(replacement_i2, "新节点I2原子替换后的原话文本。")
+            os.replace(replacement_i2, db_path)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(db_path) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+            st_i2 = os.stat(db_path)
+            stat_i2 = (st_i2.st_dev, st_i2.st_ino)
+            self.assertNotEqual(stat_i2, stat_i1)
+
+            # (a) & (b): First read reuses pooled conn pinned to I1 -> must detect inode swap, reopen _probe_conn on I2,
+            # clear stale caches, and NEVER poison snapshot_src / transcript_digest_src / snapshot under I2's key!
+            with wb.store.read_transaction(fenced=True) as db_stale:
+                self.assertEqual(db_stale.file_identity, stat_i1)
+                m_stale = wb.store._get(db_stale, "wb_meeting", mid)
+                snapshot(wb, db_stale, m_stale)
+                transcript_digest(wb, db_stale, m_stale)
+
+            self.assertIsNotNone(wb.store._probe_conn)
+            self.assertIsNot(wb.store._probe_conn, old_probe_conn)
+            self.assertEqual(wb.store._probe_conn_file_id, stat_i2)
+            self.assertGreater(wb.store.external_version, ext_ver_before)
+            for bucket in ("snapshot_src", "transcript_digest_src", "snapshot", "transcript_digest"):
+                self.assertEqual(len(cache._buckets[bucket]), 0, f"stale pooled conn poisoned {bucket}")
+
+            # Even a second read on the STILL-pooled I1 connection (now that entry_wv matches write_version and _probe_conn is on I2)
+            # must still be rejected by db.file_identity != stat_id and leave all cache buckets empty!
+            with wb.store.read_transaction(fenced=True) as db_stale2:
+                self.assertEqual(db_stale2.file_identity, stat_i1)
+                m_stale2 = wb.store._get(db_stale2, "wb_meeting", mid)
+                snapshot(wb, db_stale2, m_stale2)
+                transcript_digest(wb, db_stale2, m_stale2)
+            for bucket in ("snapshot_src", "transcript_digest_src", "snapshot", "transcript_digest"):
+                self.assertEqual(len(cache._buckets[bucket]), 0, f"second read on stale conn poisoned {bucket}")
+
+            # Open a fresh connection on I2 (while stale pooled conn is held checked out) and verify clean read + cache population.
+            with wb.store.read_transaction(fenced=True) as db_hold_stale:
+                self.assertEqual(db_hold_stale.file_identity, stat_i1)
+                with wb.store.read_transaction(fenced=True) as db_i2:
+                    self.assertEqual(db_i2.file_identity, stat_i2)
+                    m_i2 = wb.store._get(db_i2, "wb_meeting", mid)
+                    segs_i2, _, digest_i2 = snapshot(wb, db_i2, m_i2)
+                    tdigest_i2 = transcript_digest(wb, db_i2, m_i2)
+                    self.assertEqual(segs_i2[0]["text"], "新节点I2原子替换后的原话文本。")
+                    self.assertNotEqual(digest_i2, digest_i1)
+                    self.assertNotEqual(tdigest_i2, tdigest_i1)
+
+                # Confirm snapshot_src & transcript_digest_src are populated under stat_i2 and serve cache hits cleanly.
+                self.assertTrue(cache._buckets["snapshot_src"])
+                self.assertTrue(cache._buckets["transcript_digest_src"])
+                with patch("live.minutes_service.final_segments", side_effect=AssertionError("expected cache hit on I2")):
+                    with wb.store.read_transaction(fenced=True) as db_i2_hit:
+                        self.assertEqual(db_i2_hit.file_identity, stat_i2)
+                        m_i2_hit = wb.store._get(db_i2_hit, "wb_meeting", mid)
+                        segs_hit, _, digest_hit = snapshot(wb, db_i2_hit, m_i2_hit)
+                        tdigest_hit = transcript_digest(wb, db_i2_hit, m_i2_hit)
+                        self.assertEqual(segs_hit[0]["text"], "新节点I2原子替换后的原话文本。")
+                        self.assertEqual(digest_hit, digest_i2)
+                        self.assertEqual(tdigest_hit, tdigest_i2)
+
+                # (c): Subsequent external commit on I2 (even keeping source_seq & witness identical!) MUST immediately
+                # invalidate snapshot_src & transcript_digest_src via reopened _probe_conn on I2!
+                with closing(sqlite3.connect(db_path)) as ext, ext:
+                    raw = ext.execute(
+                        "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                        (f"{mid}:seg-00000",),
+                    ).fetchone()[0]
+                    seg_obj = json.loads(raw)
+                    seg_obj["text"] = "新节点I2外部提交后的最新原话。"
+                    ext.execute(
+                        "UPDATE records SET data=? WHERE kind='wb_segment' AND id=?",
+                        (encode(seg_obj), f"{mid}:seg-00000"),
+                    )
+                    ext.execute("UPDATE wb_minutes_witness SET token=? WHERE singleton=1", (orig_witness,))
+                    ext.execute("UPDATE wb_minutes_source_seq SET seq=? WHERE singleton=1", (seq_i1,))
+
+                with wb.store.read_transaction(fenced=True) as db_i2_after:
+                    self.assertEqual(db_i2_after.file_identity, stat_i2)
+                    m_i2_after = wb.store._get(db_i2_after, "wb_meeting", mid)
+                    segs_after, _, digest_after = snapshot(wb, db_i2_after, m_i2_after)
+                    tdigest_after = transcript_digest(wb, db_i2_after, m_i2_after)
+                    self.assertEqual(segs_after[0]["text"], "新节点I2外部提交后的最新原话。")
+                    self.assertNotEqual(digest_after, digest_i2)
+                    self.assertNotEqual(tdigest_after, tdigest_i2)
+
+                ext_ver_i2 = wb.store.external_version
+                wb.store.sync_external_version()
+                self.assertGreater(wb.store.external_version, ext_ver_i2)
+                self.assertEqual(len(cache._buckets["snapshot_src"]), 0)
+
+                # Mid-transaction atomic replacement (I2 -> I3 during final_segments): _source_cache_still_valid
+                # must reject caching I2's data under I2 or I3!
+                replacement_i3 = db_path.with_name("wb-replacement-i3.sqlite3")
+                _build_replacement_db(replacement_i3, "新节点I3事务中替换原话。")
+                from live import minutes_service as ms
+                orig_final_segments = ms.final_segments
+                swapped_mid_tx = [False]
+
+                def swap_during_scan(*a, **kw):
+                    res = orig_final_segments(*a, **kw)
+                    if not swapped_mid_tx[0]:
+                        swapped_mid_tx[0] = True
+                        os.replace(replacement_i3, db_path)
+                        for suffix in ("-wal", "-shm"):
+                            sidecar = Path(str(db_path) + suffix)
+                            if sidecar.exists():
+                                sidecar.unlink()
+                    return res
+
+                orig_still_valid = ms._source_cache_still_valid
+                still_valid_results = []
+
+                def track_still_valid(*a, **kw):
+                    ok = orig_still_valid(*a, **kw)
+                    still_valid_results.append(ok)
+                    return ok
+
+                with patch.object(ms, "final_segments", side_effect=swap_during_scan), patch.object(
+                    ms, "_source_cache_still_valid", side_effect=track_still_valid
+                ):
+                    with wb.store.read_transaction(fenced=True) as db_mid:
+                        self.assertEqual(db_mid.file_identity, stat_i2)
+                        m_mid = wb.store._get(db_mid, "wb_meeting", mid)
+                        snapshot(wb, db_mid, m_mid)
+
+                self.assertTrue(swapped_mid_tx[0])
+                self.assertEqual(still_valid_results, [False])
+                st_i3 = os.stat(db_path)
+                stat_i3 = (st_i3.st_dev, st_i3.st_ino)
+                self.assertNotEqual(stat_i3, stat_i2)
+                self.assertEqual(wb.store._probe_conn_file_id, stat_i3)
+                for bucket in ("snapshot_src", "transcript_digest_src", "snapshot", "transcript_digest"):
+                    self.assertEqual(len(cache._buckets[bucket]), 0, f"mid-tx inode swap poisoned {bucket}")
+
+            # Verify entry_files inode mismatch is rejected by both _source_cache_probe and _source_cache_still_valid.
+            with wb.store.read_transaction(fenced=True) as db_i3:
+                if db_i3.file_identity != stat_i3:
+                    # Drain any remaining stale pooled connections so db_i3 is bound to I3.
+                    with wb.store._pool_lock:
+                        for c in wb.store._fenced_read_pool:
+                            c.close()
+                        wb.store._fenced_read_pool.clear()
+                with wb.store.read_transaction(fenced=True) as db_fresh_i3:
+                    self.assertEqual(db_fresh_i3.file_identity, stat_i3)
+                    real_info = wb.store.tx_cache_context(db_fresh_i3)
+                    self.assertIsNotNone(real_info)
+                    clean_f, wv_f, files_f = real_info
+                    bogus_entry_files = ((stat_i1[0], stat_i1[1], 0, 0, 0), files_f[1])
+                    with patch.object(wb.store, "tx_cache_context", return_value=(clean_f, wv_f, bogus_entry_files)):
+                        self.assertIsNone(ms._source_cache_probe(wb, db_fresh_i3))
+                        self.assertFalse(
+                            ms._source_cache_still_valid(
+                                wb,
+                                db_fresh_i3,
+                                wb.store._resolved_path,
+                                stat_i3,
+                                wb.store.external_version,
+                                _read_source_seq(db_fresh_i3),
+                                wv_f,
+                            )
+                        )
+
 
 class Test50WHR6SpeakerProfilesCleanupEvidenceAndFeishu(unittest.TestCase):
     def _seed_speaker_profiles_world(self, root: Path, *, num_profiles=30, samples_per_profile=15, num_meetings=10):

@@ -172,6 +172,8 @@ def _cache_probe(wb, db):
     files = database_files_signature(db_path)
     if files[0] is None or (entry_files is not None and entry_files != files):
         return None
+    if getattr(db, "file_identity", None) != files[0][:2]:
+        return None
     cache = _store_minutes_cache(store)
     if cache is None:
         return None
@@ -185,10 +187,15 @@ def _cache_still_valid(wb, db, db_path, write_version, disk_sig):
     info = store.tx_cache_context(db)
     if info is None or store.write_version != write_version:
         return False
-    clean, entry_wv, _ = info
+    clean, entry_wv, entry_files = info
     if not clean or entry_wv != write_version:
         return False
-    return (database_files_signature(db_path), _db_witness_token(wb, db)) == disk_sig
+    files = database_files_signature(db_path)
+    if files[0] is None or getattr(db, "file_identity", None) != files[0][:2]:
+        return False
+    if entry_files is not None and entry_files != files:
+        return False
+    return (files, _db_witness_token(wb, db)) == disk_sig
 
 
 def _read_source_seq(db):
@@ -211,6 +218,9 @@ def _peek_external_version(store, db):
 
     Returns None whenever an out-of-process write is pending or a concurrent
     in-process write advanced write_version past this transaction's snapshot.
+    If the DB file's inode changed beneath _probe_conn, resets the probe and
+    triggers sync_external_version() so _probe_conn reopens on the new inode
+    and stale cache entries are invalidated immediately.
     """
     tx = getattr(store._tx_local, "active", {}).get(db)
     if tx is None or store.write_version != tx[2]:
@@ -219,9 +229,46 @@ def _peek_external_version(store, db):
     read_dv = getattr(store, "_read_probe_data_version", None)
     if lock is None or read_dv is None:
         return None
+    probe_path = getattr(store, "path", None) or getattr(store, "_resolved_path", None)
     with lock:
+        probe_conn = getattr(store, "_probe_conn", None)
+        probe_file_id = getattr(store, "_probe_conn_file_id", None)
+        try:
+            st = os.stat(probe_path)
+            current_file_id = (st.st_dev, st.st_ino)
+        except (OSError, TypeError):
+            current_file_id = None
+        inode_changed = (
+            probe_conn is not None
+            and (current_file_id is None or probe_file_id != current_file_id)
+        )
+        if inode_changed or (
+            probe_conn is None
+            and getattr(store, "_last_probe_dv", None) is None
+            and current_file_id is not None
+        ):
+            sync_ext = getattr(store, "sync_external_version", None)
+            if sync_ext is not None:
+                sync_ext()
+            else:
+                read_dv()
+            return None
         dv = read_dv()
-        if dv is None or dv != store._last_probe_dv or store.write_version != tx[2]:
+        if dv is None:
+            if probe_conn is not None and getattr(store, "_probe_conn", None) is None:
+                try:
+                    st_after = os.stat(probe_path)
+                    after_file_id = (st_after.st_dev, st_after.st_ino)
+                except (OSError, TypeError):
+                    after_file_id = None
+                if after_file_id is None or after_file_id != probe_file_id:
+                    sync_ext = getattr(store, "sync_external_version", None)
+                    if sync_ext is not None:
+                        sync_ext()
+            return None
+        if current_file_id is None or getattr(store, "_probe_conn_file_id", None) != current_file_id:
+            return None
+        if dv != store._last_probe_dv or store.write_version != tx[2]:
             return None
         return store.external_version
 
@@ -243,7 +290,7 @@ def _source_cache_probe(wb, db):
     info = tx_ctx(db) if tx_ctx else None
     if info is None:
         return None
-    clean, entry_wv, _entry_files = info
+    clean, entry_wv, entry_files = info
     if not clean or store.write_version != entry_wv:
         return None
     external_version = _peek_external_version(store, db)
@@ -254,6 +301,10 @@ def _source_cache_probe(wb, db):
         st = os.stat(db_path)
         stat_id = (st.st_dev, st.st_ino)
     except OSError:
+        return None
+    if getattr(db, "file_identity", None) != stat_id:
+        return None
+    if entry_files is not None and (entry_files[0] is None or entry_files[0][:2] != stat_id):
         return None
     source_seq = _read_source_seq(db)
     if source_seq is None:
@@ -272,16 +323,21 @@ def _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source
     info = store.tx_cache_context(db)
     if info is None or store.write_version != entry_wv:
         return False
-    clean, cur_wv, _ = info
+    clean, cur_wv, entry_files = info
     if not clean or cur_wv != entry_wv:
         return False
     if _peek_external_version(store, db) != external_version:
         return False
     try:
         st = os.stat(db_path)
-        if (st.st_dev, st.st_ino) != stat_id:
-            return False
+        cur_stat_id = (st.st_dev, st.st_ino)
     except OSError:
+        return False
+    if cur_stat_id != stat_id:
+        return False
+    if getattr(db, "file_identity", None) != stat_id:
+        return False
+    if entry_files is not None and (entry_files[0] is None or entry_files[0][:2] != stat_id):
         return False
     return _read_source_seq(db) == source_seq
 

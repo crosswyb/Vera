@@ -527,6 +527,7 @@ class LiveStore:
         self._tx_local = threading.local()
         self._version_probe_lock = threading.RLock()
         self._probe_conn = None
+        self._probe_conn_file_id = None
         self._last_probe_dv = None
         self._invalidation_listeners = []
         self.external_version = 0
@@ -1118,34 +1119,77 @@ class LiveStore:
         except sqlite3.Error:
             return None
 
+    def _close_probe_conn(self):
+        probe = self._probe_conn
+        self._probe_conn = None
+        self._probe_conn_file_id = None
+        if probe is not None:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                pass
+
     def _read_probe_data_version(self):
-        if not self.path.exists():
+        try:
+            st = os.stat(self.path)
+            current_file_id = (st.st_dev, st.st_ino)
+        except OSError:
+            self._close_probe_conn()
+            self._last_probe_dv = None
+            return None
+        if self._probe_conn is not None and self._probe_conn_file_id != current_file_id:
+            self._close_probe_conn()
+            self._last_probe_dv = None
             return None
         try:
             if self._probe_conn is None:
                 conn = _ORIG_SQLITE_CONNECT(
                     self.path, timeout=2, isolation_level=None, check_same_thread=False
                 )
-                conn.execute("PRAGMA query_only=ON")
+                try:
+                    conn.execute("PRAGMA query_only=ON")
+                    row = conn.execute("PRAGMA data_version").fetchone()
+                    st_after = os.stat(self.path)
+                    if (st_after.st_dev, st_after.st_ino) != current_file_id:
+                        conn.close()
+                        self._last_probe_dv = None
+                        return None
+                except (OSError, sqlite3.Error):
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._last_probe_dv = None
+                    return None
                 self._probe_conn = conn
+                self._probe_conn_file_id = current_file_id
+                return int(row[0]) if row else None
             row = self._probe_conn.execute("PRAGMA data_version").fetchone()
             return int(row[0]) if row else None
         except sqlite3.Error:
-            if self._probe_conn is not None:
-                try:
-                    self._probe_conn.close()
-                except sqlite3.Error:
-                    pass
-                self._probe_conn = None
+            self._close_probe_conn()
+            self._last_probe_dv = None
             return None
 
     def sync_external_version(self):
         """Detect out-of-process SQLite commits via lightweight PRAGMA data_version."""
         with self._version_probe_lock:
+            had_probe = self._probe_conn is not None
+            old_file_id = self._probe_conn_file_id
             dv = self._read_probe_data_version()
             # Counter values from different connections are unrelated. If the
             # probe failed or was closed, invalidate both now and on reconnect.
             changed = dv is None or dv != self._last_probe_dv
+            if dv is None and had_probe and self._probe_conn is None:
+                try:
+                    st = os.stat(self.path)
+                    cur_id = (st.st_dev, st.st_ino)
+                except OSError:
+                    cur_id = None
+                if cur_id is not None and cur_id != old_file_id:
+                    # Atomic inode swap detected: reopen probe immediately on the new
+                    # inode while still treating this observation as an external change.
+                    dv = self._read_probe_data_version()
             self._last_probe_dv = dv
             if changed:
                 self.bump_write_version(external=True)
@@ -1244,6 +1288,7 @@ class LiveStore:
         with self._version_probe_lock:
             probe = self._probe_conn
             self._probe_conn = None
+            self._probe_conn_file_id = None
             self._last_probe_dv = None
         if probe is not None:
             try:
