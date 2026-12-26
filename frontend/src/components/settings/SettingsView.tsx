@@ -71,7 +71,7 @@ export function SettingsView(props: SettingsViewProps) {
   const obsidianAvailable = Boolean(
     isOwner &&
       nativeAvailable &&
-      (props.minutesV2Enabled === true || settings?.capabilities?.minutes_v2 === true),
+      (props.minutesV2Enabled ?? settings?.capabilities?.minutes_v2) === true,
   )
   const effectiveTab: SettingsTabKey =
     activeTab === 'output'

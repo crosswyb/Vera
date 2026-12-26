@@ -423,7 +423,14 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
       layoutPreference: 'a' as const,
       densityPreference: 'comfortable' as const,
       storageRefreshSeq: 0,
-      settings: { revision: 1, editable: true, model: {}, search: {}, speech: {} } as never,
+      settings: {
+        revision: 1,
+        editable: true,
+        capabilities: { minutes_v2: true },
+        model: {},
+        search: {},
+        speech: {},
+      } as never,
       onTabChange: vi.fn(),
       onSettingsUpdated: vi.fn(),
       onReloadSettings: vi.fn().mockResolvedValue(undefined),
@@ -434,7 +441,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
       onOpenSummaryRevision: vi.fn(),
     }
 
-    // Disabled -> falls back to 'start' wizard instead of blank body
+    // Disabled (even when cached settings.capabilities.minutes_v2 is true) -> fail-closed to 'start'
     const { rerender } = render(<SettingsView {...common} minutesV2Enabled={false} />)
     expect(screen.queryByText(/合成库/)).toBeNull()
     expect(screen.getByText('你想怎样使用真实交互？')).toBeVisible()
@@ -499,21 +506,150 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     expect(await screen.findByRole('button', { name: '同步到 Obsidian' })).toBeVisible()
   })
 
-  it('chains preview -> publish when unedited, but pauses on edited: true until user clicks 确认另存新版', async () => {
-    let simulateHandEdit = false
+  it('VaultSettings preserves legacy reordered outputs on pure template edit and syncs task format into VaultTemplateDesigner', async () => {
+    const legacyOrderedVault: Vault = {
+      ...v,
+      enabled: true,
+      paused: false,
+      auto: false,
+      shared: false,
+      quotes: false,
+      folder: '会议',
+      outputs: ['minutes', 'transcript', 'note'],
+      read_folders: [],
+      match_folders: [],
+      purposes: [],
+      folders: {},
+    }
+    const api = vi.fn(async (path: string, opts?: { method?: string }) =>
+      path === '/live/v2/vaults' && !opts?.method
+        ? {
+            vaults: [legacyOrderedVault],
+            templates: [
+              { id: 'project', label: '项目例会', sections: ['focus', 'actions'] },
+              { id: 'review', label: '评审复盘', sections: ['focus', 'decisions'] },
+            ],
+          }
+        : { vault: legacyOrderedVault },
+    )
+    render(<VaultSettings api={api as VaultApi} />)
+    await screen.findByText('已连接')
+
+    // Open advanced drawer, change template + outer task format, then apply inside VaultTemplateDesigner
+    fireEvent.click(button('模板与任务格式'))
+    fireEvent.change(screen.getByLabelText('纪要导出模板'), { target: { value: 'review' } })
+    fireEvent.change(screen.getByLabelText('待办任务格式'), { target: { value: 'plain' } })
+    fireEvent.click(screen.getByText('自定义标题、日期、属性、标签和任务样式'))
+    fireEvent.click(button('应用到本次设置草稿'))
+    expect(screen.getByText(/已更新本页草稿/)).toBeVisible()
+
+    // Pure template/layout edit with reordered legacy outputs must NOT trigger 400 or require visibility ack
+    expect(screen.queryByLabelText(/我已核对存入文件夹与导出范围/)).toBeNull()
+    const saveBtn = button('保存设置')
+    expect(saveBtn).toBeEnabled()
+    fireEvent.click(saveBtn)
+
+    await waitFor(() =>
+      expect(api).toHaveBeenCalledWith('/live/v2/vaults/v-fake', {
+        method: 'PUT',
+        body: expect.objectContaining({
+          outputs: ['minutes', 'transcript', 'note'],
+          template: 'review',
+          template_layout: expect.objectContaining({ tasks: 'plain' }),
+          ack_local_visibility: false,
+        }),
+      }),
+    )
+  })
+
+  it('VaultSettings requires ack_local_visibility when raw backend folder/auto differs from normalized values', async () => {
+    const weirdLegacyVault: Vault = {
+      ...v,
+      enabled: true,
+      paused: false,
+      shared: true,
+      auto: true,
+      folder: '',
+      outputs: ['minutes'],
+      read_folders: [],
+      match_folders: [],
+      purposes: [],
+      folders: {},
+    }
+    const api = vi.fn(async (path: string, opts?: { method?: string }) =>
+      path === '/live/v2/vaults' && !opts?.method ? { ...index, vaults: [weirdLegacyVault] } : { vault: weirdLegacyVault },
+    )
+    render(<VaultSettings api={api as VaultApi} />)
+    await screen.findByText('已连接')
+    // folder '' -> 'Vera' and auto true -> false differ from raw backend values -> consent checkbox MUST appear
+    const consentBox = screen.getByLabelText(/我已核对存入文件夹与导出范围/)
+    expect(button('保存设置')).toBeDisabled()
+    fireEvent.click(consentBox)
+    expect(button('保存设置')).toBeEnabled()
+    fireEvent.click(button('保存设置'))
+    await waitFor(() =>
+      expect(api).toHaveBeenCalledWith('/live/v2/vaults/v-fake', {
+        method: 'PUT',
+        body: expect.objectContaining({
+          folder: 'Vera',
+          shared: true,
+          auto: false,
+          ack_local_visibility: true,
+        }),
+      }),
+    )
+  })
+
+  it('chains preview -> publish when unedited, short-circuits unchanged with receipt, and pauses on hand-edited preview (edited flag or marker)', async () => {
+    type Mode = 'clean' | 'unchanged_edited' | 'edited_flag' | 'edited_marker_only'
+    let previewMode: Mode = 'clean'
     const api = vi.fn(async (path: string, opts?: { method?: string; body?: { mode?: string } }) => {
       if (path.includes('/minutes?')) return page
       if (path === '/live/v2/vaults') return { vaults: [{ ...v, outputs: ['minutes', 'note'] }], templates: [] }
       if (path.endsWith('/exports') && !opts?.method) return { items: [] }
       if (path.endsWith('/exports') && opts?.body?.mode === 'preview') {
+        if (previewMode === 'unchanged_edited') {
+          // Real backend contract: mode='preview' ALWAYS returns receipt even when all items are unchanged
+          return {
+            receipt: 'rcpt-unchanged-always-present',
+            items: [
+              {
+                id: 'art-same',
+                kind: 'minutes',
+                state: 'unchanged',
+                edited: true,
+                source_revision: 7,
+                path: '会议/试点-r1.md',
+              },
+              { kind: 'note', state: 'empty' },
+            ],
+          }
+        }
+        if (previewMode === 'edited_marker_only') {
+          return {
+            receipt: 'rcpt-marker',
+            items: [
+              {
+                kind: 'minutes',
+                state: 'preview',
+                path: '会议/试点-r2.md',
+                content: '---\nvera_rev: 2\n---\n\n# 试点 · 会议纪要\n\n> 上版有库内编辑，保留在原页，未自动合入。\n\n正文',
+              },
+            ],
+          }
+        }
         return {
-          receipt: simulateHandEdit ? 'rcpt-edited' : 'rcpt-clean',
+          receipt: previewMode === 'edited_flag' ? 'rcpt-edited' : 'rcpt-clean',
           items: [
             {
               kind: 'minutes',
               state: 'preview',
-              edited: simulateHandEdit,
+              edited: previewMode === 'edited_flag',
               path: '会议/试点-r2.md',
+              content:
+                previewMode === 'edited_flag'
+                  ? '---\nvera_rev: 2\n---\n\n> 上版有库内编辑，保留在原页，未自动合入。\n\n正文'
+                  : '---\nvera_rev: 1\n---\n\n正文',
             },
           ],
         }
@@ -526,7 +662,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
               id: 'art-out',
               kind: 'minutes',
               state: 'written',
-              edited: simulateHandEdit,
+              edited: previewMode === 'edited_flag' || previewMode === 'edited_marker_only',
               source_revision: 7,
               path: '会议/试点-r2.md',
             },
@@ -537,7 +673,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     })
 
     // 1. Clean preview -> immediately publishes without extra confirmation
-    const { unmount } = render(
+    const r1 = render(
       <MinutesWorkspace meetingId="m-clean" api={api as VaultApi} native={true} onLocate={() => {}} />,
     )
     fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
@@ -546,12 +682,29 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
       method: 'POST',
       body: { vault_id: 'v-fake', mode: 'publish', kinds: ['minutes', 'note'], receipt: 'rcpt-clean' },
     })
-    unmount()
+    r1.unmount()
 
-    // 2. Hand-edited preview -> MUST pause before publish until user confirms
+    // 2. All items unchanged/empty WITH non-empty receipt AND edited: true -> MUST short-circuit, zero publish, zero false confirm
     api.mockClear()
-    simulateHandEdit = true
-    render(
+    previewMode = 'unchanged_edited'
+    const r2 = render(
+      <MinutesWorkspace meetingId="m-same" api={api as VaultApi} native={true} onLocate={() => {}} />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
+    expect(await screen.findByText(/本版已是最新.*会议\/试点-r1\.md/)).toBeVisible()
+    expect(screen.getByRole('button', { name: /已同步 · 在 Obsidian 打开/ })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '确认另存新版' })).toBeNull()
+    expect(
+      api.mock.calls.filter(
+        ([p, o]) => p.endsWith('/exports') && (o as { body?: { mode?: string } })?.body?.mode === 'publish',
+      ),
+    ).toHaveLength(0)
+    r2.unmount()
+
+    // 3. Hand-edited preview (explicit edited: true) -> pauses until user clicks 确认另存新版
+    api.mockClear()
+    previewMode = 'edited_flag'
+    const r3 = render(
       <MinutesWorkspace meetingId="m-edited" api={api as VaultApi} native={true} onLocate={() => {}} />,
     )
     fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
@@ -568,6 +721,110 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
       method: 'POST',
       body: { vault_id: 'v-fake', mode: 'publish', kinds: ['minutes', 'note'], receipt: 'rcpt-edited' },
     })
+    r3.unmount()
+
+    // 4. Hand-edited preview (marker-only fallback without edited field) -> ALSO pauses until confirmed
+    api.mockClear()
+    previewMode = 'edited_marker_only'
+    render(
+      <MinutesWorkspace meetingId="m-marker" api={api as VaultApi} native={true} onLocate={() => {}} />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
+    expect(await screen.findByText(/检测到笔记库中已有手改内容.*会议\/试点-r2\.md/)).toBeVisible()
+    fireEvent.click(button('确认另存新版'))
+    expect(await screen.findByRole('button', { name: /已同步 · 在 Obsidian 打开/ })).toBeVisible()
+  })
+
+  it('keeps sync button unblocked across concurrent vera-vaults-changed, meeting switch, and in-flight revision bump', async () => {
+    let currentRev = 7
+    let resolvePreview: ((val: unknown) => void) | null = null
+    const api = vi.fn((path: string, opts?: { method?: string; body?: { mode?: string } }) => {
+      if (path.includes('/minutes?')) return Promise.resolve({ ...page, revision: currentRev })
+      if (path === '/live/v2/vaults') {
+        return Promise.resolve({ vaults: [{ ...v, outputs: ['minutes'] }], templates: [] })
+      }
+      if (path.endsWith('/exports') && !opts?.method) return Promise.resolve({ items: [] })
+      if (path.endsWith('/exports') && opts?.body?.mode === 'preview') {
+        return new Promise((resolve) => {
+          resolvePreview = resolve
+        })
+      }
+      if (path.endsWith('/exports') && opts?.body?.mode === 'publish') {
+        return Promise.resolve({
+          complete: true,
+          items: [
+            {
+              id: 'art-concurrent',
+              kind: 'minutes',
+              state: 'written',
+              source_revision: currentRev,
+              path: '会议/并发验证.md',
+            },
+          ],
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    // Case A: vera-vaults-changed fires while preview is in-flight -> must NOT lock syncBusy forever
+    const rA = render(
+      <MinutesWorkspace meetingId="m-race" api={api as VaultApi} native={true} onLocate={() => {}} />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
+    await waitFor(() => expect(resolvePreview).not.toBeNull())
+    expect(screen.getByRole('button', { name: '同步中…' })).toBeDisabled()
+
+    act(() => {
+      window.dispatchEvent(new Event('vera-vaults-changed'))
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    act(() => {
+      resolvePreview?.({
+        receipt: 'rcpt-race',
+        items: [{ kind: 'minutes', state: 'preview', path: '会议/并发验证.md' }],
+      })
+      resolvePreview = null
+    })
+    expect(await screen.findByRole('button', { name: /已同步 · 在 Obsidian 打开/ })).toBeVisible()
+    rA.unmount()
+
+    // Case B: page.revision bumps while preview is in-flight -> MUST abort chained publish and release syncBusy
+    api.mockClear()
+    currentRev = 7
+    const rB = render(
+      <MinutesWorkspace meetingId="m-rev-bump" api={api as VaultApi} native={true} onLocate={() => {}} />,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: '同步到 Obsidian' }))
+    await waitFor(() => expect(resolvePreview).not.toBeNull())
+
+    // Simulate page revision advancing to 8 via switching section while preview is still pending
+    currentRev = 8
+    fireEvent.click(button('全部工作'))
+    await screen.findByText(/本版完整 · 第 8 版/)
+
+    act(() => {
+      resolvePreview?.({
+        receipt: 'rcpt-stale-rev7',
+        items: [{ kind: 'minutes', state: 'preview', path: '会议/旧版.md' }],
+      })
+      resolvePreview = null
+    })
+    await waitFor(() => expect(screen.getByRole('button', { name: '同步到 Obsidian' })).toBeEnabled())
+    expect(
+      api.mock.calls.filter(
+        ([p, o]) => p.endsWith('/exports') && (o as { body?: { mode?: string } })?.body?.mode === 'publish',
+      ),
+    ).toHaveLength(0)
+
+    // Case C: switching meetingId while preview is in-flight immediately resets syncBusy
+    fireEvent.click(button('同步到 Obsidian'))
+    await waitFor(() => expect(resolvePreview).not.toBeNull())
+    rB.rerender(
+      <MinutesWorkspace meetingId="m-other" api={api as VaultApi} native={true} onLocate={() => {}} />,
+    )
+    expect(await screen.findByRole('button', { name: '同步到 Obsidian' })).toBeEnabled()
   })
 
   it('renders Review #11 basis_stale warning capsule on compact focus cards and PersonalBrief, and Review #12 field_revisions + undo', async () => {

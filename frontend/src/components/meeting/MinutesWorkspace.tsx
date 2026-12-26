@@ -197,7 +197,7 @@ interface Page {
   basis_stale?: boolean
   basis_digest?: string
   generation_issue?: {
-    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused'
+    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient'
     message?: string
     phase?: string
     first_span?: number
@@ -229,12 +229,23 @@ interface ExportArtifact {
   vault_id?: string
   kind: string
   path?: string
+  content?: string
   state: string
   rev?: number
   source_revision?: number
   revision?: number
   edited?: boolean
   message?: string
+}
+
+const HAND_EDIT_PREVIEW_MARKER = '\n> 上版有库内编辑，保留在原页，未自动合入。\n'
+
+function isHandEditedPreviewItem(item: ExportArtifact): boolean {
+  if (item.state !== 'preview') return false
+  return (
+    item.edited === true ||
+    (typeof item.content === 'string' && item.content.includes(HAND_EDIT_PREVIEW_MARKER))
+  )
 }
 
 interface SyncedArtifactState {
@@ -354,7 +365,22 @@ export function MinutesWorkspace({
   const [pendingConflict, setPendingConflict] = useState<PendingConflictState | null>(null)
   const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0)
   const seq = useRef(0)
-  const syncSeq = useRef(0)
+  const hydrateSeqRef = useRef(0)
+  const syncActionSeqRef = useRef(0)
+  const latestPageRef = useRef<{
+    meetingId: string
+    revision: number | undefined
+    complete: boolean | undefined
+  }>({
+    meetingId,
+    revision: page?.revision,
+    complete: page?.complete,
+  })
+  latestPageRef.current = {
+    meetingId,
+    revision: page?.revision,
+    complete: page?.complete,
+  }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const active = useRef(false)
   const lastPath = useRef('')
@@ -368,19 +394,27 @@ export function MinutesWorkspace({
     }
   }
 
+  function matchesLatestPage(targetMid: string, targetRevision: number): boolean {
+    const cur = latestPageRef.current
+    return cur.meetingId === targetMid && cur.revision === targetRevision && cur.complete === true
+  }
+
   useEffect(() => {
     active.current = true
     return () => {
       active.current = false
       clearPollTimer()
       ++seq.current
-      ++syncSeq.current
+      ++hydrateSeqRef.current
+      ++syncActionSeqRef.current
     }
   }, [])
 
   // Reset sync state immediately when meetingId changes
   useEffect(() => {
-    ++syncSeq.current
+    ++hydrateSeqRef.current
+    ++syncActionSeqRef.current
+    setSyncBusy(false)
     setSyncedArtifact(null)
     setPendingConflict(null)
     setSyncBanner(null)
@@ -452,6 +486,9 @@ export function MinutesWorkspace({
   )
   useEffect(() => {
     if (!canUseObsidian) {
+      ++hydrateSeqRef.current
+      ++syncActionSeqRef.current
+      setSyncBusy(false)
       setConnectedVault(null)
       setSyncedArtifact(null)
       setPendingConflict(null)
@@ -460,7 +497,7 @@ export function MinutesWorkspace({
     }
     let live = true
     const currentMid = meetingId
-    const hydrateId = ++syncSeq.current
+    const hydrateId = ++hydrateSeqRef.current
     void (async () => {
       try {
         const [vaultRes, exportRes] = await Promise.all([
@@ -469,7 +506,7 @@ export function MinutesWorkspace({
             items: [] as ExportArtifact[],
           })),
         ])
-        if (!live || hydrateId !== syncSeq.current) return
+        if (!live || hydrateId !== hydrateSeqRef.current) return
         const list = vaultRes.vaults ?? vaultRes.items ?? []
         const activeVault = list.find((v) => v.enabled && !v.paused) ?? null
         setConnectedVault(activeVault)
@@ -502,7 +539,7 @@ export function MinutesWorkspace({
           )
         }
       } catch {
-        if (live && hydrateId === syncSeq.current) {
+        if (live && hydrateId === hydrateSeqRef.current) {
           setVaultHydrated(true)
         }
       }
@@ -645,8 +682,14 @@ export function MinutesWorkspace({
     kinds: string[]
     receipt: string
     confirmedHandEdit: boolean
+    existingActionId?: number
   }) {
-    const reqId = ++syncSeq.current
+    if (!matchesLatestPage(opts.targetMid, opts.targetRevision)) {
+      setPendingConflict(null)
+      return
+    }
+    const reqId = opts.existingActionId ?? ++syncActionSeqRef.current
+    ++hydrateSeqRef.current
     setSyncBusy(true)
     setSyncBanner(null)
     try {
@@ -659,7 +702,14 @@ export function MinutesWorkspace({
           receipt: opts.receipt,
         },
       })
-      if (!active.current || reqId !== syncSeq.current) return
+      if (
+        !active.current ||
+        reqId !== syncActionSeqRef.current ||
+        latestPageRef.current.meetingId !== opts.targetMid
+      ) {
+        return
+      }
+      ++hydrateSeqRef.current
       setPendingConflict(null)
       const primary =
         published.items.find((i) => i.kind === 'minutes' && i.id) ??
@@ -681,7 +731,7 @@ export function MinutesWorkspace({
           artifactId: primary?.id,
           path: primary?.path,
         })
-      } else if (opts.confirmedHandEdit || published.items.some((i) => i.edited)) {
+      } else if (opts.confirmedHandEdit || published.items.some((i) => i.edited === true)) {
         setSyncBanner({
           tone: 'ok',
           text: `已保留库内手改原文件，并将新版另存为 ${primary?.path || '新版本'}。`,
@@ -699,12 +749,12 @@ export function MinutesWorkspace({
         })
       }
     } catch (e) {
-      if (active.current && reqId === syncSeq.current) {
+      if (active.current && reqId === syncActionSeqRef.current) {
         setPendingConflict(null)
         setSyncBanner({ tone: 'err', text: errorMessage(e) })
       }
     } finally {
-      if (active.current && reqId === syncSeq.current) {
+      if (active.current && reqId === syncActionSeqRef.current) {
         setSyncBusy(false)
       }
     }
@@ -714,13 +764,20 @@ export function MinutesWorkspace({
     if (syncBusy || readOnly || !native || !page?.complete) return
     const targetMid = meetingId
     const targetRevision = page.revision
-    const reqId = ++syncSeq.current
+    const reqId = ++syncActionSeqRef.current
+    ++hydrateSeqRef.current
     setSyncBusy(true)
     setSyncBanner(null)
     setPendingConflict(null)
     try {
       const idx = await api<VaultListCompat>('/live/v2/vaults', { fresh: true })
-      if (!active.current || reqId !== syncSeq.current) return
+      if (
+        !active.current ||
+        reqId !== syncActionSeqRef.current ||
+        !matchesLatestPage(targetMid, targetRevision)
+      ) {
+        return
+      }
       const list = idx.vaults ?? idx.items ?? []
       const vault = list.find((v) => v.enabled && !v.paused) ?? null
       setConnectedVault(vault)
@@ -744,7 +801,13 @@ export function MinutesWorkspace({
         method: 'POST',
         body: { vault_id: vault.id, mode: 'preview', kinds },
       })
-      if (!active.current || reqId !== syncSeq.current) return
+      if (
+        !active.current ||
+        reqId !== syncActionSeqRef.current ||
+        !matchesLatestPage(targetMid, targetRevision)
+      ) {
+        return
+      }
       const blockedItem = preview.items.find((i) => i.state === 'blocked')
       if (blockedItem) {
         setSyncBanner({
@@ -754,14 +817,20 @@ export function MinutesWorkspace({
         })
         return
       }
-      if (!preview.receipt) {
+      const hasPendingWrite = preview.items.some((i) => i.state === 'preview')
+      if (
+        !hasPendingWrite &&
+        preview.items.length > 0 &&
+        preview.items.every((i) => i.state === 'unchanged' || i.state === 'empty')
+      ) {
+        ++hydrateSeqRef.current
         const unchanged =
           preview.items.find((i) => i.kind === 'minutes' && i.state === 'unchanged' && i.id) ??
           preview.items.find((i) => i.state === 'unchanged' && i.id)
         if (unchanged?.id) {
           setSyncedArtifact({
             meetingId: targetMid,
-            revision: targetRevision,
+            revision: unchanged.source_revision ?? targetRevision,
             vaultId: vault.id,
             artifactId: unchanged.id,
             path: unchanged.path ?? '',
@@ -778,8 +847,12 @@ export function MinutesWorkspace({
         setSyncBanner({ tone: 'warn', text: '当前版本暂无可同步的新内容。' })
         return
       }
+      if (!preview.receipt) {
+        setSyncBanner({ tone: 'warn', text: '当前版本暂无可同步的新内容。' })
+        return
+      }
 
-      const editedItems = preview.items.filter((i) => i.edited === true)
+      const editedItems = preview.items.filter(isHandEditedPreviewItem)
       if (editedItems.length > 0) {
         setPendingConflict({
           meetingId: targetMid,
@@ -800,13 +873,14 @@ export function MinutesWorkspace({
         kinds,
         receipt: preview.receipt,
         confirmedHandEdit: false,
+        existingActionId: reqId,
       })
     } catch (e) {
-      if (active.current && reqId === syncSeq.current) {
+      if (active.current && reqId === syncActionSeqRef.current) {
         setSyncBanner({ tone: 'err', text: errorMessage(e) })
       }
     } finally {
-      if (active.current && reqId === syncSeq.current) {
+      if (active.current && reqId === syncActionSeqRef.current) {
         setSyncBusy(false)
       }
     }
@@ -914,7 +988,9 @@ export function MinutesWorkspace({
       </div>
 
       {/* Inline Hand-Edit Conflict Confirmation Bar (CB-5) */}
-      {pendingConflict && pendingConflict.meetingId === meetingId && (
+      {pendingConflict &&
+        pendingConflict.meetingId === meetingId &&
+        pendingConflict.revision === page?.revision && (
         <div
           role="alert"
           className="px-5 py-3 border-b border-[var(--line)] bg-[var(--warning-bg)] text-[var(--warning)] flex flex-wrap items-center justify-between gap-3 text-[12.5px]"

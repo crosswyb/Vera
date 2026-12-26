@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, BookOpen, ChevronDown, FolderOpen, RefreshCw } from 'lucide-react'
+import { BookOpen, ChevronDown, FolderOpen, RefreshCw } from 'lucide-react'
 import { postNative } from '../../lib/nativeBridge'
 import {
   message,
@@ -9,15 +9,11 @@ import {
   type VaultLayout,
   type VaultTemplate,
 } from '../../lib/vaultTypes'
-import { VaultRelocation } from '../meeting/VaultRelocation'
 import { VaultTemplateDesigner } from './VaultTemplateDesigner'
 
 type ExtendedVault = Vault & {
   label?: string
   short_id?: string
-  status?: string
-  relocation_meeting_id?: string
-  relocation_artifact_id?: string
 }
 
 type VaultListResponse = Partial<VaultIndex> & {
@@ -36,6 +32,10 @@ function sameStringSet(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false
   const setB = new Set(b)
   return a.every((x) => setB.has(x))
+}
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((x, idx) => x === b[idx])
 }
 
 function SettingToggleRow({
@@ -261,6 +261,7 @@ function VaultTwoCardEditor({
     v.template_layout && Object.keys(v.template_layout).length > 0 ? v.template_layout : undefined,
   )
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [designerSyncVersion, setDesignerSyncVersion] = useState(0)
   const [ack, setAck] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
@@ -268,26 +269,30 @@ function VaultTwoCardEditor({
 
   const displayName = v.name || v.label || 'Obsidian 笔记库'
   const shortId = v.short_id || v.id.slice(-6)
-  const vaultNotReady = Boolean(v.status && v.status !== 'ready')
   const folderTrimmed = folder.trim() || 'Vera'
   const effectiveAuto = shared ? false : auto
-  const nextOutputs = buildSelectedOutputs(includeNote, includeTranscript)
+  const rawNextOutputs = buildSelectedOutputs(includeNote, includeTranscript)
+  const savedOutputs = v.outputs ?? []
+  const submittedOutputs =
+    sameStringSet(rawNextOutputs, savedOutputs) && new Set(savedOutputs).size === savedOutputs.length
+      ? [...savedOutputs]
+      : rawNextOutputs
 
   const hasLegacyExtraGrants =
     (v.read_folders?.length ?? 0) > 0 ||
     (v.match_folders?.length ?? 0) > 0 ||
     (v.purposes?.length ?? 0) > 0 ||
     Object.keys(v.folders ?? {}).length > 0 ||
-    (v.outputs ?? []).some((k) => !['minutes', 'note', 'transcript'].includes(k))
+    savedOutputs.some((k) => !['minutes', 'note', 'transcript'].includes(k))
 
   const writeScopeChanged =
     !v.enabled ||
     Boolean(v.paused) ||
-    folderTrimmed !== (v.folder || 'Vera') ||
+    folderTrimmed !== (v.folder ?? '') ||
     shared !== Boolean(v.shared) ||
-    effectiveAuto !== (v.shared ? false : Boolean(v.auto)) ||
+    effectiveAuto !== Boolean(v.auto) ||
     quotes !== Boolean(v.quotes) ||
-    !sameStringSet(nextOutputs, v.outputs ?? [])
+    !sameStringList(submittedOutputs, savedOutputs)
 
   const savedLayoutJson = JSON.stringify(
     v.template_layout && Object.keys(v.template_layout).length > 0 ? v.template_layout : null,
@@ -316,6 +321,7 @@ function VaultTwoCardEditor({
       tasks: nextTasks,
     }
     setTemplateLayout({ ...base, tasks: nextTasks })
+    setDesignerSyncVersion((n) => n + 1)
     setFeedback(null)
   }
 
@@ -333,7 +339,7 @@ function VaultTwoCardEditor({
         knowledge_modes: {},
         shared,
         auto: effectiveAuto,
-        outputs: nextOutputs,
+        outputs: submittedOutputs,
         quotes,
         template,
         ...(templateLayout ? { template_layout: templateLayout } : {}),
@@ -372,17 +378,13 @@ function VaultTwoCardEditor({
 
   return (
     <div className="space-y-4">
-      {/* Card 1: Connection Status & Relocation Recovery */}
+      {/* Card 1: Connection Status */}
       <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden">
         <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-[15px] font-semibold text-[var(--text)]">{displayName}</h2>
-              {vaultNotReady ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium bg-[var(--warning-bg)] text-[var(--warning)] border border-[var(--warning-line)]">
-                  位置需重连
-                </span>
-              ) : v.enabled && !v.paused ? (
+              {v.enabled && !v.paused ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success-line)]">
                   <span className="w-1.5 h-1.5 rounded-full bg-current" />
                   已连接
@@ -417,31 +419,9 @@ function VaultTwoCardEditor({
           </div>
         </div>
 
-        {vaultNotReady && (
-          <div className="px-5 py-3.5 border-t border-[var(--line)] bg-[var(--warning-bg)] space-y-2 text-[12.5px]">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="inline-flex items-center gap-1.5 text-[var(--warning)] font-medium">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                库文件夹已被移动或重命名，请重新选择原目录恢复连接。
-              </span>
-              <button
-                type="button"
-                disabled={busy}
-                className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
-                onClick={() => postNative({ action: 'chooseObsidianVault' })}
-              >
-                重新定位库目录…
-              </button>
-            </div>
-            {v.relocation_meeting_id && v.relocation_artifact_id && (
-              <VaultRelocation
-                api={api}
-                v={v}
-                mid={v.relocation_meeting_id}
-                aid={v.relocation_artifact_id}
-                onChanged={onChanged}
-              />
-            )}
+        {v.paused && (
+          <div className="px-5 py-3 border-t border-[var(--line)] bg-[var(--warning-bg)] text-[var(--warning)] text-[12.5px]">
+            此笔记库当前已暂停写入；如目录位置已移动，请点右上角「更换库…」重新定位，或在下方核对设置后恢复启用。
           </div>
         )}
 
@@ -641,6 +621,7 @@ function VaultTwoCardEditor({
               </div>
 
               <VaultTemplateDesigner
+                key={designerSyncVersion}
                 value={templateLayout}
                 onApply={(layout) => {
                   setTemplateLayout(layout)
