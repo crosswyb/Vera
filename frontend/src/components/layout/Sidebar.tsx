@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import type { MeetingRecord, NativeState, RouteKind } from '../../lib/types'
 import { formatDurationCompactZh, meetingClock, meetingDurationInfo } from '../../lib/format'
+import { useLiveClock } from '../../hooks/useLiveClock'
 
 export interface SidebarProps {
   collapsed: boolean
@@ -26,11 +27,70 @@ export interface SidebarProps {
   recentIds: string[]
   nativeState: NativeState | null
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onNavigate: (route: RouteKind, meetingId?: string) => void
   onOpenNewMeeting: () => void
   onOpenImportAudio: () => void
 }
+
+const SidebarLiveStatus = memo(function SidebarLiveStatus({
+  meeting,
+  isCapturingLive,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingRecord
+  isCapturingLive: boolean
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const liveNowMs = useLiveClock(
+    meeting.state === 'active' && meeting.input_kind !== 'audio_file',
+    nowMs,
+  )
+  const liveDuration = meetingDurationInfo(meeting, serverOffsetMs, liveNowMs)
+  const liveStatusText = liveDuration
+    ? isCapturingLive && liveDuration.seconds !== null
+      ? `收音中 · ${meetingClock(liveDuration.seconds)}`
+      : liveDuration.label
+    : isCapturingLive
+      ? '收音中'
+      : '进行中'
+  return (
+    <div className="text-[12px] font-medium text-[var(--success)] tabular leading-tight mt-0.5 truncate">
+      {liveStatusText}
+    </div>
+  )
+})
+
+const SidebarRecentDuration = memo(function SidebarRecentDuration({
+  meeting,
+  isSelected,
+  serverOffsetMs,
+  nowMs,
+}: {
+  meeting: MeetingRecord
+  isSelected: boolean
+  serverOffsetMs: number
+  nowMs?: number
+}) {
+  const liveNowMs = useLiveClock(
+    meeting.state === 'active' && meeting.input_kind !== 'audio_file',
+    nowMs,
+  )
+  const dur = meetingDurationInfo(meeting, serverOffsetMs, liveNowMs)
+  const compactDur = formatDurationCompactZh(dur?.seconds)
+  if (!compactDur) return null
+  return (
+    <span
+      className={`text-[12px] tabular shrink-0 ${
+        isSelected ? 'text-[var(--accent-ink)]' : 'text-[var(--muted)]'
+      }`}
+    >
+      {compactDur}
+    </span>
+  )
+})
 
 interface NavRowProps {
   id?: string
@@ -131,21 +191,12 @@ export const Sidebar = memo(function Sidebar({
       bgRec.meetingId !== liveMeeting?.id,
   )
 
-  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, nowMs) : null
   const isLiveSelected = Boolean(liveMeeting && route === 'meeting' && activeMeetingId === liveMeeting.id)
   const isCapturingLive = Boolean(
     liveMeeting &&
       nativeState?.captureState === 'listening' &&
       (!nativeState.meetingId || nativeState.meetingId === liveMeeting.id),
   )
-
-  const liveStatusText = liveDuration
-    ? isCapturingLive && liveDuration.seconds !== null
-      ? `收音中 · ${meetingClock(liveDuration.seconds)}`
-      : liveDuration.label
-    : isCapturingLive
-      ? '收音中'
-      : '进行中'
 
   return (
     <aside
@@ -302,9 +353,12 @@ export const Sidebar = memo(function Sidebar({
                     >
                       {liveMeeting.title}
                     </div>
-                    <div className="text-[12px] font-medium text-[var(--success)] tabular leading-tight mt-0.5 truncate">
-                      {liveStatusText}
-                    </div>
+                    <SidebarLiveStatus
+                      meeting={liveMeeting}
+                      isCapturingLive={isCapturingLive}
+                      serverOffsetMs={serverOffsetMs}
+                      nowMs={nowMs}
+                    />
                   </div>
                   <ChevronRight
                     className={`w-3.5 h-3.5 shrink-0 ${
@@ -358,8 +412,6 @@ export const Sidebar = memo(function Sidebar({
             </div>
             <div className="space-y-0.5">
               {fallbackRecent.map((m) => {
-                const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
-                const compactDur = formatDurationCompactZh(dur?.seconds)
                 const isSelected = route === 'meeting' && activeMeetingId === m.id
                 return (
                   <NavRow
@@ -369,15 +421,12 @@ export const Sidebar = memo(function Sidebar({
                     icon={<AudioWaveform className="w-4 h-4" strokeWidth={1.6} />}
                     label={m.title}
                     trailing={
-                      compactDur ? (
-                        <span
-                          className={`text-[12px] tabular shrink-0 ${
-                            isSelected ? 'text-[var(--accent-ink)]' : 'text-[var(--muted)]'
-                          }`}
-                        >
-                          {compactDur}
-                        </span>
-                      ) : undefined
+                      <SidebarRecentDuration
+                        meeting={m}
+                        isSelected={isSelected}
+                        serverOffsetMs={serverOffsetMs}
+                        nowMs={nowMs}
+                      />
                     }
                     onClick={() => onNavigate('meeting', m.id)}
                   />

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import {
   GlassDialog,
@@ -9,6 +9,7 @@ import {
 import { ApiError } from '../../lib/api'
 import type { BusinessMemorySnapshot } from '../../lib/types'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 
 export type MemoryConfirmMode = { kind: 'enable'; futureRecipient?: string } | { kind: 'backfill' }
 
@@ -43,8 +44,12 @@ function BusinessMemoryConfirmDialogInner({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
+  const listScrollRef = useRef<HTMLDivElement | null>(null)
 
-  const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded && !m.requires_source_authorization)
+  const candidateMeetings = useMemo(
+    () => (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded && !m.requires_source_authorization),
+    [snapshot?.meetings, snapshot?.sources],
+  )
 
   const requestedFuture = mode?.kind === 'enable' && mode.futureRecipient === recipientId
   const existingFuture = mode?.kind === 'enable' && snapshot?.recipient_match === true && snapshot.learning_consent === true
@@ -63,16 +68,38 @@ function BusinessMemoryConfirmDialogInner({
     }
   }, [open, mode?.kind, recipientId, requestedFuture, existingFuture, existingArchive, existingHistory])
 
-  const filtered = candidateMeetings.filter(
-    (m) => !search.trim() || m.title.toLowerCase().includes(search.trim().toLowerCase()),
+  const trimmedSearch = search.trim().toLowerCase()
+  const filtered = useMemo(
+    () => (trimmedSearch ? candidateMeetings.filter((m) => m.title.toLowerCase().includes(trimmedSearch)) : candidateMeetings),
+    [candidateMeetings, trimmedSearch],
   )
 
-  const selectedWords = candidateMeetings
-    .filter((m) => selectedIds.includes(m.meeting_id))
-    .reduce((sum, m) => sum + (m.words ?? m.transcript_chars ?? 0), 0)
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+
+  const selectedWords = useMemo(() => {
+    if (selectedSet.size === 0) return 0
+    let sum = 0
+    for (let i = 0; i < candidateMeetings.length; i++) {
+      const m = candidateMeetings[i]
+      if (selectedSet.has(m.meeting_id)) {
+        sum += m.words ?? m.transcript_chars ?? 0
+      }
+    }
+    return sum
+  }, [candidateMeetings, selectedSet])
+
+  const virtual = useVirtualWindow({
+    count: filtered.length,
+    estimateSize: 32,
+    scrollRef: listScrollRef,
+    overscan: 8,
+    threshold: 40,
+    resetKey: `${recipientId}:${trimmedSearch}`,
+    viewportHeightOverride: 176,
+  })
 
   const toggleId = (id: string) => {
-    setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id])
+    setSelectedIds(selectedSet.has(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id])
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -249,21 +276,31 @@ function BusinessMemoryConfirmDialogInner({
                     placeholder="筛选往期会议名称…"
                     className="mac-field"
                   />
-                  <div className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5">
-                    {filtered.map((m) => (
+                  <div
+                    ref={listScrollRef}
+                    data-glass-skip=""
+                    className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5"
+                  >
+                    {virtual.paddingTop > 0 && (
+                      <div aria-hidden="true" style={{ height: virtual.paddingTop }} />
+                    )}
+                    {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => (
                       <label
                         key={m.meeting_id}
                         className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--nav-hover)] cursor-pointer text-[12.5px] select-none"
                       >
                         <input
                           type="checkbox"
-                          checked={selectedIds.includes(m.meeting_id)}
+                          checked={selectedSet.has(m.meeting_id)}
                           onChange={() => toggleId(m.meeting_id)}
                           className="mac-checkbox"
                         />
                         <span className="truncate flex-1 text-[var(--text)]">{m.title}</span>
                       </label>
                     ))}
+                    {virtual.paddingBottom > 0 && (
+                      <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+                    )}
                   </div>
                   <p className="text-[12px] text-[var(--muted)] tabular">
                     已选 {selectedIds.length} 场{selectedWords > 0 ? ` · 约 ${selectedWords} 字` : ''}

@@ -31,6 +31,7 @@ import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS 
 import { hasActiveSummaryTermCorrection } from '../meeting/questionPresentation'
 import { postNative } from '../../lib/nativeBridge'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+import { useLiveClock } from '../../hooks/useLiveClock'
 
 function SheetHeader({
   title,
@@ -88,11 +89,15 @@ function MeetingInfoDialogInner({
   snapshotFailed?: boolean
   detectionPending?: boolean
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   lastSyncLabel: string
 }) {
   const meeting = snapshot?.meeting
-  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, nowMs) : null
+  const liveNowMs = useLiveClock(
+    Boolean(open && meeting?.state === 'active' && meeting.input_kind !== 'audio_file'),
+    nowMs,
+  )
+  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, liveNowMs) : null
   const detection = detectionStatus(snapshot, snapshotFailed, detectionPending)
   const focusRef = useQuietDialogFocus(open)
 

@@ -304,8 +304,6 @@ describe('50WH Frontend Rendering, Virtualization, Layout Skip & Root Isolation'
             themePreference="light"
             layout="a"
             nativeState={nativeState}
-            serverOffsetMs={0}
-            nowMs={1_765_000_000_000}
             searchQuery=""
             searchInputRef={searchRef}
             meetingSearchResult={null}
