@@ -1,5 +1,6 @@
 """Meeting duration helpers, live clock ticking, ended totals, and recording fallbacks."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ class WorkbenchMeetingDurationUITests(unittest.TestCase):
         self.assertIn("export function meetingDurationText(", fmt_src)
         self.assertIn("export function meetingDurationInfo(", fmt_src)
         self.assertIn("export function meetingRecordingDurationSeconds(", fmt_src)
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

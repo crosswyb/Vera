@@ -89,7 +89,7 @@ def main():
     root = args.state_dir.resolve()
     root.mkdir(parents=True, mode=0o700)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     endpoint = "http://127.0.0.1:" + str(provider.server_port)
     os.environ.update(ZSJH_LIVE_MODEL_PROVIDER="deepseek", ZSJH_LIVE_MODEL_ENDPOINT=endpoint,
         ZSJH_LIVE_MODEL_NAME="ui-fixture-model", ZSJH_LIVE_MODEL_API_KEY="local-model-fixture",
@@ -107,7 +107,7 @@ def main():
     server = make_server("127.0.0.1", 0, app, threaded=True, request_handler=QuietRequests)
     print(json.dumps({"url": "http://127.0.0.1:" + str(server.server_port) + "/workbench", "provider": endpoint}), flush=True)
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.01)
     except KeyboardInterrupt:
         pass
     finally:

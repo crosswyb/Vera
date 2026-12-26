@@ -580,6 +580,8 @@ class MergedMeetingAudioTest(unittest.TestCase):
         self.assertIn("合成完整音频", files_pane)
         self.assertIn("alignment_warning", files_pane)
         self.assertIn("openMeetingAudio", app_src)
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

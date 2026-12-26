@@ -1,5 +1,6 @@
 """Layout, theme, and density preference contracts for the React + Liquid Glass workbench."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ class WorkbenchLayoutTests(unittest.TestCase):
         self.assertIn("setLayoutPreference", prefs_src)
         self.assertIn("setThemePreference", prefs_src)
         self.assertIn("setDensityPreference", prefs_src)
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

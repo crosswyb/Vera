@@ -74,7 +74,7 @@ def main():
 
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     provider.daemon_threads = True
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory(prefix="zsjh-notes-") as directory:
             root = Path(directory)

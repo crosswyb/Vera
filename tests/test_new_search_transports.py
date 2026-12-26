@@ -265,7 +265,7 @@ class ProviderTransportTests(unittest.TestCase):
                         active[0]-=1
 
         server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
-        worker=threading.Thread(target=server.serve_forever,daemon=True)
+        worker=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":0.01},daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)

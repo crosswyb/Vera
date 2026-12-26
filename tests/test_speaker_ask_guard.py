@@ -18,7 +18,7 @@ class SpeakerAskGuardTest(unittest.TestCase):
     def setUp(self):
         self.provider = ThreadingHTTPServer(("127.0.0.1",0),ask_harness.CaptureModel)
         self.provider.calls,self.provider.on_call=[],None
-        thread=threading.Thread(target=self.provider.serve_forever,daemon=True)
+        thread=threading.Thread(target=self.provider.serve_forever,kwargs={"poll_interval":0.01},daemon=True)
         thread.start()
         self.addCleanup(self.provider.server_close)
         self.addCleanup(self.provider.shutdown)

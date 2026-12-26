@@ -49,7 +49,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.model.calls, self.model.on_call = [], self.fixture_reply
         self.model_reply = self.default_reply
-        worker = threading.Thread(target=self.model.serve_forever, daemon=True)
+        worker = threading.Thread(target=self.model.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
         self.addCleanup(self.model.server_close)
         self.addCleanup(self.model.shutdown)

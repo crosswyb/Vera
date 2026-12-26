@@ -55,7 +55,7 @@ class ArtifactJourney(unittest.TestCase):
         self.addCleanup(other.shutdown)
         other.calls, other.payloads = [], []
         other.on_call = lambda prompt: {"card_ids": [1]}
-        Thread(target=other.serve_forever, daemon=True).start()
+        Thread(target=other.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         settings = self.wb.provider_settings
         with settings.lock:
             candidate = settings.current.model_copy(update={"revision":settings.current.revision+1, "model":

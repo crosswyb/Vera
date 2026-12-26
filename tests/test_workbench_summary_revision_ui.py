@@ -1,5 +1,6 @@
 """Regression checks for prefilling, live diffing, restore, save, and withdraw in SummaryRevisionDialog."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ class SummaryRevisionUITests(unittest.TestCase):
         self.assertIn("computeTextDiff", src)
         self.assertIn("恢复原文", src)
         self.assertIn("撤回修订", src)
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

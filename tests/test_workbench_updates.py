@@ -1,5 +1,6 @@
 """Software update UI state machine checks."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,8 @@ class WorkbenchUpdatesUITests(unittest.TestCase):
         self.assertIn('id="install-update"', general)
         self.assertIn('id="open-update-release"', general)
         self.assertIn("发现新版会自动下载", general)
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

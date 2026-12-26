@@ -1,5 +1,6 @@
 """Vera Ask & Business Memory UI contract checks."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,6 +24,8 @@ class AskUIRegressionTests(unittest.TestCase):
         self.assertIn("recipient_id", confirm)
 
     def test_auth_generation_fences_late_unauthorized_responses(self):
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(

@@ -50,7 +50,7 @@ class AskIntegration(unittest.TestCase):
         provider = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.provider = provider
         provider.calls, provider.on_call = [], None
-        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(provider.server_close)
         self.addCleanup(provider.shutdown)
         self.addCleanup(patch.stopall)
@@ -147,7 +147,7 @@ class AskIntegration(unittest.TestCase):
     def test_selected_alternative_contacts_only_its_actual_service(self):
         alternative = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         alternative.calls, alternative.payloads, alternative.on_call = [], [], None
-        threading.Thread(target=alternative.serve_forever, daemon=True).start()
+        threading.Thread(target=alternative.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(alternative.server_close)
         self.addCleanup(alternative.shutdown)
         settings = self.app.extensions["workbench_settings"]
