@@ -2240,7 +2240,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
             if old_model != new_model:
                 self.business_memory.invalidate_source(db, m)
-            return m
+        self._notify_work()
+        return m
 
     def utterance(self, principal, mid, value):
         now = time.time()
@@ -4265,16 +4266,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if m["coordinator_state"] == "retry_wait" and time.time() < retry.get("next_at", 0):
                     continue
                 cursor_seq = m["coordinator_cursor"]
+                importing = m.get("input_kind") == "audio_file"
+                unread_fetch_limit = (IMPORT_MAX_SEGMENTS + 1) if importing else (COORDINATOR_CATCHUP_SEGMENTS + 1)
                 unread = [
                     json.loads(r[0]) for r in db.execute(
                         """SELECT s.data FROM wb_segment_meta AS sm
                            JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
                            WHERE sm.meeting_id=? AND sm.type='transcript.final'
                              AND sm.transcript_disputed=0 AND sm.event_seq>?
-                           ORDER BY sm.event_seq ASC""",
-                        (m["id"], cursor_seq),
+                           ORDER BY sm.event_seq ASC LIMIT ?""",
+                        (m["id"], cursor_seq, unread_fetch_limit),
                     )
                 ]
+                has_more_unread = len(unread) == unread_fetch_limit
                 ctx_fetch_limit = 36 if m["mode"] != "demo" else COORDINATOR_MAX_CONTEXT_SEGMENTS
                 context_tail = [
                     json.loads(r[0]) for r in db.execute(
@@ -4287,7 +4291,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     )
                 ][::-1]
                 segments = context_tail + unread
-                importing = m.get("input_kind") == "audio_file"
+                tail_latest = None
+
+                def _recent_tail():
+                    nonlocal tail_latest
+                    if tail_latest is None:
+                        if not has_more_unread:
+                            tail_latest = ()
+                        else:
+                            tail_latest = [
+                                json.loads(r[0]) for r in db.execute(
+                                    """SELECT s.data FROM wb_segment_meta AS sm
+                                       JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                                       WHERE sm.meeting_id=? AND sm.type='transcript.final'
+                                         AND sm.transcript_disputed=0 AND sm.event_seq>?
+                                       ORDER BY sm.event_seq DESC LIMIT 16""",
+                                    (m["id"], cursor_seq),
+                                )
+                            ]
+                    return tail_latest
+
                 epochs = m.get("capture_epochs") or {}
                 capture_open = m["state"] == "active" and (
                     not epochs or any(ep.get("state") not in CAPTURE_SAVED for ep in epochs.values())
@@ -4305,15 +4328,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     # Let short fragments coalesce, but do not hold a tail longer
                     # than three seconds. EOF bypasses this wait entirely.
                     if sum(len(s["text"]) for s in unread) < IMPORT_MIN_CHARACTERS and time.time() - unread[0]["received_at"] < 3:
-                        continue
+                        if not has_more_unread or db.execute(
+                            """SELECT COALESCE(SUM(text_len), 0) FROM wb_segment_meta
+                               WHERE meeting_id=? AND type='transcript.final'
+                                 AND transcript_disputed=0 AND event_seq>?""",
+                            (m["id"], cursor_seq),
+                        ).fetchone()[0] < IMPORT_MIN_CHARACTERS:
+                            continue
                 elif not importing and m["mode"] != "demo" and segments:
                     now_ts = time.time()
                     debounce = self.capabilities.get("debounce_seconds", 0.65)
                     if m["state"] == "active":
-                        latest_first_ts = max(min(s.get("first_received_at", s["received_at"]), s["received_at"]) for s in segments)
                         max_debounce_hold = 3.5 if dual_pass_live else 3
-                        if now_ts - latest_first_ts < debounce and now_ts - m.get("pending_since", 0) < max_debounce_hold:
-                            continue
+                        if now_ts - m.get("pending_since", 0) < max_debounce_hold:
+                            ts_pool = (*segments, *_recent_tail()) if has_more_unread else segments
+                            latest_first_ts = max(min(s.get("first_received_at", s["received_at"]), s["received_at"]) for s in ts_pool)
+                            if now_ts - latest_first_ts < debounce:
+                                continue
                     refinement_hold = (
                         self.capabilities.get("refinement_hold_seconds", 1.5 if (dual_pass_live and debounce > 0) else 1.2)
                         if capture_open
@@ -4366,9 +4397,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 unread[0].get("first_received_at", unread[0]["received_at"]),
                                 unread[0]["received_at"],
                             )
+                            unread_ts_pool = (*unread, *_recent_tail()) if has_more_unread else unread
                             latest_unread_ts = max(
                                 min(s.get("first_received_at", s["received_at"]), s["received_at"])
-                                for s in unread
+                                for s in unread_ts_pool
                             )
                             if (
                                 now_ts - latest_unread_ts < coalesce_hold
@@ -4456,13 +4488,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     new_size += len(s["text"])
                 cursor = batch[-1]["event_seq"] if len(batch) < len(unread) else m["semantic_seq"]
                 if batch and m['mode'] != 'demo':
+                    # distinct_utterances processes strictly in ascending event_seq order;
+                    # unread segments after batch[-1] can never retroactively dedup context or batch.
                     target_ids = {s['id'] for s in context} | {s['id'] for s in batch}
+                    dedup_source = context_tail + batch
                     starts = [s['audio_start_ms'] for s in (*context, *batch) if isinstance(s.get('audio_start_ms'), (int, float))]
-                    if starts and len(segments) > len(target_ids) + 32:
+                    ends = [s['audio_end_ms'] for s in (*context, *batch) if isinstance(s.get('audio_end_ms'), (int, float))]
+                    if starts and ends and len(dedup_source) > len(target_ids) + 32:
                         floor_ms = min(starts) - 60_000
-                        window = [s for s in segments if s['id'] in target_ids or (s.get('audio_end_ms') or 0) > floor_ms]
+                        ceil_ms = max(ends) + 60_000
+                        window = [
+                            s for s in dedup_source
+                            if s['id'] in target_ids
+                            or (
+                                (s.get('audio_end_ms') or 0) > floor_ms
+                                and (s['audio_start_ms'] if isinstance(s.get('audio_start_ms'), (int, float)) else 0) < ceil_ms
+                            )
+                        ]
                     else:
-                        window = segments
+                        window = dedup_source
                     kept = {s['id'] for s in distinct_utterances(window)}
                     context = [s for s in context if s['id'] in kept]
                     batch = [s for s in batch if s['id'] in kept]
@@ -4562,44 +4606,88 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             )
             for m in meetings:
                 cursor = m.get("refiner_cursor", 0)
-                unread_all = [
-                    json.loads(r[0]) for r in db.execute(
-                        """SELECT s.data FROM wb_segment_meta AS sm
+                now_refiner_ts = time.time()
+                page_cursor = cursor
+                last_seen_seq = cursor
+                batch = []
+                has_pending_refinement = False
+                exhausted = False
+                page_size = 16
+                while len(batch) < 3:
+                    rows = db.execute(
+                        """SELECT sm.event_seq, s.data FROM wb_segment_meta AS sm
                            JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
                            WHERE sm.meeting_id=? AND sm.type='transcript.final'
                              AND sm.transcript_disputed=0 AND sm.event_seq>?
-                           ORDER BY sm.event_seq ASC""",
-                        (m["id"], cursor),
-                    )
-                ]
-                if not unread_all:
+                           ORDER BY sm.event_seq ASC LIMIT ?""",
+                        (m["id"], page_cursor, page_size),
+                    ).fetchall()
+                    if not rows:
+                        exhausted = True
+                        break
+                    for seq, raw in rows:
+                        last_seen_seq = seq
+                        s = json.loads(raw)
+                        if (
+                            s.get("asr_state") == "pending_refinement"
+                            and now_refiner_ts - min(s.get("first_received_at", s.get("received_at", 0)), s.get("received_at", 0)) < 15.0
+                        ):
+                            has_pending_refinement = True
+                            break
+                        if (
+                            not s.get("manually_corrected")
+                            and not s.get("asr_refined")
+                            and s.get("provider") != "qwen_local"
+                            and len(s["text"].strip()) >= 4
+                        ):
+                            batch.append(s)
+                            if len(batch) >= 3:
+                                break
+                    if has_pending_refinement:
+                        break
+                    if len(batch) >= 3:
+                        if len(rows) < page_size and last_seen_seq == rows[-1][0]:
+                            exhausted = True
+                        break
+                    if len(rows) < page_size:
+                        exhausted = True
+                        break
+                    page_cursor = rows[-1][0]
+                    page_size = 64
+                if last_seen_seq == cursor and not batch:
                     continue
-                now_refiner_ts = time.time()
-                if any(
-                    s.get("asr_state") == "pending_refinement"
-                    and now_refiner_ts - min(s.get("first_received_at", s.get("received_at", 0)), s.get("received_at", 0)) < 15.0
-                    for s in unread_all
-                ):
+                if not has_pending_refinement and not exhausted:
+                    for (raw_tail,) in db.execute(
+                        """SELECT s.data FROM (
+                               SELECT id FROM wb_segment_meta
+                               WHERE meeting_id=? AND type='transcript.final'
+                                 AND transcript_disputed=0 AND event_seq>?
+                               ORDER BY event_seq DESC LIMIT 32
+                           ) AS tail
+                           JOIN records AS s ON s.kind='wb_segment' AND s.id=tail.id
+                           WHERE json_extract(s.data,'$.asr_state')='pending_refinement'""",
+                        (m["id"], last_seen_seq),
+                    ):
+                        s_tail = json.loads(raw_tail)
+                        if (
+                            now_refiner_ts
+                            - min(s_tail.get("first_received_at", s_tail.get("received_at", 0)), s_tail.get("received_at", 0))
+                            < 15.0
+                        ):
+                            has_pending_refinement = True
+                            break
+                if has_pending_refinement:
                     continue
-                unread = [
-                    s for s in unread_all
-                    if not s.get("manually_corrected")
-                    and not s.get("asr_refined")
-                    and s.get("provider") != "qwen_local"
-                    and len(s["text"].strip()) >= 4
-                ]
-                if not unread:
-                    m["refiner_cursor"] = unread_all[-1]["event_seq"]
+                if not batch:
+                    m["refiner_cursor"] = last_seen_seq
                     self._save(db, m)
                     continue
-                batch = unread[:3]
                 running_seg_ids = {
                     ref["segment_id"]
                     for (raw_q,) in db.execute(
-                        """SELECT data FROM records
-                           WHERE kind='wb_question'
-                             AND json_extract(data,'$.meeting_id')=?
-                             AND json_extract(data,'$.state')='running'""",
+                        """SELECT q.data FROM wb_question_meta AS qm
+                           JOIN records AS q ON q.kind='wb_question' AND q.id=qm.id
+                           WHERE qm.meeting_id=? AND qm.state='running'""",
                         (m["id"],),
                     )
                     for q in (json.loads(raw_q),)

@@ -426,12 +426,16 @@ def register_workbench(app, store):
                 )
                 if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
                     return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
-            value = wb.business_memory.settings(g.member, recipient["recipient_id"])
-            response = jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
+            raw_body, value_ask_available = wb.business_memory.settings_json(
+                g.member,
+                recipient["recipient_id"],
+                extra_fields={"recipient": recipient, "model_enabled": bool(caps["model_enabled"])},
+            )
+            response = Response(raw_body, mimetype="application/json")
             if is_get and etag_before:
                 store.sync_external_version()
                 if (wb._home_version == ver_before
-                        and value["artifact_ask_available"] == ask_available
+                        and value_ask_available == ask_available
                         and wb.business_memory._artifact_ask_available() == ask_available):
                     response.headers["ETag"] = etag_before
             return response
@@ -452,7 +456,8 @@ def register_workbench(app, store):
                                              learn_completed=value.learn_completed,
                                              learn_future=value.learn_future,
                                              allow_archive_sources=value.allow_archive_sources,
-                                             connection=db, artifact_contract=value.artifact_contract)
+                                             connection=db, artifact_contract=value.artifact_contract,
+                                             include_view=False)
             return workbench_business_memory()
 
     @app.post("/live/v2/settings/business-memory/backfill")
@@ -462,7 +467,8 @@ def register_workbench(app, store):
         with settings.lock:
             recipient = memory_recipient(value.recipient_id, enabled=True)
             wb.business_memory.backfill(g.member, recipient["recipient_id"], value.meeting_ids,
-                                       allow_archive_sources=value.allow_archive_sources is True)
+                                       allow_archive_sources=value.allow_archive_sources is True,
+                                       include_view=False)
             return workbench_business_memory()
 
     @app.post("/live/v2/settings/business-memory/recheck")
@@ -478,7 +484,8 @@ def register_workbench(app, store):
         value = body(BusinessMemoryLearningControl)
         with settings.lock:
             recipient = memory_recipient(value.recipient_id, enabled=True)
-            wb.business_memory.control_learning(g.member, recipient["recipient_id"], value.action)
+            wb.business_memory.control_learning(g.member, recipient["recipient_id"], value.action,
+                                                include_view=False)
             return workbench_business_memory()
 
     @app.put("/live/v2/settings/business-memory/meetings/<mid>")

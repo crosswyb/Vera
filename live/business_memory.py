@@ -1,5 +1,6 @@
 """Personal meeting knowledge and its source-bound learning and use permissions."""
 
+import bisect
 import hashlib
 import json
 import os
@@ -57,6 +58,29 @@ _MEMORY_EPOCH_SQL = f"""
         (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
          AND name IN ({",".join("?" for _ in _MEMORY_EPOCH_TRIGGERS)})) = {len(_MEMORY_EPOCH_TRIGGERS)}
 """
+_SEG_EPOCH_TRIGGERS = ("trg_bm_seg_epoch_ins", "trg_bm_seg_epoch_upd", "trg_bm_seg_epoch_del")
+_SEG_META_TRIGGERS = ("trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5")
+_VIEW_RECORD_TRIGGERS = _MEMORY_EPOCH_TRIGGERS + _SEG_META_TRIGGERS
+_VIEW_CACHE_EPOCHS_SQL = f"""
+    SELECT m.token, s.token
+    FROM wb_business_memory_epoch AS m
+    JOIN wb_bm_seg_epoch AS s ON s.id=1
+    WHERE m.id=1
+      AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+           AND name IN ({",".join("?" for _ in _VIEW_RECORD_TRIGGERS)})) = {len(_VIEW_RECORD_TRIGGERS)}
+      AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='wb_segment_meta'
+           AND name IN ({",".join("?" for _ in _SEG_EPOCH_TRIGGERS)})) = {len(_SEG_EPOCH_TRIGGERS)}
+"""
+_VIEW_CACHE_EPOCHS_PARAMS = _VIEW_RECORD_TRIGGERS + _SEG_EPOCH_TRIGGERS
+_SEG_STATS_EPOCH_SQL = f"""
+    SELECT token FROM wb_bm_seg_epoch WHERE id=1
+      AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+           AND name IN ({",".join("?" for _ in _SEG_META_TRIGGERS)})) = {len(_SEG_META_TRIGGERS)}
+      AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='wb_segment_meta'
+           AND name IN ({",".join("?" for _ in _SEG_EPOCH_TRIGGERS)})) = {len(_SEG_EPOCH_TRIGGERS)}
+"""
+_SEG_STATS_EPOCH_PARAMS = _SEG_META_TRIGGERS + _SEG_EPOCH_TRIGGERS
+_UNSET = object()
 _NON_ASCII_NON_CJK_RE = re.compile(r"[^\x00-\x7f\u4e00-\u9fff]")
 # Non-content receipts for finished artifacts. These never grant access to original meetings.
 _ARTIFACT_SOURCE = "wb_memory_artifact_source"
@@ -66,6 +90,17 @@ _FINAL_DECISION_CUE = re.compile(
     r"最终(?:确认|决定|定为)|(?:那|就)按.{1,30}(?:执行|办理)|"
     r"大家照办|就这么定|(?:大家|各位)(?:就)?(?:按|照).{1,30}(?:走|执行|办)"
 )
+_REVIEW_AMENDMENTS_RE = re.compile(
+    r"改口|顺序反|前面说反|推翻|刚才.{0,28}(?:改|错|反|不算|最终)|"
+    r"(?:前面|之前|原先).{0,28}(?:不再|作废|不用|改为|改成)|"
+    r"(?:最终|实际).{0,20}(?:改为|改成)|更正一下"
+)
+_REVIEW_CUE_RE = re.compile(_REVIEW_AMENDMENTS_RE.pattern + "|" + _FINAL_DECISION_CUE.pattern)
+_REVIEW_CUE_ANCHOR_RE = re.compile(
+    r"改口|顺序反|前面说反|推翻|刚才|前面|之前|原先|改为|改成|更正一下|最终|那按|就按|照办|就这么定|大家|各位"
+)
+_ASCII_TERM_RE = re.compile(r"[\x00-\x7f]+")
+_HAS_NUM_OP_RE = re.compile(r"[<>≤≥=+%\d]")
 _MODEL_ERROR = {"request_failed", "outcome_unknown", "interrupted", "stopped", "invalid_output", "review_limit"}
 _SCOPED_RETRY_ERRORS = _MODEL_ERROR | {"retry_authorization_changed", "evidence_unavailable", "collection_limit"}
 _MAX_CONTEXT_CHARS = 900
@@ -515,6 +550,8 @@ class BusinessMemory:
         self.store = workbench.store
         self._view_cache_lock = threading.Lock()
         self._view_cache = {}
+        self._seg_stats_cache_lock = threading.Lock()
+        self._seg_stats_cache = None
         self._hotwords_cache_lock = threading.Lock()
         self._hotwords_cache = {}
         with self.store.transaction() as db:
@@ -554,6 +591,29 @@ class BusinessMemory:
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 token TEXT NOT NULL)""")
             db.execute("INSERT OR IGNORE INTO wb_business_memory_epoch(id, token) VALUES (1, lower(hex(randomblob(8))))")
+            db.execute("""CREATE TABLE IF NOT EXISTS wb_bm_seg_epoch (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                token TEXT NOT NULL)""")
+            db.execute("INSERT OR IGNORE INTO wb_bm_seg_epoch(id, token) VALUES (1, lower(hex(randomblob(8))))")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_epoch_ins
+                AFTER INSERT ON wb_segment_meta
+                WHEN NEW.type='transcript.final' AND NEW.transcript_disputed=0
+                BEGIN
+                  UPDATE wb_bm_seg_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_epoch_upd
+                AFTER UPDATE ON wb_segment_meta
+                WHEN (OLD.type='transcript.final' AND OLD.transcript_disputed=0)
+                  OR (NEW.type='transcript.final' AND NEW.transcript_disputed=0)
+                BEGIN
+                  UPDATE wb_bm_seg_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_epoch_del
+                AFTER DELETE ON wb_segment_meta
+                WHEN OLD.type='transcript.final' AND OLD.transcript_disputed=0
+                BEGIN
+                  UPDATE wb_bm_seg_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
 
             # Older binaries know only the raw source/settings rows. These two
             # additive triggers preserve deletion and revocation while downgraded.
@@ -1157,6 +1217,45 @@ class BusinessMemory:
         return row[0] if row else None
 
     @staticmethod
+    def _view_cache_epochs(db):
+        row = db.execute(_VIEW_CACHE_EPOCHS_SQL, _VIEW_CACHE_EPOCHS_PARAMS).fetchone()
+        return (row[0], row[1]) if row else (None, None)
+
+    @staticmethod
+    def _seg_stats_epoch(db):
+        row = db.execute(_SEG_STATS_EPOCH_SQL, _SEG_STATS_EPOCH_PARAMS).fetchone()
+        return row[0] if row else None
+
+    def _cached_view_segment_stats(self, db, *, seg_epoch=_UNSET, ext_ver=None, expected_version=None):
+        if seg_epoch is _UNSET:
+            seg_epoch = self._seg_stats_epoch(db)
+        if seg_epoch is not None:
+            if ext_ver is None:
+                self.store.sync_external_version()
+                cur_ext = getattr(self.store, "external_version", 0)
+            else:
+                cur_ext = ext_ver
+            with self._seg_stats_cache_lock:
+                cached = self._seg_stats_cache
+                if cached is not None and cached[0] == cur_ext and cached[1] == seg_epoch:
+                    return cached[2]
+        stats = self._view_segment_stats(db)
+        if (
+            expected_version is not None
+            and seg_epoch is not None
+            and ext_ver is not None
+            and self.store.sync_external_version() == expected_version
+            and getattr(self.store, "external_version", 0) == ext_ver
+        ):
+            with self._seg_stats_cache_lock:
+                if (
+                    self.store.write_version == expected_version
+                    and getattr(self.store, "external_version", 0) == ext_ver
+                ):
+                    self._seg_stats_cache = (ext_ver, seg_epoch, stats)
+        return stats
+
+    @staticmethod
     def _view_segment_stats(db):
         # Per-meeting totals are part of the settings response. Aggregate
         # changes in different meetings can cancel each other out.
@@ -1454,10 +1553,12 @@ class BusinessMemory:
             return self.wb.memory_learning_sources(db, meeting)
         return {"version": "", "summary_hints": [], "manual_revisions": [], "verification_hints": []}
 
-    def _quality_snapshot(self, db, meeting, config):
-        key = _entry_key(meeting["project_id"], meeting["id"])
-        source = self._read(db, _SOURCE, key) or {}
-        return {**self._snapshot(db, meeting),
+    def _quality_snapshot(self, db, meeting, config, *, base_refs=None, source=None):
+        if source is None:
+            key = _entry_key(meeting["project_id"], meeting["id"])
+            source = self._read(db, _SOURCE, key) or {}
+        base = base_refs if base_refs is not None else self._snapshot(db, meeting)
+        return {**base,
                 "archive_version": source.get("archive_version", "initial") if source.get("allow_archive_sources") else "",
                 "corrections_version": config.get("corrections_version", "")}
 
@@ -1790,7 +1891,8 @@ class BusinessMemory:
                     self.store._put(db, _JOB, key, job)
 
     def configure(self, principal, recipient_id, enabled, *, realtime=False, history=False,
-                  learn_completed=None, learn_future=None, allow_archive_sources=None, connection=None, artifact_contract=None):
+                  learn_completed=None, learn_future=None, allow_archive_sources=None, connection=None,
+                  artifact_contract=None, include_view=True):
         with (nullcontext(connection) if connection is not None else self.store.transaction()) as db:
             project = self._owner(db, principal)
             config = self._config(db, project)
@@ -1845,7 +1947,7 @@ class BusinessMemory:
                 elif config["recipient_id"] and config["recipient_id"] != recipient_id and learn_completed is None:
                     settings["learn_future"] = False
                 if not archive_grants and all(config.get(key) == value for key, value in settings.items()):
-                    return self._view(db, project, recipient_id)
+                    return self._view(db, project, recipient_id) if include_view else None
                 same_active_period = config["enabled"] and config["recipient_id"] == recipient_id
                 enabling_future = settings.get("learn_future") is True and not (
                     same_active_period and config.get("learn_future") is True
@@ -1866,7 +1968,7 @@ class BusinessMemory:
                 if allow_archive_sources is False:
                     config["allow_archive_sources"] = False
             else:
-                return self._view(db, project, recipient_id)
+                return self._view(db, project, recipient_id) if include_view else None
             self.store._put(db, _SETTINGS, project, config)
             for key, source in archive_grants:
                 mid = key.split(":", 1)[1]
@@ -1916,7 +2018,7 @@ class BusinessMemory:
                         job["paused_by_user"] = True
                     job.update(epoch=config["epoch"], status="queued" if resume else "paused", lease="", dispatched=False)
                     self.store._put(db, _JOB, key, job)
-            view = self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id) if include_view else None
         if hasattr(self.wb, "_notify_work"):
             self.wb._notify_work()
         return view
@@ -1956,7 +2058,7 @@ class BusinessMemory:
             self.store._put(db, _SOURCE, key, source)
             return {"excluded": True}
 
-    def backfill(self, principal, recipient_id, meeting_ids, *, allow_archive_sources=False):
+    def backfill(self, principal, recipient_id, meeting_ids, *, allow_archive_sources=False, include_view=True):
         with self.store.transaction() as db:
             project = self._owner(db, principal)
             config = self._config(db, project)
@@ -1964,39 +2066,94 @@ class BusinessMemory:
             require(0 < len(meeting_ids) <= 60, "请选择 1～60 场会议", 400)
             require(not allow_archive_sources or self._quality_trial(), "当前版本不支持学习纪要修订", 409)
             require(not config.get("learning_paused"), "学习队列已暂停；补学不会恢复队列", 409)
+            unique_mids = list(dict.fromkeys(meeting_ids))
+            keys = [project + ":" + mid for mid in unique_mids]
+            mid_ph = ",".join("?" for _ in unique_mids)
+            meetings_map = {}
+            for mid, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_meeting' AND id IN ({mid_ph})",
+                unique_mids,
+            ):
+                m_row = json.loads(raw)
+                if m_row.get("project_id") == project:
+                    meetings_map[mid] = m_row
+            sources_map, jobs_map = {}, {}
+            for kind, key, raw in db.execute(
+                f"SELECT kind, id, data FROM records WHERE kind IN (?,?) AND id IN ({mid_ph})",
+                (_SOURCE, _JOB, *keys),
+            ):
+                if kind == _SOURCE:
+                    sources_map[key] = json.loads(raw)
+                else:
+                    jobs_map[key] = json.loads(raw)
+            seg_snaps = {}
+            seg_epoch = self._seg_stats_epoch(db)
+            if seg_epoch is not None:
+                self.store.sync_external_version()
+                cur_ext = getattr(self.store, "external_version", 0)
+                with self._seg_stats_cache_lock:
+                    cached_stats = self._seg_stats_cache
+                    if cached_stats is not None and cached_stats[0] == cur_ext and cached_stats[1] == seg_epoch:
+                        stats_dict = cached_stats[2]
+                        for mid in unique_mids:
+                            total, last_seq, _ = stats_dict.get(mid, (0, 0, 0))
+                            seg_snaps[mid] = (total, last_seq)
+            if not seg_snaps:
+                for mid, cnt, max_seq in db.execute(
+                    f"""SELECT meeting_id, COUNT(*), COALESCE(MAX(event_seq), 0)
+                        FROM wb_segment_meta
+                        WHERE meeting_id IN ({mid_ph}) AND type='transcript.final' AND transcript_disputed=0
+                        GROUP BY meeting_id""",
+                    unique_mids,
+                ):
+                    seg_snaps[mid] = (int(cnt or 0), int(max_seq or 0))
+            quality_trial = self._quality_trial()
             selected = []
-            for mid in dict.fromkeys(meeting_ids):
-                meeting = self._meeting(db, project, mid)
+            for mid in unique_mids:
+                meeting = meetings_map.get(mid)
                 require(meeting and meeting["state"] == "ended" and meeting.get("mode") != "demo",
                         "只可补学已完成的会议", 409)
                 key = project + ":" + mid
-                source = self._read(db, _SOURCE, key)
+                source = sources_map.get(key)
                 require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
-                require(not (source and source.get("reopen_id") and self._quality_trial()),
+                require(not (source and source.get("reopen_id") and quality_trial),
                         "请在本场学习状态中核对学习范围并单独授权", 409)
-                existing = self._read(db, _JOB, key)
+                existing = jobs_map.get(key)
                 if existing and existing.get("recipient_id") == recipient_id and (
                         self._requires_scoped_retry(existing)
                         or existing.get("scoped_retry") and existing.get("status") in {"queued", "running", "paused"}):
                     raise LiveError("本场上次学习未完成，请在本场学习状态中确认重发，不会自动补学", 409)
                 if existing and existing.get("recipient_id") != recipient_id:
                     require(existing.get("status") != "running", "上一接收方任务尚未停止，未提交所选补学", 409)
-                refs = self._snapshot(db, meeting)
+                total, last_seq = seg_snaps.get(mid, (0, 0))
+                refs = {
+                    "transcript_epoch": meeting.get("transcript_revision_epoch", 0),
+                    "total": total,
+                    "last_seq": last_seq,
+                }
                 require(refs["total"], "所选会议暂无定稿转写", 409)
-                selected.append((key, meeting, refs, bool(existing and existing.get("recipient_id") != recipient_id)))
-            for key, meeting, refs, new_recipient in selected:
-                self._authorize_source(db, key, meeting, config, allow_archive_sources=allow_archive_sources)
-                self._schedule(db, key, meeting, config, refs, explicit=True, recipient_backfill=True)
+                selected.append((key, meeting, refs, source, existing, bool(existing and existing.get("recipient_id") != recipient_id)))
+            for key, meeting, refs, source, existing, new_recipient in selected:
+                updated_source = self._authorize_source(
+                    db, key, meeting, config,
+                    allow_archive_sources=allow_archive_sources,
+                    existing_source=source,
+                )
+                self._schedule(
+                    db, key, meeting, config, refs,
+                    explicit=True, recipient_backfill=True,
+                    prefetched_source=updated_source, prefetched_job=existing,
+                )
                 if new_recipient:
                     replacement = self._read(db, _JOB, key)
                     require(replacement and replacement.get("recipient_id") == recipient_id and replacement["status"] == "queued",
                             "未能为当前接收方建立补学任务，请刷新后核对", 409)
-            view = self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id) if include_view else None
         if hasattr(self.wb, "_notify_work"):
             self.wb._notify_work()
         return view
 
-    def control_learning(self, principal, recipient_id, action):
+    def control_learning(self, principal, recipient_id, action, *, include_view=True):
         """Pause, resume, or immediately stop background learning without disabling memory usage."""
         require(action in {"pause", "resume", "stop"}, "不支持的学习队列操作", 400)
         with self.store.transaction() as db:
@@ -2041,15 +2198,16 @@ class BusinessMemory:
                         self.store._put(db, _JOB, key, job)
                     # An interrupted delivery is not just a paused, unsent task.
                     # Only the per-meeting, current-scope retry receipt may restart it.
-            view = self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id) if include_view else None
         if not paused and hasattr(self.wb, "_notify_work"):
             self.wb._notify_work()
         return view
 
-    def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False):
-        source = self._read(db, _SOURCE, key)
+    def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False,
+                          existing_source=_UNSET):
+        source = self._read(db, _SOURCE, key) if existing_source is _UNSET else existing_source
         if automatic and source and source.get("reopen_id"):
-            return
+            return source
         if not self._source_allowed(source, config, meeting) or not source.get("grant_id"):
             source = {"recipient_id": config["recipient_id"], "excluded": False, "automatic": automatic,
                       "permission": self._permission(meeting), "grant_id": uuid4().hex}
@@ -2064,6 +2222,7 @@ class BusinessMemory:
             source["archive_revisions_version"] = self._revisions_version(archive)
         self.store._put(db, _SOURCE, key, source)
         self._remember_source_receipt(db, key, meeting, source)
+        return source
 
     def schedule(self, db, meeting, *, history_backfill=False):
         """Called after archiving finalized speech, inside the same transaction."""
@@ -2126,16 +2285,20 @@ class BusinessMemory:
                 "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
     def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False,
-                  recipient_backfill=False, reopen_confirmed=False, history_backfill=False):
+                  recipient_backfill=False, reopen_confirmed=False, history_backfill=False,
+                  prefetched_source=_UNSET, prefetched_job=_UNSET):
         is_backfill = bool(history_backfill or recipient_backfill)
         meeting_ended_at = float(meeting.get("ended_at") or meeting.get("created_at") or 0)
         revision = self._learning_revision()
+        if prefetched_source is not _UNSET and prefetched_job is not _UNSET:
+            old, source = prefetched_job, prefetched_source
+        else:
+            records = {kind: json.loads(data) for kind, data in db.execute(
+                "SELECT kind,data FROM records WHERE kind IN (?,?) AND id=?", (_JOB, _SOURCE, key)
+            )}
+            old, source = records.get(_JOB), records.get(_SOURCE)
         if revision == QUALITY_REVISION and "archive_version" not in refs:
-            refs = self._quality_snapshot(db, meeting, config)
-        records = {kind: json.loads(data) for kind, data in db.execute(
-            "SELECT kind,data FROM records WHERE kind IN (?,?) AND id=?", (_JOB, _SOURCE, key)
-        )}
-        old, source = records.get(_JOB), records.get(_SOURCE)
+            refs = self._quality_snapshot(db, meeting, config, base_refs=refs, source=source or {})
         same_recipient = old and old["recipient_id"] == config["recipient_id"]
         fresh_recipient = bool(recipient_backfill and old and not same_recipient and old.get("status") != "running")
         if self._requires_scoped_retry(old) and not (scoped_retry or fresh_recipient):
@@ -2779,6 +2942,7 @@ class BusinessMemory:
             return None
         index = job.get("review_index", 0)
         ordered = None
+        review_index_cache = None
         while index < len(candidates):
             candidate = candidates[index]
             if candidate.get("outcome", "pending") != "pending":
@@ -2791,7 +2955,8 @@ class BusinessMemory:
                     AND json_extract(data,'$.type')='transcript.final'
                     AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
                     key=self._discussion_position)
-            segments = self._review_segments(ordered, candidate, revisions)
+                review_index_cache = self._build_review_index(ordered)
+            segments = self._review_segments(ordered, candidate, revisions, _precomputed=review_index_cache)
             if segments:
                 job.update(status="running", leased_phase="review", lease=uuid4().hex, dispatched=False,
                            deadline=now + _LEASE_SECONDS, review_index=index)
@@ -2827,23 +2992,78 @@ class BusinessMemory:
                     refs.append(number)
         return refs if candidate.get("topic_hints") else refs[:4]
 
-    def _review_segments(self, ordered, candidate, revisions):
+    @staticmethod
+    def _build_review_index(ordered):
+        seg_id_to_idx = {}
+        cue_indices = []
+        total_chars = 0
+        for i, segment in enumerate(ordered):
+            seg_id_to_idx[segment["segment_id"]] = i
+            text = segment["text"]
+            total_chars += len(text)
+            if _REVIEW_CUE_ANCHOR_RE.search(text) and _REVIEW_CUE_RE.search(text):
+                cue_indices.append(i)
+        return {
+            "seg_id_to_idx": seg_id_to_idx,
+            "cue_indices": cue_indices,
+            "total_chars": total_chars,
+        }
+
+    @staticmethod
+    def _compile_term_matcher(terms):
+        folded_terms = []
+        canon_terms = []
+        for term in terms:
+            t_fold = folded(term)
+            if t_fold:
+                t_fold_norm = folded(t_fold)
+                ascii_re = (
+                    re.compile(r"(?<![a-z0-9])" + re.escape(t_fold_norm) + r"(?![a-z0-9])")
+                    if _ASCII_TERM_RE.fullmatch(t_fold_norm)
+                    else None
+                )
+                folded_terms.append((t_fold, ascii_re))
+            if not term.isascii() and not _HAS_NUM_OP_RE.search(term):
+                c_term = _canonical(term)
+                if len(c_term) >= 3:
+                    canon_terms.append(c_term)
+        if not folded_terms and not canon_terms:
+            return lambda _text: False
+
+        def matches(text):
+            f_text = folded(text)
+            for t_fold, ascii_re in folded_terms:
+                if t_fold in f_text:
+                    if ascii_re is None or ascii_re.search(f_text) is not None:
+                        return True
+            if canon_terms:
+                c_text = "".join(ch for ch in f_text if ch.isalnum())
+                for c_term in canon_terms:
+                    if c_term in c_text:
+                        return True
+            return False
+
+        return matches
+
+    def _review_segments(self, ordered, candidate, revisions, *, _precomputed=None):
         terms = list(dict.fromkeys(term for draft in candidate.get("topic_hints", [candidate["draft"]])
                                   for term in (draft.get("subject", ""), draft.get("key", ""),
                                                *draft.get("aliases", [])) if term))
+        matches_terms = self._compile_term_matcher(terms)
         direct = set(candidate["segment_ids"])
-        primary = {i for i, segment in enumerate(ordered) if segment["segment_id"] in direct}
+        if _precomputed is not None:
+            seg_id_to_idx = _precomputed["seg_id_to_idx"]
+            primary = {seg_id_to_idx[sid] for sid in direct if sid in seg_id_to_idx}
+        else:
+            primary = {i for i, segment in enumerate(ordered) if segment["segment_id"] in direct}
         # Include adjacent turns because they frequently contain a pronoun or a
         # correction. Keep a bounded local window so a generic subject cannot
         # pull the entire long meeting into one review request.
-        amendments = re.compile(
-            r"改口|顺序反|前面说反|推翻|刚才.{0,28}(?:改|错|反|不算|最终)|"
-            r"(?:前面|之前|原先).{0,28}(?:不再|作废|不用|改为|改成)|"
-            r"(?:最终|实际).{0,20}(?:改为|改成)|更正一下")
         first_evidence = min(primary, default=-1)
+        manual_anchors = set(candidate.get("manual_anchors", ()))
         manual = [revision for revision in revisions
-                  if revision["anchor"] in candidate.get("manual_anchors", [])
-                  or any(_has(word, revision["text"]) for word in terms)]
+                  if revision["anchor"] in manual_anchors
+                  or matches_terms(revision["text"])]
 
         direct_anchors = {(kind, source) for kind, source, *_ in candidate.get("evidence_anchors", [])}
         cited = {i for i in primary if ("transcript", ordered[i]["segment_id"]) in direct_anchors}
@@ -2852,6 +3072,8 @@ class BusinessMemory:
         if used > REVIEW_INPUT_CHARS:
             return None
 
+        n_ordered = len(ordered)
+
         def priority_indices():
             if primary:
                 anchors = sorted(primary)
@@ -2859,48 +3081,83 @@ class BusinessMemory:
                 # Summary-only candidates have no transcript segment IDs. Use
                 # the first few matching turns as anchors instead of falling
                 # back to the whole meeting.
-                anchors = [i for i, segment in enumerate(ordered)
-                           if any(_has(term, segment["text"]) for term in terms)][:3]
+                anchors = []
+                for i, segment in enumerate(ordered):
+                    if matches_terms(segment["text"]):
+                        anchors.append(i)
+                        if len(anchors) >= 3:
+                            break
             focused = set()
             for anchor in anchors:
                 focused.update(range(max(0, anchor - REVIEW_CONTEXT_RADIUS),
-                                     min(len(ordered), anchor + REVIEW_CONTEXT_RADIUS + 1)))
+                                     min(n_ordered, anchor + REVIEW_CONTEXT_RADIUS + 1)))
             # Prefer turns close to the evidence, then a few late correction or
             # final-decision turns, then the tail as a last-resort tie-breaker.
-            local_terms = {i for i, segment in enumerate(ordered)
-                           if any(_has(term, segment["text"]) for term in terms)
-                           and any(abs(i - anchor) <= REVIEW_CONTEXT_RADIUS * 3 for anchor in anchors)}
-            cue_indices = [i for i, segment in enumerate(ordered)
-                           if i > first_evidence and (amendments.search(segment["text"])
-                                                      or _FINAL_DECISION_CUE.search(segment["text"]))]
-            same_topic_cues = [i for i in cue_indices
-                               if any(_has(term, ordered[i]["text"]) for term in terms)]
-            other_cues = [i for i in cue_indices if i not in same_topic_cues]
-            tail = range(max(0, len(ordered) - REVIEW_CONTEXT_RADIUS), len(ordered))
+            local_radius = REVIEW_CONTEXT_RADIUS * 3
+            local_candidates = set()
+            for anchor in anchors:
+                local_candidates.update(range(max(0, anchor - local_radius),
+                                              min(n_ordered, anchor + local_radius + 1)))
+            local_terms = {i for i in local_candidates - focused if matches_terms(ordered[i]["text"])}
+            if _precomputed is not None:
+                all_cues = _precomputed["cue_indices"]
+                start_pos = bisect.bisect_right(all_cues, first_evidence)
+                cue_indices = all_cues[start_pos:]
+            else:
+                start_i = max(0, first_evidence + 1)
+                cue_indices = [
+                    i for i in range(start_i, n_ordered)
+                    if _REVIEW_CUE_ANCHOR_RE.search(ordered[i]["text"])
+                    and _REVIEW_CUE_RE.search(ordered[i]["text"])
+                ]
+            same_topic_cues = []
+            other_cues = []
+            for i in cue_indices:
+                if matches_terms(ordered[i]["text"]):
+                    same_topic_cues.append(i)
+                else:
+                    other_cues.append(i)
+            tail = range(max(0, n_ordered - REVIEW_CONTEXT_RADIUS), n_ordered)
             return [*reversed(same_topic_cues[-REVIEW_MAX_FINAL_CUES:]), *sorted(cited, reverse=True), *sorted(primary),
                     *sorted(focused | local_terms),
                     *other_cues[-REVIEW_MAX_FINAL_CUES:], *tail]
 
         priorities = priority_indices()
         selected_indices = []
+        selected_set = set()
         for index in priorities:
-            if index in selected_indices:
+            if index in selected_set:
                 continue
             length = len(ordered[index]["text"])
             if used + length <= REVIEW_INPUT_CHARS:
                 selected_indices.append(index)
+                selected_set.add(index)
                 used += length
-        if not cited.issubset(selected_indices):
+        if not cited.issubset(selected_set):
             # Losing a nominated source can hide a change of scope or a late
             # reversal from both the writer and the independent reviewer.
             return None
-        if primary and not primary.intersection(selected_indices) and not selected_manual:
+        if primary and not primary.intersection(selected_set) and not selected_manual:
             return None
         # Only use the whole sequence when it fits; the bounded path above is
         # intentionally local for long meetings.
-        if sum(len(segment["text"]) for segment in ordered) + sum(len(r["text"]) for r in manual) <= REVIEW_INPUT_CHARS:
-            selected_indices = list(range(len(ordered)))
-            used = sum(len(segment["text"]) for segment in ordered) + sum(len(r["text"]) for r in selected_manual)
+        manual_chars = sum(len(r["text"]) for r in manual)
+        if _precomputed is not None:
+            ordered_chars = _precomputed["total_chars"]
+            all_fit = ordered_chars + manual_chars <= REVIEW_INPUT_CHARS
+        else:
+            budget = REVIEW_INPUT_CHARS - manual_chars
+            ordered_chars = 0
+            all_fit = budget >= 0
+            if all_fit:
+                for segment in ordered:
+                    ordered_chars += len(segment["text"])
+                    if ordered_chars > budget:
+                        all_fit = False
+                        break
+        if all_fit:
+            selected_indices = list(range(n_ordered))
+            used = ordered_chars + sum(len(r["text"]) for r in selected_manual)
         for revision in manual:
             if revision in selected_manual:
                 continue
@@ -4139,37 +4396,45 @@ class BusinessMemory:
         ])
         return view
 
-    def _view(self, db, project, recipient_id, *, expected_version=None):
+    def _view(self, db, project, recipient_id, *, expected_version=None, raw_json_out=False):
         quality_view = self._quality_trial()
         today = _today()
         artifact_ask_available = self._artifact_ask_available()
         # Decouple _view_cache from unrelated in-process store.write_version bumps.
         # trg_bm_epoch_* + trg_bm_epoch_v2_* cover all memory/meeting/dirty-seg writes;
-        # _view_segment_stats covers transcript_chars on active/unreferenced meetings;
+        # wb_bm_seg_epoch (via trg_bm_seg_epoch_* on wb_segment_meta) tracks final
+        # non-disputed segment mutations in O(1) without scanning wb_segment_meta;
         # store.sync_external_version() -> external_version covers out-of-process writes
         # (even if triggers were bypassed or epoch tokens were reset by a legacy client).
         cache_key = (project, recipient_id, quality_view, today)
         cache_ver = None
         ext_ver = None
-        seg_stats = None
-        bm_epoch = self._hotwords_epoch(db, for_cache=True) if expected_version is not None else None
-        if bm_epoch is not None and self.store.sync_external_version() == expected_version:
+        seg_epoch = _UNSET
+        if expected_version is not None:
+            bm_epoch, seg_epoch = self._view_cache_epochs(db)
+        else:
+            bm_epoch = None
+        if bm_epoch is not None and seg_epoch is not None and self.store.sync_external_version() == expected_version:
             ext_ver = getattr(self.store, "external_version", 0)
-            seg_stats = self._view_segment_stats(db)
-            cache_ver = (ext_ver, bm_epoch, seg_stats, artifact_ask_available)
-            raw_json = None
+            cache_ver = (ext_ver, bm_epoch, seg_epoch, artifact_ask_available)
+            raw_bytes = None
             with self._view_cache_lock:
                 cached = self._view_cache.get(cache_key)
                 if cached is not None and cached[0] == cache_ver:
-                    raw_json = cached[1]
+                    raw_bytes = cached[1]
                     # Refresh LRU recency
                     self._view_cache.pop(cache_key, None)
                     self._view_cache[cache_key] = cached
-            if raw_json is not None:
-                return json.loads(raw_json)
+            if raw_bytes is not None:
+                if raw_json_out:
+                    return raw_bytes, artifact_ask_available
+                return json.loads(raw_bytes)
         config = self._config(db, project)
         prefix, upper = project + ":", project + ";"
         memo = self._new_memo()
+        seg_stats = self._cached_view_segment_stats(
+            db, seg_epoch=seg_epoch, ext_ver=ext_ver, expected_version=expected_version
+        )
         all_meetings, seg_stats = self._preload_project_validation_caches(
             db, project, memo, include_snapshots=True, seg_stats=seg_stats
         )
@@ -4318,13 +4583,14 @@ class BusinessMemory:
                    "scanning_history": bool(config.get("learn_completed") and config.get("scan_after") is not None),
                    "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
                    "entries": entries, "sources": sources}
+        raw_bytes = None
         if (cache_ver is not None
                 and self.store.sync_external_version() == expected_version
                 and getattr(self.store, "external_version", 0) == ext_ver
                 and self._artifact_ask_available() == cache_ver[3]
                 and self._quality_trial() == quality_view
                 and _today() == today):
-            raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             with self._view_cache_lock:
                 if (self.store.write_version == expected_version
                         and getattr(self.store, "external_version", 0) == ext_ver
@@ -4335,7 +4601,11 @@ class BusinessMemory:
                     self._view_cache.pop(cache_key, None)
                     while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:
                         self._view_cache.pop(next(iter(self._view_cache)))
-                    self._view_cache[cache_key] = (cache_ver, raw_json)
+                    self._view_cache[cache_key] = (cache_ver, raw_bytes)
+        if raw_json_out:
+            if raw_bytes is None:
+                raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return raw_bytes, artifact_ask_available
         return payload
 
     def settings(self, principal, recipient_id):
@@ -4343,6 +4613,21 @@ class BusinessMemory:
         with self.store.read_transaction() as db:
             project = self._owner(db, principal)
             return self._view(db, project, recipient_id, expected_version=expected_version)
+
+    def settings_json(self, principal, recipient_id, *, extra_fields=None):
+        expected_version = self.store.sync_external_version()
+        with self.store.read_transaction() as db:
+            project = self._owner(db, principal)
+            raw_bytes, ask_available = self._view(
+                db, project, recipient_id, expected_version=expected_version, raw_json_out=True
+            )
+        if extra_fields:
+            extra_bytes = json.dumps(extra_fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(raw_bytes) <= 2:
+                raw_bytes = extra_bytes
+            else:
+                raw_bytes = raw_bytes[:-1] + b"," + extra_bytes[1:]
+        return raw_bytes, ask_available
 
     @staticmethod
     def _artifact_claim(entry):
