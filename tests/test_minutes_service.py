@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from live.minutes_pipeline import generate, ScanPage
+from live.minutes_service import page_callbacks
 from live.store import LiveError
 from live.workbench_contracts import NewMeeting, Utterance
 from tests.workbench_search_fixture import create_app
@@ -25,6 +26,7 @@ class MinutesServiceTests(unittest.TestCase):
             },
         )
         self.wb = self.app.extensions["workbench"]
+        self.addCleanup(self.wb.store.close)
         seed = self.wb.store.seed(fixture=True)
         self.owner, self.member, _, self.agent = [
             self.wb.store.authenticate(m["token"]) for m in seed["members"]
@@ -214,6 +216,107 @@ class MinutesServiceTests(unittest.TestCase):
                         (self.mid,),
                     ).fetchone()[0],
                 )
+
+    def _set_public_result(self, *, stale=False, qid="public", generation=1):
+        with self.wb.store.transaction() as db:
+            segment = self.wb._items(db, "wb_segment", self.mid)[0]
+            q = dict(
+                id=qid, project_id=self.owner["project_id"], meeting_id=self.mid,
+                state="completed", version=1, generation=generation, basis_stale=stale,
+                title="合成工作流的公开依据", evidence_need="public",
+                detection_context="meeting", answer_context="no_memory",
+                source_refs=[{"segment_id": segment["id"], "revision": 1}],
+                result={"evidence_status": "supported",
+                        "brief": {"short_answer": "仅在本地拼入的查证结果"},
+                        "sources": [{"url": "https://example.org/workflow", "title": "依据",
+                                     "read_status": "read", "content_hash": "b" * 64,
+                                     "retrieved_at": "2026-12-25T12:10:00Z"}]},
+            )
+            self.wb.store._put(db, "wb_question", q["id"], q)
+
+    @staticmethod
+    def _scan_result():
+        return {"minutes_v2": True, "facts": [],
+                "coverage": {"expected": 1, "review": 1, "extract": 1}}
+
+    def test_public_answer_between_minutes_pages_joins_once_at_commit(self):
+        work = self.wb.summary_work(self.agent)
+        pages = page_callbacks(self.wb, self.agent, work)
+        pages["save_page"]("extract", 0, [{"span": 1}])
+        self._set_public_result()
+        self.wb.check_summary_work(self.agent, work)
+        self.assertEqual(pages["load_page"]("extract", 0), [{"span": 1}])
+        pages["save_page"]("review", 0, [])
+        self.wb.finish_summary(self.agent, work, self._scan_result())
+        obj = self.get("/minutes?section=verification")
+        self.assertTrue(obj["complete"])
+        self.assertFalse(obj["basis_stale"])
+        self.assertEqual([f["text"] for f in obj["items"]], ["仅在本地拼入的查证结果"])
+        self._set_public_result(stale=True)
+        self.assertTrue(self.get("/minutes?section=verification")["basis_stale"])
+
+    def test_invalidated_card_is_not_republished_from_the_claim_snapshot(self):
+        self._set_public_result()
+        work = self.wb.summary_work(self.agent)
+        self._set_public_result(stale=True)
+        self.wb.finish_summary(self.agent, work, self._scan_result())
+        obj = self.get("/minutes?section=verification")
+        self.assertTrue(obj["complete"])
+        self.assertFalse(obj["basis_stale"])
+        self.assertEqual(obj["items"], [])
+
+    def _correct_card_and_regenerate(self, *, same=True, generation=1):
+        self._set_public_result()
+        self.build()
+        view = self.get("/minutes?section=verification")
+        fid = view["items"][0]["id"]
+        res = self.client.post(
+            self.base + "/minutes/events", headers=self.h,
+            json=dict(action="confirm", key="correct-evidence", fact_id=fid,
+                      expected_revision=view["revision"], field="text", value="仅针对第一张卡的修订"),
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        if not same:
+            self._set_public_result(stale=True)
+        self._set_public_result(qid="public" if same else "other", generation=generation)
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
+        self.build()
+        view = self.get("/minutes?section=verification")
+        self.assertFalse(view["basis_stale"])
+        self.assertEqual(len(view["items"]), 1)
+        card = view["items"][0]
+        self.assertFalse(card["basis_stale"])
+        self.assertNotIn("possible_ancestors", card)
+        self.assertEqual(card["id"] == fid, same)
+        return card["text"]
+
+    def test_same_card_keeps_owner_correction(self):
+        self.assertEqual(self._correct_card_and_regenerate(), "仅针对第一张卡的修订")
+
+    def test_new_card_on_same_segment_does_not_inherit_a_withdrawn_correction(self):
+        self.assertEqual(self._correct_card_and_regenerate(same=False), "仅在本地拼入的查证结果")
+
+    def test_new_generation_of_same_card_needs_its_own_correction(self):
+        self.assertEqual(self._correct_card_and_regenerate(generation=2), "仅在本地拼入的查证结果")
+
+    def test_changed_original_timing_still_blocks_dispatch_pages_and_publication(self):
+        work = self.wb.summary_work(self.agent)
+        pages = page_callbacks(self.wb, self.agent, work)
+        pages["save_page"]("extract", 0, [])
+        with self.wb.store.transaction() as db:
+            key = f"{self.mid}:manual:{self.owner['id']}:s1"
+            s = self.wb.store._get(db, "wb_segment", key)
+            s["audio_start_ms"] = 1234
+            self.wb.store._put(db, "wb_segment", key, s)
+        with self.assertRaises(LiveError):
+            self.wb.check_summary_work(self.agent, work)
+        with self.assertRaises(LiveError):
+            pages["load_page"]("extract", 0)
+        with self.assertRaises(LiveError):
+            pages["save_page"]("review", 0, [])
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, work, self._scan_result())
+        self.assertFalse(self.get("/minutes")["complete"])
 
     def test_revoke_before_commit_does_not_publish(self):
         w = self.wb.summary_work(self.agent)
