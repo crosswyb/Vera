@@ -3,9 +3,15 @@ set -euo pipefail
 task_native_dir="${0:A:h:h}"
 task_source="$task_native_dir/Assets/AppIcon/AppIcon.png"
 task_iconset="$task_native_dir/build/AppIcon.iconset"
+task_icns="$task_native_dir/build/AppIcon.icns"
 if [[ ! -f "$task_source" ]]; then
   print -u2 -- "Missing app icon artwork: $task_source"
   exit 66
+fi
+if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && -s "$task_icns" \
+      && ! "$task_source" -nt "$task_icns" && ! "$task_native_dir/scripts/build-icon.sh" -nt "$task_icns" ]]; then
+  print -r -- "$task_icns"
+  exit 0
 fi
 mkdir -p "$task_iconset"
 for task_size in 16 32 128 256 512; do
