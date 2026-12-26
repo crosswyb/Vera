@@ -572,37 +572,39 @@ def _history(root: Path, refs: str | Sequence[str], audit: _Audit, *, since_ref:
         for line in tags.decode("utf-8", errors="replace").splitlines():
             kind, object_id, target, name, email = line.split("\x00", 4)
             if kind == "tag" and target in reachable:
-                revisions.append(object_id)
                 tag_objects.add(object_id.encode("ascii"))
                 if not _identity_ok(name, email.strip("<>")):
                     audit.add("git_identity", f"git:{object_id[:12]}:tagger")
-        objects = _git(root, "-c", "core.quotepath=false", "rev-list", "--objects", *revisions).splitlines()
-        # Commits and root trees never carry a path; only blobs and annotated tags are scanned.
-        candidates = []
-        for entry in objects:
-            object_id, _, raw_path = entry.partition(b" ")
-            if raw_path or object_id in tag_objects:
-                candidates.append((object_id, raw_path))
+        # rev-list --objects emits only one name per blob. A rename or a second
+        # ref can reuse the same bytes at a forbidden path, even in a PR delta.
+        # Walk changed paths, including root commits and first-parent merge
+        # resolutions, while traversing every branch. Read each blob only once.
+        changes = _git(root, "log", "--raw", "--no-abbrev", "--format=", "--root",
+                       "--diff-merges=first-parent", "--no-renames", "-z", *revisions, "--")
+        parts = changes.split(b"\0")
+        if len(parts) % 2 != 1 or parts[-1]:
+            raise ValueError("incomplete history paths")
+        paths_by_oid: dict[bytes, set[bytes]] = {}
+        for offset in range(0, len(parts) - 1, 2):
+            _, mode, _, oid, _ = parts[offset].split()
+            if mode in (b"000000", b"160000"):  # deletion or submodule
+                continue
+            paths_by_oid.setdefault(oid, set()).add(parts[offset + 1])
+        candidates = [*paths_by_oid, *sorted(tag_objects)]
         if not candidates:
             return
         with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch-check=%(objecttype)"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as checker:
             assert checker.stdin is not None and checker.stdout is not None
-            types_out, _ = checker.communicate(b"".join(oid + b"\n" for oid, _ in candidates))
+            types_out, _ = checker.communicate(b"".join(oid + b"\n" for oid in candidates))
             if checker.returncode != 0:
                 raise ValueError("git type check failed")
         type_lines = types_out.splitlines()
         if len(type_lines) != len(candidates):
             raise ValueError("unreadable git object types")
-        if any(kind not in (b"blob", b"tag", b"tree", b"commit") for kind in type_lines):
-            raise ValueError("unreadable git object type")
-        to_scan = [
-            (oid, raw_path)
-            for (oid, raw_path), kind in zip(candidates, type_lines)
-            if kind in (b"blob", b"tag")
-        ]
-        if not to_scan:
-            return
+        for oid, kind in zip(candidates, type_lines):
+            if kind != (b"tag" if oid in tag_objects else b"blob"):
+                raise ValueError("unreadable git object type")
         with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             assert process.stdin is not None and process.stdout is not None
@@ -610,7 +612,7 @@ def _history(root: Path, refs: str | Sequence[str], audit: _Audit, *, since_ref:
 
             def _feed_oids() -> None:
                 try:
-                    batch_input = b"".join(oid + b"\n" for oid, _ in to_scan)
+                    batch_input = b"".join(oid + b"\n" for oid in candidates)
                     process.stdin.write(batch_input)
                     process.stdin.close()
                 except BaseException as exc:  # pragma: no cover - surfaced via join/wait
@@ -618,17 +620,19 @@ def _history(root: Path, refs: str | Sequence[str], audit: _Audit, *, since_ref:
 
             feeder = threading.Thread(target=_feed_oids, daemon=True)
             feeder.start()
-            for object_id, raw_path in to_scan:
+            for object_id, kind in zip(candidates, type_lines):
                 header = process.stdout.readline().split()
-                if len(header) != 3 or header[0] != object_id or header[1] not in (b"blob", b"tag"):
+                if len(header) != 3 or header[0] != object_id or header[1] != kind:
                     raise ValueError("unreadable git object")
                 size = int(header[2])
                 content = process.stdout.read(size)
                 if len(content) != size or process.stdout.read(1) != b"\n":
                     raise ValueError("truncated git object")
                 if header[1] == b"blob":
-                    location = raw_path.decode("utf-8", errors="replace") or "object"
-                    audit.scan_bytes(content, f"git:{object_id[:12].decode()}:{location}", third_party=_third_party(location))
+                    for raw_path in sorted(paths_by_oid[object_id]):
+                        location = raw_path.decode("utf-8", errors="replace")
+                        audit.scan_bytes(content, f"git:{object_id[:12].decode()}:{location}",
+                                         third_party=_third_party(location))
                 elif header[1] == b"tag":
                     # The tagger identity was checked above; scan its message too.
                     message = content.partition(b"\n\n")[2]

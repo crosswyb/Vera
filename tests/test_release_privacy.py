@@ -439,6 +439,20 @@ class ReleasePrivacyTest(unittest.TestCase):
                 actual = list(privacy._iter_secret_assignments(text.encode(), text))
                 self.assertEqual([m.span() for m in actual], [m.span() for m in expected])
 
+    def test_blob_reused_at_a_forbidden_path_even_after_deletion_is_scanned(self):
+        self.repository()
+        self.write("readme.txt", "shared")
+        self.commit("Base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.write("providers.json", "shared")
+        self.commit("Temporary settings")
+        (self.root / "providers.json").unlink()
+        self.commit("Remove temporary settings")
+        for refs, since in (("HEAD", None), ([base, "HEAD"], None), ("HEAD", base)):
+            with self.subTest(refs=refs, since=since):
+                findings = privacy.audit_source(self.root, refs, since_ref=since)
+                self.assertIn("forbidden_file", self.categories(findings))
+
     def test_multiple_git_refs_deduplicate_shared_history_and_catch_both_branches(self):
         self.repository()
         self.write("shared.txt", "clean shared base")
