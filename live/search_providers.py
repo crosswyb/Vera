@@ -279,13 +279,13 @@ class SearchHTTP:
                         remaining = deadline - time.monotonic()
                         if size > 1_000_000 or remaining <= 0:
                             diagnostic = request_details("response_too_large" if size > 1_000_000 else "response_deadline", "search",
-                                timeout=total_timeout, elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
+                                timeout=int(round(total_timeout)), elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
                             self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                             raise SearchOutcomeUnknown(diagnostic=diagnostic)
                         chunks.append(chunk)
                         set_response_socket_timeout(response, max(0.05, min(idle_timeout, remaining)))
             except requests.RequestException as exc:
-                diagnostic = transport_details(exc, "search", timeout=total_timeout,
+                diagnostic = transport_details(exc, "search", timeout=int(round(total_timeout)),
                     elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
                 self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
                 raise SearchOutcomeUnknown(diagnostic=diagnostic) from None
