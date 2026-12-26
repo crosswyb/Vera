@@ -1014,6 +1014,13 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         try:
             low_conn.execute("PRAGMA cache_size=-512")
             low_conn.execute("PRAGMA temp_store=MEMORY")
+            low_ohr_plan = _explain(
+                low_conn,
+                f"SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec WHERE {WB_SPK_OWNER_REC_WHERE}"
+                " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=? LIMIT 1",
+                (self.pid, self.uid),
+            )
+            self.assertIn("idx_wb_spk_owner_rec", low_ohr_plan)
             t_low_mhr = _median_ms(lambda: SpeakerCleanup._meeting_has_records(low_conn, "m-none", self.pid), iters=7)
             t_low_ohr = _median_ms(lambda: SpeakerCleanup._owner_has_records(low_conn, {"project_id": self.pid, "id": self.uid}), iters=7)
             t_low_samples = _median_ms(lambda: _active_samples(low_conn, self.pid, state="active"), iters=7)

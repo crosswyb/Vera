@@ -9,6 +9,7 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -213,12 +214,26 @@ class SpeakerCleanup:
 
     @staticmethod
     def _owner_has_records(db, actor):
-        return db.execute(
-            f"""SELECT 1 FROM records WHERE {WB_SPK_OWNER_REC_WHERE}
-                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
-                LIMIT 1""",
-            (actor["project_id"], actor["id"]),
-        ).fetchone()
+        params = (actor["project_id"], actor["id"])
+        try:
+            # Desktop DBs typically have one (project_id, owner_id) in sqlite_stat1;
+            # SQLite 3.45 can otherwise pick the PK (kind, id) scan on a miss.
+            return db.execute(
+                f"""SELECT 1 FROM records INDEXED BY idx_wb_spk_owner_rec
+                    WHERE {WB_SPK_OWNER_REC_WHERE}
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                    LIMIT 1""",
+                params,
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "idx_wb_spk_owner_rec" not in str(exc):
+                raise
+            return db.execute(
+                f"""SELECT 1 FROM records WHERE {WB_SPK_OWNER_REC_WHERE}
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                    LIMIT 1""",
+                params,
+            ).fetchone()
 
     def recover(self):
         """Resume already retired outputs and freeze positively invalid records.
