@@ -12,7 +12,10 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-local-engine.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 
 # 1. Swift manifest + matcher smoke via SwiftPM release/debug build artifacts
-swift build --package-path "$root" --product SpeakerWorker >/dev/null
+if [[ "${VERA_SKIP_SWIFTPM_BUILD:-0}" != 1 || ! -x "$root/.build/debug/SpeakerWorker" ]]; then
+  swift build --package-path "$root" --product SpeakerWorker >/dev/null
+fi
+VERA_SKIP_SWIFTPM_BUILD=1
 
 # Reuse shared AudioCore dylib + SpeakerVault/SpeakerMatcher objects from smoke-cache
 vera_ensure_audiocore "$root"

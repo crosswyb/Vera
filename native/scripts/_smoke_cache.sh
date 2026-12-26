@@ -1,6 +1,12 @@
 #!/bin/zsh
 # Content-addressed build cache for native Swift smoke scripts under native/build/smoke-cache.
 # Safe to source from native/scripts/test-*.sh OR invoke directly with `--prewarm` / `--audiocore-dir`.
+# VERA_NO_SMOKE_CACHE=1 gives the script a clean private build tree, including
+# any SwiftPM lab builds. Keep it alive until all child smokes have finished.
+typeset -g _vera_temporary_cache=""
+_vera_remove_temporary_cache() {
+  [[ -z "$_vera_temporary_cache" ]] || rm -rf -- "$_vera_temporary_cache"
+}
 
 _vera_cache_die() {
   print -u2 -- "_smoke_cache: $*"
@@ -10,6 +16,11 @@ _vera_cache_die() {
 vera_smoke_cache_init() {
   local native_dir="$1"
   VERA_NATIVE_DIR="${native_dir:A}"
+  if [[ "${VERA_NO_SMOKE_CACHE:-0}" == 1 && -z "$_vera_temporary_cache" ]]; then
+    _vera_temporary_cache="$(mktemp -d "${TMPDIR:-/tmp}/vera-smoke-build.XXXXXXXX")"
+    VERA_SMOKE_CACHE_DIR="$_vera_temporary_cache"
+    zshexit_functions+=(_vera_remove_temporary_cache)
+  fi
   VERA_SMOKE_CACHE_DIR="${VERA_SMOKE_CACHE_DIR:-$VERA_NATIVE_DIR/build/smoke-cache}"
   mkdir -p "$VERA_SMOKE_CACHE_DIR/bin" "$VERA_SMOKE_CACHE_DIR/obj" "$VERA_SMOKE_CACHE_DIR/locks"
   if [[ -z "${VERA_SDK_PATH:-}" ]]; then
@@ -17,6 +28,9 @@ vera_smoke_cache_init() {
   fi
   if [[ -z "${VERA_SWIFTC_VER:-}" ]]; then
     VERA_SWIFTC_VER="$(swiftc --version 2>&1 | head -n 2 | tr '\n' ' ')"
+  fi
+  if [[ -z "${_vera_cache_version:-}" ]]; then
+    _vera_cache_version="$(xcrun --show-sdk-build-version)|$(/usr/bin/shasum -a 256 "$VERA_NATIVE_DIR/scripts/_smoke_cache.sh" | awk '{print $1}')"
   fi
   if [[ -z "${VERA_SMOKE_JOBS:-}" ]]; then
     local _ncpu
@@ -29,6 +43,7 @@ vera_smoke_cache_init() {
       VERA_SMOKE_JOBS="$_ncpu"
     fi
   fi
+  [[ "$VERA_SMOKE_JOBS" == <1-> ]] || _vera_cache_die "VERA_SMOKE_JOBS must be a positive integer"
 }
 
 _vera_cache_hash() {
@@ -36,8 +51,17 @@ _vera_cache_hash() {
   local extra="$2"
   shift 2
   {
-    print -r -- "v1|${VERA_SWIFTC_VER}|${tag}|${extra}"
+    print -r -- "v2|${_vera_cache_version}|${VERA_SWIFTC_VER}|${tag}|${extra}"
     if (( $# > 0 )); then
+      local input
+      for input in "$@"; do
+        # Generated fixtures move with mktemp, but their basename stays fixed.
+        if [[ "$input" == "$VERA_NATIVE_DIR/"* ]]; then
+          print -r -- "${input#$VERA_NATIVE_DIR/}"
+        else
+          print -r -- "${input:t}"
+        fi
+      done
       /usr/bin/shasum -a 256 -- "$@" | awk '{print $1}'
     fi
   } | /usr/bin/shasum -a 256 | awk '{print substr($1, 1, 24)}'
@@ -58,8 +82,7 @@ _vera_cache_lock() {
     sleep 0.1
     waited=$(( waited + 1 ))
     if (( waited >= 1800 )); then
-      rm -rf -- "$lock_dir" 2>/dev/null || true
-      waited=0
+      _vera_cache_die "Timed out waiting for smoke build lock: ${1}"
     fi
   done
   print -r -- "$$" > "$lock_dir/pid" 2>/dev/null || true
@@ -70,10 +93,38 @@ _vera_cache_unlock() {
   rm -rf -- "$lock_dir" 2>/dev/null || true
 }
 
+# A caller that just built AudioCore with SwiftPM can reuse that exact module.
+# Key objects and binaries by the actual build products, never by the source
+# hash of the separate, prewarmed dylib.
+_vera_use_swiftpm_audiocore() {
+  local bin_dir="$VERA_NATIVE_DIR/.build/debug"
+  local module="$bin_dir/Modules/AudioCore.swiftmodule"
+  [[ -f "$module" ]] || module="$bin_dir/AudioCore.swiftmodule"
+  [[ -f "$module" ]] || return 1
+  local -a products
+  if [[ -f "$bin_dir/libAudioCore.a" ]]; then
+    products=("$bin_dir/libAudioCore.a")
+  elif [[ -f "$bin_dir/libAudioCore.dylib" ]]; then
+    products=("$bin_dir/libAudioCore.dylib")
+  elif [[ -f "$bin_dir/AudioCore.o" ]]; then
+    products=("$bin_dir/AudioCore.o")
+  else
+    products=("$bin_dir"/AudioCore.build/*.swift.o(N))
+  fi
+  (( ${#products} > 0 )) || return 1
+  VERA_AUDIOCORE_KEY="$(_vera_cache_hash "audiocore-swiftpm" "$bin_dir" "$module" "${products[@]}")" || return 1
+  VERA_AUDIOCORE_DIR="$bin_dir"
+  VERA_AUDIOCORE_INCLUDE_FLAGS=(-I "$bin_dir" -I "$bin_dir/Modules")
+  VERA_AUDIOCORE_LINK_FLAGS=("${products[@]}" -Xlinker -rpath -Xlinker "$bin_dir")
+}
+
 # Build or reuse libAudioCore.dylib + AudioCore.swiftmodule (with -enable-testing for @testable import AudioCore).
 vera_ensure_audiocore() {
   local native_dir="$1"
   vera_smoke_cache_init "$native_dir"
+  if [[ "${VERA_SKIP_SWIFTPM_BUILD:-0}" == 1 ]] && _vera_use_swiftpm_audiocore; then
+    return 0
+  fi
   local -a audio_sources
   audio_sources=("$VERA_NATIVE_DIR"/Sources/AudioCore/*.swift(N))
   (( ${#audio_sources} > 0 )) || _vera_cache_die "No Sources/AudioCore/*.swift found"
@@ -98,11 +149,10 @@ vera_ensure_audiocore() {
         _vera_cache_unlock "audiocore-${ac_key}"
         return 1
       fi
-      if [[ -d "$target_dir" ]]; then
-        rm -rf -- "$tmp_dir"
-      else
-        mv "$tmp_dir" "$target_dir"
-      fi
+      # An interrupted cache restore can leave just one of the two files.
+      # Only this lock owner publishes an AudioCore directory.
+      [[ ! -d "$target_dir" ]] || rm -rf -- "$target_dir"
+      mv "$tmp_dir" "$target_dir"
     fi
     _vera_cache_unlock "audiocore-${ac_key}"
   fi
@@ -531,7 +581,8 @@ if [[ "${ZSH_EVAL_CONTEXT:-}" == "toplevel" ]]; then
       vera_smoke_cache_prewarm "$_self_native_dir"
       ;;
     --audiocore-dir)
-      vera_ensure_audiocore "$_self_native_dir"
+      # The Python caller needs a standalone dylib and swiftmodule.
+      VERA_SKIP_SWIFTPM_BUILD=0 VERA_NO_SMOKE_CACHE=0 vera_ensure_audiocore "$_self_native_dir"
       print -r -- "$VERA_AUDIOCORE_DIR"
       ;;
     *)

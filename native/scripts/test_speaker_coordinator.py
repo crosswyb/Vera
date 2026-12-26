@@ -112,6 +112,11 @@ def compile_fixture(folder):
     coordinator = folder / "Coordinator.swift"
     coordinator.write_text((source / "SpeakerLocalCoordinator.swift").read_text() + "\n" +
                            (NATIVE / "scripts/SpeakerCoordinatorSmoke.swift").read_text())
+    # The compiled binary must outlive its build shell. In bypass mode keep
+    # the private cache alongside this fixture until the Python runner exits.
+    build_env = os.environ.copy()
+    if build_env.get("VERA_NO_SMOKE_CACHE") == "1":
+        build_env.update(VERA_NO_SMOKE_CACHE="0", VERA_SMOKE_CACHE_DIR=str(folder / "build"))
     cached = subprocess.check_output([
         "/bin/zsh", "-c",
         'set -euo pipefail; source "$1/scripts/_smoke_cache.sh"; '
@@ -122,7 +127,7 @@ def compile_fixture(folder):
         '--peers "$1/Sources/DesktopHost/SpeakerVault.swift" "$1/Sources/DesktopHost/SpeakerMatcher.swift"; '
         'print -r -- "$VERA_CACHED_BIN"',
         "_", str(NATIVE), str(coordinator),
-    ], text=True).strip().splitlines()[-1]
+    ], env=build_env, text=True).strip().splitlines()[-1]
     os.symlink(cached, folder / "Smoke")
 
 
@@ -174,6 +179,9 @@ class Fixture(BaseHTTPRequestHandler):
             reply = dict(accepted=True)
         elif url.path.endswith("/pending"):
             state["polls"].append(time.monotonic())
+            if state.pop("fail_next_poll", False):
+                self.send_error(503)
+                return
             if state.get("mode") == "poll_resilience":
                 idx = state["poll_count"]
                 state["poll_count"] = idx + 1
@@ -317,14 +325,14 @@ def seed_isolated_speaker_models(state_root: Path) -> None:
 
 
 @contextmanager
-def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
+def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False):
     root = folder / mode
     root.mkdir()
     seed_isolated_speaker_models(root)
     audio = root / "sample.caf"
     audio.write_bytes(b"isolated fixture")
     st = audio.stat()
-    state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=False, checked=False,
+    state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=disabled, checked=False,
                  mode=mode, complete=None, identity=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
                  offline=mode in {"cancel", "slow"})
     with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
@@ -550,6 +558,33 @@ def check_mask_retry_and_flush(folder):
             process.wait(timeout=4)
 
 
+def check_idle_backoff(folder):
+    """Verify idle+disabled coordinator backs off from 800ms toward 4000ms and resets cleanly on re-enable."""
+    with run_fixture(folder, "idle_backoff", 0, 0, disabled=True) as (_root, state):
+        wait_until(lambda: len(state["polls"]) >= 1, 5, "coordinator never performed initial idle poll")
+        # Over the next 4.2s of disabled idle time, fixed 800ms polling would fire >= 5 more polls;
+        # exponential backoff (800 -> 1600 -> 3200 -> 4000ms) fires at most 3 more polls.
+        start_polls = len(state["polls"])
+        time.sleep(4.2)
+        delta_polls = len(state["polls"]) - start_polls
+        assert 1 <= delta_polls <= 3, f"expected adaptive idle backoff (1..3 polls in 4.2s), got {delta_polls}"
+        # An idle backoff must not delay a retry after a transient error.
+        state["fail_next_poll"] = True
+        before_failure = len(state["polls"])
+        wait_until(lambda: len(state["polls"]) >= before_failure + 2, 6.0,
+                   "idle poll did not retry after transient error")
+        retry_gap = state["polls"][before_failure + 1] - state["polls"][before_failure]
+        assert retry_gap < 1.4, f"idle backoff persisted after a 503: {retry_gap:.2f}s"
+        # Re-enabling the feature must drop back to the fast ~800ms cadence after the next poll observes feature_enabled=true.
+        state["disabled"] = False
+        before_reenable = len(state["polls"])
+        wait_until(lambda: len(state["polls"]) >= before_reenable + 3, 7.0,
+                   "coordinator did not resume fast polling after feature_enabled=true")
+        recent_gap = state["polls"][-1] - state["polls"][-2]
+        assert recent_gap < 1.4, f"expected fast ~800ms cadence after feature re-enabled, got {recent_gap:.2f}s"
+        print(f"Idle disabled backoff PASS ({delta_polls} polls in 4.2s vs ~5 at fixed 800ms; re-enabled gap {recent_gap:.2f}s)", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vera-coordinator-") as tmp:
         folder = Path(tmp)
@@ -559,3 +594,4 @@ if __name__ == "__main__":
         check_live(folder)
         check_mask_retry_and_flush(folder)
         check_poll_resilience(folder)
+        check_idle_backoff(folder)

@@ -151,6 +151,8 @@ extension DesktopController {
             precondition(registeredSpeakerSession(input, epoch: "e") == nil)
         }
         let host = DesktopController()
+        host.speakerAttachTimeout = .milliseconds(80)
+        host.speakerAttachPollInterval = .milliseconds(5)
         let sources: [AudioSourceKind] = [.microphone, .system]
         let targets = sources.map { SpeakerLiveTrackTarget(source: $0, socketPath: "/tmp/synthetic", workerPID: 123) }
         let process = Process()
@@ -177,7 +179,7 @@ extension DesktopController {
         }
         func readCommand() async throws -> [String] {
             let file = output.fileHandleForReading
-            for _ in 0..<150 {
+            for _ in 0..<750 {
                 var item = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
                 if poll(&item, 1, 0) > 0 {
                     let row = try JSONSerialization.jsonObject(with: file.availableData) as! [String: Any]
@@ -185,7 +187,7 @@ extension DesktopController {
                     if row["command"] as? String == "speaker_stop" { return ["stop"] }
                     return (row["speaker_tracks"] as! [[String: Any]]).map { $0["source"] as! String }
                 }
-                try await Task.sleep(for: .milliseconds(10))
+                try await Task.sleep(for: .milliseconds(2))
             }
             throw DesktopError(message: "分人挂接命令超时")
         }
@@ -199,7 +201,8 @@ extension DesktopController {
         try receive(["microphone", "system"], session: "old")
         try receive(["microphone", "unknown"])
         precondition(host.attachedSpeakerSources.isEmpty)
-        try await Task.sleep(for: .milliseconds(910))
+        // Strictly preserve permissionDelay > speakerAttachTimeout (120ms > 80ms) while in "starting".
+        try await Task.sleep(for: .milliseconds(120))
         host.captureState = "listening"
         try receive(["microphone"])
         let retry = try await readCommand()
@@ -221,7 +224,7 @@ extension DesktopController {
         precondition(host.activeSpeakerSessionID == nil && host.speakerLiveWarning?.contains("录音和转写继续") == true)
         try input.fileHandleForWriting.close()
         process.waitUntilExit()
-        print("Host speaker grant, 910ms permission wait, partial ACK, 2 retries, wrong epoch, degraded status PASS")
+        print("Host speaker grant, permission wait (> attach timeout), partial ACK, 2 retries, wrong epoch, degraded status PASS")
     }
 
     @MainActor static func verifyTranscriptAudio() throws {
@@ -612,6 +615,9 @@ extension DesktopController {
         let unfinished = try fixture()
         let nextEpoch = try fixture()
         let fixtures = [completed, unfinished, nextEpoch]
+        for (controller, _, _) in fixtures {
+            controller.stopWatchdogTimeout = .milliseconds(150)
+        }
         defer {
             for (controller, process, directory) in fixtures {
                 controller.closing = true
@@ -686,9 +692,9 @@ extension DesktopController {
         nextEpoch.0.stopWithStatus("fixture stop")
         try stopped(nextEpoch.0, epoch: "epoch-1")
 
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while fixtures.contains(where: { $0.0.captureState != "error" }), .now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         try require(fixtures.allSatisfy { $0.0.captureState == "error" }, "stop watchdog did not report a retryable error")
         try require(completed.1.isRunning && completed.0.helperInput != nil && completed.0.canStop,
@@ -701,19 +707,19 @@ extension DesktopController {
         for _ in 0..<3 { try sealFailure(completed.0) }
         try require(completed.0.captureState == "error" && completed.0.captureFinish == "failed" && completed.0.canStop,
                     "seal failure automatically restarted stopping instead of remaining retryable")
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(20))
         try require(try stopCommands(in: completed.2) == 1, "seal failure sent an unsolicited stop command")
         // The still-alive helper accepts the user's retry command.
         completed.0.stopWithStatus("fixture retry")
         try require(completed.0.captureState == "stopping" && completed.0.captureFinish == nil,
                     "retry did not clear the previous failure and restart finalization")
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(20))
         try require(try stopCommands(in: completed.2) == 2, "explicit retry did not send exactly one new stop")
         try stopped(completed.0, epoch: "epoch-1")
         for _ in 0..<3 { try sealFailure(completed.0) }
         try require(completed.0.captureState == "error" && completed.0.canStop,
                     "seal failure during explicit retry did not remain retryable")
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(20))
         try require(try stopCommands(in: completed.2) == 2, "retry failure restarted stopping without a user command")
         if unfinished.1.isRunning { unfinished.1.terminate(); unfinished.1.waitUntilExit() }
         let interrupted = unfinished.0
@@ -1682,7 +1688,7 @@ private func verifySpeakerPreparation() async throws {
     let desktop = try FixtureSpeakerSocket(.system, ready: false)
     let core = AudioCore(makeSource: { kind, _ in kind == .microphone ? mic : system },
                          requestMicrophoneAccess: {
-                             try? await Task.sleep(for: .milliseconds(800))
+                             try? await Task.sleep(for: .milliseconds(40))
                              return true
                          })
     var acknowledgements: [[String]] = []
@@ -1751,7 +1757,7 @@ private func verifySpeakerPreparation() async throws {
         await core.stop()
     }
     precondition(!off.hasConnection && acknowledgements.count == 2)
-    print("Speaker preparation passed, 800 ms permission delay, missing track retry, frame 0, scoped stop and default off.")
+    print("Speaker preparation passed, permission delay, missing track retry, frame 0, scoped stop and default off.")
 }
 
 private final class FixtureTimedSpeakerInput: TimestampedAudioSource {
@@ -1772,16 +1778,23 @@ private func verifyAuthorizedFirstSecond() async throws {
     let sid = "ls_1_0123456789ab"
     try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false, captureEpoch: "timed",
                                speakerPrebufferEnabled: true, speakerSessionID: sid))
+    let batchStart = AudioGetCurrentHostTime()
+    try await Task.sleep(for: .milliseconds(25))
     for i in 0..<50 {
-        let time = AudioGetCurrentHostTime()
-        try await Task.sleep(for: .milliseconds(20))
-        source.deliver(speakerPCM(Float(i + 1) / 64, frames: 320), hostTime: time)
+        source.deliver(speakerPCM(Float(i + 1) / 64, frames: 320), hostTime: batchStart)
+        if (i + 1) % 8 == 0 {
+            // Wait for real conversion progress before the next artificial
+            // burst. The side channel deliberately drops excess pending PCM.
+            try await waitForSpeakerFixture {
+                core.bufferedSpeakerSamplesForTesting(.system) == (i + 1) * 320
+            }
+        }
     }
     // Invalid hardware times must leave a gap only on the speaker side.
     source.deliver(speakerPCM(-0.75, frames: 320), hostTime: nil)
     source.deliver(speakerPCM(-0.75, frames: 320), hostTime: 1)
     let finalStart = AudioGetCurrentHostTime()
-    try await Task.sleep(for: .milliseconds(20))
+    try await Task.sleep(for: .milliseconds(22))
     source.deliver(speakerPCM(0.25, frames: 320), hostTime: finalStart)
     try await waitForSpeakerFixture { core.reportStatus(); return received == 16_960 }
     let socket = try FixtureSpeakerSocket(.system)

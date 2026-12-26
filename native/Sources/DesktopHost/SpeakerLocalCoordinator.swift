@@ -578,6 +578,9 @@ actor SpeakerLocalCoordinator {
     private var wakePending = false
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
+    private static let activePollIntervalMS = 800
+    private static let maxIdlePollIntervalMS = 4_000
+    private var pollIntervalMS = 800
     private var consecutivePendingFailures = 0
     private var lastReportedVaultHealthKey: String?
     private var lastVaultHealthStatus: VaultLoadStatus = .ready
@@ -1008,7 +1011,19 @@ actor SpeakerLocalCoordinator {
     // MARK: - Background Queue Loop
 
     func wake() {
+        pollIntervalMS = Self.activePollIntervalMS
         wakeTimer?.cancel()
+        resumePoll()
+    }
+
+    private func onPollTimerElapsed() {
+        // An explicit wake can cancel this timer after sleep returns but
+        // before the actor is available. Do not resume a newer waiter.
+        guard !Task.isCancelled else { return }
+        resumePoll()
+    }
+
+    private func resumePoll() {
         wakeTimer = nil
         if let cont = wakeContinuation {
             wakeContinuation = nil
@@ -1024,6 +1039,7 @@ actor SpeakerLocalCoordinator {
             wakePending = false
             return
         }
+        let delayMS = pollIntervalMS
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             if wakePending {
                 wakePending = false
@@ -1033,8 +1049,8 @@ actor SpeakerLocalCoordinator {
             wakeContinuation = cont
             wakeTimer = Task { [weak self] in
                 do {
-                    try await Task.sleep(for: .milliseconds(800))
-                    await self?.wake()
+                    try await Task.sleep(for: .milliseconds(delayMS))
+                    await self?.onPollTimerElapsed()
                 } catch {}
             }
         }
@@ -1154,6 +1170,7 @@ actor SpeakerLocalCoordinator {
             } else {
                 hardRejected = false
             }
+            pollIntervalMS = Self.activePollIntervalMS
             consecutivePendingFailures += 1
             if hardRejected || consecutivePendingFailures >= 3 {
                 if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
@@ -1164,6 +1181,7 @@ actor SpeakerLocalCoordinator {
         }
         guard !stopped, !Task.isCancelled else { return }
         guard let projectID = queue["project_id"] as? String, let ownerID = queue["owner_id"] as? String else {
+            pollIntervalMS = Self.activePollIntervalMS
             consecutivePendingFailures += 1
             if consecutivePendingFailures >= 3 {
                 if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
@@ -1229,11 +1247,28 @@ actor SpeakerLocalCoordinator {
            !enabled || !enrollments.contains(where: { Self.sampleKey($0) == key }) {
             cancelEnrollment()
         }
-        if removalTask == nil, let removals = queue["removals"] as? [[String: Any]], !removals.isEmpty {
+        let removals = queue["removals"] as? [[String: Any]] ?? []
+        if removalTask == nil, !removals.isEmpty {
             removalTask = Task {
                 await processRemovals(removals, projectID: projectID, ownerID: ownerID)
                 removalTask = nil
             }
+        }
+        let analyses = queue["analyses"] as? [[String: Any]] ?? []
+        let hasActiveWork = (queue["feature_enabled"] as? Bool) != false
+            || liveSessionID != nil
+            || activeAnalysisTask != nil
+            || enrollmentTask != nil
+            || removalTask != nil
+            || !enrollments.isEmpty
+            || !removals.isEmpty
+            || !analyses.isEmpty
+            || wakePending
+            || lastVaultHealthStatus != .ready
+        if hasActiveWork {
+            pollIntervalMS = Self.activePollIntervalMS
+        } else {
+            pollIntervalMS = min(pollIntervalMS * 2, Self.maxIdlePollIntervalMS)
         }
         guard enabled, await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
@@ -1258,7 +1293,7 @@ actor SpeakerLocalCoordinator {
             }
         }
         if activeAnalysisTask == nil, polledAnalysis == nil,
-           let analyses = queue["analyses"] as? [[String: Any]], let first = analyses.first,
+           let first = analyses.first,
            let jobID = first["job_id"] as? String, let meetingID = first["meeting_id"] as? String {
             let worker = ActiveWorkerBox()
             activeWorkerBox = worker
@@ -1821,6 +1856,7 @@ actor SpeakerLocalCoordinator {
         liveEpoch = epoch
         liveSessionID = sessionID
         liveSessionState = .starting
+        if pollIntervalMS > Self.activePollIntervalMS { wake() }
         scheduleTemplates(meetingID: meetingID, epoch: epoch, sessionID: sessionID,
                           expectedDigest: nil, enabled: true)
     }

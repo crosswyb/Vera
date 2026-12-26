@@ -127,8 +127,14 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
     @staticmethod
     def _compile_desktop_host_env_probe(build_dir: Path) -> Path:
         native_dir = ROOT / "native"
+        build_env = os.environ.copy()
+        if build_env.get("VERA_NO_SMOKE_CACHE") == "1":
+            # Keep both the standalone dylib and its dependent executable
+            # private to this class, but alive after the build shell exits.
+            build_env.update(VERA_NO_SMOKE_CACHE="0", VERA_SMOKE_CACHE_DIR=str(build_dir / "cache"))
         ac_proc = subprocess.run(
             ["/bin/zsh", str(native_dir / "scripts/_smoke_cache.sh"), "--audiocore-dir"],
+            env=build_env,
             capture_output=True,
             text=True,
             timeout=180,
