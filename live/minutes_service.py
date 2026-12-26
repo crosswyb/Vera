@@ -1264,6 +1264,8 @@ def register_minutes(app, wb):
     @app.get("/live/v2/meetings/<mid>/minutes")
     def minutes_section(mid):
         local_only()
+        # Read before the snapshot. A concurrent commit must never label old rows as current.
+        ver_before = getattr(wb, "_home_version", wb.store.write_version)
         with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             if not wb.capabilities.get("minutes_v2") and not head(db, m):
@@ -1285,7 +1287,6 @@ def register_minutes(app, wb):
             check_current(wb.store, db)
             desired = request.args.get("run") or ""
             cursor = request.args.get("cursor") or ""
-            ver_before = getattr(wb, "_home_version", wb.store.write_version)
             speaker_fence_ok = 1
             if getattr(wb.store, "_speaker_restore_fence", None) is not None:
                 from live.speaker_restore_fence import speaker_state_current
@@ -1313,7 +1314,10 @@ def register_minutes(app, wb):
                 )[:32]
                 + '"'
             )
-            if request.headers.get("If-None-Match") == etag_before:
+            if (
+                request.headers.get("If-None-Match") == etag_before
+                and getattr(wb, "_home_version", wb.store.write_version) == ver_before
+            ):
                 return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
                 wb,

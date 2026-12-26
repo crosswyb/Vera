@@ -414,18 +414,20 @@ def register_workbench(app, store):
                 from live.store import encode
 
                 ver_before = wb._home_version
+                ask_available = wb.business_memory._artifact_ask_available()
                 rec_sig = digest(encode(recipient))[:12]
                 etag_before = (
                     f'"bm:{wb.boot_id}:{ver_before}:{g.member["project_id"]}:{g.member["id"]}:'
                     f'{settings.current.revision}:{rec_sig}:{int(bool(caps["model_enabled"]))}:'
                     f'{int(bool(wb.business_memory._quality_trial()))}:'
-                    f'{int(bool(wb.business_memory._artifact_ask_available()))}:{_today()}"'
+                    f'{int(bool(ask_available))}:{_today()}"'
                 )
                 if request.headers.get("If-None-Match") == etag_before:
                     return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
             value = wb.business_memory.settings(g.member, recipient["recipient_id"])
             response = jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
-            if is_get and etag_before and wb._home_version == ver_before:
+            if (is_get and etag_before and wb._home_version == ver_before
+                    and value["artifact_ask_available"] == ask_available):
                 response.headers["ETag"] = etag_before
             return response
 

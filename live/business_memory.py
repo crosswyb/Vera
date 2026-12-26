@@ -3985,7 +3985,8 @@ class BusinessMemory:
     def _view(self, db, project, recipient_id, *, expected_version=None):
         quality_view = self._quality_trial()
         today = _today()
-        cache_key = (project, recipient_id, quality_view, today)
+        artifact_ask_available = self._artifact_ask_available()
+        cache_key = (project, recipient_id, quality_view, today, artifact_ask_available)
         if expected_version is not None and self.store.write_version == expected_version:
             raw_json = None
             with self._view_cache_lock:
@@ -4130,7 +4131,7 @@ class BusinessMemory:
         entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
         sources.sort(key=lambda item: -item["created_at"])
         reauth_candidates.sort(key=lambda item: -item[0])
-        payload = {"artifact_ask_available": self._artifact_ask_available(), "artifact_authorized": bool(self._active(config, recipient_id) and config.get("artifact_contract") == 1 and config.get("artifact_grant")),
+        payload = {"artifact_ask_available": artifact_ask_available, "artifact_authorized": bool(self._active(config, recipient_id) and config.get("artifact_contract") == 1 and config.get("artifact_grant")),
                    "enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
                    **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
                       if quality_view else {}),

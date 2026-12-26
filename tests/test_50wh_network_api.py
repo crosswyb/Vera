@@ -1,8 +1,10 @@
 """50WH regression & harsh-condition tests for network, HTTP API, ETag/304, gzip, SSE & locks."""
 
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import http.server
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -16,6 +18,7 @@ import requests
 
 from live import minutes_service
 from live import model_stream
+from live.business_memory import FINISHED_MEMORY_ASK_DISABLE_ENV
 from live.model_budget import ModelBudget
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_share import Shares
@@ -349,6 +352,54 @@ class Network50WHTests(unittest.TestCase):
             self.assertEqual(200, final.status_code)
             self.assertEqual("failed", final.get_json()["analysis"]["state"])
             self.assertNotEqual(second.headers["ETag"], final.headers["ETag"])
+
+    def test_minutes_does_not_label_an_old_snapshot_with_a_concurrent_title_change(self):
+        mid = self.wb.create(self.owner, NewMeeting(title="原始标题", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="合成记录。", segment_id="s1"))
+        self.wb.control(self.owner, mid, "end")
+        route = f"/live/v2/meetings/{mid}"
+        path = route + "/minutes?section=focus"
+        before = self.client.get(path, headers=self.owner_h)
+        self.assertEqual(before.json["title"], "原始标题")
+        original_check = minutes_service.check_current
+        renamed = False
+
+        def rename():
+            result = self.app.test_client().patch(route, headers=self.owner_h, json={"title": "更新标题"})
+            self.assertEqual(result.status_code, 200)
+
+        def after_read(store, db):
+            nonlocal renamed
+            original_check(store, db)
+            if not renamed:
+                renamed = True
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(rename).result(timeout=10)
+
+        headers = {**self.owner_h, "If-None-Match": before.headers["ETag"]}
+        with patch.object(minutes_service, "check_current", side_effect=after_read):
+            overlap = self.client.get(path, headers=headers)
+        self.assertTrue(renamed)
+        self.assertEqual(overlap.status_code, 200)
+        self.assertEqual(overlap.json["title"], "原始标题")
+        self.assertNotIn("ETag", overlap.headers)
+        latest = self.client.get(path, headers=headers)
+        self.assertEqual(latest.status_code, 200)
+        self.assertEqual(latest.json["title"], "更新标题")
+        headers["If-None-Match"] = latest.headers["ETag"]
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 304)
+
+    def test_memory_view_follows_finished_ask_setting_even_on_cache_hit(self):
+        path = "/live/v2/settings/business-memory"
+        headers = dict(self.owner_h)
+        with patch.dict(os.environ, {FINISHED_MEMORY_ASK_DISABLE_ENV: "0"}):
+            for flag, available in (("0", True), ("1", False), ("0", True)):
+                os.environ[FINISHED_MEMORY_ASK_DISABLE_ENV] = flag
+                result = self.client.get(path, headers=headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertIs(result.json["artifact_ask_available"], available)
+                headers["If-None-Match"] = result.headers["ETag"]
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 304)
 
     def test_new_etags_on_speaker_local_business_memory_and_minutes_single_snapshot(self):
         m = self.wb.create(self.owner, NewMeeting(title="多端点 ETag 与单次快照测试", data_scope="synthetic"))
