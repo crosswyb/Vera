@@ -1009,13 +1009,14 @@ class W02SchedulerAndFeishuTests(unittest.TestCase):
             304,
         )
 
-        # Ephemeral-only mutation during wb.snapshot also omits ETag rather than stamping new ephem seq on old payload
+        # Ephemeral-only mutation (e.g. model_delta streaming) during wb.snapshot omits ETag
+        # rather than stamping new ephem seq on old payload (audio.level intentionally does not bust ETag).
         def snapshot_then_ephemeral_bump(*args, **kwargs):
             payload = orig_snapshot(*args, **kwargs)
-            self.wb._set_ephemeral_level(race_mid, time.time() + 30.0, 0.42)
+            self.wb._bump_ephemeral(race_mid)
             return payload
 
-        self.wb._set_ephemeral_level(race_mid, time.time() + 10.0, 0.11)
+        self.wb._bump_ephemeral(race_mid)
         with patch.object(self.wb, "snapshot", side_effect=snapshot_then_ephemeral_bump):
             r_ephem_race = self.client.get(
                 f"/live/v2/meetings/{race_mid}/snapshot",

@@ -16,7 +16,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from live.artifact_writer import digest, render_document
@@ -253,6 +253,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._etag_meetings = {}
         self._legacy_failure_cache = {}
         self._retrans_token_cache = {}
+        self._home_version = store.write_version
+        self._interim_write_local = threading.local()
+        _orig_bump_write_version = store.bump_write_version
+
+        def _tracked_bump_write_version():
+            _orig_bump_write_version()
+            if not getattr(self._interim_write_local, "active", False):
+                with self._ephemeral_lock:
+                    self._home_version += 1
+
+        store.bump_write_version = _tracked_bump_write_version
         configured_root = str(Path(root).expanduser().resolve())
         with store.transaction() as db:
             row = db.execute("SELECT data FROM records WHERE kind='wb_schema' AND id='version'").fetchone()
@@ -408,7 +419,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _set_ephemeral_level(self, mid, updated_at, level):
         with self._ephemeral_lock:
             self._ephemeral_levels[mid] = (updated_at, level)
-            self._bump_ephemeral(mid)
+
+    @contextmanager
+    def _interim_aware_transaction(self):
+        self._interim_write_local.active = False
+        try:
+            with self.store.transaction() as db:
+                yield db
+        finally:
+            self._interim_write_local.active = False
 
     def _clear_ephemeral_level(self, mid):
         with self._ephemeral_lock:
@@ -739,27 +758,28 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return {'can_install': not reason, 'reason': reason}
 
     def state_etag(self, principal, scope, mid=None):
-        ver = self.store.write_version
+        store_ver = self.store.write_version
         if mid is not None:
             cached_proj = None
             cached_member = None
             with self._ephemeral_lock:
-                if self._etag_cache_version == ver:
+                if self._etag_cache_version == store_ver:
                     cached_proj = self._etag_meetings.get(mid)
             with self.store._version_lock:
-                if self.store._auth_cache_version == ver:
+                if self.store._auth_cache_version == store_ver:
                     cached_member = self.store._member_acl_cache.get(principal["id"])
             if cached_proj is not None and cached_member is not None:
                 require(cached_member["enabled"] and cached_member["project_id"] == cached_proj)
             else:
                 with self.store.read_transaction() as db:
                     m = self._meeting(db, principal, mid)
-                    if ver == self.store.write_version:
+                    if store_ver == self.store.write_version:
                         with self._ephemeral_lock:
-                            if self._etag_cache_version != ver:
+                            if self._etag_cache_version != store_ver:
                                 self._etag_meetings.clear()
-                                self._etag_cache_version = ver
+                                self._etag_cache_version = store_ver
                             self._etag_meetings[mid] = m["project_id"]
+        ver = self._home_version if scope == "home" else store_ver
         ephem = 0
         if mid is not None and scope == "snapshot":
             with self._ephemeral_lock:
@@ -2092,7 +2112,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._set_ephemeral_level(mid, time.time(), lvl)
                 return {"type": value.type, "accepted": True}
         refresh_index = False
-        with self.store.transaction() as db:
+        with self._interim_aware_transaction() as db:
             m = self._meeting(db, principal, mid, True)
             if not manual:
                 self.store._acl(db, principal, m["project_id"], {"agent"})
@@ -2278,6 +2298,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         and (speakers := getattr(self, "speaker_local", None))):
                     speakers.reconcile_changed_audio_in(db, m)
                 if value.type == "transcript.interim" and not manual:
+                    self._interim_write_local.active = True
                     return {"id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
                             "meeting_id": mid, "source_event_id": source, "type": value.type,
                             "actor_ref": principal["id"], "received_at": now, "payload": data,

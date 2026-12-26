@@ -334,7 +334,40 @@ def register_workbench(app, store):
     from live.speaker_local import register_speaker_local
 
     register_speaker_cleanup(app, wb, body)
-    register_speaker_local(app, wb, body)
+    speaker_local_service = register_speaker_local(app, wb, body)
+    if speaker_local_service is not None and "speaker_local_meeting_view" in app.view_functions:
+        from live.speaker_local import UNAVAILABLE as _SL_UNAVAILABLE
+
+        _orig_sl_view = app.view_functions["speaker_local_meeting_view"]
+        _sl_etag_lock = threading.Lock()
+        _sl_etag_cache = {}
+
+        def _speaker_local_meeting_view_with_etag(mid):
+            require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", _SL_UNAVAILABLE, 404)
+            ver_before = wb._home_version
+            cache_key = (ver_before, g.member["project_id"], g.member["id"], mid)
+            inm = request.headers.get("If-None-Match")
+            now_ts = speaker_local_service.now()
+            if inm:
+                with _sl_etag_lock:
+                    cached = _sl_etag_cache.get(cache_key)
+                if cached is not None and cached[0] == inm and cached[1] <= now_ts < cached[2]:
+                    return "", 304, {"ETag": inm, "Cache-Control": "no-store"}
+            resp = app.make_response(_orig_sl_view(mid))
+            if resp.status_code == 200 and wb._home_version == ver_before:
+                data = resp.get_json(silent=True) or {}
+                analysis_state = (data.get("analysis") or {}).get("state")
+                ttl = 10.0 if analysis_state in {"queued", "running"} else 60.0
+                etag = f'"sl:{wb.boot_id}:{ver_before}:{g.member["id"]}:{mid}:{data.get("version", 0)}"'
+                resp.headers["ETag"] = etag
+                resp.headers["Cache-Control"] = "no-store"
+                with _sl_etag_lock:
+                    if len(_sl_etag_cache) >= 64:
+                        _sl_etag_cache.clear()
+                    _sl_etag_cache[cache_key] = (etag, now_ts, now_ts + ttl)
+            return resp
+
+        app.view_functions["speaker_local_meeting_view"] = _speaker_local_meeting_view_with_etag
 
     def question_write_body(contract):
         # Keep this strictly outside wb.edit/action. A later index export may
@@ -405,8 +438,29 @@ def register_workbench(app, store):
         settings_owner()
         with settings.lock:
             recipient = memory_recipient()
+            is_get = request.method == "GET"
+            ver_before = None
+            etag_before = None
+            if is_get:
+                from live.artifact_writer import digest
+                from live.business_memory import _today
+                from live.store import encode
+
+                ver_before = wb._home_version
+                rec_sig = digest(encode(recipient))[:12]
+                etag_before = (
+                    f'"bm:{wb.boot_id}:{ver_before}:{g.member["project_id"]}:{g.member["id"]}:'
+                    f'{settings.current.revision}:{rec_sig}:{int(bool(caps["model_enabled"]))}:'
+                    f'{int(bool(wb.business_memory._quality_trial()))}:'
+                    f'{int(bool(wb.business_memory._artifact_ask_available()))}:{_today()}"'
+                )
+                if request.headers.get("If-None-Match") == etag_before:
+                    return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
             value = wb.business_memory.settings(g.member, recipient["recipient_id"])
-            return jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
+            response = jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
+            if is_get and etag_before and wb._home_version == ver_before:
+                response.headers["ETag"] = etag_before
+            return response
 
     @app.put("/live/v2/settings/business-memory")
     def workbench_save_business_memory():
@@ -560,28 +614,31 @@ def register_workbench(app, store):
         speaker_local = getattr(wb, "speaker_local", None)
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
-        if review or cleanup_available:
+        if review:
             payload = wb.home(g.member)
-            if review:
-                payload["capabilities"]["speaker_profiles_review"] = True
+            payload["capabilities"]["speaker_profiles_review"] = True
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
             if speaker_local_available:
                 payload["capabilities"]["speaker_local_available"] = True
                 payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
-        sl_tag = f":sl{int(speaker_local_available)}{int(speaker_local_enabled)}" if speaker_local_available else ""
+        extra_tag = ""
+        if local_owner:
+            extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "home")
-        etag_before = f'{etag_base[:-1]}{sl_tag}"' if sl_tag and etag_base.endswith('"') else etag_base
+        etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before}
+            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
         payload = wb.home(g.member)
+        if cleanup_available:
+            payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:
             payload["capabilities"]["speaker_local_available"] = True
             payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
         response = jsonify(payload)
         if etag := _verified_etag(etag_base, "home"):
-            response.headers["ETag"] = f'{etag[:-1]}{sl_tag}"' if sl_tag and etag.endswith('"') else etag
+            response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
         return response
 
     @app.get("/live/v2/update-readiness")
@@ -648,43 +705,52 @@ def register_workbench(app, store):
         speaker_local = getattr(wb, "speaker_local", None)
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
-        if speaker_version is not None or cleanup_available:
+        if speaker_version is not None:
             payload = wb.snapshot(g.member, mid, include_document_content=False)
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
             if speaker_local_available:
                 payload["capabilities"]["speaker_local_available"] = True
                 payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
-            if speaker_version is not None:
-                payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
-                if app.extensions.get("speaker_confirmed_evidence_synthetic"):
-                    payload["capabilities"]["speaker_confirmed_evidence_review"] = True
-                if getattr(wb, "speaker_audit_binding", None):
-                    payload["capabilities"]["speaker_audit_binding_review"] = True
-                if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
-                    payload["capabilities"]["speaker_match_review"] = True
-                live_match = app.extensions.get("speaker_live_match_qa")
-                if live_match:
-                    target = app.config.get("WORKBENCH_SPEAKER_LIVE_MEETING")
-                    if target == mid and live_match.can_review(g.member, mid):
-                        payload["capabilities"]["speaker_live_match_review"] = True
-                    if live_match.can_enroll(g.member, mid):
-                        payload["capabilities"]["speaker_live_match_enrollment"] = True
+            payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
+            if app.extensions.get("speaker_confirmed_evidence_synthetic"):
+                payload["capabilities"]["speaker_confirmed_evidence_review"] = True
+            if getattr(wb, "speaker_audit_binding", None):
+                payload["capabilities"]["speaker_audit_binding_review"] = True
+            if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
+                payload["capabilities"]["speaker_match_review"] = True
+            live_match = app.extensions.get("speaker_live_match_qa")
+            if live_match:
+                target = app.config.get("WORKBENCH_SPEAKER_LIVE_MEETING")
+                if target == mid and live_match.can_review(g.member, mid):
+                    payload["capabilities"]["speaker_live_match_review"] = True
+                if live_match.can_enroll(g.member, mid):
+                    payload["capabilities"]["speaker_live_match_enrollment"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
-        sl_tag = f":sl{int(speaker_local_available)}{int(speaker_local_enabled)}" if speaker_local_available else ""
+        extra_tag = ""
+        if local_owner:
+            extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "snapshot", mid)
-        etag_before = f'{etag_base[:-1]}{sl_tag}"' if sl_tag and etag_base.endswith('"') else etag_base
+        etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before}
+            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
         payload = wb.snapshot(g.member, mid, include_document_content=False)
+        if cleanup_available:
+            payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:
             payload["capabilities"]["speaker_local_available"] = True
             payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
         response = jsonify(payload)
         if (payload.get("feishu_pending_status") != "unknown"
                 and (etag := _verified_etag(etag_base, "snapshot", mid))):
-            response.headers["ETag"] = f'{etag[:-1]}{sl_tag}"' if sl_tag and etag.endswith('"') else etag
+            response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
         return response
+
+    @app.get("/internal/live/v2/meetings/<mid>/capture-state")
+    def workbench_capture_state(mid):
+        with store.read_transaction() as db:
+            m = wb._meeting(db, g.member, mid)
+        return jsonify(id=m["id"], state=m["state"])
 
     @app.get("/live/v2/meetings/<mid>/segments")
     def workbench_earlier_segments(mid):

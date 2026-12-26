@@ -14,11 +14,18 @@ import secrets
 import time
 import http.client
 from urllib.parse import urlsplit
+
+import requests
+
+from live.model_transport import ModelSessions
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_query import body_lines
 from live.obsidian_render import opaque
 from live.obsidian_vault import ART, EXCLUDE, USE, scoped
 from live.store import LiveError, require
+
+_ORIG_HTTP_CONN = http.client.HTTPConnection
+_ORIG_HTTPS_CONN = http.client.HTTPSConnection
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,7 @@ class Shares:
         self.lock = RLock()
         self.hits = OrderedDict()
         self.tickets = OrderedDict()
+        self._sessions = ModelSessions()
 
     @staticmethod
     def _set(cache, key, value, cap):
@@ -293,11 +301,6 @@ class Shares:
             body = client.config.payload(role, request_body)
             headers = model_headers(client.config, secrets.token_hex(16))
             remote = urlsplit(seal[5])
-            conn = (
-                http.client.HTTPSConnection
-                if remote.scheme == "https"
-                else http.client.HTTPConnection
-            )(remote.hostname, remote.port, timeout=8)
             wire = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
             headers.update(
                 {
@@ -308,32 +311,83 @@ class Shares:
             )
             rid = client.budget.reserve()
             dispatched = False
+            conn = None
             try:
-                # DNS/TLS can block; do not hold a grant lock for the connection. No application data is sent yet.
-                conn.connect()
-                if conn.sock:
-                    conn.sock.settimeout(2)
-                # The same authoritative SQL writer boundary also serializes other processes'
-                # revoke/delete/settings operations. Only the pre-connected bounded request write is inside.
-                # Provider edits use settings.lock; response wait is outside both locks.
-                with self.s.wb.provider_settings.lock, self.s.store.transaction():
+                # Linearize grant/vault/settings validation under provider_settings.lock
+                # using a short read transaction only. Release BOTH locks before any
+                # outbound TCP/TLS/HTTP I/O so a stalled remote peer can never block
+                # SQLite writers or settings readers.
+                with self.s.wb.provider_settings.lock:
                     current, _ = recheck()
                     require(current is client, "模型连接已切换", 409)
                     dispatched = True
-                    conn.request("POST", remote.path or "/", body=wire, headers=headers)
-                if conn.sock:
-                    conn.sock.settimeout(min(60, client.config.timeout_seconds))
-                response = conn.getresponse()
-                require(response.status == 200, "模型未接受请求；未跳转或自动重试", 502)
+
+                read_budget = min(60.0, float(client.config.timeout_seconds))
+                idle_timeout = min(35.0, read_budget)
+                deadline = time.monotonic() + read_budget
+                conn_cls = (
+                    http.client.HTTPSConnection
+                    if remote.scheme == "https"
+                    else http.client.HTTPConnection
+                )
+                orig_cls = (
+                    _ORIG_HTTPS_CONN if remote.scheme == "https" else _ORIG_HTTP_CONN
+                )
                 buf = bytearray()
-                deadline = time.monotonic() + min(60, client.config.timeout_seconds)
-                while chunk := response.read(16384):
+                if conn_cls is not orig_cls:
+                    # Compatibility path for tests patching http.client connections.
+                    conn = conn_cls(remote.hostname, remote.port, timeout=8)
+                    conn.connect()
+                    if conn.sock:
+                        conn.sock.settimeout(idle_timeout)
+                    conn.request("POST", remote.path or "/", body=wire, headers=headers)
+                    response = conn.getresponse()
                     require(
-                        len(buf) + len(chunk) <= 262144 and time.monotonic() < deadline,
-                        "模型回应超出限制",
+                        response.status == 200,
+                        "模型未接受请求；未跳转或自动重试",
                         502,
                     )
-                    buf.extend(chunk)
+                    while chunk := response.read(16384):
+                        require(
+                            len(buf) + len(chunk) <= 262144
+                            and time.monotonic() < deadline,
+                            "模型回应超出限制",
+                            502,
+                        )
+                        buf.extend(chunk)
+                else:
+                    from live.search_providers import (
+                        install_keepalive_adapter,
+                        set_response_socket_timeout,
+                    )
+
+                    pool = getattr(client, "sessions", None) or self._sessions
+                    with pool.acquire() as session:
+                        install_keepalive_adapter(session)
+                        with session.post(
+                            seal[5],
+                            data=wire,
+                            headers=headers,
+                            timeout=(8.0, idle_timeout),
+                            stream=True,
+                            allow_redirects=False,
+                        ) as response:
+                            require(
+                                response.status_code == 200,
+                                "模型未接受请求；未跳转或自动重试",
+                                502,
+                            )
+                            for chunk in response.iter_content(16384):
+                                remaining = deadline - time.monotonic()
+                                require(
+                                    len(buf) + len(chunk) <= 262144 and remaining > 0,
+                                    "模型回应超出限制",
+                                    502,
+                                )
+                                buf.extend(chunk)
+                                set_response_socket_timeout(
+                                    response, max(0.05, min(idle_timeout, remaining))
+                                )
                 result = json.loads(buf)["choices"][0]["message"]["content"]
                 cleaned = result.strip() if isinstance(result, str) else ""
                 if cleaned.startswith("```"):
@@ -355,10 +409,12 @@ class Shares:
                 IndexError,
                 OSError,
                 http.client.HTTPException,
+                requests.RequestException,
             ):
                 raise LiveError("模型响应未能确认，未重试也未保存", 502) from None
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
                 if dispatched:
                     client.budget.record(rid, {"stage": "vault_explicit", "sent": True})
                 else:

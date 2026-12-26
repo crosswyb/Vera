@@ -50,6 +50,8 @@ export function useSpeakerLocalMeeting({
   notifyRef.current = onNotify
   const refreshSeqRef = useRef(0)
   const mutationSeqRef = useRef(0)
+  const inFlightRef = useRef<{ mid: string; controller: AbortController } | null>(null)
+  const queuedRefreshRef = useRef<{ quiet: boolean; includeProfiles: boolean } | null>(null)
 
   const applyViewUpdate = useCallback((nextView: SpeakerLocalMeetingView) => {
     setView((prev) => {
@@ -58,33 +60,56 @@ export function useSpeakerLocalMeeting({
     })
   }, [])
 
-  // Reset when switching meetings or leaving context.
+  // Reset when switching meetings or leaving context; abort any in-flight poll cleanly.
   useLayoutEffect(() => {
     refreshSeqRef.current += 1
     mutationSeqRef.current += 1
+    inFlightRef.current?.controller.abort()
+    inFlightRef.current = null
+    queuedRefreshRef.current = null
     setView(null)
     setFilter('all')
     setProfiles([])
     setLoading(false)
+    return () => {
+      inFlightRef.current?.controller.abort()
+      inFlightRef.current = null
+      queuedRefreshRef.current = null
+    }
   }, [meetingId, enabledByContext])
 
-  const refresh = useCallback(async (quiet = false, includeProfiles = false) => {
+  const refresh = useCallback(async (quiet = false, includeProfiles = false, force = false): Promise<boolean | undefined> => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid || !enabledByContext) return
+    if (inFlightRef.current && inFlightRef.current.mid === mid) {
+      if (!force) {
+        const prev = queuedRefreshRef.current
+        queuedRefreshRef.current = {
+          quiet: prev ? prev.quiet && quiet : quiet,
+          includeProfiles: Boolean(prev?.includeProfiles || includeProfiles),
+        }
+        return
+      }
+      inFlightRef.current.controller.abort()
+      inFlightRef.current = null
+    }
+    const controller = new AbortController()
+    inFlightRef.current = { mid, controller }
     const rSeq = ++refreshSeqRef.current
     const startMutSeq = mutationSeqRef.current
     if (!quiet) setLoading(true)
     try {
       const viewPromise = fn<SpeakerLocalMeetingView>(
         `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local`,
-        { fresh: true },
+        { signal: controller.signal },
       )
       const profPromise = includeProfiles
-        ? fn<SpeakerLocalProfilesResponse>('/live/v2/speaker-local/profiles', { fresh: true })
+        ? fn<SpeakerLocalProfilesResponse>('/live/v2/speaker-local/profiles', { signal: controller.signal })
         : Promise.resolve(null)
       const [nextView, nextProfiles] = await Promise.all([viewPromise, profPromise])
       if (
+        controller.signal.aborted ||
         meetingIdRef.current !== mid ||
         rSeq !== refreshSeqRef.current ||
         mutationSeqRef.current !== startMutSeq
@@ -95,13 +120,23 @@ export function useSpeakerLocalMeeting({
       if (nextProfiles) setProfiles(nextProfiles.profiles ?? [])
       return true
     } catch {
-      // Keep the last known view on transient poll errors.
-      if (!quiet && meetingIdRef.current === mid && rSeq === refreshSeqRef.current) {
+      // Keep the last known view on transient poll errors or intentional aborts.
+      if (!controller.signal.aborted && !quiet && meetingIdRef.current === mid && rSeq === refreshSeqRef.current) {
         notifyRef.current?.('发言人信息刷新失败，请稍后重试。')
       }
       return false
     } finally {
+      if (inFlightRef.current?.controller === controller) {
+        inFlightRef.current = null
+      }
       if (!quiet && meetingIdRef.current === mid) setLoading(false)
+      if (!controller.signal.aborted && meetingIdRef.current === mid && enabledByContext && !inFlightRef.current) {
+        const queued = queuedRefreshRef.current
+        if (queued) {
+          queuedRefreshRef.current = null
+          void refresh(queued.quiet, queued.includeProfiles, false)
+        }
+      }
     }
   }, [enabledByContext, applyViewUpdate])
 
@@ -142,8 +177,10 @@ export function useSpeakerLocalMeeting({
     let pendingTimer: number | null = null
     let pendingNeedProfiles = false
     const onDirty = (evt: Event) => {
-      const detail = (evt as CustomEvent<{ meetingId?: string } | undefined>).detail
+      const detail = (evt as CustomEvent<{ meetingId?: string; type?: string; kind?: string } | undefined>).detail
       if (detail?.meetingId && detail.meetingId !== meetingIdRef.current) return
+      const eventType = detail?.type ?? detail?.kind
+      if (eventType === 'transcript.interim' || eventType === 'audio.level') return
       if (!detail?.meetingId) pendingNeedProfiles = true
       if (pendingTimer !== null) return
       pendingTimer = window.setTimeout(() => {
@@ -180,7 +217,7 @@ export function useSpeakerLocalMeeting({
   const handleFailure = useCallback(async (err: unknown, fallback: string) => {
     if (meetingIdRef.current !== meetingId) return
     if (err instanceof ApiError && err.status === 409) {
-      const refreshed = await refresh(true, true)
+      const refreshed = await refresh(true, true, true)
       if (meetingIdRef.current !== meetingId) return
       if (refreshed === false) {
         onNotify?.('发言人信息已变化，刷新失败，请稍后重试。')
@@ -264,7 +301,7 @@ export function useSpeakerLocalMeeting({
       postNative({ action: 'wakeSpeakerLocal' })
       if (meetingIdRef.current === meetingId) {
         onNotify?.('已提交本机声纹提取，可在「设置 → 发言人识别」查看进度与管理')
-        await refresh(true, true)
+        await refresh(true, true, true)
       }
       return res
     } catch (err) {

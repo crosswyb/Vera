@@ -889,7 +889,9 @@ def apply_events(
     return facts
 
 
-def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True):
+def make_projection(
+    wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True, return_digest=False
+):
     from live.transcript_reading_archive import _coverage_incomplete
 
     state = m.get("summary", {}).get("state", "local_only")
@@ -940,7 +942,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
                 "estimate_basis": "per_meeting_budget",
                 "complete": False,
             }
-        return result
+        return (result, "") if return_digest else result
     run, rev = h
     p = m["project_id"]
     mid = m["id"]
@@ -949,7 +951,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
         (p, mid, run),
     ).fetchone()
     if not item:
-        return result
+        return (result, "") if return_digest else result
     cur_segments, cur_cards, cur_digest = snapshot(wb, db, m)
     basis_stale = cur_digest != item[0]
     result.update(
@@ -1068,7 +1070,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
             )
     sections["sources"] = list(unique.values())
     result.update(complete=not basis_stale)
-    return result
+    return (result, cur_digest) if return_digest else result
 
 
 def matches_filter(f, which, role):
@@ -1280,10 +1282,48 @@ def register_minutes(app, wb):
             principal = wb.store._acl(db, g.member, m["project_id"])
             if s == "personal" or flt in ("mine", "initiated") or role:
                 require(principal["role"] == "owner", "私人视图仅本人可见", 403)
-            obj = make_projection(
-                wb, db, m, principal["id"], allow_edits=principal["role"] == "owner"
+            check_current(wb.store, db)
+            desired = request.args.get("run") or ""
+            cursor = request.args.get("cursor") or ""
+            ver_before = getattr(wb, "_home_version", wb.store.write_version)
+            speaker_fence_ok = 1
+            if getattr(wb.store, "_speaker_restore_fence", None) is not None:
+                from live.speaker_restore_fence import speaker_state_current
+
+                speaker_fence_ok = int(bool(speaker_state_current(wb.store, db)))
+            etag_before = (
+                '"min:'
+                + stable(
+                    [
+                        wb.boot_id,
+                        ver_before,
+                        m["project_id"],
+                        mid,
+                        principal["id"],
+                        principal["role"],
+                        int(bool(wb.capabilities.get("minutes_v2"))),
+                        wb.capabilities.get("model_request_limit"),
+                        speaker_fence_ok,
+                        s,
+                        flt,
+                        role or "",
+                        desired,
+                        cursor,
+                    ]
+                )[:32]
+                + '"'
             )
-            if desired := request.args.get("run"):
+            if request.headers.get("If-None-Match") == etag_before:
+                return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+            obj, cur_digest = make_projection(
+                wb,
+                db,
+                m,
+                principal["id"],
+                allow_edits=principal["role"] == "owner",
+                return_digest=True,
+            )
+            if desired:
                 require(desired == obj["run"], "纪要已有新版，请重新查看", 409)
             arr = obj.pop("sections")[s]
             locator_keys = []
@@ -1317,7 +1357,6 @@ def register_minutes(app, wb):
                     )
             if s == "actions":
                 arr = [f for f in arr if matches_filter(f, flt, role)]
-            cur_digest = snapshot(wb, db, m)[2] if obj.get("run") else ""
             binding = stable(
                 [
                     m["project_id"],
@@ -1332,7 +1371,7 @@ def register_minutes(app, wb):
                 ]
             )[:24]
             offset = 0
-            if cursor := request.args.get("cursor"):
+            if cursor:
                 parts = cursor.split(":")
                 require(
                     len(parts) == 2
@@ -1343,7 +1382,7 @@ def register_minutes(app, wb):
                 )
                 offset = int(parts[1])
             size = 50
-            return jsonify(
+            response = jsonify(
                 **obj,
                 section=s,
                 read_only=not wb.capabilities.get("minutes_v2"),
@@ -1353,6 +1392,10 @@ def register_minutes(app, wb):
                 if offset + size < len(arr)
                 else None,
             )
+            if getattr(wb, "_home_version", wb.store.write_version) == ver_before:
+                response.headers["ETag"] = etag_before
+            response.headers["Cache-Control"] = "no-store"
+            return response
 
     @app.get("/live/v2/meetings/<mid>/minutes/search")
     def search_minutes(mid):
@@ -1366,8 +1409,13 @@ def register_minutes(app, wb):
                 wb.capabilities.get("minutes_v2") or head(db, m), "新版纪要未启用", 404
             )
             principal = wb.store._acl(db, g.member, m["project_id"])
-            obj = make_projection(
-                wb, db, m, principal["id"], allow_edits=principal["role"] == "owner"
+            obj, cur_digest = make_projection(
+                wb,
+                db,
+                m,
+                principal["id"],
+                allow_edits=principal["role"] == "owner",
+                return_digest=True,
             )
             results = []
             seen = set()
@@ -1386,7 +1434,6 @@ def register_minutes(app, wb):
                     if any(norm(term) in norm(v) for v in values if isinstance(v, str)):
                         results.append(f)
                         seen.add(f["id"])
-            cur_digest = snapshot(wb, db, m)[2] if obj.get("run") else ""
             binding = stable(
                 [
                     m["project_id"],
