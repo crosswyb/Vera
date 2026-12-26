@@ -26,6 +26,7 @@ from live.store import LiveError
 
 
 MIN_VERSION = (1, 0, 100)
+_STATUS_CACHE_TTL = 30.0
 SCOPES = (
     "docx:document:create drive:drive.metadata:readonly im:chat:read im:message.send_as_user im:message offline_access"
 )
@@ -175,6 +176,16 @@ def _failure(result, ambiguous):
     return FeishuError("飞书调用未成功，请检查账号及目标权限。" + suffix, "upstream", ambiguous)
 
 
+class _StatusFlight:
+    __slots__ = ("gen", "event", "result", "error")
+
+    def __init__(self, gen):
+        self.gen = gen
+        self.event = threading.Event()
+        self.result = None
+        self.error = None
+
+
 class FeishuCLI:
     def __init__(self):
         self._auth_lock = threading.Lock()
@@ -182,6 +193,43 @@ class FeishuCLI:
         self._login_thread = None
         self._account_users = 0
         self._version_cache = None
+        self._status_lock = threading.Lock()
+        self._status_gen = 0
+        self._status_cache = {}
+        self._status_inflight = {}
+        self._status_cache_ttl = _STATUS_CACHE_TTL
+        self._pin_local = threading.local()
+
+    def invalidate_status_cache(self):
+        with self._status_lock:
+            self._status_gen += 1
+            self._status_cache.clear()
+            self._status_inflight.clear()
+
+    def _auth_in_progress(self):
+        with self._auth_lock:
+            return bool(self._login_thread and self._login_thread.is_alive())
+
+    def _status_fingerprint(self):
+        home = os.environ.get("HOME", "")
+        bin_key = None
+        if getattr(self._run, "__func__", None) is FeishuCLI._run:
+            try:
+                binary = _native_binary()
+                st = binary.stat()
+                bin_key = (str(binary), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            except (FeishuError, OSError):
+                bin_key = None
+        cfg_stats = []
+        if home:
+            home_path = Path(home)
+            for rel in (".lark-cli", ".lark-cli/config.json", ".config/lark-cli", ".config/lark-cli/config.json"):
+                try:
+                    st = (home_path / rel).stat()
+                    cfg_stats.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                except OSError:
+                    cfg_stats.append(None)
+        return (home, bin_key, tuple(cfg_stats))
 
     def _run(self, args, *, content=None, timeout=25, ambiguous=False, plain=False):
         binary = _native_binary()
@@ -211,6 +259,7 @@ class FeishuCLI:
         except subprocess.TimeoutExpired:
             raise FeishuError("等待飞书响应超时，请检查网络和同步状态。", "timeout", ambiguous) from None
         except OSError:
+            self.invalidate_status_cache()
             raise FeishuError("无法启动飞书 CLI，请检查本机安装。", "unavailable") from None
         if plain and not p.returncode:
             return p.stdout.strip()
@@ -228,7 +277,10 @@ class FeishuCLI:
             if value:
                 break
         if p.returncode or value.get("ok") is False:
-            raise _failure(value.get("error") or {}, ambiguous)
+            err = _failure(value.get("error") or {}, ambiguous)
+            if err.kind in ("authorization", "not_configured", "unavailable", "version"):
+                self.invalidate_status_cache()
+            raise err
         if not value:
             raise FeishuError("飞书未返回可确认的结果。", "upstream", ambiguous)
         return value
@@ -251,7 +303,7 @@ class FeishuCLI:
             self._version_cache = (bin_key, parsed)
         return parsed
 
-    def status(self, verify=True):
+    def _compute_status(self, verify):
         state = dict(
             available=False, version="", configured=False, connected=False, account_key="", account_name="", message=""
         )
@@ -261,12 +313,14 @@ class FeishuCLI:
             result = self._run(["auth", "status", "--json"] + (["--verify"] if verify else []))
         except FeishuError as exc:
             state["message"] = str(exc)
-            return state
+            if exc.kind in ("authorization", "not_configured", "unavailable", "version"):
+                self.invalidate_status_cache()
+            return state, False
         app = result.get("appId")
         state["configured"] = bool(app)
         if not app:
             state["message"] = SETUP
-            return state
+            return state, True
         user = (result.get("identities") or {}).get("user") or {}
         oid = user.get("openId")
         if not oid or not user.get("available") or (verify and user.get("verified") is not True):
@@ -275,7 +329,7 @@ class FeishuCLI:
                 if user.get("available")
                 else "飞书应用已配置，请连接你的飞书账号。"
             )
-            return state
+            return state, not bool(user.get("available"))
         account_key = hashlib.sha256(f"{result.get('brand')}:{app}:{oid}".encode()).hexdigest()
         state.update(
             connected=True,
@@ -283,7 +337,73 @@ class FeishuCLI:
             account_key=account_key,
             message="飞书用户已连接。",
         )
-        return state
+        return state, True
+
+    def status(self, verify=True, *, use_cache=False):
+        verify_flag = bool(verify)
+        # Never serve cached auth status inside pin_account() (pre-save / pre-send verification).
+        if getattr(self._pin_local, "depth", 0) > 0:
+            use_cache = False
+        fp = self._status_fingerprint()
+        key = (verify_flag, fp)
+        if not use_cache:
+            with self._status_lock:
+                start_gen = self._status_gen
+            state, cacheable = self._compute_status(verify_flag)
+            if cacheable and not self._auth_in_progress():
+                with self._status_lock:
+                    if self._status_gen == start_gen:
+                        if len(self._status_cache) > 8:
+                            self._status_cache.clear()
+                        self._status_cache[key] = (time.monotonic() + self._status_cache_ttl, dict(state))
+            elif not cacheable:
+                self.invalidate_status_cache()
+            return dict(state)
+
+        logging_in = self._auth_in_progress()
+        now = time.monotonic()
+        with self._status_lock:
+            cached = self._status_cache.get(key)
+            if cached is not None and cached[0] > now and not logging_in:
+                return dict(cached[1])
+            existing = self._status_inflight.get(key)
+            if existing is not None:
+                flight = existing
+                is_leader = False
+            else:
+                flight = _StatusFlight(self._status_gen)
+                self._status_inflight[key] = flight
+                is_leader = True
+
+        if is_leader:
+            try:
+                state, cacheable = self._compute_status(verify_flag)
+                flight.result = state
+                logging_after = self._auth_in_progress()
+                if cacheable and not logging_after:
+                    with self._status_lock:
+                        if self._status_gen == flight.gen:
+                            if len(self._status_cache) > 8:
+                                self._status_cache.clear()
+                            self._status_cache[key] = (time.monotonic() + self._status_cache_ttl, dict(state))
+                elif not cacheable:
+                    with self._status_lock:
+                        if self._status_gen == flight.gen:
+                            self._status_cache.pop(key, None)
+            except BaseException as exc:
+                flight.error = exc
+                raise
+            finally:
+                with self._status_lock:
+                    if self._status_inflight.get(key) is flight:
+                        self._status_inflight.pop(key, None)
+                flight.event.set()
+            return dict(state)
+
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return dict(flight.result)
 
     @contextmanager
     def pin_account(self):
@@ -293,13 +413,16 @@ class FeishuCLI:
             if self._login_thread and self._login_thread.is_alive():
                 raise FeishuError("飞书正在切换账号，请完成授权后重试。", "authorization")
             self._account_users += 1
+        self._pin_local.depth = getattr(self._pin_local, "depth", 0) + 1
         try:
             yield
         finally:
+            self._pin_local.depth = max(0, getattr(self._pin_local, "depth", 1) - 1)
             with self._auth_lock:
                 self._account_users -= 1
 
     def auth_start(self):
+        self.invalidate_status_cache()
         with self._auth_lock:
             existing = self._auth or {}
             if existing.get("state") == "pending" and existing["deadline"] > time.monotonic():
@@ -321,19 +444,23 @@ class FeishuCLI:
                 target=self._finish_auth, args=(flow, code, seconds), daemon=True, name="feishu-login"
             )
             self._login_thread.start()
-            return {"verification_url": url, "expires_in": seconds}
+        self.invalidate_status_cache()
+        return {"verification_url": url, "expires_in": seconds}
 
     def _finish_auth(self, flow, code, seconds):
         try:
             self._run(["auth", "login", "--device-code", code, "--json"], timeout=seconds + 5)
+            self.invalidate_status_cache()
             result = self.status()
             state = "authorized" if result["connected"] else "failed"
             message = result["message"]
         except FeishuError as exc:
+            self.invalidate_status_cache()
             state, message = "failed", str(exc)
         with self._auth_lock:
             if self._auth is flow:
                 self._auth = {"state": state, "message": message}
+        self.invalidate_status_cache()
 
     def auth_poll(self):
         with self._auth_lock:

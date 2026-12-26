@@ -149,6 +149,55 @@ _FTS_PHASE1_MIN_MEETINGS = 8
 _FTS_RARE_DF_CAP = 250
 _FTS_SELECTIVE_DF_BUDGET = 800
 _FTS_DF_PROBE_MAX_TOKENS = 24
+_FTS_BM25_MAX_DF = 2000
+_SIMPLE_CASE_SAFE = re.compile(r"^[\x00-\x7f\u3000-\u303f\u4e00-\u9fff\uff01-\uff20\uff3b-\uff40\uff5b-\uff65]*$")
+
+
+class _TitleMatcher:
+    __slots__ = ("_title", "_compact_lower", "_simple_case", "_compiled")
+
+    def __init__(self, title, compact):
+        self._title = title
+        self._compact_lower = compact.lower()
+        self._simple_case = _SIMPLE_CASE_SAFE.match(compact) is not None
+        self._compiled = None
+
+    def _regex(self):
+        compiled = self._compiled
+        if compiled is None:
+            tokens = _TITLE_TOKEN.findall(self._title)
+            pattern = r"\s*".join(re.escape(token) for token in tokens)
+            if tokens[0][0].isascii() and tokens[0][0].isalnum():
+                pattern = r"(?<![A-Za-z0-9])" + pattern
+            if tokens[-1][-1].isascii() and tokens[-1][-1].isalnum():
+                pattern = pattern + r"(?![A-Za-z0-9])"
+            compiled = re.compile(pattern, re.I)
+            self._compiled = compiled
+        return compiled
+
+    @property
+    def pattern(self):
+        return self._regex().pattern
+
+    def may_match(self, question_compact_lower, question_simple_case):
+        if self._simple_case and question_simple_case:
+            return self._compact_lower in question_compact_lower
+        return True
+
+    def finditer(self, text):
+        return self._regex().finditer(text)
+
+    def search(self, text):
+        return self._regex().search(text)
+
+    def sub(self, repl, text):
+        return self._regex().sub(repl, text)
+
+
+@functools.lru_cache(maxsize=64)
+def _question_compact_key(question):
+    compact = "".join(question.split())
+    return compact.lower(), _SIMPLE_CASE_SAFE.match(compact) is not None
 
 
 def _day(stamp):
@@ -157,15 +206,11 @@ def _day(stamp):
 
 @functools.lru_cache(maxsize=2048)
 def _title_pattern(title):
-    tokens = _TITLE_TOKEN.findall(title.strip())
-    if not tokens:
+    stripped = title.strip()
+    compact = "".join(stripped.split())
+    if not compact:
         return None
-    pattern = r"\s*".join(re.escape(token) for token in tokens)
-    if tokens[0][0].isascii() and tokens[0][0].isalnum():
-        pattern = r"(?<![A-Za-z0-9])" + pattern
-    if tokens[-1][-1].isascii() and tokens[-1][-1].isalnum():
-        pattern = pattern + r"(?![A-Za-z0-9])"
-    return re.compile(pattern, re.I)
+    return _TitleMatcher(stripped, compact)
 
 
 def _date_range(question, reference_day):
@@ -341,6 +386,9 @@ def _named_meeting(question, title):
         return False
     pattern = _title_pattern(title)
     if pattern is None:
+        return False
+    q_compact_lower, q_simple_case = _question_compact_key(question)
+    if not pattern.may_match(q_compact_lower, q_simple_case):
         return False
     for match in pattern.finditer(question):
         earlier = question[:match.start()]
@@ -573,11 +621,21 @@ class MeetingAskEvidence:
             return any(_named_meeting(question, meeting["title"])
                        for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]))
 
-    def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True):
+    def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True, known_max_df=None):
+        if known_max_df is None or known_max_df > _FTS_BM25_MAX_DF:
+            df_probe = db.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT ?)",
+                (fts_query, _FTS_BM25_MAX_DF + 1),
+            ).fetchone()[0]
+            if df_probe == 0:
+                return []
+            order_by = "bm25(wb_segment_fts), rowid DESC" if df_probe <= _FTS_BM25_MAX_DF else "rowid DESC"
+        else:
+            order_by = "bm25(wb_segment_fts), rowid DESC"
         if not filter_mid_in_sql:
             return db.execute(
-                "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-                "ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+                f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+                f"ORDER BY {order_by} LIMIT ?",
                 (fts_query, limit),
             ).fetchall()
         if len(allowed_mids) <= 900:
@@ -585,12 +643,12 @@ class MeetingAskEvidence:
             placeholders = ",".join("?" for _ in mid_list)
             return db.execute(
                 f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-                f"AND mid IN ({placeholders}) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+                f"AND mid IN ({placeholders}) ORDER BY {order_by} LIMIT ?",
                 (fts_query, *mid_list, limit),
             ).fetchall()
         return db.execute(
-            "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-            "AND mid IN (SELECT value FROM json_each(?)) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
+            f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+            f"AND mid IN (SELECT value FROM json_each(?)) ORDER BY {order_by} LIMIT ?",
             (fts_query, json.dumps(list(allowed_mids)), limit),
         ).fetchall()
 
@@ -684,7 +742,9 @@ class MeetingAskEvidence:
                     chosen_sel.append(tok)
                     budget += cnt
                 sel_query = " OR ".join(f'"{tok}"' for tok in chosen_sel)
-                new_keys = absorb(self._run_fts_query(db, sel_query, allowed_mids, _FTS_PHASE2_LIMIT))
+                new_keys = absorb(
+                    self._run_fts_query(db, sel_query, allowed_mids, _FTS_PHASE2_LIMIT, known_max_df=budget)
+                )
                 if new_keys:
                     self._fetch_segments_batch(db, new_keys, segments_by_key, confirmed_nonempty)
                     if required_primary_tokens:

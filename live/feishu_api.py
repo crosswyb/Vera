@@ -95,11 +95,14 @@ def register_feishu(app, wb):
         value = fields('revision', 'enabled', 'folder', 'chat_id', 'chat_name', required=('revision', 'enabled'))
         value.pop('chat_name', None)  # resolve the authoritative name in the CLI adapter
         sync.save(g.member, value)
+        if isinstance(cli, FeishuCLI) and not value.get('enabled'):
+            cli.invalidate_status_cache()
         return snapshot()
 
     @api.get('/status')
     def get_status():
-        status = cli.status()
+        refresh = (request.args.get('refresh') or '').strip().lower() in {'1', 'true', 'yes'}
+        status = cli.status(use_cache=not refresh) if isinstance(cli, FeishuCLI) else cli.status()
         return jsonify(installed=status['available'], authorized=status['connected'], user_name=status['account_name'],
                        configured=status['configured'], message=status['message'], version=status['version'])
 

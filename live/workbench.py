@@ -1103,21 +1103,56 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:
-                for kind in ("wb_segment", "wb_retranscript", SUMMARY_REVISION_RECORD):
-                    db.execute(
-                        "DELETE FROM records WHERE kind=? AND id>=? AND id<?",
-                        (kind, mid + ":", mid + ";"),
-                    )
-                    db.execute(
-                        "DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?",
-                        (kind, mid),
-                    )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
+                    (mid + ":", mid + ";"),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_segment' AND id IN "
+                    "(SELECT id FROM wb_segment_meta WHERE meeting_id=?)",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_retranscript' AND id>=? AND id<?",
+                    (mid + ":", mid + ";"),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_retranscript' AND json_extract(data,'$.meeting_id')=?",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind=? AND id>=? AND id<?",
+                    (SUMMARY_REVISION_RECORD, mid + ":", mid + ";"),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?",
+                    (SUMMARY_REVISION_RECORD, mid),
+                )
                 # Use the same owner-scoped fence for any late job, not a broad
                 # cleanup by meeting id. This does not resurrect earlier receipts.
                 fence_deleted_meeting(db, mid, m["project_id"])
-                for kind in ("wb_question", "wb_question_source_text", "wb_document",
-                             "wb_detection_task", "wb_detection_action"):
-                    db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?", (kind, mid))
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_question' AND id IN "
+                    "(SELECT id FROM wb_question_meta WHERE meeting_id=?)",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_document' AND id IN "
+                    "(SELECT id FROM wb_document_meta WHERE meeting_id=?)",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_question_source_text' AND json_extract(data,'$.meeting_id')=?",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.meeting_id')=?",
+                    (mid,),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_detection_action' AND json_extract(data,'$.meeting_id')=?",
+                    (mid,),
+                )
                 self.store.optimize_segment_fts(db, incremental=True)
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
@@ -1187,10 +1222,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             else:
                 fts_query = self._search_fts_query(query)
                 use_fts = False
+                global_df = 0
                 dirty_for_mid = 0
                 if fts_query and meeting_seg_count > 3000:
-                    total_fts_count = db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0]
-                    if total_fts_count <= meeting_seg_count * 4:
+                    try:
+                        global_df = db.execute(
+                            "SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts.tokens MATCH ? LIMIT 251)",
+                            (fts_query,),
+                        ).fetchone()[0]
+                    except sqlite3.OperationalError:
+                        global_df = 251
+                    if global_df <= 250:
                         has_any_dirty = db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone()
                         if not has_any_dirty:
                             use_fts = True
@@ -1201,7 +1243,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             ).fetchone()[0]
                             if dirty_for_mid <= 256:
                                 use_fts = True
-                if use_fts:
+                if use_fts and global_df == 0 and dirty_for_mid == 0:
+                    rows = []
+                    segment_total = 0
+                elif use_fts:
                     try:
                         if dirty_for_mid == 0:
                             fts_filter = """FROM wb_segment_fts
