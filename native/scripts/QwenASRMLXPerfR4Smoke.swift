@@ -741,6 +741,43 @@ struct QwenASRMLXPerfR4Smoke {
         }
         print(String(format: "[5a Single-Layer Fused QKV/GateUp+SwiGLU B=1] PASS | BF16 & 8-bit maxAbsDiff=%.2e", singleLayerFusionMaxDiff))
 
+        // A quantized prefill can choose different reduction widths after QKV
+        // concatenation. Compare the entire KV history as well as the output:
+        // a one-token-only check misses differences that affect later words.
+        for length in [74, 123, 164] {
+            MLXRandom.seed(UInt64(length))
+            let cfg = try makeConfig(
+                encoderLayers: 1, dModel: 128, encoderHeads: 2, encoderFfn: 256, downsampleHidden: 32,
+                textLayers: 1, hiddenSize: 2048, intermediateSize: 6144, numHeads: 16, numKvHeads: 8, headDim: 128, vocabSize: 256
+            ).textConfig
+            let attn = Qwen3ASRTextAttention(cfg)
+            castModuleFloatParameters(attn, to: .bfloat16)
+            quantize(model: attn, groupSize: 64, bits: 8)
+            let prompt = MLXRandom.normal([1, length, 2048]).asType(.bfloat16)
+            let step = MLXRandom.normal([1, 1, 2048]).asType(.bfloat16)
+            let baseline = SimpleKVCache()
+            let expected = attn(prompt, mask: .causal, cache: baseline)
+            let next = attn(step, mask: .none, cache: baseline)
+            eval(expected, next)
+            eval(baseline.state)
+            try require(attn.fuseQKVProjection(), "Expected quantized QKV fusion")
+            let actual = SimpleKVCache()
+            let observed = attn(prompt, mask: .causal, cache: actual)
+            let decoded = attn(step, mask: .none, cache: actual)
+            eval(observed, decoded)
+            try require(baseline.offset == length + 1 && actual.offset == baseline.offset,
+                        "Prefill or subsequent decode lost KV rows")
+            try require(actual.state.count == 2 && baseline.state.count == 2, "Missing KV arrays")
+            for (ref, test) in zip(baseline.state, actual.state) {
+                let history = 0..<actual.offset
+                let diff = maxAbsDiff(ref[0..., 0..., history, 0...], test[0..., 0..., history, 0...])
+                try require(diff == 0, "Quantized prefill KV drift at L=\(length): \(diff)")
+            }
+            try require(maxAbsDiff(expected, observed) == 0 && maxAbsDiff(next, decoded) == 0,
+                        "Quantized prefill/decode drift at L=\(length)")
+        }
+        print("[5a Quantized prefill] PASS | output + KV exact for 74, 123, 164 tokens and next decode")
+
         // 5b. Exact equivalence on BOTH BF16 dense AND 8-bit quantized synthetic Qwen3ASRModel
         for isQuantized in [false, true] {
             MLXRandom.seed(isQuantized ? 99 : 77)

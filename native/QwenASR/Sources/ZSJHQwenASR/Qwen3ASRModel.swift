@@ -780,12 +780,32 @@ final class Qwen3ASRTextAttention: Module {
         }
         eval(fused)
         self.fusedQKV = fused
-        let empty = makeEmptyPlaceholderLinear()
-        self.update(modules: ModuleChildren.unflattened([
-            "q_proj": empty,
-            "k_proj": empty,
-            "v_proj": empty,
-        ]))
+        // Quantized matrix multiplication may choose a different reduction order
+        // when a prefill changes output width. Preserve Q/K/V widths for prefill
+        // using row views of the packed weights. Single-token decode stays fused.
+        if let packed = fused as? QuantizedLinear {
+            func view(_ rows: Range<Int>) -> QuantizedLinear {
+                QuantizedLinear(
+                    weight: packed.weight[rows],
+                    bias: packed.bias.map { $0[rows] },
+                    scales: packed.scales[rows],
+                    biases: packed.biases.map { $0[rows] },
+                    groupSize: packed.groupSize, bits: packed.bits, mode: packed.mode
+                )
+            }
+            self.update(modules: ModuleChildren.unflattened([
+                "q_proj": view(0..<qDim),
+                "k_proj": view(qDim..<(qDim + kvDim)),
+                "v_proj": view((qDim + kvDim)..<(qDim + 2 * kvDim)),
+            ]))
+        } else {
+            let empty = makeEmptyPlaceholderLinear()
+            self.update(modules: ModuleChildren.unflattened([
+                "q_proj": empty,
+                "k_proj": empty,
+                "v_proj": empty,
+            ]))
+        }
         return true
     }
 
@@ -799,7 +819,7 @@ final class Qwen3ASRTextAttention: Module {
         var q: MLXArray
         var k: MLXArray
         var v: MLXArray
-        if let fusedQKV {
+        if let fusedQKV, L == 1 || !(fusedQKV is QuantizedLinear) {
             let qDim = numHeads * headDim
             let kvDim = numKvHeads * headDim
             let qkv = fusedQKV(hiddenStates)
