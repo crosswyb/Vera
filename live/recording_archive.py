@@ -223,12 +223,16 @@ class RecordingArchive:
     def next_audio_archive(self):
         with self.store.read_transaction() as db:
             rows = db.execute(
-                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' "
-                "AND (data LIKE '%\"archive_state\":\"pending\"%' OR data LIKE '%\"archive_state\":\"converting\"%' OR data LIKE '%\"archive_state\":\"cleanup\"%')"
+                """SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend
+                   WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending')=1
+                   UNION ALL
+                   SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend
+                   WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending') IS NULL
+                     AND json_extract(data,'$.state')='ended'"""
             )
             for (raw,) in rows:
                 meeting = json.loads(raw)
-                if meeting['state'] != 'ended':
+                if meeting.get('state') != 'ended':
                     continue
                 for r in meeting.get('recordings', []):
                     if self._eligible_track(r):
@@ -269,8 +273,10 @@ class RecordingArchive:
     def next_audio_merge(self):
         with self.store.read_transaction() as db:
             rows = db.execute(
-                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' "
-                "AND data LIKE '%\"merged_audio\"%' AND json_extract(data,'$.merged_audio.state') IN ('pending','merging')"
+                """SELECT data FROM records INDEXED BY idx_wb_m_merged_state
+                   WHERE kind='wb_meeting'
+                     AND json_extract(data,'$.merged_audio.state') IN ('pending','merging')
+                     AND json_extract(data,'$.state')='ended'"""
             )
             for (raw,) in rows:
                 meeting = json.loads(raw)

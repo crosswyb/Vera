@@ -19,7 +19,14 @@ from live.artifact_writer import digest
 from live.feishu_receipts import expire, finish_detached
 from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
-from live.store import LiveError, encode, require, uid
+from live.store import (
+    LiveError,
+    WB_SEG_REORDERED_MID_EXPR,
+    WB_SEG_REORDERED_WHERE,
+    encode,
+    require,
+    uid,
+)
 from live.source_reader import needs_internal_records, restricted_meeting_context, restricted_speech, restrict_public_query
 
 
@@ -114,6 +121,168 @@ def _automatic(question):
             and bool(question.get('source_refs')))
 
 
+def _segment_sort_key(seg):
+    seq = seg.get('event_seq', 0)
+    return (seg.get('transcript_order', seq), seq)
+
+
+def _is_reordered_segment(seg):
+    order = seg.get('transcript_order')
+    return order is not None and order != seg.get('event_seq')
+
+
+def _window_segments_for_ref(db, mid, target, cache=None):
+    """Fetch exact [-4, +1] neighbors of `target` in (transcript_order, event_seq) order."""
+    target_key = _segment_sort_key(target)
+    order_s, seq_s = target_key
+    target_rec_key = f"{mid}:{target['id']}"
+
+    if cache is not None:
+        reordered_ids = cache.reordered_ids()
+    else:
+        reordered_ids = frozenset(
+            r[0] for r in db.execute(
+                f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered
+                    WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?""",
+                (mid,),
+            )
+        )
+
+    # Un-reordered segments have transcript_order == event_seq, so their order in
+    # wb_segment_meta(meeting_id, event_seq) matches their final sorted position.
+    unreordered_before_ids = []
+    upper = order_s
+    first_pass = True
+    while len(unreordered_before_ids) < 4:
+        op = "<=" if first_pass else "<"
+        first_pass = False
+        rows = db.execute(
+            f"""SELECT id, event_seq FROM wb_segment_meta
+                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
+                ORDER BY event_seq DESC LIMIT 8""",
+            (mid, upper),
+        ).fetchall()
+        if not rows:
+            break
+        for rec_id, ev_seq in rows:
+            if rec_id == target_rec_key or rec_id in reordered_ids:
+                continue
+            if (ev_seq, ev_seq) < target_key:
+                unreordered_before_ids.append(rec_id)
+                if len(unreordered_before_ids) == 4:
+                    break
+        if len(rows) < 8:
+            break
+        upper = rows[-1][1]
+
+    unreordered_after_ids = []
+    lower = order_s
+    first_pass = True
+    while len(unreordered_after_ids) < 1:
+        op = ">=" if first_pass else ">"
+        first_pass = False
+        rows = db.execute(
+            f"""SELECT id, event_seq FROM wb_segment_meta
+                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
+                ORDER BY event_seq ASC LIMIT 4""",
+            (mid, lower),
+        ).fetchall()
+        if not rows:
+            break
+        for rec_id, ev_seq in rows:
+            if rec_id == target_rec_key or rec_id in reordered_ids:
+                continue
+            if (ev_seq, ev_seq) > target_key:
+                unreordered_after_ids.append(rec_id)
+                break
+        if len(rows) < 4:
+            break
+        lower = rows[-1][1]
+
+    reordered_before = []
+    reordered_after = []
+    if reordered_ids:
+        for rec_id, raw in db.execute(
+            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
+                WHERE {WB_SEG_REORDERED_WHERE}
+                  AND {WB_SEG_REORDERED_MID_EXPR}=?
+                  AND (json_extract(data,'$.transcript_order') < ?
+                       OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') < ?))
+                ORDER BY json_extract(data,'$.transcript_order') DESC, json_extract(data,'$.event_seq') DESC
+                LIMIT 4""",
+            (mid, order_s, order_s, seq_s),
+        ):
+            if rec_id != target_rec_key:
+                seg = cache.store_segment(rec_id, raw) if cache is not None else json.loads(raw)
+                reordered_before.append(seg)
+        for rec_id, raw in db.execute(
+            f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
+                WHERE {WB_SEG_REORDERED_WHERE}
+                  AND {WB_SEG_REORDERED_MID_EXPR}=?
+                  AND (json_extract(data,'$.transcript_order') > ?
+                       OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') > ?))
+                ORDER BY json_extract(data,'$.transcript_order') ASC, json_extract(data,'$.event_seq') ASC
+                LIMIT 1""",
+            (mid, order_s, order_s, seq_s),
+        ):
+            if rec_id != target_rec_key:
+                seg = cache.store_segment(rec_id, raw) if cache is not None else json.loads(raw)
+                reordered_after.append(seg)
+
+    needed_ids = [rec_id for rec_id in (*unreordered_before_ids, *unreordered_after_ids)
+                  if cache is None or rec_id not in cache.segments_by_key]
+    loaded = {}
+    if needed_ids:
+        placeholders = ",".join("?" for _ in needed_ids)
+        for rec_id, raw in db.execute(
+            f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+            needed_ids,
+        ):
+            seg = cache.store_segment(rec_id, raw) if cache is not None else json.loads(raw)
+            loaded[rec_id] = seg
+
+    def _resolve(rec_id):
+        if cache is not None:
+            return cache.segments_by_key.get(rec_id)
+        return loaded.get(rec_id)
+
+    unreordered_before = [s for rec_id in unreordered_before_ids if (s := _resolve(rec_id)) is not None]
+    unreordered_after = [s for rec_id in unreordered_after_ids if (s := _resolve(rec_id)) is not None]
+    before_all = sorted((*unreordered_before, *reordered_before), key=_segment_sort_key)[-4:]
+    after_all = sorted((*unreordered_after, *reordered_after), key=_segment_sort_key)[:1]
+    return [*before_all, target, *after_all]
+
+
+def _restricted_meeting_context_windowed(db, meeting, refs, *, _cache=None):
+    """Exact equivalent of restricted_meeting_context(all_final_segments, refs) using bounded windows."""
+    if not refs:
+        return False
+    mid = meeting['id']
+    seen_sids = set()
+    for ref in refs:
+        sid = ref.get('segment_id')
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        if _cache is not None and sid in _cache.restricted_by_sid:
+            if _cache.restricted_by_sid[sid]:
+                return True
+            continue
+        seg_key = f"{mid}:{sid}"
+        target = _cache.segment(seg_key) if _cache is not None else _row(db, 'wb_segment', seg_key)
+        if not target or target.get('type') != 'transcript.final':
+            if _cache is not None:
+                _cache.restricted_by_sid[sid] = False
+            continue
+        window = _window_segments_for_ref(db, mid, target, cache=_cache)
+        hit = any(restricted_speech(seg['text']) for seg in window)
+        if _cache is not None:
+            _cache.restricted_by_sid[sid] = hit
+        if hit:
+            return True
+    return False
+
+
 class _SnapshotProjectionCache:
     """Per-snapshot read-only cache reusing segments and document hashes without altering validation."""
 
@@ -125,31 +294,34 @@ class _SnapshotProjectionCache:
         self.authorized = bool(authorized)
         self.target_hash = digest(encode(settings))
         self.docs = {}
-        self.segments_loaded = False
-        self.final_segments = []
         self.segments_by_key = {}
         self.basis_hashes = {}
         self.shareable_results = {}
+        self.restricted_by_sid = {}
+        self._reordered_ids = None
 
-    def ensure_segments(self):
-        if not self.segments_loaded:
-            rows = self.db.execute(
-                """SELECT sm.id, s.data FROM wb_segment_meta AS sm
-                   JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-                   WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
-                (self.meeting['id'],),
-            ).fetchall()
-            parsed = [(rec_id, json.loads(raw)) for rec_id, raw in rows]
-            self.segments_by_key = {rec_id: seg for rec_id, seg in parsed}
-            self.final_segments = sorted(
-                (seg for _, seg in parsed),
-                key=lambda s: (s.get('transcript_order', s.get('event_seq', 0)), s.get('event_seq', 0)),
+    def reordered_ids(self):
+        if self._reordered_ids is None:
+            self._reordered_ids = frozenset(
+                r[0] for r in self.db.execute(
+                    f"""SELECT id FROM records INDEXED BY idx_wb_seg_reordered
+                        WHERE {WB_SEG_REORDERED_WHERE} AND {WB_SEG_REORDERED_MID_EXPR}=?""",
+                    (self.meeting['id'],),
+                )
             )
-            self.segments_loaded = True
+        return self._reordered_ids
+
+    def store_segment(self, key, raw):
+        seg = self.segments_by_key.get(key)
+        if seg is None:
+            seg = json.loads(raw)
+            self.segments_by_key[key] = seg
+        return seg
 
     def segment(self, key):
-        self.ensure_segments()
-        return self.segments_by_key.get(key)
+        if key not in self.segments_by_key:
+            self.segments_by_key[key] = _row(self.db, 'wb_segment', key)
+        return self.segments_by_key[key]
 
     def document(self, doc_id):
         if doc_id not in self.docs:
@@ -289,23 +461,9 @@ def _shareable_question(db, meeting, question, *, _cache=None):
                     or restrict_public_query(question.get('title', '')) or question.get('defer_research')):
                 result_ok = False
             else:
-                if _cache is not None:
-                    _cache.ensure_segments()
-                    segments = _cache.final_segments
-                else:
-                    segments = sorted(
-                        (
-                            json.loads(row[0])
-                            for row in db.execute(
-                                """SELECT s.data FROM wb_segment_meta AS sm
-                                   JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-                                   WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
-                                (meeting['id'],),
-                            )
-                        ),
-                        key=lambda s: (s.get('transcript_order', s.get('event_seq', 0)), s.get('event_seq', 0)),
-                    )
-                result_ok = not restricted_meeting_context(segments, question.get('source_refs', []))
+                result_ok = not _restricted_meeting_context_windowed(
+                    db, meeting, question.get('source_refs', []), _cache=_cache
+                )
     if _cache is not None:
         _cache.shareable_results[cache_key] = result_ok
     return result_ok
@@ -677,10 +835,22 @@ class FeishuSync:
 
     def _claim(self):
         # The idle poll uses a read connection and cannot wait behind a recording writer.
-        query = """SELECT id FROM records WHERE kind='wb_feishu_job' AND
-                   (json_extract(data,'$.state')='queued' OR
-                    (json_extract(data,'$.state')='running' AND json_extract(data,'$.updated_at')<?))
-                   ORDER BY json_extract(data,'$.updated_at'),id LIMIT 1"""
+        query = """SELECT id FROM (
+                       SELECT id, updated_at FROM (
+                           SELECT id, json_extract(data,'$.updated_at') AS updated_at
+                           FROM records INDEXED BY wb_feishu_dispatch
+                           WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='queued'
+                           ORDER BY json_extract(data,'$.updated_at'), id LIMIT 1
+                       )
+                       UNION ALL
+                       SELECT id, updated_at FROM (
+                           SELECT id, json_extract(data,'$.updated_at') AS updated_at
+                           FROM records INDEXED BY wb_feishu_dispatch
+                           WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='running'
+                             AND json_extract(data,'$.updated_at')<?
+                           ORDER BY json_extract(data,'$.updated_at'), id LIMIT 1
+                       )
+                   ) ORDER BY updated_at, id LIMIT 1"""
         cutoff = time.time() - 600  # Longer than the bounded CLI call and auth preflight combined.
         with self.store.read_transaction() as db:
             if not db.execute(query, (cutoff,)).fetchone():

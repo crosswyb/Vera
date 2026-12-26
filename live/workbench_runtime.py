@@ -2075,12 +2075,18 @@ class WorkbenchRuntime:
             return True
         with self.wb.store.read_transaction() as db:
             return db.execute(
-                """SELECT 1 FROM records WHERE kind='wb_meeting'
-                   AND (json_extract(data,'$.state')='active'
-                        OR json_extract(data,'$.coordinator_state') IN ('pending','retry_wait')
-                        OR (json_extract(data,'$.state')='ended'
-                            AND json_extract(data,'$.claim_audit.state')='pending'))
-                   LIMIT 1"""
+                """SELECT 1 WHERE
+                   EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_active_del
+                          WHERE kind='wb_meeting'
+                            AND json_extract(data,'$.state') IN ('active','deleting')
+                            AND json_extract(data,'$.state')='active' LIMIT 1)
+                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_coord_state
+                             WHERE kind='wb_meeting'
+                               AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait') LIMIT 1)
+                   OR EXISTS(SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state
+                             WHERE kind='wb_meeting'
+                               AND json_extract(data,'$.claim_audit.state')='pending'
+                               AND json_extract(data,'$.state')='ended' LIMIT 1)"""
             ).fetchone() is not None
 
     def _submit_worker(self, pool, kind, function, actor, work, service):
@@ -2166,7 +2172,7 @@ class WorkbenchRuntime:
                 busy = self.tick()
                 with self.wb.store.read_transaction() as db:
                     pending = [r[0] for r in db.execute(
-                        "SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.state')='pending'"
+                        "SELECT id FROM wb_document_meta WHERE state IN ('pending','save_failed') AND state='pending'"
                     )]
                 for did in pending:
                     self.wb.publish(did)
