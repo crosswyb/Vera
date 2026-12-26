@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,8 +71,22 @@ def _run_parallel(tasks):
     return results
 
 
+def _input_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Release inputs must be regular files")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _require_unchanged(inputs):
+    if any(_input_identity(path) != identity for path, identity in inputs.items()):
+        raise RuntimeError("A release input changed during verification")
+
+
 def release_assets(directory):
-    receipt = json.loads((directory / "release-verification.json").read_text())
+    receipt_path = directory / "release-verification.json"
+    inputs = {receipt_path: _input_identity(receipt_path)}
+    receipt = json.loads(receipt_path.read_text())
     if not isinstance(receipt, dict) or set(receipt) != RECEIPT_FIELDS:
         raise ValueError("The release receipt must contain only the approved verification fields")
     if type(receipt["signed_mach_o_count"]) is not int or receipt["signed_mach_o_count"] < 1:
@@ -103,16 +118,27 @@ def release_assets(directory):
     prefix = f"Vera-{version}-build{build}-apple-silicon"
     artifacts = [directory / f"{prefix}.{suffix}" for suffix in ("dmg", "zip")]
     checksums = directory / f"{prefix}.SHA256SUMS.txt"
+    inputs.update({path: _input_identity(path) for path in [*artifacts, checksums]})
     digests = _hash_files_parallel(artifacts)
     expected = [f"{digest}  {artifact.name}" for artifact, digest in zip(artifacts, digests)]
     if checksums.read_text().splitlines() != expected:
         raise ValueError("The release checksums do not match its two archives")
-    return receipt, [*artifacts, checksums, directory / "release-verification.json"]
+    _require_unchanged(inputs)
+    return receipt, [*artifacts, checksums, receipt_path]
 
 
 def verify_archived_app(archive, receipt):
+    # ZIP member paths and symlinks must pass the in-memory privacy scan
+    # before ditto is allowed to materialize anything from this archive.
+    archive_input = {archive: _input_identity(archive)}
+    project = Path(__file__).resolve().parents[2]
+    run([
+        sys.executable, project / "tools/release_privacy.py", "--archive", archive,
+        "--output", archive.parent / "privacy-before-publish-zip.json",
+    ])
     with tempfile.TemporaryDirectory(prefix="vera-release-", suffix=".noindex") as temporary:
         root = Path(temporary)
+        _require_unchanged(archive_input)
         run(["ditto", "-x", "-k", archive, root])
         app = root / "真实交互.app"
         if {path.name for path in root.glob("*.app")} != {app.name}:
@@ -150,6 +176,7 @@ def main():
     if run(["git", "-C", project, "status", "--porcelain"]):
         parser.error("Commit the verified source and release notes before publishing")
     receipt, assets = release_assets(directory)
+    verified_inputs = {path: _input_identity(path) for path in [*assets, notes]}
     head = run(["git", "-C", project, "rev-parse", "HEAD"])
     run(["git", "-C", project, "merge-base", "--is-ancestor", receipt["source_revision"], head])
     changed = run([
@@ -159,7 +186,7 @@ def main():
         parser.error("Runtime or packaging source changed after the app was built; rebuild it")
     privacy = [sys.executable, project / "tools/release_privacy.py"]
 
-    # Phase 1: run disjoint read-only local checks in parallel (DMG checks stay serialized on the DMG file).
+    # Phase 1: source, DMG and ZIP are independent. Keep each archive's checks in order.
     def verify_dmg_track():
         run(["xcrun", "stapler", "validate", assets[0]])
         run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", assets[0]])
@@ -174,12 +201,9 @@ def main():
             "--output", directory / "privacy-before-publish-source.json",
         ]),
         verify_dmg_track,
-        lambda: run([
-            *privacy, "--archive", assets[1],
-            "--output", directory / f"privacy-before-publish-{assets[1].suffix[1:]}.json",
-        ]),
         lambda: verify_archived_app(assets[1], receipt),
     ])
+    _require_unchanged(verified_inputs)
 
     # Phase 2: run read-only remote GitHub checks in parallel before atomic release creation.
     tag = f"v{receipt['version']}-build{receipt['build']}"
@@ -195,6 +219,7 @@ def main():
     if remote_tag_sha != head or remote_main_sha != head:
         parser.error("Push the verified source and release tag before uploading")
 
+    _require_unchanged(verified_inputs)
     run([
         "gh", "release", "create", tag, "--repo", arguments.repo, "--verify-tag",
         "--title", f"Vera · 真实交互 {receipt['version']} · build {receipt['build']}",
@@ -207,6 +232,7 @@ def main():
     if set(remote_assets) != {asset.name for asset in assets}:
         raise RuntimeError("The uploaded release asset list does not match its allowlist")
     local_digests = _hash_files_parallel(assets)
+    _require_unchanged(verified_inputs)
     for asset, raw_digest in zip(assets, local_digests):
         if remote_assets[asset.name].get("digest") != "sha256:" + raw_digest:
             raise RuntimeError("An uploaded release asset digest does not match")
