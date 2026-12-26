@@ -185,6 +185,67 @@ public struct AudioFileInfo: Sendable {
     }
 }
 
+/// Throttles intermediate `import.progress` emissions during high-frequency local file decoding
+/// (at most once per `minInterval`, default 1.0s) while always emitting initial (`0%` / `initialMS`)
+/// and terminal (`100%` / `finalMS`) progress immediately.
+internal struct ImportProgressThrottle: Sendable {
+    let minInterval: Duration
+    let totalMS: Int
+    let initialMS: Int
+    private(set) var emittedInitial = false
+    private(set) var lastEmittedMS: Int
+    private var lastEmittedAt: ContinuousClock.Instant?
+
+    init(minInterval: Duration = .seconds(1), totalMS: Int, initialMS: Int = 0) {
+        self.minInterval = minInterval
+        self.totalMS = max(0, totalMS)
+        let clampedInit = max(0, min(self.totalMS, initialMS))
+        self.initialMS = clampedInit
+        self.lastEmittedMS = clampedInit
+    }
+
+    mutating func emitInitialIfNeeded(now: ContinuousClock.Instant = .now) -> Int? {
+        guard !emittedInitial else { return nil }
+        emittedInitial = true
+        lastEmittedMS = initialMS
+        lastEmittedAt = now
+        return initialMS
+    }
+
+    mutating func shouldEmitIntermediate(processedMS: Int, now: ContinuousClock.Instant = .now) -> Int? {
+        let clamped = max(lastEmittedMS, min(totalMS, processedMS))
+        if !emittedInitial {
+            emittedInitial = true
+            lastEmittedMS = clamped
+            lastEmittedAt = now
+            return clamped
+        }
+        if clamped >= totalMS && lastEmittedMS < totalMS {
+            lastEmittedMS = totalMS
+            lastEmittedAt = now
+            return totalMS
+        }
+        guard clamped > lastEmittedMS else { return nil }
+        if let lastAt = lastEmittedAt, lastAt.duration(to: now) < minInterval {
+            return nil
+        }
+        lastEmittedMS = clamped
+        lastEmittedAt = now
+        return clamped
+    }
+
+    mutating func emitTerminalIfNeeded(finalMS: Int? = nil, now: ContinuousClock.Instant = .now) -> Int? {
+        let target = max(lastEmittedMS, min(totalMS, finalMS ?? totalMS))
+        if !emittedInitial || target > lastEmittedMS {
+            emittedInitial = true
+            lastEmittedMS = target
+            lastEmittedAt = now
+            return target
+        }
+        return nil
+    }
+}
+
 @MainActor
 public final class FileTranscription {
     internal static let timeRangeResumeMinStartMS = 5_000
@@ -318,16 +379,28 @@ public final class FileTranscription {
         guard !cancelled else { throw CancellationError() }
         analyzer = engine
         defer { analyzer = nil }
-        var sequence = 0
+        var sequence = max(0, initialSequence)
         func event(_ type: String) -> AudioEvent {
             sequence += 1
             return AudioEvent(meetingID: meetingID, captureEpoch: epoch, streamID: "file-\(epoch)",
                               seq: sequence, type: type, source: .file)
         }
         let sink = onEvent
+        let progressInitialMS = localWindowMS?.lowerBound ?? max(0, min(info.durationMS, startMS))
+        let progressTargetMS = localWindowMS?.upperBound ?? info.durationMS
         let results = Task { @MainActor in
+            if self.cancelled || Task.isCancelled { throw CancellationError() }
             var count = 0
-            var processed = 0
+            var processed = progressInitialMS
+            var progressThrottle = ImportProgressThrottle(
+                minInterval: .seconds(1),
+                totalMS: progressTargetMS,
+                initialMS: progressInitialMS
+            )
+            if localWindowMS == nil, let initialEmit = progressThrottle.emitInitialIfNeeded(now: .now) {
+                var progress = event("import.progress"); progress.audioEndMS = initialEmit
+                try await sink?(progress)
+            }
             for try await result in module.results {
                 if self.cancelled || Task.isCancelled { throw CancellationError() }
                 guard result.isFinal else { continue }
@@ -339,10 +412,11 @@ public final class FileTranscription {
                 // Long framework results must still fit the existing transcript
                 // contract; split by characters without inventing speaker IDs.
                 while !remaining.isEmpty {
+                    if self.cancelled || Task.isCancelled { throw CancellationError() }
                     let text = String(remaining.prefix(4500)); remaining.removeFirst(text.count)
                     count += 1
                     var value = event("transcript.final")
-                    value.segmentID = "f\(count)"; value.revision = 1; value.text = text
+                    value.segmentID = "f\(count)"; value.revision = max(1, revision); value.text = text
                     value.provider = "apple_local"
                     let offset = localWindowMS?.lowerBound ?? 0
                     value.audioStartMS = offset + Int((start * 1000).rounded())
@@ -350,8 +424,17 @@ public final class FileTranscription {
                     if value.audioEndMS! < value.audioStartMS! { value.audioEndMS = value.audioStartMS }
                     try await sink?(value)
                 }
-                processed = max(processed, min(info.durationMS, Int((end * 1000).rounded())))
-                var progress = event("import.progress"); progress.audioEndMS = processed
+                let offset = localWindowMS?.lowerBound ?? 0
+                processed = max(processed, min(progressTargetMS, offset + Int((end * 1000).rounded())))
+                if self.cancelled || Task.isCancelled { throw CancellationError() }
+                if let emitMS = progressThrottle.shouldEmitIntermediate(processedMS: processed, now: .now) {
+                    var progress = event("import.progress"); progress.audioEndMS = emitMS
+                    try await sink?(progress)
+                }
+            }
+            if self.cancelled || Task.isCancelled { throw CancellationError() }
+            if let finalEmit = progressThrottle.emitTerminalIfNeeded(finalMS: progressTargetMS, now: .now) {
+                var progress = event("import.progress"); progress.audioEndMS = finalEmit
                 try await sink?(progress)
             }
         }

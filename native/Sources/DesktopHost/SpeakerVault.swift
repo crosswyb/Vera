@@ -8,6 +8,64 @@ enum SpeakerVaultError: Error {
     case unavailable, unauthorized, unsafeDirectory, corrupt, conflict
 }
 
+/// Zero-ObjC POSIX `pread`/`write` helpers for SpeakerVault receipts, keys, and ciphertexts.
+private enum SpeakerVaultPOSIXIO {
+    static func readExact(
+        fd: Int32,
+        expectedSize: Int,
+        ioError: SpeakerVaultError = .corrupt,
+        sizeError: SpeakerVaultError = .corrupt
+    ) throws -> Data {
+        guard expectedSize >= 0 else { throw sizeError }
+        var data = Data(count: expectedSize)
+        if expectedSize > 0 {
+            try data.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { throw sizeError }
+                var offset = 0
+                while offset < expectedSize {
+                    let n = Darwin.pread(fd, base.advanced(by: offset), expectedSize - offset, off_t(offset))
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw ioError
+                    }
+                    if n == 0 {
+                        throw sizeError
+                    }
+                    offset += n
+                }
+            }
+        }
+        var extra: UInt8 = 0
+        while true {
+            let probe = Darwin.pread(fd, &extra, 1, off_t(expectedSize))
+            if probe < 0 {
+                if errno == EINTR { continue }
+                throw ioError
+            }
+            guard probe == 0 else { throw sizeError }
+            break
+        }
+        return data
+    }
+
+    static func writeAll(fd: Int32, data: Data) throws {
+        guard !data.isEmpty else { return }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw SpeakerVaultError.unavailable
+                }
+                guard n > 0 else { throw SpeakerVaultError.unavailable }
+                offset += n
+            }
+        }
+    }
+}
+
 protocol SpeakerMasterKeyProvider {
     func create(domain: UUID) throws -> SymmetricKey
     func read(domain: UUID) throws -> SymmetricKey
@@ -227,6 +285,20 @@ struct LoginKeychainSpeakerKeys: SpeakerMasterKeyProvider {
         }
     }
 
+    static func isDefaultKeychainUnlocked() -> Bool {
+        SpeakerKeychainInteractionGuard.withoutUI {
+            var defaultKC: SecKeychain?
+            guard SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC else {
+                return false
+            }
+            var status: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(defaultKC, &status) == errSecSuccess else {
+                return false
+            }
+            return (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0
+        }
+    }
+
     private func baseQuery(_ domain: UUID) -> [CFString: Any] {
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -393,7 +465,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
             if tmpLinked { _ = unlinkat(dirFD, tmpName, 0) }
         }
         do {
-            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
+            try SpeakerVaultPOSIXIO.writeAll(fd: fd, data: raw)
             guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
         } catch {
             close(fd)
@@ -446,7 +518,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
             if tmpLinked { _ = unlinkat(dirFD, tmpName, 0) }
         }
         do {
-            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
+            try SpeakerVaultPOSIXIO.writeAll(fd: fd, data: raw)
             guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
         } catch {
             close(fd)
@@ -479,11 +551,10 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_uid == geteuid(),
               (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1,
-              (st.st_mode & 0o777) == 0o600, st.st_size == 32,
-              let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 33),
-              data.count == 32 else {
+              (st.st_mode & 0o777) == 0o600, st.st_size == 32 else {
             throw SpeakerVaultError.unavailable
         }
+        let data = try SpeakerVaultPOSIXIO.readExact(fd: fd, expectedSize: 32, ioError: .unavailable, sizeError: .unavailable)
         return SymmetricKey(data: data)
     }
 
@@ -528,15 +599,7 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
               st.st_size == 32 else {
             throw SpeakerVaultError.conflict
         }
-        let data: Data?
-        do {
-            data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 33)
-        } catch {
-            throw SpeakerVaultError.unavailable
-        }
-        guard let data, data.count == 32 else {
-            throw SpeakerVaultError.conflict
-        }
+        let data = try SpeakerVaultPOSIXIO.readExact(fd: fd, expectedSize: 32, ioError: .unavailable, sizeError: .conflict)
         return SymmetricKey(data: data)
     }
 
@@ -775,13 +838,21 @@ final class SpeakerVault {
     private static func assertExcludedFromBackup(_ directory: Int32) throws {
         // Validate the Time Machine marker on the locked inode. A cached URL
         // property, inherited exclusion or unrelated plist must not grant access.
-        var marker = Data(count: 4096)
-        let size = marker.withUnsafeMutableBytes { raw in
-            fgetxattr(directory, Self.backupExcludeXattr, raw.baseAddress, raw.count, 0, 0)
+        let value: Any? = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 256) { stackBuf -> Any? in
+            let size = fgetxattr(directory, Self.backupExcludeXattr, stackBuf.baseAddress, stackBuf.count, 0, 0)
+            if size > 0 && size <= stackBuf.count {
+                let slice = Data(bytesNoCopy: stackBuf.baseAddress!, count: size, deallocator: .none)
+                return try? PropertyListSerialization.propertyList(from: slice, format: nil)
+            }
+            guard size < 0 && errno == ERANGE else { return nil }
+            var heapBuf = Data(count: 4096)
+            let heapSize = heapBuf.withUnsafeMutableBytes { raw in
+                fgetxattr(directory, Self.backupExcludeXattr, raw.baseAddress, raw.count, 0, 0)
+            }
+            guard heapSize > 0, heapSize <= heapBuf.count else { return nil }
+            return try? PropertyListSerialization.propertyList(from: heapBuf.prefix(heapSize), format: nil)
         }
-        guard size > 0, size <= marker.count,
-              let value = try? PropertyListSerialization.propertyList(from: marker.prefix(size), format: nil),
-              (value as? String) == "com.apple.backupd" else {
+        guard (value as? String) == "com.apple.backupd" else {
             throw SpeakerVaultError.unsafeDirectory
         }
     }
@@ -808,10 +879,7 @@ final class SpeakerVault {
         guard fstat(fd, &info) == 0, regularInfo(info), info.st_size > 0, info.st_size <= 4096 else {
             throw SpeakerVaultError.corrupt
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try handle.read(upToCount: Int(info.st_size) + 1), data.count == Int(info.st_size) else {
-            throw SpeakerVaultError.corrupt
-        }
+        let data = try SpeakerVaultPOSIXIO.readExact(fd: fd, expectedSize: Int(info.st_size), ioError: .corrupt, sizeError: .corrupt)
         return try decoder.decode(T.self, from: data)
     }
 
@@ -819,8 +887,7 @@ final class SpeakerVault {
         let fd = openat(dir, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw SpeakerVaultError.conflict }
         defer { close(fd) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        try handle.write(contentsOf: encoder.encode(receipt))
+        try SpeakerVaultPOSIXIO.writeAll(fd: fd, data: try encoder.encode(receipt))
         guard fsync(fd) == 0, fsync(dir) == 0 else { throw SpeakerVaultError.unavailable }
     }
 
@@ -860,7 +927,7 @@ final class SpeakerVault {
         var info = stat()
         guard fstat(fd, &info) == 0, Self.regularInfo(info) else { throw SpeakerVaultError.corrupt }
         try Self.putReceipt(WriteReceipt(ref:ref, file:SpeakerFileIdentity(info)), ref.marker, directory, encoder: receiptEncoder)
-        try FileHandle(fileDescriptor:fd, closeOnDealloc:false).write(contentsOf:bytes)
+        try SpeakerVaultPOSIXIO.writeAll(fd: fd, data: bytes)
         guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
         try require(ref, .stage)
         var current = stat()
@@ -942,10 +1009,7 @@ final class SpeakerVault {
         guard fstat(fd, &info) == 0, Self.regularInfo(info),
               info.st_dev == identity.device, info.st_ino == receipt.file.inode,
               info.st_size > 28, info.st_size <= Self.maxSample + 28 else { throw SpeakerVaultError.corrupt }
-        let file = FileHandle(fileDescriptor:fd, closeOnDealloc:false)
-        guard let blob = try file.read(upToCount:Int(info.st_size) + 1), blob.count == Int(info.st_size) else {
-            throw SpeakerVaultError.corrupt
-        }
+        let blob = try SpeakerVaultPOSIXIO.readExact(fd: fd, expectedSize: Int(info.st_size), ioError: .corrupt, sizeError: .corrupt)
         do {
             return try AES.GCM.open(AES.GCM.SealedBox(combined:blob), using:key, authenticating:ref.aad)
         } catch {
@@ -1021,7 +1085,7 @@ final class SpeakerVault {
         guard tmpFD >= 0 else { throw SpeakerVaultError.unavailable }
         do {
             let encoded = try JSONEncoder().encode(receipt)
-            try FileHandle(fileDescriptor: tmpFD, closeOnDealloc: false).write(contentsOf: encoded)
+            try SpeakerVaultPOSIXIO.writeAll(fd: tmpFD, data: encoded)
             guard fsync(tmpFD) == 0 else { throw SpeakerVaultError.unavailable }
         } catch {
             close(tmpFD)
@@ -1049,6 +1113,63 @@ final class SpeakerVault {
             return false
         }
         return !entries.contains { $0.hasSuffix(".vsc") || $0.hasSuffix(".pending") }
+    }
+
+    private struct V2MigrationStampKey: Hashable {
+        let parentDev: Int32
+        let parentIno: UInt64
+        let scope: SpeakerVaultScope
+    }
+
+    private struct V2MigrationStampValue: Equatable {
+        let dirDev: Int32
+        let dirIno: UInt64
+        let dotDev: Int32
+        let dotIno: UInt64
+        let dotSize: Int64
+        let dotMtimeSec: Int
+        let dotMtimeNsec: Int
+        let dotCtimeSec: Int
+        let dotCtimeNsec: Int
+
+        init(dir: SpeakerFileIdentity, dot: stat) {
+            self.dirDev = dir.device
+            self.dirIno = dir.inode
+            self.dotDev = dot.st_dev
+            self.dotIno = dot.st_ino
+            self.dotSize = Int64(dot.st_size)
+            self.dotMtimeSec = dot.st_mtimespec.tv_sec
+            self.dotMtimeNsec = dot.st_mtimespec.tv_nsec
+            self.dotCtimeSec = dot.st_ctimespec.tv_sec
+            self.dotCtimeNsec = dot.st_ctimespec.tv_nsec
+        }
+    }
+
+    private static let v2StampLock = NSLock()
+    private static var v2MigrationStamps: [V2MigrationStampKey: V2MigrationStampValue] = [:]
+    private static let maxV2MigrationStamps = 256
+    private static var v2StampHitsCount: Int = 0
+
+    static func resetV2MigrationStampCacheForTesting() {
+        v2StampLock.lock()
+        v2MigrationStamps.removeAll()
+        v2StampHitsCount = 0
+        v2StampLock.unlock()
+    }
+
+    static var v2MigrationStampHitCountForTesting: Int {
+        v2StampLock.lock()
+        defer { v2StampLock.unlock() }
+        return v2StampHitsCount
+    }
+
+    private static func recordV2MigrationStamp(key: V2MigrationStampKey, value: V2MigrationStampValue) {
+        v2StampLock.lock()
+        if v2MigrationStamps.count >= maxV2MigrationStamps && v2MigrationStamps[key] == nil {
+            v2MigrationStamps.removeAll(keepingCapacity: true)
+        }
+        v2MigrationStamps[key] = value
+        v2StampLock.unlock()
     }
 
     /// Migrates a legacy V1 file-keychain domain receipt (`.domain` with `keychain != nil`)
@@ -1087,10 +1208,27 @@ final class SpeakerVault {
                 throw SpeakerVaultError.unavailable
             }
             defer { close(fd) }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
             let identity = try Self.directoryIdentity(fd)
             guard identity.device == parentIdentity.device else { throw SpeakerVaultError.unsafeDirectory }
             var dotStat = stat()
+            if fstatat(fd, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return .notNeeded }
+                throw SpeakerVaultError.unavailable
+            }
+            let stampKey = V2MigrationStampKey(parentDev: parentIdentity.device, parentIno: parentIdentity.inode, scope: scope)
+            var quickRekeyStat = stat()
+            let noRekeyFile = fstatat(fd, ".rekeying", &quickRekeyStat, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+            if noRekeyFile, Self.regularInfo(dotStat) {
+                let candidate = V2MigrationStampValue(dir: identity, dot: dotStat)
+                v2StampLock.lock()
+                let hit = v2MigrationStamps[stampKey] == candidate
+                if hit { v2StampHitsCount += 1 }
+                v2StampLock.unlock()
+                if hit {
+                    return .notNeeded
+                }
+            }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
             if fstatat(fd, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) != 0 {
                 if errno == ENOENT { return .notNeeded }
                 throw SpeakerVaultError.unavailable
@@ -1105,6 +1243,9 @@ final class SpeakerVault {
                    Self.regularInfo(staleRekey) {
                     _ = unlinkat(fd, ".rekeying", 0)
                     _ = fsync(fd)
+                }
+                if fstatat(fd, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) == 0, Self.regularInfo(dotStat) {
+                    Self.recordV2MigrationStamp(key: stampKey, value: V2MigrationStampValue(dir: identity, dot: dotStat))
                 }
                 return .notNeeded
             }
@@ -1228,7 +1369,7 @@ final class SpeakerVault {
             guard tmpFD >= 0 else { throw SpeakerVaultError.unavailable }
             do {
                 let encoded = try JSONEncoder().encode(DirectoryReceipt(scope: scope, identity: identity, keychain: nil))
-                try FileHandle(fileDescriptor: tmpFD, closeOnDealloc: false).write(contentsOf: encoded)
+                try SpeakerVaultPOSIXIO.writeAll(fd: tmpFD, data: encoded)
                 guard fsync(tmpFD) == 0 else { throw SpeakerVaultError.unavailable }
             } catch {
                 close(tmpFD)
@@ -1247,6 +1388,10 @@ final class SpeakerVault {
             }
             guard fsync(fd) == 0, fsync(parentFD) == 0 else {
                 throw SpeakerVaultError.unavailable
+            }
+            var finalDotStat = stat()
+            if fstatat(fd, ".domain", &finalDotStat, AT_SYMLINK_NOFOLLOW) == 0, Self.regularInfo(finalDotStat) {
+                Self.recordV2MigrationStamp(key: stampKey, value: V2MigrationStampValue(dir: identity, dot: finalDotStat))
             }
         }
         // Lock on `fd` has been released; confirm normal V2 reopen succeeds.

@@ -7,38 +7,100 @@ import Foundation
 import LocalAuthentication
 import Security
 
-private enum VaultLoadStatus: String, Sendable {
+enum VaultLoadStatus: String, Sendable {
     case ready = "ready"
     case vaultMissing = "vault_missing"
     case keyUnavailable = "key_unavailable"
     case sampleUnreadable = "sample_unreadable"
 }
 
-private struct VaultTemplateInspection {
+struct VaultTemplateInspection: Sendable {
     let templates: [String: [[Float]]]
     let complete: Bool
     let status: VaultLoadStatus
 }
 
 /// Serializes file and keychain operations without blocking consent checks or lease renewals.
-private actor SpeakerTemplateStore {
+actor SpeakerTemplateStore {
     private static let legacyVaultKeychainService = "com.zsjh.workbench.speaker-vault.v1"
     private static let legacyUnlockKeychainService = "com.zsjh.workbench.speaker-vault-unlock.v1"
     private static let masterKeychainService = "com.zsjh.workbench.speaker-vault-master.v2"
     private static let legacyVaultKeychainFile = "vera-speaker-vault.keychain-db"
     private static let legacyIsolatedUnlockFile = ".isolated-vault-pass"
 
+    private struct FileStatStamp: Equatable {
+        let dev: Int32
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        init(_ st: stat) {
+            self.dev = st.st_dev
+            self.ino = st.st_ino
+            self.size = Int64(st.st_size)
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+            self.ctimeSec = st.st_ctimespec.tv_sec
+            self.ctimeNsec = st.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct SampleFileStamp: Equatable {
+        let vscName: String
+        let vscStamp: FileStatStamp
+        let receiptName: String
+        let receiptStamp: FileStatStamp
+    }
+
+    private struct TemplateCacheSnapshot: Equatable {
+        let rootStamp: FileStatStamp
+        let leafStamp: FileStatStamp
+        let domainReceiptStamp: FileStatStamp
+        let isolatedKeyName: String?
+        let isolatedKeyStamp: FileStatStamp?
+        let sampleStamps: [SampleFileStamp]
+    }
+
+    private struct CachedTemplateInspection {
+        let projectID: String
+        let ownerID: String
+        let signature: String
+        let leafName: String
+        let expiresAt: ContinuousClock.Instant
+        let snapshot: TemplateCacheSnapshot
+        let inspection: VaultTemplateInspection
+    }
+
     private let vaultRoot: URL
     private let useLoginKeychainUnlock: Bool
+    private let templateCacheTTL: Duration
+    private let keyProviderOverride: (any SpeakerMasterKeyProvider)?
+    private let keychainUnlockCheck: (@Sendable () -> Bool)?
     private var rootIdentity: SpeakerFileIdentity?
     private var boundScope: SpeakerVaultScope?
     private var readBackoffUntil: ContinuousClock.Instant?
     private var lastFailureStatus: VaultLoadStatus?
     private var backoffSamplesSignature: String?
+    private var cachedTemplateInspection: CachedTemplateInspection?
+    private var templateExpiryTask: Task<Void, Never>?
+    private(set) var templateCacheHits: Int = 0
+    private(set) var templateCacheMisses: Int = 0
 
-    init(root: URL, useLoginKeychainUnlock: Bool) {
+    init(
+        root: URL,
+        useLoginKeychainUnlock: Bool,
+        templateCacheTTL: Duration = .seconds(12),
+        keyProviderOverride: (any SpeakerMasterKeyProvider)? = nil,
+        keychainUnlockCheck: (@Sendable () -> Bool)? = nil
+    ) {
         self.vaultRoot = Self.canonicalRealPath(root)
         self.useLoginKeychainUnlock = useLoginKeychainUnlock
+        self.templateCacheTTL = templateCacheTTL
+        self.keyProviderOverride = keyProviderOverride
+        self.keychainUnlockCheck = keychainUnlockCheck
     }
 
     private static func canonicalRealPath(_ url: URL) -> URL {
@@ -247,7 +309,11 @@ private actor SpeakerTemplateStore {
         }
     }
 
-    private func resolveVaultKeys(scope: SpeakerVaultScope, createIfMissing: Bool) throws -> any SpeakerMasterKeyProvider {
+    private func openVault(
+        scope: SpeakerVaultScope,
+        createIfMissing: Bool,
+        mayUse: @escaping (SpeakerSampleVersion, SpeakerVaultUse) -> Bool
+    ) throws -> SpeakerVault {
         try validateRoot(create: createIfMissing)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         let leafURL = vaultRoot.appendingPathComponent(leaf, isDirectory: true)
@@ -259,9 +325,11 @@ private actor SpeakerTemplateStore {
         }
         let noDomain = receiptStat != 0
 
-        let loginKeys = useLoginKeychainUnlock ? LoginKeychainSpeakerKeys(service: Self.masterKeychainService) : nil
+        let loginKeys = (keyProviderOverride == nil && useLoginKeychainUnlock)
+            ? LoginKeychainSpeakerKeys(service: Self.masterKeychainService)
+            : nil
         let isolatedKeys = IsolatedFileSpeakerKeys(root: vaultRoot)
-        let destinationKeys: any SpeakerMasterKeyProvider = loginKeys ?? isolatedKeys
+        let destinationKeys: any SpeakerMasterKeyProvider = keyProviderOverride ?? loginKeys ?? isolatedKeys
 
         if noDomain {
             let createMode: SpeakerVault.OpenMode
@@ -288,9 +356,8 @@ private actor SpeakerTemplateStore {
             do {
                 _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: createMode, keys: trackedKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
-                                     ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-                return destinationKeys
+                return try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
+                                        ownerSessionActive: { !Task.isCancelled }, mayUse: mayUse)
             } catch {
                 // Roll back only an empty half-created directory and a key proven to be newly created
                 // during this initialization attempt. Never delete a pre-existing domain master key.
@@ -307,6 +374,7 @@ private actor SpeakerTemplateStore {
 
         // Existing domain directory: transparently migrate legacy V1 file-keychain receipts (including
         // vaults whose `.keychain-db` inode changed after macOS securityd ACL updates) to V2.
+        // Already-migrated V2 domains hit SpeakerVault's inode-keyed V2 stamp in O(1) without flock/decode.
         let legacyKCURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.legacyVaultKeychainFile))
         let account = scope.domain.uuidString
         let rootForLegacy = vaultRoot
@@ -351,23 +419,176 @@ private actor SpeakerTemplateStore {
             }
         }
 
-        // Seamless promotion: if a signed build opens a V2 domain originally initialized with an
-        // isolated key file, import the 32-byte key into login.keychain-db and remove the key file.
-        if let loginKeys, (try? loginKeys.read(domain: scope.domain)) == nil,
-           isolatedKeys.hasKey(domain: scope.domain) {
+        // Seamless promotion: check the ~1us isolated key file existence FIRST before issuing a
+        // login-keychain IPC read so steady-state signed workspaces perform zero extra Keychain IPCs.
+        if let loginKeys, isolatedKeys.hasKey(domain: scope.domain),
+           (try? loginKeys.read(domain: scope.domain)) == nil {
             let isoKey = try isolatedKeys.read(domain: scope.domain)
             try loginKeys.importKey(isoKey, domain: scope.domain)
-            _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: loginKeys,
-                                 ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
+            let promoted = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: loginKeys,
+                                            ownerSessionActive: { !Task.isCancelled }, mayUse: mayUse)
             try? isolatedKeys.delete(domain: scope.domain)
+            return promoted
         }
 
-        _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
-                             ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-        return destinationKeys
+        // Single-open reuse: return the live SpeakerVault directly to the caller (3 -> 1 Keychain IPC).
+        return try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
+                                ownerSessionActive: { !Task.isCancelled }, mayUse: mayUse)
     }
 
     // MARK: - Vault Template Read/Write/Erase
+
+    func invalidateTemplateCache() {
+        templateExpiryTask?.cancel()
+        templateExpiryTask = nil
+        cachedTemplateInspection = nil
+    }
+
+    func clearTemplateSession() {
+        invalidateTemplateCache()
+        clearReadBackoff()
+    }
+
+    private func expireTemplates(at deadline: ContinuousClock.Instant) {
+        guard cachedTemplateInspection?.expiresAt == deadline else { return }
+        invalidateTemplateCache()
+    }
+
+    private func isKeychainUnlockedForCache() -> Bool {
+        if let checker = keychainUnlockCheck {
+            return checker()
+        }
+        if useLoginKeychainUnlock && keyProviderOverride == nil {
+            return LoginKeychainSpeakerKeys.isDefaultKeychainUnlocked()
+        }
+        return true
+    }
+
+    private func captureCacheSnapshot(
+        scope: SpeakerVaultScope,
+        leafName: String,
+        refs: [(profileID: String, ref: SpeakerSampleVersion)]
+    ) -> TemplateCacheSnapshot? {
+        var rootSt = stat()
+        guard lstat(vaultRoot.path, &rootSt) == 0,
+              rootSt.st_uid == geteuid(),
+              (rootSt.st_mode & S_IFMT) == S_IFDIR,
+              (rootSt.st_mode & 0o077) == 0 else { return nil }
+
+        let leafURL = vaultRoot.appendingPathComponent(leafName, isDirectory: true)
+        let leafFD = open(leafURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard leafFD >= 0 else { return nil }
+        defer { close(leafFD) }
+
+        var leafSt = stat()
+        guard fstat(leafFD, &leafSt) == 0,
+              leafSt.st_uid == geteuid(),
+              (leafSt.st_mode & S_IFMT) == S_IFDIR,
+              (leafSt.st_mode & 0o077) == 0 else { return nil }
+
+        var domSt = stat()
+        guard fstatat(leafFD, ".domain", &domSt, AT_SYMLINK_NOFOLLOW) == 0,
+              (domSt.st_mode & S_IFMT) == S_IFREG else { return nil }
+
+        let isoName: String?
+        let isoStamp: FileStatStamp?
+        if !useLoginKeychainUnlock && keyProviderOverride == nil {
+            let keyName = ".isolated-vault-key.\(scope.domain.uuidString)"
+            var keySt = stat()
+            guard lstat(vaultRoot.appendingPathComponent(keyName).path, &keySt) == 0,
+                  (keySt.st_mode & S_IFMT) == S_IFREG,
+                  keySt.st_uid == geteuid(),
+                  keySt.st_nlink == 1,
+                  (keySt.st_mode & 0o777) == 0o600,
+                  keySt.st_size == 32 else { return nil }
+            isoName = keyName
+            isoStamp = FileStatStamp(keySt)
+        } else {
+            isoName = nil
+            isoStamp = nil
+        }
+
+        var sampleStamps: [SampleFileStamp] = []
+        sampleStamps.reserveCapacity(refs.count)
+        for entry in refs {
+            let r = entry.ref
+            let stem = "\(r.profile.uuidString).\(r.source.uuidString).\(r.modelGeneration.uuidString).\(r.version)"
+            let vscName = "\(stem).vsc"
+            let receiptName = "\(stem).receipt"
+            var vscSt = stat()
+            var recSt = stat()
+            guard fstatat(leafFD, vscName, &vscSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  (vscSt.st_mode & S_IFMT) == S_IFREG,
+                  fstatat(leafFD, receiptName, &recSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  (recSt.st_mode & S_IFMT) == S_IFREG else {
+                return nil
+            }
+            sampleStamps.append(SampleFileStamp(
+                vscName: vscName,
+                vscStamp: FileStatStamp(vscSt),
+                receiptName: receiptName,
+                receiptStamp: FileStatStamp(recSt)
+            ))
+        }
+        return TemplateCacheSnapshot(
+            rootStamp: FileStatStamp(rootSt),
+            leafStamp: FileStatStamp(leafSt),
+            domainReceiptStamp: FileStatStamp(domSt),
+            isolatedKeyName: isoName,
+            isolatedKeyStamp: isoStamp,
+            sampleStamps: sampleStamps
+        )
+    }
+
+    private func validateCacheSnapshot(_ cached: CachedTemplateInspection, vaultAlreadyLocked: Bool = false) -> Bool {
+        var rootSt = stat()
+        guard lstat(vaultRoot.path, &rootSt) == 0,
+              rootSt.st_uid == geteuid(),
+              (rootSt.st_mode & S_IFMT) == S_IFDIR,
+              (rootSt.st_mode & 0o077) == 0,
+              FileStatStamp(rootSt) == cached.snapshot.rootStamp else {
+            return false
+        }
+        let leafURL = vaultRoot.appendingPathComponent(cached.leafName, isDirectory: true)
+        let leafFD = open(leafURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard leafFD >= 0 else { return false }
+        defer { close(leafFD) }
+        guard vaultAlreadyLocked || flock(leafFD, LOCK_SH | LOCK_NB) == 0 else { return false }
+
+        var leafSt = stat()
+        guard fstat(leafFD, &leafSt) == 0,
+              FileStatStamp(leafSt) == cached.snapshot.leafStamp else {
+            return false
+        }
+        var domSt = stat()
+        guard fstatat(leafFD, ".domain", &domSt, AT_SYMLINK_NOFOLLOW) == 0,
+              FileStatStamp(domSt) == cached.snapshot.domainReceiptStamp else {
+            return false
+        }
+        if let isoName = cached.snapshot.isolatedKeyName, let expectedIso = cached.snapshot.isolatedKeyStamp {
+            var keySt = stat()
+            guard lstat(vaultRoot.appendingPathComponent(isoName).path, &keySt) == 0,
+                  (keySt.st_mode & S_IFMT) == S_IFREG,
+                  keySt.st_uid == geteuid(),
+                  keySt.st_nlink == 1,
+                  (keySt.st_mode & 0o777) == 0o600,
+                  keySt.st_size == 32,
+                  FileStatStamp(keySt) == expectedIso else {
+                return false
+            }
+        }
+        for sample in cached.snapshot.sampleStamps {
+            var vscSt = stat()
+            var recSt = stat()
+            guard fstatat(leafFD, sample.vscName, &vscSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  FileStatStamp(vscSt) == sample.vscStamp,
+                  fstatat(leafFD, sample.receiptName, &recSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  FileStatStamp(recSt) == sample.receiptStamp else {
+                return false
+            }
+        }
+        return true
+    }
 
     private func clearReadBackoff() {
         readBackoffUntil = nil
@@ -376,26 +597,31 @@ private actor SpeakerTemplateStore {
     }
 
     private func recordReadFailure(_ status: VaultLoadStatus, signature: String) -> VaultTemplateInspection {
+        invalidateTemplateCache()
         readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
         lastFailureStatus = status
         backoffSamplesSignature = signature
         return VaultTemplateInspection(templates: [:], complete: false, status: status)
     }
 
-    private static func samplesCohortSignature(_ activeSamples: [[String: Any]]) -> String {
-        activeSamples.compactMap { row -> String? in
+    private static func samplesCohortSignature(_ activeSamples: [[String: Any]]) -> String? {
+        var parts: [String] = []
+        for row in activeSamples {
             guard let pid = row["profile_id"] as? String,
-                  let sid = row["sample_id"] as? String else { return nil }
-            let ver = (row["physical_version"] as? NSNumber)?.uint64Value ?? 0
-            let gen = (row["model_generation"] as? String) ?? ""
-            return "\(pid):\(sid):\(ver):\(gen)"
-        }.sorted().joined(separator: "|")
+                  let sid = row["sample_id"] as? String,
+                  let rawVersion = row["physical_version"] as? NSNumber,
+                  CFGetTypeID(rawVersion) != CFBooleanGetTypeID(),
+                  let ver = UInt64(rawVersion.stringValue), ver > 0,
+                  let gen = row["model_generation"] as? String else { return nil }
+            parts.append([pid, sid, String(ver), gen].map { "\($0.utf8.count):\($0)" }.joined())
+        }
+        return parts.sorted().joined()
     }
 
     func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
+        invalidateTemplateCache()
         clearReadBackoff()
         let scope = try vaultScope(project: projectID, owner: ownerID)
-        let keys = try resolveVaultKeys(scope: scope, createIfMissing: true)
         let ref = SpeakerSampleVersion(
             scope: scope,
             profile: try Self.opaqueUUID(profileID),
@@ -403,8 +629,7 @@ private actor SpeakerTemplateStore {
             modelGeneration: modelGeneration,
             version: version
         )
-        let vault = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
-                                     ownerSessionActive: { !Task.isCancelled }) { candidate, op in
+        let vault = try openVault(scope: scope, createIfMissing: true) { candidate, op in
             candidate == ref && op == .stage
         }
         try vault.recordClaimIntent(ref)
@@ -416,6 +641,7 @@ private actor SpeakerTemplateStore {
     }
 
     func eraseEmbedding(projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws -> String {
+        invalidateTemplateCache()
         clearReadBackoff()
         let scope = try vaultScope(project: projectID, owner: ownerID)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
@@ -441,6 +667,8 @@ private actor SpeakerTemplateStore {
 
     /// Full-vault integrity inspector (G4): classifies vault directory, Keychain/master-key, and .vsc sample
     /// readability in deterministic filesystem-first order, scoping 15-second read backoff to the active cohort.
+    /// Uses a safe short-TTL cache validated by `fstatat` + Keychain unlock state, always bypassed & invalidated
+    /// on `bypassBackoff == true` or any vault mutation.
     func inspectActiveTemplates(
         projectID: String,
         ownerID: String,
@@ -448,9 +676,19 @@ private actor SpeakerTemplateStore {
         bypassBackoff: Bool = false
     ) -> VaultTemplateInspection {
         guard !activeSamples.isEmpty else {
+            clearTemplateSession()
             return VaultTemplateInspection(templates: [:], complete: true, status: .ready)
         }
-        let signature = Self.samplesCohortSignature(activeSamples)
+        guard !Task.isCancelled,
+              let scope = try? vaultScope(project: projectID, owner: ownerID),
+              let signature = Self.samplesCohortSignature(activeSamples) else {
+            // A rejected caller or malformed cohort must not back off the bound owner.
+            invalidateTemplateCache()
+            return VaultTemplateInspection(templates: [:], complete: false, status: .sampleUnreadable)
+        }
+        if bypassBackoff {
+            invalidateTemplateCache()
+        }
         if !bypassBackoff,
            signature == backoffSamplesSignature,
            let until = readBackoffUntil,
@@ -459,9 +697,22 @@ private actor SpeakerTemplateStore {
             return VaultTemplateInspection(templates: [:], complete: false, status: cached)
         }
 
-        guard let scope = try? vaultScope(project: projectID, owner: ownerID) else {
-            return recordReadFailure(.sampleUnreadable, signature: signature)
+        if !bypassBackoff,
+           !Task.isCancelled,
+           let cached = cachedTemplateInspection,
+           cached.projectID == projectID,
+           cached.ownerID == ownerID,
+           cached.signature == signature,
+           ContinuousClock.now < cached.expiresAt {
+            if validateCacheSnapshot(cached), isKeychainUnlockedForCache(), !Task.isCancelled {
+                templateCacheHits += 1
+                return cached.inspection
+            }
         }
+
+        invalidateTemplateCache()
+        templateCacheMisses += 1
+
         var rootStat = stat()
         if lstat(vaultRoot.path, &rootStat) != 0 {
             return recordReadFailure(errno == ENOENT ? .vaultMissing : .sampleUnreadable, signature: signature)
@@ -479,15 +730,6 @@ private actor SpeakerTemplateStore {
         var domStat = stat()
         if lstat(leafURL.appendingPathComponent(".domain").path, &domStat) != 0 {
             return recordReadFailure(errno == ENOENT ? .sampleUnreadable : .keyUnavailable, signature: signature)
-        }
-
-        let keys: any SpeakerMasterKeyProvider
-        do {
-            keys = try resolveVaultKeys(scope: scope, createIfMissing: false)
-        } catch SpeakerVaultError.corrupt, SpeakerVaultError.conflict, SpeakerVaultError.unsafeDirectory, SpeakerVaultError.unauthorized {
-            return recordReadFailure(.sampleUnreadable, signature: signature)
-        } catch {
-            return recordReadFailure(.keyUnavailable, signature: signature)
         }
 
         var refs: [(profileID: String, ref: SpeakerSampleVersion)] = []
@@ -508,17 +750,22 @@ private actor SpeakerTemplateStore {
             return recordReadFailure(.sampleUnreadable, signature: signature)
         }
         let allowedRefs = Set(refs.map(\.ref))
+
+        guard isKeychainUnlockedForCache() else {
+            return recordReadFailure(.keyUnavailable, signature: signature)
+        }
         let vault: SpeakerVault
         do {
-            vault = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
-                                     ownerSessionActive: { !Task.isCancelled },
-                                     mayUse: { ref, op in op == .read && allowedRefs.contains(ref) })
-        } catch SpeakerVaultError.unavailable {
-            return recordReadFailure(.keyUnavailable, signature: signature)
-        } catch {
+            vault = try openVault(scope: scope, createIfMissing: false) { ref, op in
+                op == .read && allowedRefs.contains(ref)
+            }
+        } catch SpeakerVaultError.corrupt, SpeakerVaultError.conflict, SpeakerVaultError.unsafeDirectory, SpeakerVaultError.unauthorized {
             return recordReadFailure(.sampleUnreadable, signature: signature)
+        } catch {
+            return recordReadFailure(.keyUnavailable, signature: signature)
         }
 
+        let snapshot = templateCacheTTL > .zero ? captureCacheSnapshot(scope: scope, leafName: leaf, refs: refs) : nil
         var result: [String: [[Float]]] = [:]
         var loadedCount = 0
         for entry in refs {
@@ -542,8 +789,34 @@ private actor SpeakerTemplateStore {
         guard loadedCount == activeSamples.count else {
             return recordReadFailure(.sampleUnreadable, signature: signature)
         }
+        guard !Task.isCancelled, isKeychainUnlockedForCache() else {
+            return VaultTemplateInspection(templates: [:], complete: false, status: .keyUnavailable)
+        }
         clearReadBackoff()
-        return VaultTemplateInspection(templates: result, complete: true, status: .ready)
+        let inspection = VaultTemplateInspection(templates: result, complete: true, status: .ready)
+        if let snapshot {
+            let deadline = ContinuousClock.now.advanced(by: templateCacheTTL)
+            let cached = CachedTemplateInspection(
+                projectID: projectID,
+                ownerID: ownerID,
+                signature: signature,
+                leafName: leaf,
+                expiresAt: deadline,
+                snapshot: snapshot,
+                inspection: inspection
+            )
+            guard withExtendedLifetime(vault, { validateCacheSnapshot(cached, vaultAlreadyLocked: true) }) else {
+                return recordReadFailure(.sampleUnreadable, signature: signature)
+            }
+            cachedTemplateInspection = cached
+            // Drop the decrypted templates at the deadline even if nobody reads again.
+            templateExpiryTask = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                await self?.expireTemplates(at: deadline)
+            }
+        }
+        return inspection
     }
 
     func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
@@ -2290,6 +2563,7 @@ actor SpeakerLocalCoordinator {
         liveMatchEnabled = enabled
         liveSuggestionsAllowed = enabled
         if !enabled {
+            Task { await store.clearTemplateSession() }
             for worker in liveWorkers.values {
                 worker.embeddingsByGroup.removeAll()
                 worker.needsRescoreGroups.removeAll()
@@ -3082,6 +3356,7 @@ actor SpeakerLocalCoordinator {
         allocationGeneration &+= 1
         templateTask?.cancel()
         templateTask = nil
+        Task { await store.clearTemplateSession() }
         templateGeneration &+= 1
         liveMeetingID = nil
         liveEpoch = nil

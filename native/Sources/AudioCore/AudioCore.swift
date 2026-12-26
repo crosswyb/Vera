@@ -335,6 +335,7 @@ private final class CaptureStream {
     private var inputTask: Task<Void, Never>?
     private var silenceWatchdog: Task<Void, Never>?
     private var input: AsyncStream<ConsentGatedSpeakerRelay.CapturePacket>.Continuation?
+    private let failureGate = FailureGate()
     private var consumedInputFrames: UInt64 = 0
     private var stopped = false
     private var failed = false
@@ -366,9 +367,9 @@ private final class CaptureStream {
         let (buffers, continuation) = AsyncStream.makeStream(of: ConsentGatedSpeakerRelay.CapturePacket.self,
                                                            bufferingPolicy: .bufferingOldest(128))
         input = continuation
-        let gate = FailureGate()
+        let gate = failureGate
         let fail: (String, String) -> Void = { [weak self] code, detail in
-            guard gate.claim() else { return }
+            guard gate.claim(code, detail) else { return }
             Task { @MainActor in self?.fail(code: code, detail: detail) }
         }
         let timedSource = source as? any TimestampedAudioSource
@@ -576,6 +577,11 @@ private final class CaptureStream {
         stopped = true
         recognition?.prepareToStop()
         source.stop()
+        // A synchronous final drain can overflow the bounded input before
+        // the scheduled main-actor failure callback gets its turn.
+        if let (code, detail) = failureGate.failure {
+            fail(code: code, detail: detail)
+        }
         input?.finish()
     }
 
@@ -767,10 +773,12 @@ private final class CaptureStream {
 /// Limits a failing render callback to one pending main-actor notification.
 private final class FailureGate: @unchecked Sendable {
     private let lock = NSLock()
-    private var failed = false
-    func claim() -> Bool {
+    private var firstFailure: (String, String)?
+    var failure: (String, String)? { lock.withLock { firstFailure } }
+    func claim(_ code: String, _ detail: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if failed { return false }
-        failed = true; return true
+        guard firstFailure == nil else { return false }
+        firstFailure = (code, detail)
+        return true
     }
 }

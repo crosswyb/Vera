@@ -89,6 +89,11 @@ private struct SpeakerQAWorkspace {
 
 private struct HTTPFailure: LocalizedError {
     let status: Int
+    let body: Data?
+    init(status: Int, body: Data? = nil) {
+        self.status = status
+        self.body = body
+    }
     var errorDescription: String? { "会议服务拒绝请求（\(status)）。" }
 }
 
@@ -272,6 +277,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var knownEndedMeetingOrder: [String] = []
     private var knownEndedMeetingHead = 0
     private var captureStateEndpointUnsupported = false
+    private var audioBatchEndpointUnsupported = false
     private var meetingStateETagCache: [String: (etag: String, state: String)] = [:]
     private var pendingLiveClassifyQueue: [PendingLiveClassifyDispatch] = []
     private var liveClassifyDrainTask: Task<Void, Never>?
@@ -1451,6 +1457,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func bootBackend(onAsyncWaitStarted: (() -> Void)? = nil) async throws {
         captureStateEndpointUnsupported = false
+        audioBatchEndpointUnsupported = false
         meetingStateETagCache.removeAll()
         clearKnownEndedMeetings()
         refreshLatchedMinutesV2()
@@ -3147,7 +3154,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard (200...299).contains(http.statusCode) else {
             if owner || speech, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let message = error["error"] as? String { throw DesktopError(message: message) }
-            throw HTTPFailure(status: http.statusCode)
+            throw HTTPFailure(status: http.statusCode, body: data)
         }
         return data
     }
@@ -5038,36 +5045,176 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private func makeLiveClassifyDispatch(
+        manifest: CaptureEventOutbox.Manifest,
+        sessionID: String?,
+        eventData: Data,
+        canonicalID: String?,
+        revision: Int?,
+        acousticRevision: Int?,
+        needsClassification: Bool,
+        startMS: Int?,
+        endMS: Int?
+    ) -> PendingLiveClassifyDispatch? {
+        guard let coord = speakerLocalCoordinator,
+              let sessionID, sessionID == activeSpeakerSessionID,
+              manifest.meetingID == activeMeeting, manifest.epoch == activeEpoch,
+              needsClassification,
+              let revision, let acousticRevision,
+              let canonicalID, !canonicalID.isEmpty,
+              let sMS = startMS, let eMS = endMS, eMS > sMS,
+              let obj = try? JSONSerialization.jsonObject(with: eventData) as? [String: Any],
+              let srcRaw = obj["source"] as? String,
+              let src = AudioSourceKind(rawValue: srcRaw),
+              src == .microphone || src == .system else {
+            return nil
+        }
+        return PendingLiveClassifyDispatch(
+            coord: coord, meetingID: manifest.meetingID, epoch: manifest.epoch, sessionID: sessionID,
+            source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS,
+            revision: revision, acousticRevision: acousticRevision
+        )
+    }
+
+    private func drainSingleOutboxRecord(
+        _ record: URL,
+        preloadedData: Data? = nil,
+        manifest: CaptureEventOutbox.Manifest
+    ) async throws {
+        try Task.checkCancellation()
+        let data = try preloadedData ?? Data(contentsOf: record)
+        let sessionID = activeSpeakerSessionID
+        let audioResp = try await postAudio(manifest.meetingID, data)
+        let classifyDispatch = makeLiveClassifyDispatch(
+            manifest: manifest,
+            sessionID: sessionID,
+            eventData: data,
+            canonicalID: audioResp?["canonical_segment_id"] as? String,
+            revision: audioResp?["current_revision"] as? Int,
+            acousticRevision: audioResp?["acoustic_revision"] as? Int,
+            needsClassification: (audioResp?["needs_acoustic_classification"] as? Bool) == true,
+            startMS: audioResp?["audio_start_ms"] as? Int,
+            endMS: audioResp?["audio_end_ms"] as? Int
+        )
+        try Task.checkCancellation()
+        try FileManager.default.removeItem(at: record)
+        if let classifyDispatch {
+            enqueueLiveSegmentClassification(classifyDispatch)
+        }
+    }
+
     private func drainOutbox(_ manifest: CaptureEventOutbox.Manifest, directory: URL) async throws -> String? {
         guard !privateStateRejected else { throw DesktopError(message: Self.privateStateError) }
         try Task.checkCancellation()
-        for record in try CaptureEventOutbox.pending(in: directory) {
-            let data = try Data(contentsOf: record)
-            let sessionID = activeSpeakerSessionID
-            let audioResp = try await postAudio(manifest.meetingID, data)
-            var classifyDispatch: PendingLiveClassifyDispatch?
-            if let coord = speakerLocalCoordinator, let sessionID, sessionID == activeSpeakerSessionID,
-               manifest.meetingID == activeMeeting, manifest.epoch == activeEpoch,
-               let revision = audioResp?["current_revision"] as? Int,
-               let acousticRevision = audioResp?["acoustic_revision"] as? Int,
-               audioResp?["needs_acoustic_classification"] as? Bool == true,
-               let canonicalID = audioResp?["canonical_segment_id"] as? String, !canonicalID.isEmpty,
-               let sMS = audioResp?["audio_start_ms"] as? Int,
-               let eMS = audioResp?["audio_end_ms"] as? Int, eMS > sMS,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let srcRaw = obj["source"] as? String,
-               let src = AudioSourceKind(rawValue: srcRaw),
-               src == .microphone || src == .system {
-                classifyDispatch = PendingLiveClassifyDispatch(
-                    coord: coord, meetingID: manifest.meetingID, epoch: manifest.epoch, sessionID: sessionID,
-                    source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS,
-                    revision: revision, acousticRevision: acousticRevision
-                )
+        let pendingRecords = try CaptureEventOutbox.pending(in: directory)
+        if pendingRecords.count <= 1 || audioBatchEndpointUnsupported {
+            for record in pendingRecords {
+                try await drainSingleOutboxRecord(record, manifest: manifest)
             }
-            try Task.checkCancellation()
-            try FileManager.default.removeItem(at: record)
-            if let classifyDispatch {
-                enqueueLiveSegmentClassification(classifyDispatch)
+        } else {
+            // Stream bounded windows (<=64 items & <=512 KB in RAM at a time) so huge
+            // outboxes replay cleanly on constrained devices without holding all files in memory.
+            let maxEvents = CaptureEventOutbox.defaultMaxBatchEvents
+            let maxBytes = CaptureEventOutbox.defaultMaxBatchBytes
+            var cursor = 0
+            while cursor < pendingRecords.count {
+                try Task.checkCancellation()
+                if audioBatchEndpointUnsupported {
+                    try await drainSingleOutboxRecord(pendingRecords[cursor], manifest: manifest)
+                    cursor += 1
+                    continue
+                }
+                var window: [CaptureEventOutbox.QueuedRecord] = []
+                window.reserveCapacity(min(maxEvents, pendingRecords.count - cursor))
+                var windowBytes = 13
+                while cursor < pendingRecords.count && window.count < maxEvents {
+                    let recordURL = pendingRecords[cursor]
+                    let data = try Data(contentsOf: recordURL)
+                    let added = data.count + (window.isEmpty ? 0 : 1)
+                    if !window.isEmpty && windowBytes + added > maxBytes {
+                        break
+                    }
+                    window.append(CaptureEventOutbox.QueuedRecord(url: recordURL, meetingID: manifest.meetingID, data: data))
+                    windowBytes += added
+                    cursor += 1
+                }
+                let batches = CaptureEventOutbox.planBatches(window, maxEvents: maxEvents, maxBytes: maxBytes)
+                for batch in batches {
+                    try Task.checkCancellation()
+                    if batch.records.count == 1 || audioBatchEndpointUnsupported {
+                        for item in batch.records {
+                            try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                        }
+                        continue
+                    }
+                    guard let batchBody = CaptureEventOutbox.encodeBatchBody(batch.records.map(\.data)) else {
+                        for item in batch.records {
+                            try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                        }
+                        continue
+                    }
+                    let sessionID = activeSpeakerSessionID
+                    let respData: Data
+                    do {
+                        respData = try await request("/internal/live/v2/meetings/\(batch.meetingID)/audio-events/batch", body: batchBody)
+                    } catch let failure as HTTPFailure where failure.status == 405 {
+                        audioBatchEndpointUnsupported = true
+                        for item in batch.records {
+                            try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                        }
+                        continue
+                    } catch let failure as HTTPFailure where failure.status == 404 {
+                        // Do not latch on 404 until single-record /audio-events succeeds for record 0;
+                        // a deleted meeting returns 404 on both endpoints and must not permanently disable batching.
+                        if let first = batch.records.first {
+                            try await drainSingleOutboxRecord(first.url, preloadedData: first.data, manifest: manifest)
+                            audioBatchEndpointUnsupported = true
+                            for item in batch.records.dropFirst() {
+                                try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                            }
+                        }
+                        continue
+                    } catch let failure as HTTPFailure where failure.status == 400 && !CaptureEventOutbox.hasItemLevelBatchFailure(failure.body) {
+                        // Envelope-level 400 with no failed_index (e.g. a corrupt JSON record poisoned the batch array):
+                        // fall back to single-record drain for this batch so valid records 0..<k still commit, without latching.
+                        for item in batch.records {
+                            try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                        }
+                        continue
+                    }
+                    try Task.checkCancellation()
+                    guard let outcome = CaptureEventOutbox.parseBatchResponse(
+                        respData, expectedMaxCount: batch.records.count, records: batch.records
+                    ) else {
+                        throw DesktopError(message: "会议服务返回了无效的批量音频响应。")
+                    }
+                    if outcome.acceptedCount > 0 {
+                        notifyWorkbenchMeetingDirty(batch.meetingID)
+                    }
+                    for idx in 0..<outcome.acceptedCount {
+                        let item = batch.records[idx]
+                        let meta = outcome.items[idx]
+                        let dispatch = makeLiveClassifyDispatch(
+                            manifest: manifest,
+                            sessionID: sessionID,
+                            eventData: item.data,
+                            canonicalID: meta.canonicalSegmentID,
+                            revision: meta.currentRevision,
+                            acousticRevision: meta.acousticRevision,
+                            needsClassification: meta.needsAcousticClassification,
+                            startMS: meta.audioStartMS,
+                            endMS: meta.audioEndMS
+                        )
+                        try Task.checkCancellation()
+                        try FileManager.default.removeItem(at: item.url)
+                        if let dispatch {
+                            enqueueLiveSegmentClassification(dispatch)
+                        }
+                    }
+                    if outcome.failedIndex != nil || outcome.acceptedCount < batch.records.count {
+                        throw HTTPFailure(status: outcome.errorStatus ?? 500)
+                    }
+                }
             }
         }
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("seal.json").path) else { return nil }
