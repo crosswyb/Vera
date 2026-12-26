@@ -218,6 +218,18 @@ class AuditFixTest(unittest.TestCase):
         self.assertEqual(snapshot["questions"][0]["state"], "completed")
         self.assertEqual(snapshot["documents"][0]["state"], "saved")
 
+    def test_scheduler_ignores_retired_retention_deadline(self):
+        runtime = self.runtime()
+        runtime.next_retention = 0
+        with patch.object(runtime, "principals", return_value=[]) as principals, \
+             patch("live.workbench_retention.purge") as purge, \
+             patch("live.workbench_runtime.purge", create=True) as imported_purge:
+            runtime.tick()
+        principals.assert_called()
+        purge.assert_not_called()
+        imported_purge.assert_not_called()
+        self.assertIsNone(self.wb.capabilities["retention_days"])
+
     def test_completed_answer_can_be_saved_after_meeting_ends(self):
         self.wb.demo(self.owner, self.mid)
         self.wb.question(self.owner, self.mid, NewQuestion(title="Synthetic question"))
