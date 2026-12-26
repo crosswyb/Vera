@@ -3,6 +3,8 @@ import type {
   FeishuPendingJob,
   MeetingSnapshot,
   QuestionRecord,
+  SnapshotDeltaCursor,
+  SnapshotDeltaPayload,
   TranscriptSegment,
 } from './types'
 
@@ -562,5 +564,362 @@ export function reconcileSnapshotForPoll(
     documents,
     transcript_page,
     feishu_pending_by_question,
+  }
+}
+
+const SNAPSHOT_TAIL_LIMIT = 120
+const SNAPSHOT_ACTIVITY_LIMIT = 40
+
+function parseNonNegInt(raw: string | null): number | null {
+  if (raw === null || !/^\d+$/.test(raw)) return null
+  const num = Number(raw)
+  return Number.isSafeInteger(num) ? num : null
+}
+
+export function parseDeltaCursorHeader(header: string | null): SnapshotDeltaCursor | null {
+  if (!header) return null
+  const params = new URLSearchParams(header)
+  const boot = params.get('boot')
+  const q_ver = params.get('q_ver')
+  const d_ver = params.get('d_ver')
+  const m_ver = params.get('m_ver')
+  const role = params.get('role')
+  const ext = parseNonNegInt(params.get('ext'))
+  const since_seq = parseNonNegInt(params.get('since_seq'))
+  const since_ev_seq = parseNonNegInt(params.get('since_ev_seq'))
+  const db_seg_count = parseNonNegInt(params.get('db_seg_count'))
+  const interim_seq = parseNonNegInt(params.get('interim_seq')) ?? 0
+  const rev_epoch = parseNonNegInt(params.get('rev_epoch'))
+  const retracted_count = parseNonNegInt(params.get('retracted_count'))
+  const seg_reset_ver = parseNonNegInt(params.get('seg_reset_ver'))
+  if (
+    !boot ||
+    !q_ver ||
+    !d_ver ||
+    !m_ver ||
+    !role ||
+    ext === null ||
+    since_seq === null ||
+    db_seg_count === null ||
+    rev_epoch === null ||
+    retracted_count === null ||
+    seg_reset_ver === null
+  ) {
+    return null
+  }
+  return {
+    boot,
+    ext,
+    since_seq,
+    ...(since_ev_seq !== null ? { since_ev_seq } : {}),
+    db_seg_count,
+    q_ver,
+    d_ver,
+    m_ver,
+    interim_seq,
+    rev_epoch,
+    retracted_count,
+    seg_reset_ver,
+    role,
+  }
+}
+
+export function formatDeltaCursorQuery(cursor: SnapshotDeltaCursor): string {
+  const params = new URLSearchParams()
+  params.set('boot', cursor.boot)
+  params.set('ext', String(cursor.ext))
+  params.set('since_seq', String(cursor.since_seq))
+  if (cursor.since_ev_seq !== undefined) {
+    params.set('since_ev_seq', String(cursor.since_ev_seq))
+  }
+  params.set('db_seg_count', String(cursor.db_seg_count))
+  params.set('q_ver', cursor.q_ver)
+  params.set('d_ver', cursor.d_ver)
+  params.set('m_ver', cursor.m_ver)
+  params.set('interim_seq', String(cursor.interim_seq))
+  params.set('rev_epoch', String(cursor.rev_epoch))
+  params.set('retracted_count', String(cursor.retracted_count))
+  params.set('seg_reset_ver', String(cursor.seg_reset_ver))
+  params.set('role', cursor.role)
+  return params.toString()
+}
+
+function mergeDeltaSegmentsWindow(
+  prevSegments: TranscriptSegment[],
+  segmentsAppend: TranscriptSegment[] | undefined,
+  interims: TranscriptSegment[] | undefined,
+  interimsReplace: boolean | undefined,
+): TranscriptSegment[] {
+  const appended = segmentsAppend ?? []
+  const liveInterims = interims ?? []
+
+  let hasPrevInterim = false
+  if (interimsReplace) {
+    for (let i = 0; i < prevSegments.length; i++) {
+      if (prevSegments[i].type === 'transcript.interim') {
+        hasPrevInterim = true
+        break
+      }
+    }
+  }
+  if (!hasPrevInterim && appended.length === 0 && liveInterims.length === 0) {
+    return prevSegments
+  }
+
+  const out: TranscriptSegment[] = []
+  const indexByKey = new Map<string, number>()
+  const pushOne = (seg: TranscriptSegment) => {
+    const key = segmentKey(seg)
+    if (!key) {
+      out.push(seg)
+      return
+    }
+    const existingIdx = indexByKey.get(key)
+    if (existingIdx === undefined) {
+      indexByKey.set(key, out.length)
+      out.push(seg)
+    } else {
+      const prev = out[existingIdx]
+      const prevRev = typeof prev.revision === 'number' ? prev.revision : 0
+      const nextRev = typeof seg.revision === 'number' ? seg.revision : 0
+      const promotesFinal = prev.type === 'transcript.interim' && seg.type !== 'transcript.interim'
+      if (promotesFinal || nextRev >= prevRev) {
+        out[existingIdx] = seg
+      }
+    }
+  }
+
+  for (let i = 0; i < prevSegments.length; i++) {
+    const seg = prevSegments[i]
+    if (interimsReplace && seg.type === 'transcript.interim') continue
+    pushOne(seg)
+  }
+  for (let i = 0; i < appended.length; i++) pushOne(appended[i])
+  for (let i = 0; i < liveInterims.length; i++) pushOne(liveInterims[i])
+
+  let sorted = true
+  for (let i = 1; i < out.length; i++) {
+    const aSeq = segmentEventSeq(out[i - 1]) ?? 0
+    const bSeq = segmentEventSeq(out[i]) ?? 0
+    if (bSeq < aSeq || (bSeq === aSeq && segmentKey(out[i]) < segmentKey(out[i - 1]))) {
+      sorted = false
+      break
+    }
+  }
+  if (!sorted) {
+    out.sort((a, b) => {
+      const diff = (segmentEventSeq(a) ?? 0) - (segmentEventSeq(b) ?? 0)
+      if (diff !== 0) return diff
+      const ka = segmentKey(a)
+      const kb = segmentKey(b)
+      return ka < kb ? -1 : ka > kb ? 1 : 0
+    })
+  }
+
+  const trimmed = out.length > SNAPSHOT_TAIL_LIMIT ? out.slice(-SNAPSHOT_TAIL_LIMIT) : out
+  if (trimmed.length === prevSegments.length) {
+    let allSame = true
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed[i] !== prevSegments[i] && !deepEqualJson(trimmed[i], prevSegments[i])) {
+        allSame = false
+        break
+      }
+    }
+    if (allSame) return prevSegments
+  }
+  return trimmed
+}
+
+export interface MergedSnapshotResult {
+  snapshot: MeetingSnapshot
+  cursor: SnapshotDeltaCursor | null
+  wasDelta: boolean
+}
+
+/**
+ * Merge a full or `?delta=1` snapshot response against `prevSnap`.
+ *
+ * - Full payload (`delta` omitted or `false`): strips delta envelope fields and
+ *   runs `reconcileSnapshotForPoll` so unchanged arrays still keep identity.
+ * - Delta payload (`delta: true`): updates ONLY sections included in the delta,
+ *   preserving exact object/array identity (`===`) for every omitted section
+ *   (e.g. `questions`, `documents`, `detection_tasks`, `feishu_pending_by_question`).
+ */
+export function mergeSnapshotDelta(
+  prevSnap: MeetingSnapshot | null,
+  raw: MeetingSnapshot | SnapshotDeltaPayload,
+): MergedSnapshotResult {
+  const maybeDelta = raw as SnapshotDeltaPayload
+  const cursor = maybeDelta.delta_cursor ?? null
+
+  if (maybeDelta.delta !== true) {
+    let clean: MeetingSnapshot
+    if ('delta' in maybeDelta || 'delta_cursor' in maybeDelta) {
+      const { delta: _d, delta_cursor: _c, ...rest } = maybeDelta
+      clean = rest as unknown as MeetingSnapshot
+    } else {
+      clean = raw as MeetingSnapshot
+    }
+    return {
+      snapshot: reconcileSnapshotForPoll(prevSnap, clean),
+      cursor,
+      wasDelta: false,
+    }
+  }
+
+  if (!prevSnap) {
+    throw new Error('缺少基线快照，无法应用增量更新')
+  }
+
+  const segments =
+    maybeDelta.segments !== undefined
+      ? maybeDelta.segments
+      : mergeDeltaSegmentsWindow(
+          prevSnap.segments,
+          maybeDelta.segments_append,
+          maybeDelta.interims,
+          maybeDelta.interims_replace,
+        )
+
+  let meeting = prevSnap.meeting
+  if (maybeDelta.meeting !== undefined) {
+    meeting = maybeDelta.meeting
+  } else if (maybeDelta.capture_patch) {
+    const prevCap = prevSnap.meeting.capture
+    if (
+      !prevCap ||
+      prevCap.updated_at !== maybeDelta.capture_patch.updated_at ||
+      prevCap.level !== maybeDelta.capture_patch.level
+    ) {
+      meeting = {
+        ...prevSnap.meeting,
+        capture: {
+          ...prevCap,
+          updated_at: maybeDelta.capture_patch.updated_at,
+          level: maybeDelta.capture_patch.level,
+        },
+      }
+    }
+  }
+
+  const questions =
+    maybeDelta.questions !== undefined
+      ? reconcileQuestions(prevSnap.questions, maybeDelta.questions)
+      : prevSnap.questions
+
+  const documents =
+    maybeDelta.documents !== undefined
+      ? reconcileDocuments(prevSnap.documents, maybeDelta.documents)
+      : prevSnap.documents
+
+  let transcript_page = prevSnap.transcript_page
+  if (maybeDelta.transcript_page !== undefined) {
+    transcript_page =
+      prevSnap.transcript_page && deepEqualJson(prevSnap.transcript_page, maybeDelta.transcript_page)
+        ? prevSnap.transcript_page
+        : maybeDelta.transcript_page
+  } else if (maybeDelta.transcript_page_patch) {
+    const patch = maybeDelta.transcript_page_patch
+    const prevTp = prevSnap.transcript_page
+    if (
+      !prevTp ||
+      prevTp.has_more !== patch.has_more ||
+      prevTp.next_before !== patch.next_before ||
+      prevTp.revision_epoch !== patch.revision_epoch
+    ) {
+      transcript_page = {
+        ...(prevTp ?? {}),
+        ...patch,
+      }
+    }
+  }
+
+  const detection_tasks =
+    maybeDelta.detection_tasks !== undefined ? maybeDelta.detection_tasks : prevSnap.detection_tasks
+
+  let automation_progress = prevSnap.automation_progress
+  if (maybeDelta.automation_progress !== undefined) {
+    automation_progress = maybeDelta.automation_progress
+  } else if (
+    maybeDelta.automation_progress_patch &&
+    prevSnap.automation_progress &&
+    typeof prevSnap.automation_progress === 'object'
+  ) {
+    const patch = maybeDelta.automation_progress_patch
+    const prevAp = prevSnap.automation_progress
+    const nextComplete =
+      patch.all_processed && !(detection_tasks && detection_tasks.length > 0) && !prevAp.dismissed
+    if (
+      prevAp.processed !== patch.processed ||
+      prevAp.pending !== patch.pending ||
+      prevAp.pending_characters !== patch.pending_characters ||
+      prevAp.complete !== nextComplete
+    ) {
+      automation_progress = {
+        ...prevAp,
+        processed: patch.processed,
+        pending: patch.pending,
+        pending_characters: patch.pending_characters,
+        complete: nextComplete,
+      }
+    }
+  }
+
+  let activity = prevSnap.activity
+  if (maybeDelta.activity !== undefined) {
+    activity = maybeDelta.activity
+  } else if (maybeDelta.activity_append && maybeDelta.activity_append.length > 0) {
+    const existing = prevSnap.activity ?? []
+    const seenIds = new Set(existing.map((ev) => ev.id).filter(Boolean))
+    const appended = maybeDelta.activity_append.filter((ev) => !ev.id || !seenIds.has(ev.id))
+    const combined = appended.length > 0 ? [...existing, ...appended] : existing
+    activity =
+      combined.length > SNAPSHOT_ACTIVITY_LIMIT
+        ? combined.slice(-SNAPSHOT_ACTIVITY_LIMIT)
+        : combined
+  }
+
+  const speech_gaps =
+    maybeDelta.speech_gaps !== undefined ? maybeDelta.speech_gaps : prevSnap.speech_gaps
+  const counts = maybeDelta.counts !== undefined ? maybeDelta.counts : prevSnap.counts
+  const capabilities =
+    maybeDelta.capabilities !== undefined ? maybeDelta.capabilities : prevSnap.capabilities
+  const output_directory =
+    maybeDelta.output_directory !== undefined ? maybeDelta.output_directory : prevSnap.output_directory
+  const segment_count =
+    maybeDelta.segment_count !== undefined ? maybeDelta.segment_count : prevSnap.segment_count
+  const feishu_pending_status =
+    maybeDelta.feishu_pending_status !== undefined
+      ? maybeDelta.feishu_pending_status
+      : prevSnap.feishu_pending_status
+  const feishu_pending_by_question =
+    maybeDelta.feishu_pending_by_question !== undefined
+      ? reconcileFeishuPending(prevSnap.feishu_pending_by_question, maybeDelta.feishu_pending_by_question)
+      : prevSnap.feishu_pending_by_question
+
+  const nextSnap: MeetingSnapshot = {
+    ...prevSnap,
+    server_time: maybeDelta.server_time ?? prevSnap.server_time,
+    meeting,
+    segments,
+    transcript_page,
+    segment_count,
+    questions,
+    documents,
+    detection_tasks,
+    automation_progress,
+    activity,
+    speech_gaps,
+    counts,
+    capabilities,
+    output_directory,
+    ...(feishu_pending_status !== undefined ? { feishu_pending_status } : {}),
+    ...(feishu_pending_by_question !== undefined ? { feishu_pending_by_question } : {}),
+  }
+
+  return {
+    snapshot: nextSnap,
+    cursor,
+    wasDelta: true,
   }
 }

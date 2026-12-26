@@ -596,7 +596,7 @@ def register_workbench(app, store):
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
         if review:
-            payload = wb.home(g.member)
+            payload = wb.home(g.member, copy=False)
             payload["capabilities"]["speaker_profiles_review"] = True
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
@@ -611,7 +611,7 @@ def register_workbench(app, store):
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
             return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
-        payload = wb.home(g.member)
+        payload = wb.home(g.member, copy=False)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:
@@ -679,6 +679,7 @@ def register_workbench(app, store):
         # This QA-only capability has a different authority boundary from the
         # ordinary snapshot and must not be copied into a cacheable response.
         passive_poll = request.headers.get("X-Vera-Snapshot-Poll") == "1"
+        delta_mode = request.args.get("delta") == "1"
         speaker_qa = app.extensions.get("speaker_attribution_synthetic")
         local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
         speaker_version = speaker_qa.review_version(g.member, mid) if local_owner and speaker_qa else None
@@ -708,23 +709,78 @@ def register_workbench(app, store):
                     payload["capabilities"]["speaker_live_match_review"] = True
                 if live_match.can_enroll(g.member, mid):
                     payload["capabilities"]["speaker_live_match_enrollment"] = True
+            if delta_mode:
+                payload = {**payload, "delta": False}
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         extra_tag = ""
         if local_owner:
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
+        delta_cursor = None
+        cursor_valid_for_304 = not delta_mode
+        if delta_mode:
+            int_fields = ("ext", "since_seq", "db_seg_count", "rev_epoch", "retracted_count", "seg_reset_ver")
+            str_fields = ("boot", "q_ver", "d_ver", "m_ver", "role")
+            parsed = {}
+            ok = True
+            for k in int_fields:
+                v = request.args.get(k, type=int)
+                if v is None:
+                    ok = False
+                    break
+                parsed[k] = v
+            if ok:
+                for k in str_fields:
+                    v = request.args.get(k)
+                    if not v:
+                        ok = False
+                        break
+                    parsed[k] = v
+            if ok:
+                parsed["interim_seq"] = request.args.get("interim_seq", default=0, type=int) or 0
+                ev_seq = request.args.get("since_ev_seq", type=int)
+                if ev_seq is not None:
+                    parsed["since_ev_seq"] = ev_seq
+                delta_cursor = parsed
+                cursor_valid_for_304 = (
+                    parsed["boot"] == wb.boot_id
+                    and parsed["role"] == g.member["role"]
+                    and parsed["since_seq"] >= 0
+                    and parsed["db_seg_count"] >= 0
+                )
+        etag_base = wb.state_etag(g.member, "snapshot", mid)
+        etag_non_poll = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if passive_poll:
             extra_tag += ":poll1"
-        etag_base = wb.state_etag(g.member, "snapshot", mid)
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
-            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
-        payload = wb.snapshot(g.member, mid, include_document_content=False, flush_archive=not passive_poll)
-        if cleanup_available:
-            payload["capabilities"]["speaker_cleanup_available"] = True
-        if speaker_local_available:
-            payload["capabilities"]["speaker_local_available"] = True
-            payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
+        if cursor_valid_for_304:
+            inm = request.headers.get("If-None-Match")
+            matched = match_if_none_match(inm, etag_before)
+            if not matched and passive_poll:
+                matched = match_if_none_match(inm, etag_non_poll)
+            if matched:
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+        caps_tag = f"lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}" if local_owner else ""
+        if delta_mode:
+            payload = wb.snapshot_delta(
+                g.member, mid, include_document_content=False, flush_archive=not passive_poll,
+                cursor=delta_cursor, extra_caps_sig=caps_tag,
+            )
+            cursor_out = payload.get("delta_cursor")
+        else:
+            cursor_out = {}
+            payload = wb.snapshot(
+                g.member, mid, include_document_content=False, flush_archive=not passive_poll,
+                cursor_out=cursor_out, extra_caps_sig=caps_tag,
+            )
+        if isinstance(payload.get("capabilities"), dict):
+            if cleanup_available:
+                payload["capabilities"]["speaker_cleanup_available"] = True
+            if speaker_local_available:
+                payload["capabilities"]["speaker_local_available"] = True
+                payload["capabilities"]["speaker_local_enabled"] = speaker_local_enabled
         response = jsonify(payload)
+        if cursor_out:
+            response.headers["X-Vera-Delta-Cursor"] = wb.encode_delta_cursor(cursor_out)
         if (payload.get("feishu_pending_status") != "unknown"
                 and (etag := _verified_etag(etag_base, "snapshot", mid))):
             response.headers["ETag"] = f'{etag[:-1]}{extra_tag}"' if extra_tag and etag.endswith('"') else etag
@@ -831,7 +887,19 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/transcript")
     def workbench_transcript(mid):
-        return jsonify(wb.transcript(g.member, mid))
+        etag_before = wb.transcript_etag(g.member, mid)
+        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
+        payload = wb.transcript(g.member, mid)
+        response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            etag_after = wb.transcript_etag(g.member, mid)
+        except LiveError:
+            etag_after = None
+        if etag_after == etag_before:
+            response.headers["ETag"] = etag_before
+        return response
 
     @app.route("/live/v2/meetings/<mid>/transcript/<sid>", methods=["GET", "PUT"])
     def workbench_transcript_source(mid, sid):

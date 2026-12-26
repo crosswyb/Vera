@@ -667,7 +667,22 @@ export interface MeetingSnapshot {
   questions: QuestionRecord[]
   documents: DocumentRecord[]
   detection_tasks?: DetectionTaskRecord[]
-  automation_progress?: string | { label?: string; detail?: string; processed?: number; total?: number }
+  automation_progress?:
+    | string
+    | {
+        label?: string
+        detail?: string
+        processed?: number
+        total?: number
+        pending?: number
+        pending_characters?: number
+        strategy?: string
+        recovering?: number
+        needs_review?: number
+        dismissed?: number
+        complete?: boolean
+        held_questions?: number
+      }
   activity?: ActivityRecord[]
   speech_gaps?: SpeechGapRecord[]
   counts?: {
@@ -676,6 +691,59 @@ export interface MeetingSnapshot {
     documents?: number
     [key: string]: number | undefined
   }
+  capabilities?: CapabilitiesInfo
+  feishu_pending_status?: FeishuPendingStatus
+  feishu_pending_by_question?: Record<string, FeishuPendingJob[]>
+  output_directory?: string
+}
+
+export interface SnapshotDeltaCursor {
+  boot: string
+  ext: number
+  since_seq: number
+  since_ev_seq?: number
+  db_seg_count: number
+  q_ver: string
+  d_ver: string
+  m_ver: string
+  interim_seq: number
+  rev_epoch: number
+  retracted_count: number
+  seg_reset_ver: number
+  role: string
+}
+
+export interface SnapshotDeltaPayload {
+  delta: boolean
+  delta_cursor?: SnapshotDeltaCursor
+  server_time?: number
+  meeting?: MeetingRecord
+  capture_patch?: { updated_at: number; level: number }
+  segments?: TranscriptSegment[]
+  segments_append?: TranscriptSegment[]
+  interims?: TranscriptSegment[]
+  interims_replace?: boolean
+  segment_count?: number
+  transcript_page?: MeetingSnapshot['transcript_page']
+  transcript_page_patch?: {
+    has_more?: boolean
+    next_before?: number | null
+    revision_epoch?: number
+  }
+  questions?: QuestionRecord[]
+  documents?: DocumentRecord[]
+  detection_tasks?: DetectionTaskRecord[]
+  automation_progress?: MeetingSnapshot['automation_progress']
+  automation_progress_patch?: {
+    processed: number
+    pending: number
+    pending_characters: number
+    all_processed: boolean
+  }
+  activity?: ActivityRecord[]
+  activity_append?: ActivityRecord[]
+  speech_gaps?: SpeechGapRecord[]
+  counts?: MeetingSnapshot['counts']
   capabilities?: CapabilitiesInfo
   feishu_pending_status?: FeishuPendingStatus
   feishu_pending_by_question?: Record<string, FeishuPendingJob[]>
