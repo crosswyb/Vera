@@ -1208,18 +1208,31 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
          "--output-root", outputRoot.path]
     }
 
+    private static func makeSpeakerQABaseEnvironment(
+        speakerQA: SpeakerQAWorkspace,
+        stateDirectory: URL,
+        outputRoot: URL
+    ) -> [String: String] {
+        [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": speakerQA.root.appendingPathComponent("home").path,
+            "TMPDIR": speakerQA.root.appendingPathComponent("tmp").path,
+            "VERA_WORKBENCH_STATE_DIR": stateDirectory.path,
+            "VERA_WORKBENCH_OUTPUT_ROOT": outputRoot.path,
+            "VERA_MINUTES_V2": "0",
+        ]
+    }
+
     private func bootBackend() async throws {
         refreshLatchedMinutesV2()
         let backendEnvironment: [String: String]
         do {
             if let speakerQA {
-                let base = [
-                    "PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
-                    "HOME":speakerQA.root.appendingPathComponent("home").path,
-                    "TMPDIR":speakerQA.root.appendingPathComponent("tmp").path,
-                    "VERA_WORKBENCH_STATE_DIR":stateDirectory.path,
-                    "VERA_WORKBENCH_OUTPUT_ROOT":outputRoot.path,
-                ]
+                let base = Self.makeSpeakerQABaseEnvironment(
+                    speakerQA: speakerQA,
+                    stateDirectory: stateDirectory,
+                    outputRoot: outputRoot
+                )
                 backendEnvironment = try Self.makeBackendEnvironment(hostEnvironment:[:],baseEnvironment:base)
             } else {
                 backendEnvironment = try Self.makeBackendEnvironment(baseEnvironment:childEnvironment)
@@ -3921,6 +3934,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 self.speakerModelSnapshot = snap
                 self.publishNativeState()
             } catch {
+                self.speakerModelSnapshot = await SpeakerModelManager.shared.statusSnapshot()
+                self.publishNativeState()
                 self.showNativeError(error.localizedDescription)
             }
         }

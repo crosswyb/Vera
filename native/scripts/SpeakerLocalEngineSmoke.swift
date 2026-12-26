@@ -624,6 +624,116 @@ struct SpeakerLocalEngineSmoke {
         precondition(preservedForeign == foreignKey.withUnsafeBytes { Data($0) },
                      "Foreign destination key bytes must remain untouched on .conflict")
 
+        // Step 5: Crash AFTER .rekeying atomic write but BEFORE importKey (existingDest == nil) -> retry unlinks stale
+        // .rekeying, generates fresh key, upgrades to V2; and digest mismatch between .rekeying and existingDest throws .conflict!
+        let preImportVaultDir = realParent.appendingPathComponent("SpeakerVaultPreImportRekey", isDirectory: true)
+        try FileManager.default.createDirectory(at: preImportVaultDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let preImportKCPath = preImportVaultDir.appendingPathComponent("legacy-preimport.keychain-db").path
+        var preImportKC: SecKeychain?
+        precondition(SecKeychainCreate(preImportKCPath, UInt32(pass.count), pass, false, nil, &preImportKC) == errSecSuccess)
+        precondition(chmod(preImportKCPath, 0o600) == 0)
+        let preImportKeys1 = FileKeychainSpeakerKeys(target: try SpeakerKeychainTarget(path: preImportKCPath),
+                                                     service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else { throw SpeakerVaultError.unavailable }
+        }
+        let preImportScope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        _ = try SpeakerVault(parent: preImportVaultDir, scope: preImportScope, mode: .create, keys: preImportKeys1, ownerSessionActive: { true }) { _, _ in false }
+        precondition(chmod(preImportKCPath, 0o600) == 0)
+        let preImportKeys2 = FileKeychainSpeakerKeys(target: try SpeakerKeychainTarget(path: preImportKCPath),
+                                                     service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else { throw SpeakerVaultError.unavailable }
+        }
+        let mismatchScope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        _ = try SpeakerVault(parent: preImportVaultDir, scope: mismatchScope, mode: .create, keys: preImportKeys2, ownerSessionActive: { true }) { _, _ in false }
+        try FileManager.default.removeItem(atPath: preImportKCPath)
+
+        struct SimulatedPreImportCrash: Error {}
+        let preImportDomainDir = preImportVaultDir.appendingPathComponent(
+            [preImportScope.owner, preImportScope.project, preImportScope.domain].map(\.uuidString).joined(separator: "."),
+            isDirectory: true
+        )
+        let preImportRekeyURL = preImportDomainDir.appendingPathComponent(".rekeying")
+        var crashedBeforeImport = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: preImportVaultDir,
+                scope: preImportScope,
+                expectedLegacyKeychainPath: preImportKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { _ in throw SimulatedPreImportCrash() },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch is SimulatedPreImportCrash {
+            crashedBeforeImport = true
+        }
+        let preImportPresentBefore = try rekeyDestKeys.readIfPresent(domain: preImportScope.domain)
+        precondition(crashedBeforeImport
+                     && FileManager.default.fileExists(atPath: preImportRekeyURL.path)
+                     && preImportPresentBefore == nil,
+                     "Pre-import crash must leave atomic .rekeying with nil destination key")
+        let preImportRecovered = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: preImportVaultDir,
+            scope: preImportScope,
+            expectedLegacyKeychainPath: preImportKCPath,
+            allowEmptyDomainRekey: true,
+            unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+            importKey: { key in try rekeyDestKeys.importKey(key, domain: preImportScope.domain) },
+            destinationKeys: rekeyDestKeys,
+            ownerSessionActive: { true }
+        )
+        let preImportPresentAfter = try rekeyDestKeys.readIfPresent(domain: preImportScope.domain)
+        precondition(preImportRecovered == .migrated
+                     && !FileManager.default.fileExists(atPath: preImportRekeyURL.path)
+                     && preImportPresentAfter != nil,
+                     "Pre-import crash retry must unlink stale .rekeying, import fresh key, and upgrade to V2")
+
+        // Digest mismatch: .rekeying recorded for key A while destination holds key B -> must throw .conflict!
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: preImportVaultDir,
+                scope: mismatchScope,
+                expectedLegacyKeychainPath: preImportKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { _ in throw SimulatedPreImportCrash() },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch is SimulatedPreImportCrash {}
+        try rekeyDestKeys.importKey(SymmetricKey(size: .bits256), domain: mismatchScope.domain)
+        var digestMismatchRejected = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: preImportVaultDir,
+                scope: mismatchScope,
+                expectedLegacyKeychainPath: preImportKCPath,
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { _ in throw SpeakerVaultError.unavailable },
+                importKey: { key in try rekeyDestKeys.importKey(key, domain: mismatchScope.domain) },
+                destinationKeys: rekeyDestKeys,
+                ownerSessionActive: { true }
+            )
+        } catch SpeakerVaultError.conflict {
+            digestMismatchRejected = true
+        }
+        precondition(digestMismatchRejected, "Mismatched .rekeying digest vs destination key must fail closed with .conflict")
+
+        // Verify default protocol extension on SpeakerMasterKeyProvider fails closed with .unavailable.
+        struct MinimalStubKeyProvider: SpeakerMasterKeyProvider {
+            func create(domain: UUID) throws -> SymmetricKey { throw SpeakerVaultError.unavailable }
+            func read(domain: UUID) throws -> SymmetricKey { SymmetricKey(size: .bits256) }
+            func delete(domain: UUID) throws {}
+        }
+        var defaultExtFailedClosed = false
+        do {
+            _ = try MinimalStubKeyProvider().readIfPresent(domain: UUID())
+        } catch SpeakerVaultError.unavailable {
+            defaultExtFailedClosed = true
+        }
+        precondition(defaultExtFailedClosed, "Default SpeakerMasterKeyProvider.readIfPresent must fail closed with .unavailable")
+
         // Lock simulated login keychain and confirm fail-closed without prompting UI.
         precondition(SecKeychainLock(simLoginKC!) == errSecSuccess, "SecKeychainLock failed")
         var lockedFailed = false

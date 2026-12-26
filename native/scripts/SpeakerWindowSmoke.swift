@@ -96,8 +96,36 @@ private extension LiveAudioState {
         let postFlush = state.extractWindowWithStatus(startMS: 0, endMS: 2_500)
         precondition(postFlush.samples?.count == 40_000 && !postFlush.masksIncomplete && !postFlush.audioIncomplete,
                      "Expected 40,000 samples after flushTail(), got count=\(postFlush.samples?.count ?? -1) masksInc=\(postFlush.masksIncomplete)")
+
+        // 4. When maskWorkerBusy == true, extractWindowWithStatus must skip lock-outside peek (preventing step-skipping
+        // or pre-reset stale masks) and report masksIncomplete == true; once signalStop() runs, both audioIncomplete
+        // and masksIncomplete must fail closed to false.
+        var busyPeekInvoked = false
+        let busyState = LiveAudioState(
+            lseend: nil,
+            authorizedStartFrame: 0,
+            testPeekMasks: { _ in
+                busyPeekInvoked = true
+                return Array(repeating: UInt16(1), count: 12)
+            }
+        )
+        busyState.ingest(startFrame: 0, samples: [Float](repeating: 0.05, count: 24_000))
+        busyState.cond.lock()
+        busyState.maskWorkerBusy = true
+        busyState.cond.unlock()
+        let whileBusy = busyState.extractWindowWithStatus(startMS: 0, endMS: 1_500)
+        precondition(!busyPeekInvoked && whileBusy.samples == nil && whileBusy.masksIncomplete && !whileBusy.audioIncomplete,
+                     "maskWorkerBusy==true must skip lock-outside peek and set masksIncomplete=true, got invoked=\(busyPeekInvoked) res=\(whileBusy)")
+        busyState.cond.lock()
+        busyState.maskWorkerBusy = false
+        busyState.cond.unlock()
+        busyState.signalStop()
+        let afterStop = busyState.extractWindowWithStatus(startMS: 0, endMS: 5_000)
+        precondition(afterStop.samples == nil && !afterStop.audioIncomplete && !afterStop.masksIncomplete,
+                     "signalStop() must force audioIncomplete=false && masksIncomplete=false, got \(afterStop)")
+
         state.signalStop()
-        print("live window lock-decoupled peek, masksIncomplete contention status & flushTail 40,000-sample recovery PASS")
+        print("live window lock-decoupled peek, maskWorkerBusy race guard, stopped status & flushTail 40,000-sample recovery PASS")
     }
 
     func verifyRealModelShortWindowsAndResidualCap() {

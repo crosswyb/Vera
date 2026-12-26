@@ -2150,6 +2150,7 @@ private final class LiveAudioState: @unchecked Sendable {
     private var inputFlushed = false
     private var maskWorkerStarted = false
     private var maskWorkerBusy = false
+    private var maskWorkerGeneration: UInt64 = 0
     private var maskEpoch: UInt64 = 0
     private var pendingLSEENDReset = false
     private var ambientAlignedStep: Int = 0
@@ -2236,7 +2237,7 @@ private final class LiveAudioState: @unchecked Sendable {
         while !stopped && maskWorkerBusy {
             if !cond.wait(until: waitDeadline) { break }
         }
-        guard !stopped, masksInitialized, lseend != nil || testFlushMasks != nil else {
+        guard !stopped, !maskWorkerBusy, masksInitialized, lseend != nil || testFlushMasks != nil else {
             cond.broadcast()
             cond.unlock()
             return
@@ -2248,6 +2249,7 @@ private final class LiveAudioState: @unchecked Sendable {
         pendingLSEENDReset = false
         let maxAllowedSteps = Int((masksFeedEndFrame + 1599) / 1600)
         maskWorkerBusy = true
+        maskWorkerGeneration &+= 1
         cond.unlock()
 
         var flushedMasks: [UInt16] = []
@@ -2308,6 +2310,7 @@ private final class LiveAudioState: @unchecked Sendable {
             let shouldReset = pendingLSEENDReset
             pendingLSEENDReset = false
             maskWorkerBusy = true
+            maskWorkerGeneration &+= 1
             cond.unlock()
 
             lseendLock.lock()
@@ -2502,7 +2505,7 @@ private final class LiveAudioState: @unchecked Sendable {
         let wantEnd = UInt64(max(0, endMS)) * 16
         let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
         guard wantCount > 0 else {
-            let audioIncomplete = !inputFlushed && maxIngestedFrame < wantEnd
+            let audioIncomplete = !stopped && !inputFlushed && maxIngestedFrame < wantEnd
             return (nil, .empty, currentEpoch, audioIncomplete, false, currentAmbient)
         }
 
@@ -2514,13 +2517,14 @@ private final class LiveAudioState: @unchecked Sendable {
         var lockContended = false
         let coveredRaw = max(0, min(absHi, effectiveMasksStartStep + effectiveMasks.count) - max(absLo, effectiveMasksStartStep))
         if (effectiveMasks.isEmpty || Double(coveredRaw) / Double(neededSteps) < 0.80),
-           !stopped, masksInitialized, !pendingLSEENDReset,
+           !stopped, !maskWorkerBusy, masksInitialized, !pendingLSEENDReset,
            (lseend != nil || testPeekMasks != nil) {
             let feedSteps = Int(masksFeedEndFrame / 1600)
             let savedRawEndStep = effectiveMasksStartStep + effectiveMasks.count
             let buffered = feedSteps - savedRawEndStep
             if buffered > 0 {
                 let savedEpoch = currentEpoch
+                let savedWorkerGen = maskWorkerGeneration
                 let stepsToPeek = min(buffered, 12)
                 holdingCond = false
                 cond.unlock()
@@ -2547,7 +2551,7 @@ private final class LiveAudioState: @unchecked Sendable {
                 }
                 if currentEpoch == savedEpoch {
                     let currentRawEndStep = effectiveMasksStartStep + effectiveMasks.count
-                    if currentRawEndStep == savedRawEndStep {
+                    if !maskWorkerBusy && maskWorkerGeneration == savedWorkerGen && currentRawEndStep == savedRawEndStep {
                         if !peeked.isEmpty {
                             effectiveMasks.append(contentsOf: peeked)
                         }
@@ -2561,7 +2565,7 @@ private final class LiveAudioState: @unchecked Sendable {
             }
         }
 
-        let audioIncomplete = !inputFlushed && maxIngestedFrame < wantEnd
+        let audioIncomplete = !stopped && !inputFlushed && maxIngestedFrame < wantEnd
         let coveredSteps = max(0, min(absHi, effectiveMasksStartStep + effectiveMasks.count) - max(absLo, effectiveMasksStartStep))
         guard !effectiveMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
             let potentialSteps = Int((masksFeedEndFrame + 1599) / 1600)

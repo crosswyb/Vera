@@ -1581,6 +1581,24 @@ extension DesktopController {
                      && backendEnv["UNAPPROVED_HOST_MARKER"] == nil,
                      "makeBackendEnvironment failed VERA_MINUTES_V2 / VERA_MINUTES_AUTHORITY_ROOT forwarding")
 
+        // speakerQA non-cleanup & cleanup modes must explicitly inject VERA_MINUTES_V2=0 into backend environment
+        // matching DesktopController(speakerQA:)'s latchedMinutesV2Enabled == false contract.
+        let qaWorkspace = SpeakerQAWorkspace(root: tmpRoot.appendingPathComponent("qa-root", isDirectory: true), cleanupOnly: false)
+        let qaHost = DesktopController(speakerQA: qaWorkspace)
+        precondition(qaHost.isMinutesV2Enabled == false, "speakerQA DesktopController must latch Minutes v2 to false")
+        let qaBase = Self.makeSpeakerQABaseEnvironment(
+            speakerQA: qaWorkspace,
+            stateDirectory: qaHost.stateDirectory,
+            outputRoot: qaHost.outputRoot
+        )
+        let qaBackendEnv = try Self.makeBackendEnvironment(
+            hostEnvironment: [:],
+            baseEnvironment: qaBase,
+            bundleValue: { _ in "synthetic" }
+        )
+        precondition(qaBackendEnv["VERA_MINUTES_V2"] == "0",
+                     "speakerQA backendEnvironment must explicitly carry VERA_MINUTES_V2=0 to match native host")
+
         // 4. Stale live-socket directory cleanup must remove empty/dead-socket dirs and spare active listeners
         let emptyLiveDir = tmpRoot.appendingPathComponent("vera-spk-live-empty", isDirectory: true)
         let deadLiveDir = tmpRoot.appendingPathComponent("vera-spk-live-dead", isDirectory: true)

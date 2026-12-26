@@ -142,13 +142,14 @@ private extension SpeakerLocalCoordinator {
 
     func exerciseMaskRetryAndFlush(root: URL) async throws {
         // Session A: 3 progressive retries [600, 1200, 2400]ms -> maskDeferredSegments,
+        // per-track watermark isolation (high system watermark must NOT evict microphone deferred segment!),
         // plus sleeping retry item + in-flight pre-flush race -> finishLiveSession flush & single post-flush retry.
         let sessionA = "ls_21_0123456789ab"
         adoptLiveSession(meetingID: "m", epoch: "e_mask", sessionID: sessionA)
         let targetsA = await attachLiveSession(meetingID: "m", epoch: "e_mask", sessionID: sessionA,
-                                               sources: [.microphone], helperPID: getpid())
-        precondition(targetsA.count == 1)
-        acknowledgeLiveTracks(sessionID: sessionA, sources: [.microphone])
+                                               sources: [.microphone, .system], helperPID: getpid())
+        precondition(targetsA.count == 2)
+        acknowledgeLiveTracks(sessionID: sessionA, sources: [.microphone, .system])
         precondition(liveSessionState == .running)
 
         classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .microphone,
@@ -165,6 +166,21 @@ private extension SpeakerLocalCoordinator {
         }
         precondition(maskDeferredSegments.map(\.segmentID) == ["seg_deferred"],
                      "Expected seg_deferred in maskDeferredSegments, got \(maskDeferredSegments)")
+
+        // Advance ONLY the .system track watermark to 95,000 ms (> 40,000 ms ahead of microphone seg_deferred at 3,200 ms)
+        // and let a .system segment also exhaust retries into maskDeferredSegments: microphone seg_deferred MUST survive!
+        classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .system,
+                            segmentID: "seg_sys_far", startMS: 92_000, endMS: 95_200, revision: 1, acousticRevision: 1)
+        let sysFarMarker = root.appendingPathComponent("sys_far_exhausted")
+        for _ in 0..<350 where !FileManager.default.fileExists(atPath: sysFarMarker.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(FileManager.default.fileExists(atPath: sysFarMarker.path), "seg_sys_far did not complete 4 pre-flush attempts")
+        for _ in 0..<50 where maskDeferredSegments.count < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(Set(maskDeferredSegments.map(\.segmentID)) == ["seg_deferred", "seg_sys_far"],
+                     "High .system watermark must not evict .microphone seg_deferred across tracks: \(maskDeferredSegments)")
 
         // Queue a sleeping retry segment (in its 600ms backoff window) and an in-flight pre-flush segment.
         classifyLiveSegment(meetingID: "m", epoch: "e_mask", sessionID: sessionA, source: .microphone,

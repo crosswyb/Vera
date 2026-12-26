@@ -249,6 +249,104 @@ struct CoreSmoke {
             "SpeakerModelManager.removeModels must reject dangling symlink root via lstat"
         )
 
+        // Managed path colliding with a user directory (e.g. config.json/nested.txt) must NOT be unlinked or recursively deleted,
+        // and symlink intermediate subdirectory in removableSubdirectoriesDesc must fail closed without following symlink.
+        let dirCollisionRoot = temporary.appendingPathComponent("qwen-dir-collision", isDirectory: true)
+        let collidingDir = dirCollisionRoot.appendingPathComponent("config.json", isDirectory: true)
+        try fm.createDirectory(at: collidingDir, withIntermediateDirectories: true)
+        try Data("inside-dir".utf8).write(to: collidingDir.appendingPathComponent("nested.txt"))
+        _ = try await QwenModelManager(storageDirectory: dirCollisionRoot, files: testSpec, sources: []).removeModel()
+        try require(
+            fm.fileExists(atPath: collidingDir.appendingPathComponent("nested.txt").path),
+            "Directory at managed file path must never be recursively deleted"
+        )
+        let outsideEmptyDir = temporary.appendingPathComponent("outside-empty-dir", isDirectory: true)
+        try fm.createDirectory(at: outsideEmptyDir, withIntermediateDirectories: true)
+        let ancestorLinkRoot = temporary.appendingPathComponent("ancestor-link-root", isDirectory: true)
+        try fm.createDirectory(at: ancestorLinkRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: ancestorLinkRoot.appendingPathComponent("FBank.mlmodelc"),
+            withDestinationURL: outsideEmptyDir
+        )
+        var ancestorSymlinkRejected = false
+        do {
+            try VeraWorkspaceIsolation.removeManagedModelArtifacts(
+                in: ancestorLinkRoot,
+                managedRelativePaths: [],
+                removableSubdirectoriesDesc: ["FBank.mlmodelc/weights"]
+            )
+        } catch VeraManagedModelCleanupError.invalidRootDirectory {
+            ancestorSymlinkRejected = true
+        }
+        try require(
+            ancestorSymlinkRejected && fm.fileExists(atPath: outsideEmptyDir.path),
+            "removeManagedModelArtifacts must reject symlink ancestors in removableSubdirectoriesDesc"
+        )
+
+        // Active import/download in progress must reject removeModel() / removeModels() with downloadInProgress.
+        let bigBytes = Data(repeating: 0x5A, count: 4_194_304)
+        let bigBlob = blobsDir.appendingPathComponent("bigblob")
+        try bigBytes.write(to: bigBlob)
+        let bigHash = try QwenModelManager.sha256Hex(of: bigBlob)
+        try? fm.removeItem(at: snapDir.appendingPathComponent("config.json"))
+        try fm.createSymbolicLink(at: snapDir.appendingPathComponent("big.bin"), withDestinationURL: bigBlob)
+        let busySpec = [QwenModelFileSpec(name: "big.bin", bytes: Int64(bigBytes.count), sha256: bigHash)]
+        let busyQwenMgr = QwenModelManager(
+            storageDirectory: temporary.appendingPathComponent("qwen-busy-store", isDirectory: true),
+            files: busySpec,
+            sources: [],
+            cacheRootsOverride: [fakeCacheRoot]
+        )
+        final class AtomicFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func setTrue() { lock.lock(); value = true; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let verifyingFlag = AtomicFlag()
+        let importTask = Task {
+            try await busyQwenMgr.importFromLocalCache { snap in
+                if snap.status == "verifying" { verifyingFlag.setTrue() }
+            }
+        }
+        for _ in 0..<400 where !verifyingFlag.get() {
+            await Task.yield()
+        }
+        var rejectedBusyQwenRemove = false
+        do {
+            _ = try await busyQwenMgr.removeModel()
+        } catch QwenModelError.downloadInProgress {
+            rejectedBusyQwenRemove = true
+        }
+        _ = try await importTask.value
+        try require(rejectedBusyQwenRemove, "QwenModelManager.removeModel must reject concurrent active operation with downloadInProgress")
+        _ = try await busyQwenMgr.removeModel()
+
+        // SpeakerModelManager must also reject removeModels() when active download/verify is in progress.
+        let busySpkMgr = SpeakerModelManager(
+            storageDirectory: temporary.appendingPathComponent("spk-busy-store", isDirectory: true),
+            files: spkTestSpecs,
+            mirrors: [SpeakerDownloadMirror(id: "closed-local", label: "合成不可达镜像", host: "http://127.0.0.1:1")]
+        )
+        let spkStartedFlag = AtomicFlag()
+        let spkDownloadTask = Task {
+            try await busySpkMgr.downloadAndInstall { snap in
+                if snap.status == "downloading" || snap.status == "verifying" { spkStartedFlag.setTrue() }
+            }
+        }
+        for _ in 0..<400 where !spkStartedFlag.get() {
+            await Task.yield()
+        }
+        var rejectedBusySpkRemove = false
+        do {
+            _ = try await busySpkMgr.removeModels()
+        } catch SpeakerModelError.downloadInProgress {
+            rejectedBusySpkRemove = true
+        }
+        await busySpkMgr.cancelDownload()
+        _ = try? await spkDownloadTask.value
+        try require(rejectedBusySpkRemove, "SpeakerModelManager.removeModels must reject concurrent active operation with downloadInProgress")
+
         // Mock NDJSON worker testing priority scheduling (liveRefinement > relisten > fileChunk), backpressure, and shutdown.
         let mockWorker = temporary.appendingPathComponent("mock-qwen-worker.py")
         let firstStartedMarker = temporary.appendingPathComponent("first-started.flag")

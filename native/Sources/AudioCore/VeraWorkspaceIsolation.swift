@@ -275,22 +275,14 @@ public enum VeraWorkspaceIsolation {
             )
         }
 
-        for relPath in managedRelativePaths.sorted() {
-            guard !relPath.isEmpty,
-                  !relPath.hasPrefix("/"),
-                  !relPath.split(separator: "/").contains("..") else {
-                continue
-            }
-            let parts = relPath.split(separator: "/").map(String.init)
+        func verifyRelativeDirectoryAncestors(_ parts: [String]) throws -> Bool {
             var ancestorPath = rootPath
-            var ancestorMissing = false
             for idx in 0..<(max(0, parts.count - 1)) {
                 ancestorPath = (ancestorPath as NSString).appendingPathComponent(parts[idx])
                 var ancStat = stat()
                 if Darwin.lstat(ancestorPath, &ancStat) != 0 {
                     if errno == ENOENT {
-                        ancestorMissing = true
-                        break
+                        return false
                     }
                     throw VeraManagedModelCleanupError.removeFailed(detail: String(cString: strerror(errno)))
                 }
@@ -300,7 +292,17 @@ public enum VeraWorkspaceIsolation {
                     )
                 }
             }
-            if ancestorMissing { continue }
+            return true
+        }
+
+        for relPath in managedRelativePaths.sorted() {
+            guard !relPath.isEmpty,
+                  !relPath.hasPrefix("/"),
+                  !relPath.split(separator: "/").contains("..") else {
+                continue
+            }
+            let parts = relPath.split(separator: "/").map(String.init)
+            guard try verifyRelativeDirectoryAncestors(parts) else { continue }
 
             let targetPath = (rootPath as NSString).appendingPathComponent(relPath)
             var itemStat = stat()
@@ -322,6 +324,8 @@ public enum VeraWorkspaceIsolation {
                   !subRel.split(separator: "/").contains("..") else {
                 continue
             }
+            let subParts = subRel.split(separator: "/").map(String.init)
+            guard try verifyRelativeDirectoryAncestors(subParts) else { continue }
             let subPath = (rootPath as NSString).appendingPathComponent(subRel)
             var subStat = stat()
             if Darwin.lstat(subPath, &subStat) == 0 && (subStat.st_mode & S_IFMT) == S_IFDIR {

@@ -49,7 +49,7 @@ if "--live-session" in sys.argv:
         with (root / "commands").open("a") as f:
             f.write(json.dumps({**cmd, "ts": time.monotonic()}) + "\n")
         seg_id = cmd.get("segment_id")
-        if seg_id in ("seg_deferred", "seg_sleeping", "seg_inflight", "seg_revoked"):
+        if seg_id in ("seg_deferred", "seg_sys_far", "seg_sleeping", "seg_inflight", "seg_revoked"):
             counts[seg_id] = counts.get(seg_id, 0) + 1
             if flushed:
                 reply(cmd)
@@ -61,6 +61,8 @@ if "--live-session" in sys.argv:
                       retryable=True, retry_reason="masks_incomplete")
                 if seg_id == "seg_deferred" and counts[seg_id] >= 4:
                     (root / "deferred_exhausted").touch()
+                elif seg_id == "seg_sys_far" and counts[seg_id] >= 4:
+                    (root / "sys_far_exhausted").touch()
                 elif seg_id == "seg_sleeping" and counts[seg_id] == 1:
                     (root / "sleeping_first_replied").touch()
                 elif seg_id == "seg_revoked" and counts[seg_id] == 1:
@@ -501,10 +503,12 @@ def check_mask_retry_and_flush(folder):
             commands = [json.loads(line) for line in (root / "commands").read_text().splitlines()]
             control = [json.loads(line) for line in (root / "control_commands").read_text().splitlines()] if (root / "control_commands").exists() else []
             flushes = [c for c in control if c.get("cmd") == "flush"]
-            assert len(flushes) == 1, f"Expected exactly 1 flush (normal stop only, 0 on revoke), got {control}"
+            assert len(flushes) == 2, f"Expected exactly 2 flushes (1 per active track on normal stop, 0 on revoke), got {control}"
 
             deferred_cmds = [c for c in commands if c["segment_id"] == "seg_deferred"]
+            sys_far_cmds = [c for c in commands if c["segment_id"] == "seg_sys_far"]
             assert len(deferred_cmds) == 5, f"Expected 4 pre-flush + 1 post-flush attempts for seg_deferred, got {len(deferred_cmds)}"
+            assert len(sys_far_cmds) == 5, f"Expected 4 pre-flush + 1 post-flush attempts for seg_sys_far, got {len(sys_far_cmds)}"
             gaps = [b["ts"] - a["ts"] for a, b in zip(deferred_cmds[:4], deferred_cmds[1:4])]
             assert gaps[0] >= 0.45 and gaps[1] >= 0.95 and gaps[2] >= 1.95, f"Expected [600, 1200, 2400]ms backoff gaps, got {gaps}"
 
@@ -516,7 +520,7 @@ def check_mask_retry_and_flush(folder):
             assert len(revoked_cmds) == 1, f"Expected 0 post-revoke retries for seg_revoked, got {len(revoked_cmds)}"
 
             speech_delivered = {d["segment_id"] for d in state["calls"] if d.get("quality") == "speech"}
-            assert speech_delivered == {"seg_deferred", "seg_sleeping", "seg_inflight"}, state["calls"]
+            assert speech_delivered == {"seg_deferred", "seg_sys_far", "seg_sleeping", "seg_inflight"}, state["calls"]
             assert not any(d["segment_id"] == "seg_revoked" for d in state["calls"]), state["calls"]
             print("Mask-incomplete [600,1200,2400]ms retry, post-flush latestRequests hit & revoke zero-flush PASS", flush=True)
         finally:

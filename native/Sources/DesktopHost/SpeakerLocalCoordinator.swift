@@ -2170,7 +2170,8 @@ actor SpeakerLocalCoordinator {
             if result["retry_reason"] as? String == "masks_incomplete" {
                 let watermarkMS = maxObservedLiveEndMSBySource[source] ?? item.endMS
                 maskDeferredSegments.removeAll { existing in
-                    existing.segmentID == item.segmentID || (watermarkMS - existing.endMS) > 40_000
+                    let existingWatermarkMS = maxObservedLiveEndMSBySource[existing.source] ?? existing.endMS
+                    return existing.segmentID == item.segmentID || (existingWatermarkMS - existing.endMS) > 40_000
                 }
                 if (watermarkMS - item.endMS) <= 40_000 {
                     maskDeferredSegments.append(item)

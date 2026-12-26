@@ -17,7 +17,7 @@ protocol SpeakerMasterKeyProvider {
 
 extension SpeakerMasterKeyProvider {
     func readIfPresent(domain: UUID) throws -> SymmetricKey? {
-        try? read(domain: domain)
+        throw SpeakerVaultError.unavailable
     }
 }
 
@@ -964,6 +964,39 @@ final class SpeakerVault {
         let keyDigestSHA256: String
     }
 
+    private static func writeReceiptAtomically<T: Encodable>(
+        _ receipt: T,
+        name: String,
+        tmpName: String,
+        dirFD: Int32
+    ) throws {
+        var stale = stat()
+        if fstatat(dirFD, tmpName, &stale, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard Self.regularInfo(stale), unlinkat(dirFD, tmpName, 0) == 0 else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+        }
+        let tmpFD = openat(dirFD, tmpName, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600)
+        guard tmpFD >= 0 else { throw SpeakerVaultError.unavailable }
+        do {
+            let encoded = try JSONEncoder().encode(receipt)
+            try FileHandle(fileDescriptor: tmpFD, closeOnDealloc: false).write(contentsOf: encoded)
+            guard fsync(tmpFD) == 0 else { throw SpeakerVaultError.unavailable }
+        } catch {
+            close(tmpFD)
+            _ = unlinkat(dirFD, tmpName, 0)
+            throw error
+        }
+        close(tmpFD)
+        guard renameatx_np(dirFD, tmpName, dirFD, name, UInt32(RENAME_EXCL)) == 0 else {
+            _ = unlinkat(dirFD, tmpName, 0)
+            throw SpeakerVaultError.conflict
+        }
+        guard fsync(dirFD) == 0 else {
+            throw SpeakerVaultError.unavailable
+        }
+    }
+
     private static func keySHA256Hex(_ key: SymmetricKey) -> String {
         key.withUnsafeBytes { raw in
             SHA256.hash(data: Data(raw)).map { String(format: "%02x", $0) }.joined()
@@ -1108,7 +1141,12 @@ final class SpeakerVault {
                             legacyKeychainPath: expectedLegacyKeychainPath,
                             keyDigestSHA256: Self.keySHA256Hex(freshKey)
                         )
-                        try Self.putReceipt(freshIntent, ".rekeying", fd)
+                        try Self.writeReceiptAtomically(
+                            freshIntent,
+                            name: ".rekeying",
+                            tmpName: ".rekeying.tmp",
+                            dirFD: fd
+                        )
                         try importKey(freshKey)
                         migratedMasterKey = freshKey
                     }
@@ -1124,7 +1162,12 @@ final class SpeakerVault {
                         legacyKeychainPath: expectedLegacyKeychainPath,
                         keyDigestSHA256: Self.keySHA256Hex(freshKey)
                     )
-                    try Self.putReceipt(freshIntent, ".rekeying", fd)
+                    try Self.writeReceiptAtomically(
+                        freshIntent,
+                        name: ".rekeying",
+                        tmpName: ".rekeying.tmp",
+                        dirFD: fd
+                    )
                     try importKey(freshKey)
                     migratedMasterKey = freshKey
                 }
