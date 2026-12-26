@@ -30,6 +30,7 @@ import {
   type SpeakerLabelPayload,
 } from './SpeakerSegmentControl'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { getSegmentTailTransition } from '../../lib/snapshotMerge'
 import type {
   MeetingRecord,
   QuestionRecord,
@@ -317,13 +318,26 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     return null
   }, [activeLocateId, segments])
 
+  const prevSegmentsForKeyRef = useRef(segments)
+  const segmentStructureVersionRef = useRef(0)
+  if (prevSegmentsForKeyRef.current !== segments) {
+    const prevSegs = prevSegmentsForKeyRef.current
+    prevSegmentsForKeyRef.current = segments
+    const transition = getSegmentTailTransition(prevSegs, segments)
+    if (!transition || transition.stablePrefix < prevSegs.length - 1) {
+      segmentStructureVersionRef.current += 1
+    }
+  }
+  const segmentStructureVersion = segmentStructureVersionRef.current
+
   const getSegmentKey = useCallback(
     (index: number) => {
-      const seg = segments[index]
+      const seg = segmentsRef.current[index]
       if (!seg) return String(index)
       return seg.segment_id || seg.id || `seg-${index}`
     },
-    [segments],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [segmentStructureVersion],
   )
 
   const virtual = useVirtualWindow({

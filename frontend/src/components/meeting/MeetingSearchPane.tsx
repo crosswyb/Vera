@@ -1,11 +1,20 @@
+import { memo, useCallback, useMemo, useRef } from 'react'
 import { ArrowLeft, Search } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
 import { QuestionStateBadge } from '../common/EvidenceBadge'
-import { questionPresentation, selectCurrentQuestionById, type EvidenceContext } from './questionPresentation'
-import type { MeetingSearchResult, QuestionRecord } from '../../lib/types'
+import { questionPresentation, selectCurrentQuestions, type EvidenceContext } from './questionPresentation'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import type { MeetingSearchResult, QuestionRecord, TranscriptSegment } from '../../lib/types'
 import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 
 export type SearchFilterKind = 'all' | 'segments' | 'questions'
+
+type SearchFlatRow =
+  | { kind: 'heading'; key: string; label: string; spaced?: boolean }
+  | { kind: 'question'; key: string; q: QuestionRecord }
+  | { kind: 'segment'; key: string; seg: TranscriptSegment; segId: string }
+
+const EMPTY_QUESTIONS: QuestionRecord[] = []
 
 export interface MeetingSearchPaneProps {
   query: string
@@ -23,11 +32,13 @@ export interface MeetingSearchPaneProps {
   onClose: () => void
 }
 
-export function MeetingSearchPane({
+const SEARCH_ROW_GAP = 8
+
+export const MeetingSearchPane = memo(function MeetingSearchPane({
   query,
   filter,
   result,
-  questions = [],
+  questions = EMPTY_QUESTIONS,
   evidenceContext,
   isOwner = false,
   loading,
@@ -38,6 +49,7 @@ export function MeetingSearchPane({
   onSelectQuestion,
   onClose,
 }: MeetingSearchPaneProps) {
+  const listRef = useRef<HTMLDivElement | null>(null)
   const segCount = result?.segment_total ?? 0
   const qCount = result?.question_total ?? 0
   const total = segCount + qCount
@@ -46,6 +58,70 @@ export function MeetingSearchPane({
   const canLoadMore = Boolean(
     (showSegments && result?.more_segments) || (showQuestions && result?.more_questions),
   )
+
+  const questionByIdMap = useMemo(() => {
+    const current = selectCurrentQuestions(questions)
+    const byId = new Map<string, QuestionRecord>()
+    const targetMeetingId = evidenceContext?.meetingId
+    for (let i = 0; i < current.length; i++) {
+      const q = current[i]
+      if (!q.id) continue
+      if (targetMeetingId && q.meeting_id === targetMeetingId) {
+        byId.set(q.id, q)
+      } else if (!byId.has(q.id)) {
+        byId.set(q.id, q)
+      }
+    }
+    return byId
+  }, [questions, evidenceContext?.meetingId])
+
+  const flatRows = useMemo<SearchFlatRow[]>(() => {
+    const rows: SearchFlatRow[] = []
+    const hitQuestions = showQuestions ? (result?.questions ?? []) : []
+    const hitSegments = showSegments ? (result?.segments ?? []) : []
+    if (hitQuestions.length > 0) {
+      rows.push({ kind: 'heading', key: 'heading:questions', label: '查证问题' })
+      for (let i = 0; i < hitQuestions.length; i++) {
+        const q = hitQuestions[i]
+        rows.push({ kind: 'question', key: `q:${q.meeting_id ?? ''}:${q.id}:${i}`, q })
+      }
+    }
+    if (hitSegments.length > 0) {
+      rows.push({
+        kind: 'heading',
+        key: 'heading:segments',
+        label: '会议发言',
+        spaced: hitQuestions.length > 0,
+      })
+      for (let i = 0; i < hitSegments.length; i++) {
+        const seg = hitSegments[i]
+        const segId = seg.segment_id || seg.id || String(i)
+        rows.push({ kind: 'segment', key: `s:${segId}-${i}`, seg, segId })
+      }
+    }
+    return rows
+  }, [showQuestions, showSegments, result?.questions, result?.segments])
+
+  const getRowKey = useCallback(
+    (index: number) => flatRows[index]?.key ?? String(index),
+    [flatRows],
+  )
+
+  const virtual = useVirtualWindow({
+    count: flatRows.length,
+    estimateSize: 78,
+    itemGap: SEARCH_ROW_GAP,
+    listRef,
+    overscan: 8,
+    threshold: 40,
+    measureVariable: true,
+    getItemKey: getRowKey,
+    resetKey: `${query}\0${filter}`,
+  })
+
+  const visibleRows = virtual.isVirtualized
+    ? flatRows.slice(virtual.startIndex, virtual.endIndex)
+    : flatRows
 
   return (
     <section
@@ -96,60 +172,84 @@ export function MeetingSearchPane({
         </span>
       </div>
 
-      <div data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-3">
+      <div
+        ref={virtual.scrollRef}
+        data-glass-skip=""
+        className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 flex flex-col gap-3"
+      >
         {!loading && total === 0 && (
           <div className="py-16 text-center text-[13.5px] text-[var(--muted)]">
             本场会议未找到与「{query}」匹配的发言或问题。
           </div>
         )}
 
-        {showQuestions && (result?.questions ?? []).length > 0 && (
-          <div className="space-y-2">
-            <div className="text-[11.5px] font-medium text-[var(--muted)] px-1">查证问题</div>
-            {result!.questions.map((q) => {
-              const fullCard = selectCurrentQuestionById(questions, q.id, evidenceContext?.meetingId) ?? q
-              const presented = evidenceContext ? questionPresentation(evidenceContext, fullCard) : null
-              const displayState = presented ? presented.state : q.state
-              const feishuJobs = presented?.feishuPendingJobs ?? []
-              const hasFeishuUnknown = feishuJobs.some((job) => job.state === 'unknown')
-              return (
-                <button
-                  key={`${q.meeting_id ?? ''}:${q.id}`}
-                  type="button"
-                  onClick={() => onSelectQuestion(q.id)}
-                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <QuestionStateBadge state={displayState} />
-                      {presented?.canCollapse && (
-                        <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
-                          系统推断
-                        </span>
-                      )}
-                      {isOwner && feishuJobs.length > 0 && (
-                        <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)]">
-                          {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-[11.5px] text-[var(--accent-ink)]">打开案卷 →</span>
+        {flatRows.length > 0 && (
+          <div
+            ref={listRef}
+            className="flex flex-col gap-2"
+            style={
+              virtual.isVirtualized
+                ? {
+                    paddingTop: virtual.paddingTop,
+                    paddingBottom: virtual.paddingBottom > 0 ? virtual.paddingBottom + SEARCH_ROW_GAP : 0,
+                  }
+                : undefined
+            }
+          >
+            {visibleRows.map((row) => {
+              // Keep the previous page's DOM available for threshold-crossing measurements.
+              const rowRef = virtual.getItemRef(row.key)
+              if (row.kind === 'heading') {
+                return (
+                  <div
+                    key={row.key}
+                    ref={rowRef}
+                    className={`text-[11.5px] font-medium text-[var(--muted)] px-1${row.spaced ? ' pt-1' : ''}`}
+                  >
+                    {row.label}
                   </div>
-                  <div className="text-[13.5px] font-medium text-[var(--text)]">{q.title}</div>
-                </button>
-              )
-            })}
-          </div>
-        )}
-
-        {showSegments && (result?.segments ?? []).length > 0 && (
-          <div className="space-y-2">
-            <div className="text-[11.5px] font-medium text-[var(--muted)] px-1">会议发言</div>
-            {result!.segments.map((seg, idx) => {
-              const segId = seg.segment_id || seg.id || String(idx)
+                )
+              }
+              if (row.kind === 'question') {
+                const q = row.q
+                const fullCard = questionByIdMap.get(q.id) ?? q
+                const presented = evidenceContext ? questionPresentation(evidenceContext, fullCard) : null
+                const displayState = presented ? presented.state : q.state
+                const feishuJobs = presented?.feishuPendingJobs ?? []
+                const hasFeishuUnknown = feishuJobs.some((job) => job.state === 'unknown')
+                return (
+                  <button
+                    key={row.key}
+                    ref={rowRef}
+                    type="button"
+                    onClick={() => onSelectQuestion(q.id)}
+                    className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <QuestionStateBadge state={displayState} />
+                        {presented?.canCollapse && (
+                          <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
+                            系统推断
+                          </span>
+                        )}
+                        {isOwner && feishuJobs.length > 0 && (
+                          <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)]">
+                            {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11.5px] text-[var(--accent-ink)]">打开案卷 →</span>
+                    </div>
+                    <div className="text-[13.5px] font-medium text-[var(--text)]">{q.title}</div>
+                  </button>
+                )
+              }
+              const { seg, segId } = row
               return (
                 <button
-                  key={`${segId}-${idx}`}
+                  key={row.key}
+                  ref={rowRef}
                   type="button"
                   onClick={() => onSelectSegment(segId)}
                   className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)] p-3.5 transition-colors"
@@ -183,4 +283,4 @@ export function MeetingSearchPane({
       </div>
     </section>
   )
-}
+})

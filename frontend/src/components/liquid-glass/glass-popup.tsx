@@ -224,6 +224,37 @@ type Page = {
   timer: number
 }
 
+/**
+ * Pure BBox / containment check used by the global capture scroll listener so
+ * scrolling an unrelated inner container (e.g. transcript list far below a
+ * TopBar button) never wakes the glass engine or repaints unaffected views.
+ */
+export function scrollTargetAffectsElement(
+  target: EventTarget | null,
+  el: HTMLElement | null,
+  padX: number,
+  padBottom: number,
+  targetRect?: DOMRect | null,
+): boolean {
+  if (!el) return false
+  if (!(target instanceof Element)) return true
+  if (target === document.documentElement || target === document.body) return true
+  // Scrolling inside the glass element itself does not alter the backdrop behind it (`drawDom` skips host/content).
+  if (el.contains(target)) return false
+  // An ancestor of the glass element scrolled: the glass itself moved relative to the viewport.
+  if (target.contains(el)) return true
+  const tr = targetRect ?? target.getBoundingClientRect()
+  if (tr.width <= 0 || tr.height <= 0) return false
+  const er = el.getBoundingClientRect()
+  if (er.width <= 0 || er.height <= 0) return false
+  return (
+    tr.right > er.left - padX &&
+    tr.left < er.right + padX &&
+    tr.bottom > er.top - padX &&
+    tr.top < er.bottom + padBottom
+  )
+}
+
 const newPage = (): Page => ({ canvas: document.createElement('canvas'), ctx: null, key: '', at: 0, stale: true, fill: '', size: '', left: 0, top: 0, sx: 0, sy: 0, pinned: [], rigid: false, scrolled: false, timer: 0 })
 
 /** The shared physics and shape of one popup: the anchor's canvas and the surface's both draw it. */
@@ -903,9 +934,16 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
                 // (The page behind is looked at again, not the glass: no size or colour is re-read,
                 // and no new picture of the surroundings is taken for the mirror.)
                 page.stale = true
-                if (triggerView) triggerView.repaint = true
-                if (panelView) panelView.repaint = true
-                engine?.wake()
+                let woke = false
+                if (triggerView?.visible) {
+                  triggerView.repaint = true
+                  woke = true
+                }
+                if (panelView && (panelView.visible || isOpen() || open.x >= 0.004)) {
+                  panelView.repaint = true
+                  woke = true
+                }
+                if (woke) engine?.wake()
               },
             )
           }
@@ -1419,10 +1457,34 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     ro.observe(el)
     // A scroll changes what lies behind, never the glass: colours and sizes are not read again.
     // (When it is the page that scrolls, the glass and what is behind it go by together.)
+    // Prune scrolls on unrelated inner containers via BBox intersection + containment checks.
     const onScroll = (ev: Event) => {
-      if (!(ev.target instanceof Element)) for (const p of [...pages, panelPage]) if (p) p.scrolled = true
-      if (triggerView) triggerView.repaint = true
-      if (panelView) panelView.repaint = true
+      const target = ev.target
+      const isDocScroll =
+        !(target instanceof Element) ||
+        target === document.documentElement ||
+        target === document.body
+      const panelActive = Boolean(panelView && content && (panelView.visible || isOpen() || open.x >= 0.004))
+      if (!triggerView?.visible && !panelActive) return
+      if (isDocScroll) {
+        if (!(target instanceof Element)) {
+          for (const p of [...pages, panelPage]) if (p) p.scrolled = true
+        }
+        if (triggerView?.visible) triggerView.repaint = true
+        if (panelActive && panelView) panelView.repaint = true
+        e.wake()
+        return
+      }
+      const targetRect = target.getBoundingClientRect()
+      const hitTrigger = Boolean(
+        triggerView?.visible && scrollTargetAffectsElement(target, host, TRIGGER_PAD, TRIGGER_PAD, targetRect),
+      )
+      const hitPanel = Boolean(
+        panelActive && scrollTargetAffectsElement(target, content, PAD, PAD_BOTTOM, targetRect),
+      )
+      if (!hitTrigger && !hitPanel) return
+      if (hitTrigger && triggerView) triggerView.repaint = true
+      if (hitPanel && panelView) panelView.repaint = true
       e.wake()
     }
     addEventListener('scroll', onScroll, { passive: true, capture: true })

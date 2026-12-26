@@ -1,5 +1,5 @@
 import {SpeakerAuditBinding,type AuditSpeakerScope} from './SpeakerAuditBinding'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -14,6 +14,7 @@ import {
   Search,
   ShieldAlert,
 } from 'lucide-react'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type {
   CapabilitiesInfo,
   ClaimAuditDocument,
@@ -108,6 +109,7 @@ export interface ClaimAuditPaneProps {
   error: string | null
   hasTranscript: boolean
   capabilities?: CapabilitiesInfo
+  scrollContainerRef?: RefObject<HTMLElement | null>
   onRunAudit: (confirmReplace: boolean) => Promise<void>
   onItemAction: (item: ClaimAuditItem, action: 'ack' | 'dismiss') => Promise<void>
   onPromoteItem: (item: ClaimAuditItem) => void
@@ -118,7 +120,17 @@ export interface ClaimAuditPaneProps {
   onNotify?: (message: string) => void
 }
 
-export function ClaimAuditPane({
+const EMPTY_AUDIT_ITEMS: ClaimAuditItem[] = []
+const AUDIT_VIRTUAL_THRESHOLD = 30
+const AUDIT_GAP = 10
+
+// CSS gap only separates rendered cards. Padding must include the space
+// between the final rendered card and the first hidden one.
+function auditPadding({ paddingTop, paddingBottom }: { paddingTop: number; paddingBottom: number }) {
+  return { paddingTop, paddingBottom: paddingBottom > 0 ? paddingBottom + AUDIT_GAP : 0 }
+}
+
+export const ClaimAuditPane = memo(function ClaimAuditPane({
   meeting,
   speakerScope,
   doc: fetchedDoc,
@@ -126,6 +138,7 @@ export function ClaimAuditPane({
   error,
   hasTranscript,
   capabilities,
+  scrollContainerRef,
   onRunAudit,
   onItemAction,
   onPromoteItem,
@@ -140,6 +153,8 @@ export function ClaimAuditPane({
   const [runBusy, setRunBusy] = useState(false)
   const [busyItemId, setBusyItemId] = useState<string | null>(null)
   const confirmReplaceRef = useRef<HTMLDivElement | null>(null)
+  const p0ListRef = useRef<HTMLDivElement | null>(null)
+  const p1ListRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (confirmReplaceOpen) {
@@ -155,10 +170,51 @@ export function ClaimAuditPane({
   useEffect(() => {
     if (modelActionBlocked) setConfirmReplaceOpen(false)
   }, [modelActionBlocked])
-  const items = doc?.items ?? []
-  const p0Items = items.filter((item) => item.tier === 'P0')
-  const p1Items = items.filter((item) => item.tier === 'P1')
-  const hasDisposedItems = items.some((item) => item.disposition !== 'open')
+  const items = doc?.items ?? EMPTY_AUDIT_ITEMS
+  const { p0Items, p1Items, hasDisposedItems } = useMemo(() => {
+    const p0: ClaimAuditItem[] = []
+    const p1: ClaimAuditItem[] = []
+    let disposed = false
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      if (item.disposition !== 'open') disposed = true
+      if (item.tier === 'P0') p0.push(item)
+      else if (item.tier === 'P1') p1.push(item)
+    }
+    return { p0Items: p0, p1Items: p1, hasDisposedItems: disposed }
+  }, [items])
+
+  const auditResetKey = `${meeting.id}:${doc?.doc_generation ?? doc?.generation ?? 0}`
+  const getP0Key = useCallback((i: number) => p0Items[i]?.id ?? String(i), [p0Items])
+  const getP1Key = useCallback((i: number) => p1Items[i]?.id ?? String(i), [p1Items])
+
+  const p0Virtual = useVirtualWindow({
+    count: p0Items.length,
+    estimateSize: 184,
+    itemGap: AUDIT_GAP,
+    scrollRef: scrollContainerRef,
+    listRef: p0ListRef,
+    overscan: 6,
+    threshold: AUDIT_VIRTUAL_THRESHOLD,
+    resetKey: auditResetKey,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey: getP0Key,
+  })
+
+  const p1Virtual = useVirtualWindow({
+    count: p1Expanded ? p1Items.length : 0,
+    estimateSize: 184,
+    itemGap: AUDIT_GAP,
+    scrollRef: scrollContainerRef,
+    listRef: p1ListRef,
+    overscan: 6,
+    threshold: AUDIT_VIRTUAL_THRESHOLD,
+    resetKey: `${auditResetKey}:p1:${p1Expanded ? 1 : 0}`,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey: getP1Key,
+  })
   const basisStale = Boolean(doc?.basis_stale || meeting.claim_audit?.basis_stale)
   const snapshotDocGen =
     meeting.claim_audit?.doc_generation ??
@@ -264,7 +320,7 @@ export function ClaimAuditPane({
       onInspectSource(id)
     }catch{onNotify?.('原话关联状态已变化，请重新读取。')}
   }
-  const renderCard = (item: ClaimAuditItem) => {
+  const renderCard = (item: ClaimAuditItem, itemRef?: (el: HTMLElement | null) => void) => {
     const isDismissed = item.disposition === 'dismissed'
     const isAck = item.disposition === 'ack'
     const isPromoted = item.disposition === 'promoted'
@@ -275,6 +331,7 @@ export function ClaimAuditPane({
     return (
       <article
         key={item.id}
+        ref={itemRef}
         data-testid={`claim-audit-card-${item.id}`}
         className={`rounded-2xl border px-4 py-3.5 space-y-2.5 transition-colors ${
           isDismissed
@@ -675,7 +732,28 @@ export function ClaimAuditPane({
                   高危必核（P0 · {p0Items.length} 项）
                 </h3>
               </div>
-              <div className="space-y-2.5">{p0Items.map(renderCard)}</div>
+              <div
+                ref={!scrollContainerRef && p0Virtual.isVirtualized ? p0Virtual.scrollRef : undefined}
+                data-testid="claim-audit-p0-scroller"
+                className={!scrollContainerRef && p0Virtual.isVirtualized ? 'max-h-[70vh] overflow-y-auto vera-scroll' : undefined}
+              >
+                <div
+                  ref={p0ListRef}
+                  className="flex flex-col gap-2.5"
+                  style={
+                    p0Virtual.isVirtualized
+                      ? auditPadding(p0Virtual)
+                      : undefined
+                  }
+                >
+                  {(p0Virtual.isVirtualized
+                    ? p0Items.slice(p0Virtual.startIndex, p0Virtual.endIndex)
+                    : p0Items
+                  ).map((item) =>
+                    renderCard(item, p0Virtual.getItemRef(item.id)),
+                  )}
+                </div>
+              </div>
             </section>
           )}
 
@@ -690,11 +768,34 @@ export function ClaimAuditPane({
                 {p1Expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                 <span>重要审校（P1 · {p1Items.length} 项）</span>
               </button>
-              {p1Expanded && <div className="space-y-2.5">{p1Items.map(renderCard)}</div>}
+              {p1Expanded && (
+                <div
+                  ref={!scrollContainerRef && p1Virtual.isVirtualized ? p1Virtual.scrollRef : undefined}
+                  data-testid="claim-audit-p1-scroller"
+                  className={!scrollContainerRef && p1Virtual.isVirtualized ? 'max-h-[70vh] overflow-y-auto vera-scroll' : undefined}
+                >
+                  <div
+                    ref={p1ListRef}
+                    className="flex flex-col gap-2.5"
+                    style={
+                      p1Virtual.isVirtualized
+                        ? auditPadding(p1Virtual)
+                        : undefined
+                    }
+                  >
+                    {(p1Virtual.isVirtualized
+                      ? p1Items.slice(p1Virtual.startIndex, p1Virtual.endIndex)
+                      : p1Items
+                    ).map((item) =>
+                      renderCard(item, p1Virtual.getItemRef(item.id)),
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
           )}
         </div>
       )}
     </div>
   )
-}
+})
