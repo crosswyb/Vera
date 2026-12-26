@@ -5,10 +5,13 @@ All fixtures are 100% synthetic and strictly isolated inside temporary directori
 
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -18,7 +21,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from filelock import FileLock
+
 from live.minutes_restore import MinutesFence, check_current
+from live.reference_index_maintenance import maintain_reference_index_at_startup
 from live.speaker_restore_fence import install_speaker_restore_fence, speaker_state_current
 from live.store import LiveError, LiveStore, encode
 from live.workbench_contracts import NewMeeting, Utterance
@@ -987,6 +993,715 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
         with store.transaction() as db:
             exc = call_on_other_thread(lambda: check_current(store, db))
             self.assertIsInstance(exc, RuntimeError)
+
+    def test_ask_evidence_quarantine_keyword_stays_200_while_overview_fenced_409(self):
+        """Carbon R2 NEW-P2-1: ordinary single-meeting keyword Ask stays unfenced & usable in quarantine."""
+        tmp = tempfile.TemporaryDirectory(prefix="vera-50wh-ask-r2-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        state_dir = root / "state"
+        app, wb = self._make_app(state_dir)
+        owner, mid = self._seed(wb)
+        fence = wb.store._minutes_restore_fence
+
+        # Seed V2 minutes run + head so overview path really hits original_hints -> check_current.
+        with wb.store.transaction() as db:
+            m = wb.store._get(db, "wb_meeting", mid)
+            pid = m["project_id"]
+            db.execute(
+                "INSERT INTO wb_minutes_run(project,mid,run,input,coverage,created) VALUES(?,?,?,?,?,?)",
+                (
+                    pid,
+                    mid,
+                    "run-r2-1",
+                    encode({"hash": "synthetic"}),
+                    encode({"complete": True, "failed_pages": 0}),
+                    1000.0,
+                ),
+            )
+            db.execute(
+                "INSERT INTO wb_minutes_head(project,mid,run,rev) VALUES(?,?,?,?)",
+                (pid, mid, "run-r2-1", 1),
+            )
+
+        orig_rt = wb.store.read_transaction
+
+        def record_fenced(fn):
+            seen = []
+
+            def traced(*, fenced=False):
+                seen.append(fenced)
+                return orig_rt(fenced=fenced)
+
+            with patch.object(wb.store, "read_transaction", side_effect=traced):
+                res = fn()
+            return res, seen
+
+        # 1) Normal mode: keyword query uses ONLY a single unfenced read (no extra SQL/fence I/O).
+        kw_res, kw_seen = record_fenced(
+            lambda: wb.meeting_ask.evidence.select(owner, mid, "联调计划什么时候完成？")
+        )
+        self.assertTrue(kw_res)
+        self.assertEqual([False], kw_seen)
+
+        # 2) Normal mode: overview query with minutes_v2=True checks unfenced then upgrades to atomic fenced=True.
+        ov_res, ov_seen = record_fenced(
+            lambda: wb.meeting_ask.evidence.select(owner, mid, "总结一下这场会议的重点")
+        )
+        self.assertTrue(ov_res)
+        self.assertEqual([False, True], ov_seen)
+
+        # 3) Normal mode: minimize=True or explicit anchor never triggers overview fence upgrade.
+        _, min_seen = record_fenced(
+            lambda: wb.meeting_ask.evidence.select(owner, mid, "总结一下这场会议的重点", minimize=True)
+        )
+        self.assertEqual([False], min_seen)
+        _, anc_seen = record_fenced(
+            lambda: wb.meeting_ask.evidence.select(
+                owner,
+                mid,
+                "总结一下这场会议的重点",
+                anchor=[{"segment_id": kw_res[0]["segment_id"], "revision": kw_res[0]["revision"]}],
+            )
+        )
+        self.assertEqual([False], anc_seen)
+
+        # 4) Quarantine (tampered witness): keyword Ask MUST succeed; overview Ask MUST fail closed 409!
+        wfile = fence.authority / fence.file_name
+        real_witness = wfile.read_bytes()
+        wfile.write_bytes((("b" * 64) + "\n").encode("ascii"))
+        os.chmod(wfile, 0o600)
+        try:
+            kw_q_res, kw_q_seen = record_fenced(
+                lambda: wb.meeting_ask.evidence.select(owner, mid, "联调计划什么时候完成？")
+            )
+            self.assertTrue(kw_q_res)
+            self.assertEqual([False], kw_q_seen)
+
+            with self.assertRaises(LiveError) as ctx:
+                wb.meeting_ask.evidence.select(owner, mid, "总结一下这场会议的重点")
+            self.assertEqual(409, ctx.exception.status)
+
+            # With minutes_v2=False, overview also never touches V2 and stays usable in quarantine.
+            wb.capabilities["minutes_v2"] = False
+            try:
+                ov_v1_res, ov_v1_seen = record_fenced(
+                    lambda: wb.meeting_ask.evidence.select(owner, mid, "总结一下这场会议的重点")
+                )
+                self.assertTrue(ov_v1_res)
+                self.assertEqual([False], ov_v1_seen)
+            finally:
+                wb.capabilities["minutes_v2"] = True
+        finally:
+            wfile.write_bytes(real_witness)
+            os.chmod(wfile, 0o600)
+
+    def test_v4_cross_pr_triggers_and_material_maint_startup_no_self_lock(self):
+        """PR #137/#131 v4 triggers rotate witness on mutation; startup FTS compaction never self-locks 409."""
+        tmp = tempfile.TemporaryDirectory(prefix="vera-50wh-v4-maint-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        state_dir = root / "state"
+        db_path = state_dir / "workbench.sqlite3"
+        app, wb = self._make_app(state_dir)
+        owner, mid = self._seed(wb)
+        h = {"Authorization": "Bearer fixture-owner-0"}
+        fence = wb.store._minutes_restore_fence
+
+        # 1) Simulate legacy trigger without WHEN OLD.generation IS NOT NEW.generation,
+        #    then reopen app to verify safe DROP+CREATE upgrade on existing DBs.
+        wb.store.close()
+        raw = sqlite3.connect(db_path)
+        try:
+            raw.execute("DROP TRIGGER IF EXISTS wm_guard_local_material_maint_update")
+            raw.execute(
+                "CREATE TRIGGER wm_guard_local_material_maint_update AFTER UPDATE ON wb_local_material_maintenance"
+                " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+        app, wb = self._make_app(state_dir)
+        owner = wb.store.authenticate("fixture-owner-0")
+        fence = wb.store._minutes_restore_fence
+        with wb.store.read_transaction(fenced=True) as db:
+            trig_sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
+            ).fetchone()[0]
+            self.assertIn("OLD.generation IS NOT NEW.generation", trig_sql)
+            trig_names = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'wm_guard_*'"
+                )
+            }
+            for expected in (
+                "wm_guard_ref_insert_v4",
+                "wm_guard_ref_update_v4",
+                "wm_guard_ref_delete_v4",
+                "wm_guard_local_passage_meta_update",
+                "wm_guard_local_passage_meta_delete",
+                "wm_guard_local_material_maint_update",
+            ):
+                self.assertIn(expected, trig_names)
+
+        # 2) Verify PR #137 (wb_voice_local_undo, wb_voice_local_live_seg) INSERT/UPDATE/DELETE all rotate witness.
+        def current_token():
+            with wb.store.read_transaction(fenced=True) as db:
+                return fence.token(db)
+
+        for kind in ("wb_voice_local_undo", "wb_voice_local_live_seg"):
+            rec_id = f"{mid}:syn-{kind}"
+            t0 = current_token()
+            with wb.store.transaction() as db:
+                wb.store._put(db, kind, rec_id, {"meeting_id": mid, "rev": 1})
+            t1 = current_token()
+            self.assertNotEqual(t0, t1, f"INSERT on {kind} must rotate witness")
+
+            with wb.store.transaction() as db:
+                wb.store._put(db, kind, rec_id, {"meeting_id": mid, "rev": 2})
+            t2 = current_token()
+            self.assertNotEqual(t1, t2, f"UPDATE on {kind} must rotate witness")
+
+            with wb.store.transaction() as db:
+                db.execute("DELETE FROM records WHERE kind=? AND id=?", (kind, rec_id))
+            t3 = current_token()
+            self.assertNotEqual(t2, t3, f"DELETE on {kind} must rotate witness")
+
+        # 3) Attach + update/delete wb_local_passage_meta rotate witness; deleting attachment + startup compaction
+        #    MUST NOT self-lock 409!
+        attached = wb.local_materials.attach(
+            owner, mid, "synthetic-spec.txt", "合成参考资料段落一，包含联调验收标准。\n".encode("utf-8")
+        )
+        doc_id = attached["doc_id"]
+
+        t_before_meta = current_token()
+        with wb.store.transaction() as db:
+            db.execute(
+                "UPDATE wb_local_passage_meta SET locator_label='第1页-更新' WHERE meeting_id=? AND doc_id=?",
+                (mid, doc_id),
+            )
+        t_after_meta_upd = current_token()
+        self.assertNotEqual(t_before_meta, t_after_meta_upd, "UPDATE on wb_local_passage_meta must rotate witness")
+
+        # Independently verify DELETE trigger on wb_local_passage_meta rotates witness on its own.
+        with wb.store.transaction() as db:
+            db.execute(
+                "INSERT INTO wb_local_passage_meta(passage_rowid,meeting_id,doc_id,chunk_id,ordinal,locator_label,text) "
+                "VALUES(999999,?,?,?,?,?,?)",
+                (mid, doc_id, "syn-del-probe", 999, "探针页", "独立删除探针"),
+            )
+        t_before_meta_del = current_token()
+        with wb.store.transaction() as db:
+            db.execute("DELETE FROM wb_local_passage_meta WHERE passage_rowid=999999")
+        t_after_meta_del = current_token()
+        self.assertNotEqual(
+            t_before_meta_del, t_after_meta_del, "DELETE on wb_local_passage_meta must independently rotate witness"
+        )
+
+        # Ensure meeting is in clean startup-safe idle/ended state before startup compaction.
+        with wb.store.transaction() as db:
+            m = wb.store._get(db, "wb_meeting", mid)
+            m["state"] = "ended"
+            m["coordinator_state"] = "idle"
+            m["summary"] = {"state": "idle"}
+            wb.store._put(db, "wb_meeting", mid, m)
+
+        # Delete attachment -> rotates witness via wb_local_passage_meta delete, wb_local_material delete, and generation+1.
+        t_before_del = current_token()
+        del_res = wb.local_materials.delete(owner, mid, doc_id)
+        self.assertTrue(del_res["deleted"])
+        t_after_del = current_token()
+        self.assertNotEqual(t_before_del, t_after_del)
+        with wb.store.read_transaction() as db:
+            self.assertTrue(wb.store.local_material_maintenance_pending(db))
+
+        # Close store cleanly to mimic app restart startup window, then run maintain_reference_index_at_startup().
+        wb.store.close()
+        lock = FileLock(str(db_path) + ".workbench-runtime.lock", timeout=0)
+        with lock:
+            maint_out = maintain_reference_index_at_startup(db_path, lock)
+        self.assertEqual("maintained", maint_out["state"], maint_out)
+        self.assertFalse(maint_out["attachment_index_maintenance_pending"])
+
+        # Reopen app -> witness token MUST stay identical and fenced routes MUST stay 200 (zero self-lock)!
+        app2, wb2 = self._make_app(state_dir)
+        fence2 = wb2.store._minutes_restore_fence
+        with wb2.store.read_transaction(fenced=True) as db:
+            self.assertEqual(t_after_del, fence2.token(db))
+            self.assertFalse(wb2.store.local_material_maintenance_pending(db))
+        r_notes = app2.test_client().get(f"/live/v2/meetings/{mid}/personal-notes", headers=h)
+        self.assertEqual(200, r_notes.status_code, r_notes.data)
+
+        # 4) Verify incrementing generation STILL rotates witness 100% (and DB-only rollback is blocked 409).
+        with wb2.store.transaction() as db:
+            db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1 WHERE id=1")
+        with wb2.store.read_transaction(fenced=True) as db:
+            t_after_gen = fence2.token(db)
+        self.assertNotEqual(t_after_del, t_after_gen, "generation bump MUST still rotate witness")
+
+        # Simulate raw DB-only generation mutation without updating external witness -> MUST block 409!
+        wb2.store.close()
+        raw2 = sqlite3.connect(db_path)
+        try:
+            raw2.execute("UPDATE wb_local_material_maintenance SET generation=generation+1 WHERE id=1")
+            raw2.commit()
+        finally:
+            raw2.close()
+        app3, _ = self._make_app(state_dir)
+        self.assertEqual(
+            409,
+            app3.test_client().get(f"/live/v2/meetings/{mid}/personal-notes", headers=h).status_code,
+        )
+
+    def test_linux_proc_self_fd_and_non_darwin_linux_fallback_matrix(self):
+        """Full test matrix for Linux /proc/self/fd verification and non-Darwin/Linux fallback."""
+        tmp = tempfile.TemporaryDirectory(prefix="vera-50wh-linux-fd-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        state_dir = root / "state"
+        auth_dir = root / "linux-auth"
+        app, wb = self._make_app(state_dir, authority_root=auth_dir, backup_root=state_dir)
+        self._seed(wb)
+        fence = wb.store._minutes_restore_fence
+        expected_auth = os.fspath(fence.authority)
+
+        # --- Matrix A: Linux /proc/self/fd exact match -> warm cache takes effect ---
+        fence._verified_location = None
+        seen_links = []
+
+        def readlink_exact(p):
+            seen_links.append(p)
+            return expected_auth
+
+        with (
+            patch("live.speaker_restore_fence._F_GETPATH", None),
+            patch("live.speaker_restore_fence._LINUX_PROC_FD", True),
+            patch("live.speaker_restore_fence.os.readlink", side_effect=readlink_exact),
+        ):
+            with wb.store.read_transaction(fenced=True) as db:
+                check_current(wb.store, db)
+            self.assertIsNotNone(fence._verified_location)
+            self.assertTrue(seen_links and seen_links[-1].startswith("/proc/self/fd/"))
+
+            # Subsequent warm reads MUST skip _location_is_independent().
+            with patch.object(fence, "_location_is_independent", wraps=fence._location_is_independent) as spy_indep:
+                for _ in range(5):
+                    with wb.store.read_transaction(fenced=True) as db:
+                        check_current(wb.store, db)
+                self.assertEqual(0, spy_indep.call_count)
+
+            # --- Matrix B: Mismatch (ancestor symlink), "(deleted)", and readlink OSError ---
+            cases = [
+                ("mismatch_ancestor_symlink", lambda _p: os.fspath(root / "moved-anc" / "linux-auth")),
+                ("kernel_deleted_suffix", lambda _p: f"{expected_auth} (deleted)"),
+                ("readlink_oserror", lambda _p: (_ for _ in ()).throw(OSError(errno.ENOENT, "no procfs"))),
+            ]
+            for name, bad_readlink in cases:
+                with self.subTest(case=name):
+                    # Warm the cache first with exact match.
+                    fence._verified_location = None
+                    with wb.store.read_transaction(fenced=True) as db:
+                        check_current(wb.store, db)
+                    self.assertIsNotNone(fence._verified_location)
+
+                    with patch("live.speaker_restore_fence.os.readlink", side_effect=bad_readlink):
+                        # 1) Warm fast path -> fail closed 409 and clear cache.
+                        with self.assertRaises(LiveError) as ctx_fast:
+                            with wb.store.read_transaction(fenced=True):
+                                self.fail(f"{name}: warm fast path must fail closed")
+                        self.assertEqual(409, ctx_fast.exception.status)
+                        self.assertIsNone(fence._verified_location)
+
+                        # 2) Cold path (_verified_location is None) -> fail closed 409 / OSError.
+                        with self.assertRaises(LiveError) as ctx_cold:
+                            with wb.store.read_transaction(fenced=True):
+                                self.fail(f"{name}: cold path must fail closed")
+                        self.assertEqual(409, ctx_cold.exception.status)
+                        with self.assertRaises(OSError):
+                            with fence._directory():
+                                self.fail(f"{name}: direct cold _directory() must raise OSError")
+                        self.assertIsNone(fence._verified_location)
+
+                        # 3) create=True path -> fail closed OSError.
+                        with self.assertRaises(OSError):
+                            with fence._directory(create=True, lock=True):
+                                self.fail(f"{name}: create=True path must raise OSError")
+                        self.assertIsNone(fence._verified_location)
+
+        # --- Matrix C: Non-Darwin & Non-Linux fallback (_F_GETPATH=None, _LINUX_PROC_FD=False) ---
+        fence._verified_location = None
+        with (
+            patch("live.speaker_restore_fence._F_GETPATH", None),
+            patch("live.speaker_restore_fence._LINUX_PROC_FD", False),
+            patch.object(fence, "_location_is_independent", wraps=fence._location_is_independent) as spy_indep,
+        ):
+            for _ in range(3):
+                with wb.store.read_transaction(fenced=True) as db:
+                    check_current(wb.store, db)
+                self.assertIsNone(fence._verified_location)
+            self.assertEqual(3, spy_indep.call_count)
+
+            # Symlinked authority is still caught immediately via _location_is_independent().
+            moved = root / "moved-fallback-auth"
+            shutil.move(str(auth_dir), str(moved))
+            auth_dir.symlink_to(moved)
+            try:
+                with self.assertRaises(LiveError) as ctx_fb:
+                    with wb.store.read_transaction(fenced=True):
+                        self.fail("fallback branch must reject symlinked authority")
+                self.assertEqual(409, ctx_fb.exception.status)
+            finally:
+                auth_dir.unlink()
+                shutil.move(str(moved), str(auth_dir))
+
+    def test_ast_static_guard_all_read_transactions_fenced_hygiene(self):
+        """Repo-wide AST gate blocking any new unfenced minutes/obsidian/guarded read_transaction."""
+        live_dir = Path(__file__).resolve().parent.parent / "live"
+        protected_domains_whitelist = {
+            ("live/minutes_restore.py", "MinutesFence.provision"),
+            ("live/minutes_service.py", "register_minutes"),
+        }
+        other_guarded_with_whitelist = {
+            ("live/meeting_archive.py", "MeetingArchive.meeting_file"),
+        }
+        other_wrapper_whitelist = {
+            ("live/meeting_ask_evidence.py", "MeetingAskEvidence._read"),
+        }
+        sensitive_symbols = {"check_current", "original_hints", "make_projection"}
+        sensitive_prefixes = ("wb_minutes_", "wb_obsidian_")
+
+        def audit_sources(sources: dict[str, str], *, check_whitelist_used: bool = True):
+            violations = []
+            used_protected_wl = set()
+            used_other_with_wl = set()
+            used_wrapper_wl = set()
+
+            for rel, src in sorted(sources.items()):
+                tree = ast.parse(src, filename=rel)
+                parents = {}
+                for parent in ast.walk(tree):
+                    for child in ast.iter_child_nodes(parent):
+                        parents[child] = parent
+
+                def qualname(node):
+                    cur = node
+                    parts = []
+                    while cur in parents:
+                        cur = parents[cur]
+                        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            parts.append(cur.name)
+                    return ".".join(reversed(parts)) or "<module>"
+
+                def is_rt_call(node):
+                    return (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "read_transaction"
+                    )
+
+                def fenced_kw(call_node):
+                    for kw in call_node.keywords:
+                        if kw.arg == "fenced":
+                            return kw.value
+                    return None
+
+                def body_sensitive_hits(stmts):
+                    hits = set()
+
+                    def walk_stmts(node_list):
+                        for stmt in node_list:
+                            walk_node(stmt)
+
+                    def walk_node(n):
+                        # Skip nested with-blocks that open their own read_transaction (audited separately).
+                        if isinstance(n, (ast.With, ast.AsyncWith)):
+                            if any(
+                                is_rt_call(sub)
+                                for item in n.items
+                                for sub in ast.walk(item.context_expr)
+                            ):
+                                return
+                        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                            for pref in sensitive_prefixes:
+                                if pref in n.value:
+                                    hits.add(pref)
+                        elif isinstance(n, ast.Name) and n.id in sensitive_symbols:
+                            hits.add(n.id)
+                        elif isinstance(n, ast.Attribute) and n.attr in sensitive_symbols:
+                            hits.add(n.attr)
+                        elif isinstance(n, ast.alias) and (
+                            n.name in sensitive_symbols or n.name == "head"
+                        ):
+                            hits.add(n.name)
+                        elif isinstance(n, ast.Call):
+                            if (isinstance(n.func, ast.Name) and n.func.id == "head") or (
+                                isinstance(n.func, ast.Attribute) and n.func.attr == "head"
+                            ):
+                                hits.add("head(")
+                        for child in ast.iter_child_nodes(n):
+                            walk_node(child)
+
+                    walk_stmts(stmts)
+                    return sorted(hits)
+
+                base_name = Path(rel).name
+                in_protected_domain = base_name.startswith(("minutes_", "obsidian_"))
+
+                # Map each read_transaction call inside a With's context_expr (or assigned
+                # to a local variable and entered via `with var as db:`) to its With node(s).
+                rt_to_withs = {}
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.With, ast.AsyncWith)):
+                        for item in node.items:
+                            for sub in ast.walk(item.context_expr):
+                                if is_rt_call(sub):
+                                    rt_to_withs.setdefault(sub, []).append(node)
+
+                for fn_node in ast.walk(tree):
+                    if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    var_to_rt = {}
+                    for stmt in ast.walk(fn_node):
+                        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                            rt_calls = [s for s in ast.walk(stmt.value) if is_rt_call(s)]
+                            if rt_calls:
+                                var_to_rt.setdefault(stmt.targets[0].id, []).extend(rt_calls)
+                    if var_to_rt:
+                        for wnode in ast.walk(fn_node):
+                            if isinstance(wnode, (ast.With, ast.AsyncWith)):
+                                for item in wnode.items:
+                                    if isinstance(item.context_expr, ast.Name) and item.context_expr.id in var_to_rt:
+                                        for rt_call in var_to_rt[item.context_expr.id]:
+                                            rt_to_withs.setdefault(rt_call, []).append(wnode)
+
+                for node in ast.walk(tree):
+                    if not is_rt_call(node):
+                        continue
+                    key = (rel, qualname(node))
+                    fval = fenced_kw(node)
+                    if in_protected_domain:
+                        if key in protected_domains_whitelist:
+                            used_protected_wl.add(key)
+                            continue
+                        if not (isinstance(fval, ast.Constant) and fval.value is True):
+                            violations.append(
+                                f"{rel}:{node.lineno} [{key[1]}] in protected domain must pass fenced=True"
+                            )
+                    else:
+                        with_nodes = rt_to_withs.get(node)
+                        if not with_nodes:
+                            if key in other_wrapper_whitelist:
+                                used_wrapper_wl.add(key)
+                                if fval is None:
+                                    violations.append(
+                                        f"{rel}:{node.lineno} [{key[1]}] wrapper must pass fenced="
+                                    )
+                            else:
+                                violations.append(
+                                    f"{rel}:{node.lineno} [{key[1]}] read_transaction() outside with-block not in audit whitelist"
+                                )
+                        else:
+                            hits = sorted(
+                                {h for wn in with_nodes for h in body_sensitive_hits(wn.body)}
+                            )
+                            if hits:
+                                if fval is None:
+                                    violations.append(
+                                        f"{rel}:{node.lineno} [{key[1]}] touches {hits} without explicit fenced= kwarg"
+                                    )
+                                if key in other_guarded_with_whitelist:
+                                    used_other_with_wl.add(key)
+                                else:
+                                    violations.append(
+                                        f"{rel}:{node.lineno} [{key[1]}] touches {hits} and is not in audit whitelist"
+                                    )
+
+            if check_whitelist_used:
+                stale = (
+                    (protected_domains_whitelist - used_protected_wl)
+                    | (other_guarded_with_whitelist - used_other_with_wl)
+                    | (other_wrapper_whitelist - used_wrapper_wl)
+                )
+                for item in sorted(stale):
+                    violations.append(f"stale whitelist entry not matched in repo: {item}")
+            return violations
+
+        # 1) Audit every file in live/**/*.py
+        repo_sources = {
+            f"live/{py.relative_to(live_dir).as_posix()}": py.read_text(encoding="utf-8")
+            for py in sorted(live_dir.rglob("*.py"))
+        }
+        self.assertGreater(len(repo_sources), 40)
+        self.assertEqual([], audit_sources(repo_sources, check_whitelist_used=True))
+
+        # 2) Also verify MeetingAskEvidence.select passes explicit fenced= on every self._read() call.
+        ask_tree = ast.parse(repo_sources["live/meeting_ask_evidence.py"], filename="live/meeting_ask_evidence.py")
+        select_fenced_vals = []
+        for node in ast.walk(ask_tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "select":
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "_read"
+                    ):
+                        kws = [kw.value for kw in sub.keywords if kw.arg == "fenced"]
+                        self.assertEqual(1, len(kws), f"select._read at L{sub.lineno} must pass explicit fenced=")
+                        self.assertIsInstance(kws[0], ast.Constant)
+                        select_fenced_vals.append(kws[0].value)
+        self.assertEqual([False, True], select_fenced_vals)
+
+        # 3) Negative self-tests: confirm the AST gate catches every kind of missing fence.
+        bad_cases = {
+            "live/minutes_new_leak.py": "def f(store):\n    with store.read_transaction() as db:\n        pass\n",
+            "live/obsidian_new_leak.py": "def f(store):\n    with store.read_transaction(fenced=False) as db:\n        pass\n",
+            "live/other_table_leak.py": (
+                "def f(store):\n"
+                "    with store.read_transaction() as db:\n"
+                "        db.execute('SELECT 1 FROM wb_minutes_head')\n"
+            ),
+            "live/other_obsidian_leak.py": (
+                "def f(store):\n"
+                "    with store.read_transaction() as db:\n"
+                "        db.execute(\"SELECT 1 FROM records WHERE kind='wb_obsidian_grant'\")\n"
+            ),
+            "live/other_symbol_leak.py": (
+                "def f(store, wb, m):\n"
+                "    with store.read_transaction() as db:\n"
+                "        return original_hints(wb, db, m)\n"
+            ),
+            "live/other_head_leak.py": (
+                "def f(store, m):\n"
+                "    with store.read_transaction() as db:\n"
+                "        return head(db, m)\n"
+            ),
+            "live/other_aliased_ctx_leak.py": (
+                "def f(store):\n"
+                "    ctx = store.read_transaction()\n"
+                "    with ctx as db:\n"
+                "        db.execute('SELECT 1 FROM wb_minutes_head')\n"
+            ),
+        }
+        for path, code in bad_cases.items():
+            with self.subTest(bad_case=path):
+                caught = audit_sources({path: code}, check_whitelist_used=False)
+                self.assertTrue(caught, f"AST guard failed to catch synthetic leak in {path}")
+
+    def test_sqlite_authorizer_unfenced_hot_paths_never_touch_minutes_or_obsidian(self):
+        """Runtime SQLite set_authorizer defense: unfenced hot paths never read wb_minutes_* or wb_obsidian_*."""
+        tmp = tempfile.TemporaryDirectory(prefix="vera-50wh-authz-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        state_dir = root / "state"
+        app, wb = self._make_app(state_dir)
+        owner, mid = self._seed(wb)
+        h = {"Authorization": "Bearer fixture-owner-0"}
+        client = app.test_client()
+
+        # Populate both wb_minutes_* tables and wb_obsidian_* records so any accidental scan would touch real rows.
+        with wb.store.transaction() as db:
+            m = wb.store._get(db, "wb_meeting", mid)
+            pid = m["project_id"]
+            db.execute(
+                "INSERT INTO wb_minutes_run(project,mid,run,input,coverage,created) VALUES(?,?,?,?,?,?)",
+                (pid, mid, "run-authz", encode({"hash": "syn"}), encode({"complete": True, "failed_pages": 0}), 1000.0),
+            )
+            db.execute(
+                "INSERT INTO wb_minutes_head(project,mid,run,rev) VALUES(?,?,?,?)",
+                (pid, mid, "run-authz", 1),
+            )
+            db.execute(
+                "INSERT INTO wb_minutes_note(project,mid,owner,id,rev,data) VALUES(?,?,?,?,?,?)",
+                (pid, mid, owner["id"], "n-authz", 1, encode({"text": "合成手记"})),
+            )
+            wb.store._put(db, "wb_obsidian_grant", "vault-authz", {"id": "vault-authz", "project_id": pid, "enabled": True})
+
+        authorizer_violations = []
+        sql_violations = []
+        unfenced_tx_count = 0
+        orig_rt = wb.store.read_transaction
+        sql_forbidden_re = re.compile(r"wb_minutes_|wb_obsidian_", re.IGNORECASE)
+
+        @contextmanager
+        def guarded_read_transaction(*, fenced=False):
+            nonlocal unfenced_tx_count
+            with orig_rt(fenced=fenced) as db:
+                if not fenced:
+                    unfenced_tx_count += 1
+
+                    def authorizer(action, arg1, arg2, dbname, source):
+                        if arg1 and (arg1.startswith("wb_minutes_") or arg1.startswith("wb_obsidian_")):
+                            authorizer_violations.append((action, arg1, arg2))
+                            return sqlite3.SQLITE_DENY
+                        return sqlite3.SQLITE_OK
+
+                    def trace_sql(stmt):
+                        if sql_forbidden_re.search(stmt):
+                            sql_violations.append(stmt)
+
+                    db.set_authorizer(authorizer)
+                    db.set_trace_callback(trace_sql)
+                    try:
+                        yield db
+                    finally:
+                        db.set_authorizer(None)
+                        db.set_trace_callback(None)
+                else:
+                    yield db
+
+        with patch.object(wb.store, "read_transaction", side_effect=guarded_read_transaction):
+            # 1) authenticate
+            authed = wb.store.authenticate("fixture-owner-0")
+            self.assertEqual("owner", authed["role"])
+
+            # 2) home
+            home_data = wb.home(owner)
+            self.assertIn("meetings", home_data)
+
+            # 3) snapshot (direct + HTTP)
+            snap_data = wb.snapshot(owner, mid)
+            self.assertEqual(mid, snap_data["meeting"]["id"])
+            r_snap = client.get(f"/live/v2/meetings/{mid}/snapshot", headers=h)
+            self.assertEqual(200, r_snap.status_code, r_snap.data)
+
+            # 4) ordinary single-meeting keyword Ask Vera
+            ask_excerpts = wb.meeting_ask.evidence.select(owner, mid, "联调什么时候完成？")
+            self.assertTrue(ask_excerpts)
+
+            # 5) transcript export (direct + HTTP)
+            tr_file = wb.meeting_file(owner, mid, "transcript")
+            self.assertIn("content", tr_file)
+            r_tr = client.get(f"/live/v2/meetings/{mid}/files/transcript", headers=h)
+            self.assertEqual(200, r_tr.status_code, r_tr.data)
+
+            self.assertGreaterEqual(unfenced_tx_count, 5)
+            self.assertEqual([], authorizer_violations)
+            self.assertEqual([], sql_violations)
+
+            # 6) Negative proof: any unfenced SELECT against wb_minutes_* is IMMEDIATELY denied by SQLite authorizer!
+            with wb.store.read_transaction() as db:
+                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                    db.execute("SELECT run FROM wb_minutes_head").fetchall()
+                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                    db.execute("SELECT token FROM wb_minutes_witness").fetchall()
+                # Unfenced query touching wb_obsidian_* data in records is caught immediately by SQL trace guard.
+                db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()
+
+            self.assertGreaterEqual(len(authorizer_violations), 2)
+            self.assertTrue(any(tbl == "wb_minutes_head" for _, tbl, _ in authorizer_violations))
+            self.assertTrue(any(tbl == "wb_minutes_witness" for _, tbl, _ in authorizer_violations))
+            self.assertTrue(any("wb_obsidian_grant" in s for s in sql_violations))
+
+            # 7) Pooled connection cleanup proof: fenced=True reads still succeed cleanly after unfenced exits.
+            with wb.store.read_transaction(fenced=True) as db:
+                check_current(wb.store, db)
+                self.assertEqual(1, len(db.execute("SELECT run FROM wb_minutes_head").fetchall()))
+                self.assertEqual(
+                    1,
+                    len(db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()),
+                )
 
 
 if __name__ == "__main__":

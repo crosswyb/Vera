@@ -425,10 +425,28 @@ class MinutesFence(SpeakerRestoreFence):
             WHEN OLD.kind IN ('wb_voice_local_profile','wb_speaker_stable_window')
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
+        # V4 additive triggers cover PR #137 local voice undo/live-seg records and
+        # PR #131 wb_local_passage_meta mutations so DB-only rollback cannot resurrect them.
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_insert_v4 AFTER INSERT ON records
+            WHEN NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v4 AFTER UPDATE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+              OR NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_delete_v4 AFTER DELETE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
         existing_tables = {
             row[0]
             for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance')"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance','wb_local_passage_meta')"
             )
         }
         if "wb_local_material" in existing_tables:
@@ -437,11 +455,28 @@ class MinutesFence(SpeakerRestoreFence):
                     f"CREATE TRIGGER IF NOT EXISTS wm_guard_local_material_{ev} AFTER {ev} ON wb_local_material"
                     " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
                 )
+        if "wb_local_passage_meta" in existing_tables:
+            for ev in ("update", "delete"):
+                db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS wm_guard_local_passage_meta_{ev} AFTER {ev} ON wb_local_passage_meta"
+                    " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
+                )
         if "wb_local_material_maintenance" in existing_tables:
-            db.execute(
-                "CREATE TRIGGER IF NOT EXISTS wm_guard_local_material_maint_update AFTER UPDATE ON wb_local_material_maintenance"
+            # Only rotate witness when generation changes (material deletion/invalidation);
+            # offline FTS compaction updates maintained_generation outside LiveStore and
+            # must not self-quarantine the witness. Upgrade existing triggers safely.
+            maint_trigger_sql = (
+                "CREATE TRIGGER wm_guard_local_material_maint_update"
+                " AFTER UPDATE ON wb_local_material_maintenance"
+                " WHEN OLD.generation IS NOT NEW.generation"
                 " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
             )
+            cur_maint = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
+            ).fetchone()
+            if not cur_maint or cur_maint[0] != maint_trigger_sql:
+                db.execute("DROP TRIGGER IF EXISTS wm_guard_local_material_maint_update")
+                db.execute(maint_trigger_sql)
 
     def begin(self, db):
         tid = threading.get_ident()
