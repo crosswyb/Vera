@@ -1,6 +1,5 @@
 """Personal meeting knowledge and its source-bound learning and use permissions."""
 
-import copy
 import hashlib
 import json
 import os
@@ -63,6 +62,10 @@ _SETTINGS = "wb_business_memory_settings"
 _SOURCE = "wb_business_memory_source"
 _JOB = "wb_business_memory_job"
 _ENTRY = "wb_business_memory_entry"
+_MEETING_REF_SENTINEL = "\x00meeting"
+_MAX_VIEW_CACHE_ENTRIES = 4
+_MAX_HOTWORDS_CACHE_ENTRIES = 32
+_FULLWIDTH_ASCII_RE = re.compile(r"[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]")
 # Non-content receipts for finished artifacts. These never grant access to original meetings.
 _ARTIFACT_SOURCE = "wb_memory_artifact_source"
 _ARTIFACT_REVOKED = "wb_memory_artifact_revoked"
@@ -110,16 +113,23 @@ def _recall_query_terms(text):
     }
 
 
+def _mentions_fast(text, term):
+    t = folded(term)
+    if not t or t not in text:
+        return False
+    return mentions(text, t)
+
+
 def _recall_match(entry, context, query_terms):
     """Score a memory entry against the question; returns (score, term_alias_hit)."""
     subject = (entry.get("subject") or "").strip()
     key_and_aliases = [word for word in (entry["key"], *entry["aliases"]) if len(word.strip()) >= 2]
     names = [word for word in (subject, *key_and_aliases) if len(word.strip()) >= 2]
-    term_hit = entry["kind"] == "term" and any(mentions(context, word) for word in names)
+    term_hit = entry["kind"] == "term" and any(_mentions_fast(context, word) for word in names)
     direct = 0
-    if any(mentions(context, word) for word in key_and_aliases):
+    if any(_mentions_fast(context, word) for word in key_and_aliases):
         direct += 8
-    if len(subject) >= 2 and mentions(context, subject):
+    if len(subject) >= 2 and _mentions_fast(context, subject):
         direct += 8
     entry_text = " ".join(filter(None, (subject, entry.get("key"), entry.get("scope"), entry.get("text"), *entry["aliases"])))
     overlap = len(query_terms & _recall_query_terms(folded(entry_text)))
@@ -362,7 +372,7 @@ def _entry_words(entry):
 
 
 def _has(word, text):
-    return bool(word and (mentions(folded(text), word) or
+    return bool(word and (_mentions_fast(folded(text), word) or
                           not word.isascii() and not re.search(r"[<>≤≥=+%\d]", word)
                           and len(_canonical(word)) >= 3 and _canonical(word) in _canonical(text)))
 
@@ -513,10 +523,45 @@ class BusinessMemory:
         self.store = workbench.store
         self._view_cache_lock = threading.Lock()
         self._view_cache = {}
+        self._hotwords_cache_lock = threading.Lock()
+        self._hotwords_cache = {}
         with self.store.transaction() as db:
+            existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            expected_indexes = {
+                "idx_bm_terms_entry",
+                "idx_bm_entry_family",
+                "idx_bm_entry_unprefixed_proj",
+                "idx_bm_entry_active_updated",
+                "idx_bm_seg_ref_entry",
+                "idx_bm_seg_ref_mid",
+            }
             db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_terms (
                 project TEXT NOT NULL, prefix TEXT NOT NULL, entry_id TEXT NOT NULL,
                 PRIMARY KEY (project,prefix,entry_id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_bm_terms_entry ON wb_business_memory_terms(project, entry_id)")
+            db.execute("""CREATE INDEX IF NOT EXISTS idx_bm_entry_family
+                ON records(json_extract(data,'$.family_digest'), json_extract(data,'$.scope_digest'))
+                WHERE kind='wb_business_memory_entry'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS idx_bm_entry_unprefixed_proj
+                ON records(json_extract(data,'$.project_id'))
+                WHERE kind='wb_business_memory_entry' AND instr(id, ':')=0""")
+            db.execute("""CREATE INDEX IF NOT EXISTS idx_bm_entry_active_updated
+                ON records(substr(id, 1, instr(id, ':') - 1), json_extract(data,'$.updated_at') DESC, id)
+                WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'""")
+            db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_seg_ref (
+                project TEXT NOT NULL,
+                meeting_id TEXT NOT NULL,
+                segment_id TEXT NOT NULL,
+                entry_id TEXT NOT NULL,
+                PRIMARY KEY (project, meeting_id, segment_id, entry_id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_bm_seg_ref_entry ON wb_business_memory_seg_ref(project, entry_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_bm_seg_ref_mid ON wb_business_memory_seg_ref(meeting_id)")
+            db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_seg_ref_dirty (
+                record_id TEXT PRIMARY KEY)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_epoch (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                token TEXT NOT NULL)""")
+            db.execute("INSERT OR IGNORE INTO wb_business_memory_epoch(id, token) VALUES (1, lower(hex(randomblob(8))))")
 
             # Older binaries know only the raw source/settings rows. These two
             # additive triggers preserve deletion and revocation while downgraded.
@@ -535,8 +580,448 @@ class BusinessMemory:
                   UPDATE records SET data=json_set(data,'$.artifact_contract',0,'$.artifact_grant',NULL)
                     WHERE kind=NEW.kind AND id=NEW.id;
                 END""")
+            # Pure built-in SQL triggers using ON CONFLICT DO NOTHING (safe under
+            # outer ON CONFLICT DO UPDATE statements) keep seg_ref dirty tracking
+            # and hotwords cache invalidation exact across N -> N-1 -> N or direct writes.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_ref_dirty_ins
+                AFTER INSERT ON records WHEN NEW.kind='wb_business_memory_entry' BEGIN
+                  INSERT INTO wb_business_memory_seg_ref_dirty(record_id) VALUES (NEW.id)
+                    ON CONFLICT(record_id) DO NOTHING;
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_ref_dirty_upd
+                AFTER UPDATE ON records WHEN NEW.kind='wb_business_memory_entry' BEGIN
+                  INSERT INTO wb_business_memory_seg_ref_dirty(record_id) VALUES (NEW.id)
+                    ON CONFLICT(record_id) DO NOTHING;
+                  INSERT INTO wb_business_memory_seg_ref_dirty(record_id) VALUES (OLD.id)
+                    ON CONFLICT(record_id) DO NOTHING;
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_seg_ref_dirty_del
+                AFTER DELETE ON records WHEN OLD.kind='wb_business_memory_entry' BEGIN
+                  INSERT INTO wb_business_memory_seg_ref_dirty(record_id) VALUES (OLD.id)
+                    ON CONFLICT(record_id) DO NOTHING;
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meta_ins
+                AFTER INSERT ON records WHEN NEW.kind IN (
+                    'wb_business_memory_settings','wb_business_memory_source',
+                    'wb_memory_preferences','wb_memory_artifact_source','wb_memory_artifact_revoked'
+                ) BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meta_upd
+                AFTER UPDATE ON records WHEN NEW.kind IN (
+                    'wb_business_memory_settings','wb_business_memory_source',
+                    'wb_memory_preferences','wb_memory_artifact_source','wb_memory_artifact_revoked'
+                ) BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meta_del
+                AFTER DELETE ON records WHEN OLD.kind IN (
+                    'wb_business_memory_settings','wb_business_memory_source',
+                    'wb_memory_preferences','wb_memory_artifact_source','wb_memory_artifact_revoked'
+                ) BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meeting_ins
+                AFTER INSERT ON records WHEN NEW.kind='wb_meeting'
+                  AND json_extract(NEW.data,'$.state')='ended' BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meeting_upd
+                AFTER UPDATE ON records WHEN NEW.kind='wb_meeting'
+                  AND (json_extract(OLD.data,'$.state')='ended' OR json_extract(NEW.data,'$.state')='ended') BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_meeting_del
+                AFTER DELETE ON records WHEN OLD.kind='wb_meeting'
+                  AND json_extract(OLD.data,'$.state')='ended' BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_seg_ins
+                AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8)))
+                  WHERE id=1 AND EXISTS (
+                    SELECT 1 FROM wb_business_memory_seg_ref
+                    WHERE meeting_id=coalesce(
+                      json_extract(NEW.data,'$.meeting_id'),
+                      CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END
+                    )
+                  );
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_seg_upd
+                AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8)))
+                  WHERE id=1 AND EXISTS (
+                    SELECT 1 FROM wb_business_memory_seg_ref
+                    WHERE meeting_id=coalesce(
+                      json_extract(NEW.data,'$.meeting_id'),
+                      CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END
+                    )
+                  );
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_seg_del
+                AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8)))
+                  WHERE id=1 AND EXISTS (
+                    SELECT 1 FROM wb_business_memory_seg_ref
+                    WHERE meeting_id=coalesce(
+                      json_extract(OLD.data,'$.meeting_id'),
+                      CASE WHEN instr(OLD.id,':')>1 THEN substr(OLD.id,1,instr(OLD.id,':')-1) END
+                    )
+                  );
+                END""")
             self._fence_legacy_auto_sources(db)
             self._migrate_artifact_sources(db)
+            self._migrate_seg_refs(db)
+            if not expected_indexes <= existing_indexes:
+                db.execute("ANALYZE")
+
+    @staticmethod
+    def _entry_seg_refs(entry):
+        refs = set()
+        entry_mid = entry.get("meeting_id")
+        if entry_mid:
+            refs.add((entry_mid, _MEETING_REF_SENTINEL))
+        for group in entry.get("groups") or ():
+            gmid = group.get("meeting_id")
+            if not gmid:
+                continue
+            refs.add((gmid, _MEETING_REF_SENTINEL))
+            for q in group.get("quotes") or ():
+                sid = q.get("segment_id")
+                if sid is not None:
+                    refs.add((gmid, sid))
+            for claim in group.get("claim_evidence") or ():
+                for q in claim.get("quotes") or ():
+                    sid = q.get("segment_id")
+                    if sid is not None:
+                        refs.add((gmid, sid))
+                for q in claim.get("contrary_quotes") or ():
+                    sid = q.get("segment_id")
+                    if sid is not None:
+                        refs.add((gmid, sid))
+            for sid in group.get("dependencies") or ():
+                if sid is not None:
+                    refs.add((gmid, sid))
+        return refs
+
+    def _sync_seg_ref(self, db, project, entry_id, entry):
+        db.execute("DELETE FROM wb_business_memory_seg_ref WHERE project=? AND entry_id=?", (project, entry_id))
+        if entry is not None:
+            refs = self._entry_seg_refs(entry)
+            if refs:
+                db.executemany(
+                    "INSERT OR IGNORE INTO wb_business_memory_seg_ref VALUES (?,?,?,?)",
+                    [(project, mid, sid, entry_id) for mid, sid in refs],
+                )
+        db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (_entry_key(project, entry_id),))
+
+    def _sync_dirty_seg_refs(self, db):
+        dirty = db.execute("SELECT record_id FROM wb_business_memory_seg_ref_dirty").fetchall()
+        if not dirty:
+            return
+        for (record_id,) in dirty:
+            if ":" not in record_id:
+                db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (record_id,))
+                continue
+            project, entry_id = record_id.split(":", 1)
+            entry = self._read(db, _ENTRY, record_id)
+            self._sync_seg_ref(db, project, entry_id, entry)
+
+    def _migrate_seg_refs(self, db):
+        marker = "business_memory_seg_ref_v1"
+        if self._read(db, "wb_schema", marker):
+            self._sync_dirty_seg_refs(db)
+            return
+        db.execute("DELETE FROM wb_business_memory_seg_ref")
+        batch = []
+        for row_id, raw in db.execute("SELECT id, data FROM records WHERE kind='wb_business_memory_entry'"):
+            if ":" not in row_id:
+                continue
+            project, entry_id = row_id.split(":", 1)
+            entry = json.loads(raw)
+            for mid, sid in self._entry_seg_refs(entry):
+                batch.append((project, mid, sid, entry_id))
+            if len(batch) >= 2000:
+                db.executemany("INSERT OR IGNORE INTO wb_business_memory_seg_ref VALUES (?,?,?,?)", batch)
+                batch.clear()
+        if batch:
+            db.executemany("INSERT OR IGNORE INTO wb_business_memory_seg_ref VALUES (?,?,?,?)", batch)
+        db.execute("DELETE FROM wb_business_memory_seg_ref_dirty")
+        self.store._put(db, "wb_schema", marker, {"complete": True})
+
+    def _seg_ref_entry_ids(self, db, project, meeting_id, segment_ids=None):
+        self._sync_dirty_seg_refs(db)
+        if segment_ids is None:
+            return [r[0] for r in db.execute(
+                "SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=?",
+                (project, meeting_id),
+            ).fetchall()]
+        sids = list(dict.fromkeys(segment_ids))
+        if not sids:
+            return []
+        found, seen = [], set()
+        for offset in range(0, len(sids), 400):
+            chunk = sids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for (eid,) in db.execute(
+                f"SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=? AND segment_id IN ({placeholders})",
+                [project, meeting_id, *chunk],
+            ).fetchall():
+                if eid not in seen:
+                    seen.add(eid)
+                    found.append(eid)
+        return found
+
+    @staticmethod
+    def _read_entries(db, project, entry_ids):
+        if not entry_ids:
+            return []
+        keys = [_entry_key(project, eid) for eid in dict.fromkeys(entry_ids)]
+        by_key = {}
+        for offset in range(0, len(keys), 400):
+            chunk = keys[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row_id, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_business_memory_entry' AND id IN ({placeholders})",
+                chunk,
+            ):
+                by_key[row_id] = json.loads(raw)
+        return [by_key[k] for k in keys if k in by_key]
+
+    @staticmethod
+    def _family_entries(db, project, family_digest, scope_digest):
+        prefix = project + ":"
+        rows = db.execute(
+            """SELECT id, data FROM records
+               WHERE kind='wb_business_memory_entry'
+                 AND json_extract(data,'$.family_digest')=?
+                 AND json_extract(data,'$.scope_digest')=?""",
+            (family_digest, scope_digest),
+        ).fetchall()
+        return [json.loads(raw) for row_id, raw in rows if row_id.startswith(prefix)]
+
+    @staticmethod
+    def _new_memo():
+        return {
+            "meetings": {},
+            "sources": {},
+            "snapshots": {},
+            "segments": {},
+            "artifact_sources": {},
+            "artifact_revoked": {},
+            "summary_revisions": {},
+            "summary_sources": {},
+        }
+
+    @staticmethod
+    def _prefetch_meetings_and_sources(db, project, entries, memo):
+        meetings_cache = memo["meetings"]
+        sources_cache = memo["sources"]
+        needed_mids = []
+        seen = set()
+        for entry in entries:
+            for group in entry.get("groups") or ():
+                gmid = group.get("meeting_id")
+                if gmid and gmid not in seen:
+                    seen.add(gmid)
+                    needed_mids.append(gmid)
+        if not needed_mids:
+            return
+        if not memo.get("meetings_complete"):
+            miss_m = [mid for mid in needed_mids if mid not in meetings_cache]
+            if miss_m:
+                for mid in miss_m:
+                    meetings_cache[mid] = None
+                for offset in range(0, len(miss_m), 400):
+                    chunk = miss_m[offset:offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row_id, raw in db.execute(
+                        f"SELECT id, data FROM records WHERE kind='wb_meeting' AND id IN ({placeholders})",
+                        chunk,
+                    ):
+                        m = json.loads(raw)
+                        if m.get("project_id") == project:
+                            meetings_cache[row_id] = m
+        if not memo.get("sources_complete"):
+            miss_s = [mid for mid in needed_mids if mid not in sources_cache]
+            if miss_s:
+                prefix = project + ":"
+                for mid in miss_s:
+                    sources_cache[mid] = None
+                src_keys = [prefix + mid for mid in miss_s]
+                for offset in range(0, len(src_keys), 400):
+                    chunk = src_keys[offset:offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row_id, raw in db.execute(
+                        f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                        [_SOURCE, *chunk],
+                    ):
+                        sources_cache[row_id[len(prefix):]] = json.loads(raw)
+
+    @staticmethod
+    def _prefetch_artifact_caches(db, project, entries, memo):
+        art_sources = memo["artifact_sources"]
+        art_revoked = memo["artifact_revoked"]
+        prefix = project + ":"
+        needed_gids = []
+        seen = set()
+        for entry in entries:
+            for group in entry.get("groups") or ():
+                gmid = group.get("meeting_id")
+                grant_id = group.get("grant_id")
+                if not gmid or not grant_id:
+                    continue
+                gid = f"{prefix}{gmid}:{grant_id}"
+                if gid not in seen:
+                    seen.add(gid)
+                    needed_gids.append(gid)
+                if group.get("archive_used") and group.get("archive_version") is not None:
+                    arc = f"{gid}:archive:{group['archive_version']}"
+                    if arc not in seen:
+                        seen.add(arc)
+                        needed_gids.append(arc)
+        if not needed_gids:
+            return
+        if not memo.get("artifact_sources_complete"):
+            miss_a = [k for k in needed_gids if k not in art_sources]
+            if miss_a:
+                for k in miss_a:
+                    art_sources[k] = None
+                for offset in range(0, len(miss_a), 400):
+                    chunk = miss_a[offset:offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row_id, raw in db.execute(
+                        f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                        [_ARTIFACT_SOURCE, *chunk],
+                    ):
+                        art_sources[row_id] = json.loads(raw)
+        if not memo.get("artifact_revoked_complete"):
+            miss_r = [k for k in needed_gids if k not in art_revoked]
+            if miss_r:
+                for k in miss_r:
+                    art_revoked[k] = False
+                for offset in range(0, len(miss_r), 400):
+                    chunk = miss_r[offset:offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for (row_id,) in db.execute(
+                        f"SELECT id FROM records WHERE kind=? AND id IN ({placeholders})",
+                        [_ARTIFACT_REVOKED, *chunk],
+                    ):
+                        art_revoked[row_id] = True
+
+    @staticmethod
+    def _prefetch_segments(db, entries, seg_cache, *, include_dependencies=True, include_details=False):
+        needed = []
+        for entry in entries:
+            for group in entry.get("groups") or ():
+                gmid = group.get("meeting_id")
+                if not gmid:
+                    continue
+                for ref in group.get("quotes") or ():
+                    if not ref.get("summary_anchor") and "segment_id" in ref:
+                        pair = (gmid, ref["segment_id"])
+                        if pair not in seg_cache:
+                            needed.append(pair)
+                if include_dependencies:
+                    for sid in group.get("dependencies") or ():
+                        if not sid.startswith("summary:"):
+                            pair = (gmid, sid)
+                            if pair not in seg_cache:
+                                needed.append(pair)
+                if include_details:
+                    for detail in group.get("details") or ():
+                        for ref in detail.get("quotes") or ():
+                            if not ref.get("summary_anchor") and "segment_id" in ref:
+                                pair = (gmid, ref["segment_id"])
+                                if pair not in seg_cache:
+                                    needed.append(pair)
+        if not needed:
+            return
+        uniq_pairs = list(dict.fromkeys(needed))
+        full_id_to_pair = {}
+        full_ids = []
+        for pair in uniq_pairs:
+            seg_cache[pair] = None
+            fid = f"{pair[0]}:{pair[1]}"
+            full_id_to_pair[fid] = pair
+            full_ids.append(fid)
+        for offset in range(0, len(full_ids), 400):
+            chunk = full_ids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row_id, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ):
+                seg = json.loads(raw)
+                if seg.get("type") == "transcript.final" and not seg.get("transcript_disputed"):
+                    pair = full_id_to_pair.get(row_id)
+                    if pair is not None:
+                        seg_cache[pair] = seg
+
+    def _preload_project_validation_caches(self, db, project, memo, *, include_snapshots=False, all_meetings=None):
+        prefix, upper = project + ":", project + ";"
+        if all_meetings is None:
+            all_meetings = [
+                json.loads(raw)
+                for (raw,) in db.execute(
+                    "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.project_id')=?",
+                    (project,),
+                )
+            ]
+        meetings_by_id = memo["meetings"]
+        for m in all_meetings:
+            meetings_by_id[m["id"]] = m
+        memo["meetings_complete"] = True
+        sources_by_mid = memo["sources"]
+        for row_id, raw in db.execute(
+            "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+            (_SOURCE, prefix, upper),
+        ):
+            sources_by_mid[row_id[len(prefix):]] = json.loads(raw)
+        memo["sources_complete"] = True
+        art_sources = memo["artifact_sources"]
+        for row_id, raw in db.execute(
+            "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+            (_ARTIFACT_SOURCE, prefix, upper),
+        ):
+            art_sources[row_id] = json.loads(raw)
+        memo["artifact_sources_complete"] = True
+        art_revoked = memo["artifact_revoked"]
+        for (row_id,) in db.execute(
+            "SELECT id FROM records WHERE kind=? AND id>=? AND id<?",
+            (_ARTIFACT_REVOKED, prefix, upper),
+        ):
+            art_revoked[row_id] = True
+        memo["artifact_revoked_complete"] = True
+        seg_stats = None
+        if include_snapshots:
+            seg_stats = {
+                r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0))
+                for r in db.execute(
+                    """SELECT meeting_id, COUNT(*), COALESCE(MAX(event_seq), 0), COALESCE(SUM(text_len), 0)
+                       FROM wb_segment_meta
+                       WHERE type='transcript.final' AND transcript_disputed=0
+                       GROUP BY meeting_id"""
+                )
+            }
+            snapshots_by_mid = memo["snapshots"]
+            for m in all_meetings:
+                mid = m["id"]
+                total, last_seq, _ = seg_stats.get(mid, (0, 0, 0))
+                snapshots_by_mid[mid] = {
+                    "transcript_epoch": m.get("transcript_revision_epoch", 0),
+                    "total": total,
+                    "last_seq": last_seq,
+                }
+        return all_meetings, seg_stats
+
+    @staticmethod
+    def _hotwords_epoch(db):
+        row = db.execute("SELECT token FROM wb_business_memory_epoch WHERE id=1").fetchone()
+        return row[0] if row else ""
 
     def _migrate_artifact_sources(self, db):
         marker = "finished_memory_source_receipts_v1"
@@ -589,16 +1074,50 @@ class BusinessMemory:
             else:
                 self.store._put(db, _ARTIFACT_REVOKED, gid, {"revoked": True})
 
-    def _artifact_source(self, db, project, meeting, group):
+    def _artifact_source(self, db, project, meeting, group, *, memo=None):
         if not meeting or meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return None
-        key = _entry_key(project, meeting["id"])
-        source = self._read(db, _SOURCE, key)
+        mid = meeting["id"]
+        key = _entry_key(project, mid)
+        if memo is not None and "sources" in memo:
+            sources_cache = memo["sources"]
+            if mid in sources_cache:
+                source = sources_cache[mid]
+            elif memo.get("sources_complete"):
+                source = None
+            else:
+                source = self._read(db, _SOURCE, key)
+                sources_cache[mid] = source
+        else:
+            source = self._read(db, _SOURCE, key)
         if not source or source.get("excluded") or source.get("reopen_id") or not group.get("grant_id"):
             return None
         gid = key + ":" + group["grant_id"]
-        receipt = self._read(db, _ARTIFACT_SOURCE, gid)
-        if not receipt or self._read(db, _ARTIFACT_REVOKED, gid):
+        if memo is not None and "artifact_sources" in memo:
+            art_sources = memo["artifact_sources"]
+            if gid in art_sources:
+                receipt = art_sources[gid]
+            elif memo.get("artifact_sources_complete"):
+                receipt = None
+            else:
+                receipt = self._read(db, _ARTIFACT_SOURCE, gid)
+                art_sources[gid] = receipt
+        else:
+            receipt = self._read(db, _ARTIFACT_SOURCE, gid)
+        if not receipt:
+            return None
+        if memo is not None and "artifact_revoked" in memo:
+            art_revoked = memo["artifact_revoked"]
+            if gid in art_revoked:
+                revoked = art_revoked[gid]
+            elif memo.get("artifact_revoked_complete"):
+                revoked = False
+            else:
+                revoked = bool(self._read(db, _ARTIFACT_REVOKED, gid))
+                art_revoked[gid] = revoked
+        else:
+            revoked = bool(self._read(db, _ARTIFACT_REVOKED, gid))
+        if revoked:
             return None
         if (source.get("grant_id") == group["grant_id"] and
                 (source.get("permission") != receipt.get("permission") or source.get("recipient_id") != receipt.get("recipient_id"))):
@@ -611,8 +1130,35 @@ class BusinessMemory:
             return None
         if group.get("archive_used"):
             version = group.get("archive_version")
+            if version is None:
+                return None
             arc = gid + ":archive:" + str(version)
-            if version is None or not self._read(db, _ARTIFACT_SOURCE, arc) or self._read(db, _ARTIFACT_REVOKED, arc):
+            if memo is not None and "artifact_sources" in memo:
+                art_sources = memo["artifact_sources"]
+                if arc in art_sources:
+                    arc_ok = bool(art_sources[arc])
+                elif memo.get("artifact_sources_complete"):
+                    arc_ok = False
+                else:
+                    arc_rec = self._read(db, _ARTIFACT_SOURCE, arc)
+                    art_sources[arc] = arc_rec
+                    arc_ok = bool(arc_rec)
+            else:
+                arc_ok = bool(self._read(db, _ARTIFACT_SOURCE, arc))
+            if not arc_ok:
+                return None
+            if memo is not None and "artifact_revoked" in memo:
+                art_revoked = memo["artifact_revoked"]
+                if arc in art_revoked:
+                    arc_rev = art_revoked[arc]
+                elif memo.get("artifact_revoked_complete"):
+                    arc_rev = False
+                else:
+                    arc_rev = bool(self._read(db, _ARTIFACT_REVOKED, arc))
+                    art_revoked[arc] = arc_rev
+            else:
+                arc_rev = bool(self._read(db, _ARTIFACT_REVOKED, arc))
+            if arc_rev:
                 return None
             return {**receipt, "allow_archive_sources": True, "archive_version": version}
         return receipt
@@ -1073,7 +1619,9 @@ class BusinessMemory:
             self.store._put(db, _JOB, key, job)
 
     def recover(self, db):
-        for key, data in db.execute("SELECT id,data FROM records WHERE kind=?", (_JOB,)).fetchall():
+        for key, data in db.execute(
+            "SELECT id,data FROM records WHERE kind='wb_business_memory_job' AND json_extract(data,'$.status')='running'"
+        ).fetchall():
             job = json.loads(data)
             if job["status"] == "running":
                 dispatched = job.get("dispatched", False)
@@ -1579,8 +2127,18 @@ class BusinessMemory:
                 return None
             needs_scan = bool(config.get("learn_completed") and config.get("scan_after") is not None)
             if not needs_scan:
+                now = time.time()
                 has_job = db.execute(
-                    "SELECT 1 FROM records WHERE kind='wb_business_memory_job' AND json_extract(data,'$.status') IN ('queued','running') LIMIT 1"
+                    """SELECT 1 FROM records
+                       WHERE kind='wb_business_memory_job'
+                         AND json_extract(data,'$.status') IN ('queued','running')
+                         AND id>=? AND id<?
+                         AND (
+                             (json_extract(data,'$.status')='queued' AND coalesce(json_extract(data,'$.after'),0)<=?)
+                             OR (json_extract(data,'$.status')='running' AND coalesce(json_extract(data,'$.deadline'),0)<=?)
+                         )
+                       LIMIT 1""",
+                    (project + ":", project + ";", now, now),
                 ).fetchone()
                 if not has_job:
                     return None
@@ -1592,7 +2150,17 @@ class BusinessMemory:
                 return None
             self._scan_history_page(db, project, config)
             now = time.time()
-            for job in sorted(self._project_rows(db, _JOB, project), key=self._claim_sort_key):
+            prefix = project + ":"
+            active_jobs = [
+                json.loads(raw)
+                for row_id, raw in db.execute(
+                    """SELECT id, data FROM records
+                       WHERE kind='wb_business_memory_job'
+                         AND json_extract(data,'$.status') IN ('queued','running')"""
+                ).fetchall()
+                if row_id.startswith(prefix)
+            ]
+            for job in sorted(active_jobs, key=self._claim_sort_key):
                 mid = job["meeting_id"]
                 key = project + ":" + mid
                 if job["status"] == "running" and job.get("deadline", 0) <= now:
@@ -1905,16 +2473,21 @@ class BusinessMemory:
                 evidence_claims.add(evidence_identity)
 
         run = job["created_at"]
-        for entry in self._project_rows(db, _ENTRY, project):
+        cleared_ids = set()
+        for entry in self._read_entries(db, project, self._seg_ref_entry_ids(db, project, meeting["id"])):
             if entry["origin"] != "learned" or entry["status"] != "active" or entry.get("only_meeting_selected"):
                 continue
             retained = [group for group in entry["groups"] if not (
                 group["meeting_id"] == meeting["id"] and group.get("learning_revision") == QUALITY_REVISION
                 and not (entry["pinned"] and group.get("review_pipeline") != REVIEW_PIPELINE))]
             if len(retained) != len(entry["groups"]):
-                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": retained})
+                updated = {**entry, "groups": retained}
+                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), updated)
+                self._sync_seg_ref(db, project, entry["id"], updated)
+                cleared_ids.add(entry["id"])
 
         snapshot, published_at = self._snapshot(db, meeting), int(time.time())
+        tombstones = self._project_rows(db, _FORGOTTEN, project)
         for (_, slot), (entry, result, topics) in reviewed.items():
             disposition = self._remember(db, project, entry, result["refs"], meeting, job["grant_id"], True, quality={
                 "snapshot": snapshot, "details": result["details"], "review_topics": topics,
@@ -1922,13 +2495,15 @@ class BusinessMemory:
                 "published_at": published_at,
                 "archive_used": bool(job.get("archive_version")), "archive_version": job.get("archive_version", ""),
                 "manual_versions": result["manual_versions"], "review_manual_refs": result["review_manual_refs"],
-                "claim_evidence": []})
+                "claim_evidence": []}, tombstones=tombstones)
             publication[disposition] += 1
 
         published = 0
-        for entry in self._project_rows(db, _ENTRY, project):
+        check_ids = cleared_ids | set(self._seg_ref_entry_ids(db, project, meeting["id"]))
+        for entry in self._read_entries(db, project, check_ids):
             if entry.get("quality_only") and entry["origin"] == "learned" and not entry["groups"] and entry["status"] != "forgotten":
                 self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+                self._sync_seg_ref(db, project, entry["id"], None)
             elif any(group["meeting_id"] == meeting["id"] and group.get("review_run") == run
                      for group in entry["groups"]):
                 published += 1
@@ -2416,7 +2991,8 @@ class BusinessMemory:
         # Replace only the groups covered by a complete adjudication. Existing
         # groups of ambiguous provenance stay separate during partial review.
         run = job["created_at"]
-        for entry in self._project_rows(db, _ENTRY, project):
+        cleared_ids = set()
+        for entry in self._read_entries(db, project, self._seg_ref_entry_ids(db, project, meeting["id"])):
             if entry["origin"] != "learned" or entry["status"] != "active" or entry.get("only_meeting_selected"):
                 continue
             retained = [group for group in entry["groups"] if not (
@@ -2426,8 +3002,12 @@ class BusinessMemory:
                 and (not failed or set(group.get("review_topics", [])) & completed_topics
                      and not set(group["review_topics"]) & blocked_topics))]
             if len(retained) != len(entry["groups"]):
-                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": retained})
+                updated = {**entry, "groups": retained}
+                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), updated)
+                self._sync_seg_ref(db, project, entry["id"], updated)
+                cleared_ids.add(entry["id"])
         snapshot, published_at = self._snapshot(db, meeting), int(time.time())
+        tombstones = self._project_rows(db, _FORGOTTEN, project)
         for (index, slot), (entry, result, topics) in reviewed.items():
             disposition = self._remember(db, project, entry, result["refs"], meeting, job["grant_id"], True, quality={
                 "snapshot": snapshot, "details": result["details"], "review_topics": topics,
@@ -2435,12 +3015,14 @@ class BusinessMemory:
                 "published_at": published_at,
                 "archive_used": bool(job.get("archive_version")), "archive_version": job.get("archive_version", ""),
                 "manual_versions": result["manual_versions"], "review_manual_refs": result["review_manual_refs"],
-                "claim_evidence": result.get("claim_evidence", [])})
+                "claim_evidence": result.get("claim_evidence", [])}, tombstones=tombstones)
             publication[disposition] += 1
         published = 0
-        for entry in self._project_rows(db, _ENTRY, project):
+        check_ids = cleared_ids | set(self._seg_ref_entry_ids(db, project, meeting["id"]))
+        for entry in self._read_entries(db, project, check_ids):
             if entry.get("quality_only") and entry["origin"] == "learned" and not entry["groups"] and entry["status"] != "forgotten":
                 self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+                self._sync_seg_ref(db, project, entry["id"], None)
             elif any(group["meeting_id"] == meeting["id"] and group.get("review_run") == run
                      for group in entry["groups"]):
                 published += 1
@@ -2875,6 +3457,7 @@ class BusinessMemory:
             entry["family_digest"] = self._family(entry)
             entry["scope_digest"] = _token(_claim_text(entry["scope"]))
         self.store._put(db, _ENTRY, project_key, entry)
+        self._sync_seg_ref(db, project, entry["id"], entry)
         db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?", (project, entry["id"]))
         if not entry.get("quality_only") and entry["status"] not in {"disabled", "forgotten", "unavailable"}:
             prefixes = {_canonical(word)[:2] for word in _entry_words(entry) if len(_canonical(word)) >= 2}
@@ -2935,7 +3518,8 @@ class BusinessMemory:
             return True
         return False
 
-    def _remember(self, db, project, learned, refs, meeting, grant_id, grounded, *, dependencies=None, quality=None):
+    def _remember(self, db, project, learned, refs, meeting, grant_id, grounded, *, dependencies=None, quality=None,
+                  tombstones=None):
         item = learned.model_dump(exclude={"sources", "confidence", "change"})
         meeting_date = _today(meeting["created_at"])
         item["effective_on"] = item["effective_on"] or meeting_date
@@ -2963,7 +3547,8 @@ class BusinessMemory:
         dated_change = replaces and learned.effective_on is not None and (
             item["effective_on"] != meeting_date or bool(re.search(r"今起|今天起|即日起|effective immediately",
                                                                   folded(quotes))))
-        if self._prevent_relearning(self._project_rows(db, _FORGOTTEN, project), item,
+        forgotten_rows = self._project_rows(db, _FORGOTTEN, project) if tombstones is None else tombstones
+        if self._prevent_relearning(forgotten_rows, item,
                                     changed_scope=explicit and bool(item["scope"]), changed_date=dated_change):
             return "forgotten_memory"
         scoped_meeting = meeting["id"] if exception else None
@@ -2978,10 +3563,10 @@ class BusinessMemory:
         if grounded and group.get("review_pipeline") == REVIEW_PIPELINE:
             # This particular group reviewed the whole proposed rule, not just its aliases.
             group["artifact_claim"] = self._artifact_claim(item)
-        siblings = [row for row in self._project_rows(db, _ENTRY, project)
-                    if row["status"] != "forgotten" and row["family_digest"] == self._family(item)
-                    and row["scope_digest"] == _token(_claim_text(item["scope"]))
-                    and row["meeting_id"] == scoped_meeting]
+        family_digest = self._family(item)
+        scope_digest = _token(_claim_text(item["scope"]))
+        siblings = [row for row in self._family_entries(db, project, family_digest, scope_digest)
+                    if row["status"] != "forgotten" and row["meeting_id"] == scoped_meeting]
         if quality is not None:
             return self._remember_reviewed(db, project, item, group, siblings, scoped_meeting)
         siblings = [entry for entry in siblings if not entry.get("quality_only")]
@@ -3057,7 +3642,7 @@ class BusinessMemory:
 
     def _remember_reviewed(self, db, project, item, group, siblings, scoped_meeting):
         mid = group["meeting_id"]
-        for entry in self._project_rows(db, _ENTRY, project):
+        for entry in self._read_entries(db, project, self._seg_ref_entry_ids(db, project, mid)):
             if entry["origin"] != "corrected" and entry["status"] != "disabled":
                 continue
             if (any(saved["meeting_id"] == mid for saved in entry["groups"]) and
@@ -3072,17 +3657,35 @@ class BusinessMemory:
                 return "duplicate_existing"
             # Keep the ID and pin of identical older memories, without changing
             # the version or data that existing live consumers have approved.
-            self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": [*entry["groups"], group]})
+            updated = {**entry, "groups": [*entry["groups"], group]}
+            self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), updated)
+            self._sync_seg_ref(db, project, entry["id"], updated)
             return "merged"
         self._new_entry(db, project, item, groups=[group], meeting_id=scoped_meeting, quality_only=True)
         return "written"
 
     def _strip_source(self, db, project, meeting_id, *, segment_id=None, segment_ids=None,
-                      summary_revisions=(), archive_only=False):
-        with self._view_cache_lock:
-            self._view_cache.clear()
-        db.execute("PRAGMA secure_delete=ON")
+                      summary_revisions=(), archive_only=False, entries=None):
         affected = segment_ids if segment_ids is not None else ({segment_id} if segment_id else None)
+        if entries is None:
+            if affected is not None and not archive_only and not summary_revisions:
+                entry_ids = self._seg_ref_entry_ids(db, project, meeting_id, affected)
+            else:
+                entry_ids = self._seg_ref_entry_ids(db, project, meeting_id)
+            if not entry_ids:
+                return
+            entries = self._read_entries(db, project, entry_ids)
+        if not entries:
+            return
+        secure_enabled = False
+
+        def ensure_secure_write():
+            nonlocal secure_enabled
+            if not secure_enabled:
+                with self._view_cache_lock:
+                    self._view_cache.clear()
+                db.execute("PRAGMA secure_delete=ON")
+                secure_enabled = True
 
         def invalidated(group):
             if group["meeting_id"] != meeting_id:
@@ -3100,15 +3703,18 @@ class BusinessMemory:
             return (affected is None or any(ref["segment_id"] in affected for ref in (*group["quotes"], *claim_refs))
                     or any(sid in affected for sid in group.get("dependencies", {})))
 
-        for entry in self._project_rows(db, _ENTRY, project):
+        for entry in entries:
             groups = [group for group in entry["groups"] if not invalidated(group)]
             if len(groups) == len(entry["groups"]):
                 if affected is None and not archive_only and not summary_revisions and entry["meeting_id"] == meeting_id:
+                    ensure_secure_write()
                     self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+                    self._sync_seg_ref(db, project, entry["id"], None)
                     db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?",
                                (project, entry["id"]))
                     self._bump_memory(db, project)
                 continue
+            ensure_secure_write()
             if not groups or entry["origin"] == "corrected":
                 groups = []
                 entry.update(text="", aliases=[], subject="", key="", scope="", status="unavailable")
@@ -3146,12 +3752,16 @@ class BusinessMemory:
         project, mid = meeting["project_id"], meeting["id"]
         source = self._read(db, _SOURCE, _entry_key(project, mid))
         if source and not (source.get("excluded") or source.get("reopen_id")):
-            before = self._project_rows(db, _ENTRY, project)
-            dependent = {sid for entry in before for group in entry["groups"] if group["meeting_id"] == mid
-                         and (any(ref["segment_id"] in revisions for ref in group["quotes"])
-                              or any(sid in revisions for sid in group.get("dependencies", {})))
-                         for sid in (*group.get("dependencies", {}), *(ref["segment_id"] for ref in group["quotes"]))}
-            self._strip_source(db, project, mid, segment_ids=revisions)
+            entry_ids = self._seg_ref_entry_ids(db, project, mid, revisions.keys())
+            if entry_ids:
+                affected_entries = self._read_entries(db, project, entry_ids)
+                dependent = {sid for entry in affected_entries for group in entry["groups"] if group["meeting_id"] == mid
+                             and (any(ref["segment_id"] in revisions for ref in group["quotes"])
+                                  or any(sid in revisions for sid in group.get("dependencies", {})))
+                             for sid in (*group.get("dependencies", {}), *(ref["segment_id"] for ref in group["quotes"]))}
+                self._strip_source(db, project, mid, segment_ids=revisions, entries=affected_entries)
+            else:
+                dependent = set()
             invalidated = {(item["anchor"], item["revision"]) for item in self.wb._summary_revisions(db, mid)
                            if not item.get("withdrawn") and any(
                                revisions.get(ref["segment_id"]) == ref["revision"] for ref in item["source_refs"])}
@@ -3162,9 +3772,26 @@ class BusinessMemory:
                     meeting.setdefault("memory_recheck", {})[sid] = segment["revision"]
             self.schedule(db, meeting)
 
-    def _quote(self, db, meeting, ref, *, seg_cache=None):
+    def _summary_revisions_cached(self, db, mid, memo=None):
+        if memo is not None and "summary_revisions" in memo:
+            cache = memo["summary_revisions"]
+            if mid not in cache:
+                cache[mid] = self.wb._summary_revisions(db, mid)
+            return cache[mid]
+        return self.wb._summary_revisions(db, mid)
+
+    def _summary_revision_source_cached(self, db, meeting, anchor, revision, memo=None):
+        if memo is not None and "summary_sources" in memo:
+            cache = memo["summary_sources"]
+            key = (meeting["id"], anchor, revision)
+            if key not in cache:
+                cache[key] = self.wb.summary_revision_source(db, meeting, anchor, revision)
+            return cache[key]
+        return self.wb.summary_revision_source(db, meeting, anchor, revision)
+
+    def _quote(self, db, meeting, ref, *, seg_cache=None, memo=None):
         if anchor := ref.get("summary_anchor"):
-            revision = self.wb.summary_revision_source(db, meeting, anchor, ref["revision"])
+            revision = self._summary_revision_source_cached(db, meeting, anchor, ref["revision"], memo=memo)
             if not revision:
                 return None
             quote = revision["text"][ref["offset"]:ref["offset"] + ref["length"]]
@@ -3189,12 +3816,12 @@ class BusinessMemory:
                 "revision": ref["revision"], "event_seq": ref["event_seq"], "quote": quote,
                 "occurred_at": segment.get("occurred_at"), "audio_start_ms": segment.get("audio_start_ms")}
 
-    def _relevant_manual_versions(self, db, meeting, entry, group):
+    def _relevant_manual_versions(self, db, meeting, entry, group, *, memo=None):
         terms = (entry["subject"], entry["key"], *group["aliases"])
         return [{"anchor": item["anchor"], "revision": item["revision"]}
-                for item in self.wb._summary_revisions(db, meeting["id"])
+                for item in self._summary_revisions_cached(db, meeting["id"], memo=memo)
                 if not item.get("withdrawn") and any(_has(term, item["text"]) for term in terms)
-                and self.wb.summary_revision_source(db, meeting, item["anchor"], item["revision"])]
+                and self._summary_revision_source_cached(db, meeting, item["anchor"], item["revision"], memo=memo)]
 
     def _valid_groups(self, db, project, entry, config, *, before=None, include_legacy=False, local_preview=False,
                       quality_view=False, memo=None, artifact=False):
@@ -3204,7 +3831,9 @@ class BusinessMemory:
                 entry["text"], entry["subject"], entry["key"], entry["scope"], *entry["aliases"]):
             return []
         meetings_cache = memo.get("meetings") if memo else None
+        meetings_complete = bool(memo and memo.get("meetings_complete"))
         sources_cache = memo.get("sources") if memo else None
+        sources_complete = bool(memo and memo.get("sources_complete"))
         snapshots_cache = memo.get("snapshots") if memo else None
         seg_cache = memo.get("segments") if memo else None
         result = []
@@ -3226,45 +3855,68 @@ class BusinessMemory:
             if before is not None and group["meeting_at"] > before:
                 continue
             if meetings_cache is not None:
-                if mid not in meetings_cache:
-                    meetings_cache[mid] = self._meeting(db, project, mid)
-                meeting = meetings_cache[mid]
+                if mid in meetings_cache:
+                    meeting = meetings_cache[mid]
+                elif meetings_complete:
+                    meeting = None
+                else:
+                    meeting = self._meeting(db, project, mid)
+                    meetings_cache[mid] = meeting
             else:
                 meeting = self._meeting(db, project, mid)
-            if sources_cache is not None:
-                if mid not in sources_cache:
-                    sources_cache[mid] = self._read(db, _SOURCE, _entry_key(project, mid))
-                source = sources_cache[mid]
-            else:
-                source = self._read(db, _SOURCE, _entry_key(project, mid))
             if artifact:
-                source = self._artifact_source(db, project, meeting, group)
+                source = self._artifact_source(db, project, meeting, group, memo=memo)
                 if not source:
                     continue
-                if any(not (segment := self._segment(db, mid, sid)) or segment["revision"] != rev
-                       for sid, rev in group.get("dependencies", {}).items() if not sid.startswith("summary:")):
+                dep_invalid = False
+                for sid, rev in group.get("dependencies", {}).items():
+                    if sid.startswith("summary:"):
+                        continue
+                    if seg_cache is not None:
+                        skey = (mid, sid)
+                        if skey not in seg_cache:
+                            seg_cache[skey] = self._segment(db, mid, sid)
+                        segment = seg_cache[skey]
+                    else:
+                        segment = self._segment(db, mid, sid)
+                    if not segment or segment["revision"] != rev:
+                        dep_invalid = True
+                        break
+                if dep_invalid:
                     continue
-            elif not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
-                continue
+            else:
+                if sources_cache is not None:
+                    if mid in sources_cache:
+                        source = sources_cache[mid]
+                    elif sources_complete:
+                        source = None
+                    else:
+                        source = self._read(db, _SOURCE, _entry_key(project, mid))
+                        sources_cache[mid] = source
+                else:
+                    source = self._read(db, _SOURCE, _entry_key(project, mid))
+                if not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
+                    continue
             if (group.get("learning_revision") == 2 and not group.get("dependencies")
                     and meeting.get("transcript_revision_epoch")):
                 # Older extraction did not record unquoted context dependencies.
                 continue
-            if snapshots_cache is not None:
-                if mid not in snapshots_cache:
-                    snapshots_cache[mid] = self._snapshot(db, meeting)
-                snap = snapshots_cache[mid]
-            else:
-                snap = self._snapshot(db, meeting)
-            if quality and (group.get("snapshot") != snap
-                            or group.get("archive_used") and (source.get("allow_archive_sources") is not True
-                                or "archive_version" in group and group["archive_version"] != source.get("archive_version"))
-                            or any(not self.wb.summary_revision_source(db, meeting, ref["anchor"], ref["revision"])
-                                   for ref in group.get("review_manual_refs", ()))
-                            or (entry["origin"] == "learned" and source.get("allow_archive_sources") is True
-                                and group.get("manual_versions", []) != self._relevant_manual_versions(db, meeting, entry, group))):
-                continue
-            quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache) for ref in group["quotes"]]
+            if quality:
+                if snapshots_cache is not None:
+                    if mid not in snapshots_cache:
+                        snapshots_cache[mid] = self._snapshot(db, meeting)
+                    snap = snapshots_cache[mid]
+                else:
+                    snap = self._snapshot(db, meeting)
+                if (group.get("snapshot") != snap
+                        or group.get("archive_used") and (source.get("allow_archive_sources") is not True
+                            or "archive_version" in group and group["archive_version"] != source.get("archive_version"))
+                        or any(not self._summary_revision_source_cached(db, meeting, ref["anchor"], ref["revision"], memo=memo)
+                               for ref in group.get("review_manual_refs", ()))
+                        or (entry["origin"] == "learned" and source.get("allow_archive_sources") is True
+                            and group.get("manual_versions", []) != self._relevant_manual_versions(db, meeting, entry, group, memo=memo))):
+                    continue
+            quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache, memo=memo) for ref in group["quotes"]]
             if all(quotes) and (entry["origin"] != "learned" or
                                 not contains_credential_instruction(*(quote["quote"] for quote in quotes))):
                 recording = meeting.get("audio_import", {}).get("audio_digest")
@@ -3335,58 +3987,42 @@ class BusinessMemory:
         today = _today()
         cache_key = (project, recipient_id, quality_view, today)
         if expected_version is not None and self.store.write_version == expected_version:
+            raw_json = None
             with self._view_cache_lock:
                 cached = self._view_cache.get(cache_key)
                 if cached is not None and cached[0] == expected_version:
-                    return copy.deepcopy(cached[1])
+                    raw_json = cached[1]
+            if raw_json is not None:
+                return json.loads(raw_json)
         config = self._config(db, project)
-        all_meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == project]
-        meetings_by_id = {m["id"]: m for m in all_meetings}
-        sources_by_mid = {s_row["meeting_id"]: s_row for s_row in self._project_rows(db, _SOURCE, project) if "meeting_id" in s_row}
-        for m in all_meetings:
-            if m["id"] not in sources_by_mid:
-                sources_by_mid[m["id"]] = self._read(db, _SOURCE, _entry_key(project, m["id"]))
-        jobs_by_mid = {}
-        for j_row in self._project_rows(db, _JOB, project):
-            if "meeting_id" in j_row:
-                jobs_by_mid[j_row["meeting_id"]] = j_row
+        prefix, upper = project + ":", project + ";"
+        memo = self._new_memo()
+        all_meetings, seg_stats = self._preload_project_validation_caches(db, project, memo, include_snapshots=True)
+        meetings_by_id = memo["meetings"]
+        sources_by_mid = memo["sources"]
+        jobs_by_mid = {
+            row_id[len(prefix):]: json.loads(raw)
+            for row_id, raw in db.execute(
+                "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+                (_JOB, prefix, upper),
+            )
+        }
         raw_entries = self._project_rows(db, _ENTRY, project)
-        seg_cache = {}
-        needed_seg_keys = []
-        for entry in raw_entries:
-            if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
-                continue
-            for group in entry.get("groups", ()):
-                gmid = group["meeting_id"]
-                for ref in group.get("quotes", ()):
-                    if not ref.get("summary_anchor") and "segment_id" in ref:
-                        needed_seg_keys.append((gmid, ref["segment_id"]))
-                if quality_view and entry["origin"] == "learned":
-                    for detail in group.get("details", ()):
-                        for ref in detail.get("quotes", ()):
-                            if not ref.get("summary_anchor") and "segment_id" in ref:
-                                needed_seg_keys.append((gmid, ref["segment_id"]))
-        if needed_seg_keys:
-            uniq_pairs = list(dict.fromkeys(needed_seg_keys))
-            for pair in uniq_pairs:
-                seg_cache[pair] = None
-            full_ids = [f"{m_id}:{s_id}" for m_id, s_id in uniq_pairs]
-            for offset in range(0, len(full_ids), 200):
-                chunk = full_ids[offset:offset + 200]
-                placeholders = ",".join("?" for _ in chunk)
-                for row_id, raw in db.execute(f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", chunk):
-                    seg = json.loads(raw)
-                    if seg.get("type") == "transcript.final" and not seg.get("transcript_disputed"):
-                        sep = row_id.find(":")
-                        if sep > 0:
-                            seg_cache[(row_id[:sep], row_id[sep + 1:])] = seg
-        snapshots_by_mid = {}
-        memo = {"meetings": meetings_by_id, "sources": sources_by_mid, "snapshots": snapshots_by_mid, "segments": seg_cache}
+        visible_raw_entries = [
+            entry for entry in raw_entries
+            if quality_view or not (entry.get("quality_only") and entry["origin"] == "learned")
+        ]
+        seg_cache = memo["segments"]
+        self._prefetch_segments(
+            db,
+            visible_raw_entries,
+            seg_cache,
+            include_dependencies=True,
+            include_details=quality_view,
+        )
         entries = []
         current_claims = {}
-        for entry in raw_entries:
-            if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
-                continue
+        for entry in visible_raw_entries:
             groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view, memo=memo, artifact=True)
             if quality_view and entry["origin"] == "learned" and not groups and entry["status"] != "forgotten":
                 if not any(g.get("learning_revision") == QUALITY_REVISION and
@@ -3402,7 +4038,7 @@ class BusinessMemory:
                 for group, _ in groups:
                     meeting = meetings_by_id.get(group["meeting_id"]) or self._meeting(db, project, group["meeting_id"])
                     for detail in group.get("details", []):
-                        quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache) for ref in detail["quotes"]]
+                        quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache, memo=memo) for ref in detail["quotes"]]
                         if all(quotes) and not contains_credential_instruction(
                                 detail["text"], *(quote["quote"] for quote in quotes)):
                             details.setdefault(_canonical(detail["text"]), {"text": detail["text"], "sources": [
@@ -3423,12 +4059,6 @@ class BusinessMemory:
         reauth_candidates = []
         archive_allowed = bool(recipient_id and config["recipient_id"] == recipient_id
                                and config.get("allow_archive_sources") is True)
-        seg_stats = {
-            r[0]: (int(r[1] or 0), int(r[2] or 0))
-            for r in db.execute(
-                "SELECT meeting_id, COUNT(*), COALESCE(SUM(text_len), 0) FROM wb_segment_meta WHERE type='transcript.final' AND transcript_disputed=0 GROUP BY meeting_id"
-            )
-        }
         for meeting in all_meetings:
             if meeting["state"] not in {"active", "ended"} or meeting.get("mode") == "demo":
                 continue
@@ -3437,10 +4067,8 @@ class BusinessMemory:
             if (recipient_id and source.get("recipient_id") == recipient_id
                     and not source.get("excluded") and source.get("allow_archive_sources") is True):
                 archive_allowed = True
-            raw_job = jobs_by_mid.get(mid)
-            if raw_job is None:
-                raw_job = self._read(db, _JOB, _entry_key(project, mid)) or {}
-            seg_total, transcript_chars = seg_stats.get(mid, (0, 0))
+            raw_job = jobs_by_mid.get(mid) or {}
+            seg_total, _, transcript_chars = seg_stats.get(mid, (0, 0, 0))
             if (recipient_mismatch and meeting["state"] == "ended"
                     and not source.get("excluded") and not source.get("reopen_id") and seg_total > 0):
                 stale_pending = (raw_job.get("recipient_id") == config["recipient_id"]
@@ -3516,12 +4144,14 @@ class BusinessMemory:
                    "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
                    "entries": entries, "sources": sources}
         if expected_version is not None and expected_version == self.store.write_version:
+            raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             with self._view_cache_lock:
                 for stale_k in [k for k, v in self._view_cache.items() if v[0] != expected_version]:
                     self._view_cache.pop(stale_k, None)
-                if len(self._view_cache) >= 16:
-                    self._view_cache.clear()
-                self._view_cache[cache_key] = (expected_version, copy.deepcopy(payload))
+                self._view_cache.pop(cache_key, None)
+                while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:
+                    self._view_cache.pop(next(iter(self._view_cache)))
+                self._view_cache[cache_key] = (expected_version, raw_json)
         return payload
 
     def settings(self, principal, recipient_id):
@@ -3586,31 +4216,104 @@ class BusinessMemory:
             return None
         today, context = _today(), folded(question)
         query_terms = _recall_query_terms(context)
-        by_family, matches = {}, []
-        quality_view = self._quality_trial()
-        rows = db.execute("""SELECT data FROM records WHERE kind=? AND id>=? AND id<?
-            AND json_extract(data,'$.status')='active' AND json_extract(data,'$.meeting_id') IS NULL""",
-                          (_ENTRY, project + ":", project + ";"))
         if not query_terms:
             return None
-        families, topical_families = {}, set()
-        for (encoded,) in rows:
-            entry = json.loads(encoded)
-            if entry["effective_on"] > today or entry.get("superseded_on") and entry["superseded_on"] <= today:
+        by_family, matches = {}, []
+        quality_view = self._quality_trial()
+        prefix, upper = project + ":", project + ";"
+        raw_sql = "SELECT data FROM records WHERE kind='wb_business_memory_entry' AND id>=? AND id<?"
+        scan_sql = """SELECT json_extract(data,
+            '$.subject','$.key','$.aliases','$.status','$.meeting_id',
+            '$.effective_on','$.superseded_on','$.origin','$.quality_only',
+            '$.family_digest','$.scope_digest'),
+            CASE WHEN json_array_length(data,'$.groups')>1
+                      OR coalesce(json_extract(data,'$.groups[0].aliases'),'[]')!=coalesce(json_extract(data,'$.aliases'),'[]')
+                 THEN data END
+            FROM records WHERE kind='wb_business_memory_entry' AND id>=? AND id<?"""
+        cjk_terms = tuple(t for t in query_terms if not t.isascii())
+        ascii_terms = tuple(t for t in query_terms if t.isascii())
+        topical_families = set()
+        for meta_json, extra_raw in db.execute(scan_sql, (prefix, upper)):
+            if extra_raw is None:
+                # Fast precheck on tiny (~180-char) metadata JSON before json.loads
+                # Only subject/key/aliases sit before the digests; digests are pure hex.
+                head = meta_json[:-132] if len(meta_json) > 132 else meta_json
+                hit = False
+                for term in cjk_terms:
+                    if term in head:
+                        hit = True
+                        break
+                if not hit and ascii_terms:
+                    lowered = head.lower()
+                    for term in ascii_terms:
+                        if term in lowered:
+                            hit = True
+                            break
+                    if not hit and _FULLWIDTH_ASCII_RE.search(head):
+                        hit = True
+                if not hit and "\\u" not in head:
+                    continue
+            subj, key, aliases, status, mid, eff_on, sup_on, origin, q_only, fam_d, scope_d = json.loads(meta_json)
+            if (status != "active" or mid is not None
+                    or eff_on > today
+                    or sup_on and sup_on <= today):
                 continue
-            pair = (entry["family_digest"], entry["scope_digest"])
-            families.setdefault(pair, []).append(entry)
-            coarse_terms = " ".join([entry["subject"], entry["key"], *entry["aliases"],
-                                    *(alias for group in entry["groups"] for alias in group.get("aliases", ()))])
+            if not quality_view and q_only and origin == "learned":
+                continue
+            pair = (fam_d, scope_d)
+            if pair in topical_families:
+                continue
+            if extra_raw is not None:
+                entry = json.loads(extra_raw)
+                coarse_terms = " ".join([subj, key, *(aliases or ()),
+                                        *(alias for group in entry["groups"] for alias in group.get("aliases", ()))])
+            else:
+                coarse_terms = " ".join([subj, key, *(aliases or ())])
             if query_terms.intersection(_recall_query_terms(folded(coarse_terms))):
                 topical_families.add(pair)
+        if not topical_families:
+            return None
         # Scope the expensive evidence reads to potentially relevant families,
         # not merely individual ranking hits: their usable siblings still count.
+        candidate_pairs_entries = []
+        if len(topical_families) <= 64:
+            for pair in topical_families:
+                fam_digest, scope_digest = pair
+                for card in self._family_entries(db, project, fam_digest, scope_digest):
+                    if (card["status"] != "active" or card.get("meeting_id") is not None
+                            or card["effective_on"] > today
+                            or card.get("superseded_on") and card["superseded_on"] <= today):
+                        continue
+                    if not quality_view and card.get("quality_only") and card["origin"] == "learned":
+                        continue
+                    candidate_pairs_entries.append((pair, card))
+        else:
+            for (encoded,) in db.execute(raw_sql, (prefix, upper)):
+                card = json.loads(encoded)
+                if (card.get("status") != "active" or card.get("meeting_id") is not None
+                        or card["effective_on"] > today
+                        or card.get("superseded_on") and card["superseded_on"] <= today):
+                    continue
+                if not quality_view and card.get("quality_only") and card["origin"] == "learned":
+                    continue
+                pair = (card["family_digest"], card["scope_digest"])
+                if pair in topical_families:
+                    candidate_pairs_entries.append((pair, card))
+        if not candidate_pairs_entries:
+            return None
+        memo = self._new_memo()
+        candidate_entries = [card for _, card in candidate_pairs_entries]
+        self._prefetch_segments(db, candidate_entries, memo["segments"], include_dependencies=True)
+        if len(candidate_entries) > 200:
+            self._preload_project_validation_caches(db, project, memo, include_snapshots=quality_view)
+        else:
+            self._prefetch_meetings_and_sources(db, project, candidate_entries, memo)
+            self._prefetch_artifact_caches(db, project, candidate_entries, memo)
         tombstones = self._project_rows(db, _FORGOTTEN, project)
-        for pair, entry in ((family, card) for family in topical_families for card in families[family]):
+        for pair, entry in candidate_pairs_entries:
             if contains_credential_instruction(entry["text"], entry["subject"], entry["key"], entry["scope"]):
                 continue
-            groups = self._valid_groups(db, project, entry, config, quality_view=quality_view, artifact=True)
+            groups = self._valid_groups(db, project, entry, config, quality_view=quality_view, memo=memo, artifact=True)
             effective = self._with_supported_fields(entry, groups)
             if effective["effective_on"] > today or not self._may_use(effective, groups, None, tombstones):
                 continue
@@ -3647,15 +4350,17 @@ class BusinessMemory:
             "" if quality_view else
             "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
         )
-        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
-            AND json_extract(data,'$.status')='active'
-            {sql_quality}
+        rows = db.execute(f"""SELECT data FROM records
+            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+              AND substr(id, 1, instr(id, ':') - 1)=?
+              {sql_quality}
             ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+                          (project, _MAX_RECALL_CANDIDATES))
         context = folded(question)
         query_terms = _recall_query_terms(context)
         candidates = []
         qualified_cache = {}
+        memo = self._new_memo()
         for row in rows:
             entry = json.loads(row[0])
             if (entry["meeting_id"] and entry["meeting_id"] != scope
@@ -3667,7 +4372,7 @@ class BusinessMemory:
             if entry["id"] in qualified_cache:
                 return qualified_cache[entry["id"]]
             valid = [(group, quotes) for group, quotes in self._valid_groups(
-                db, project, entry, config, quality_view=quality_view) if group["effective_on"] <= today]
+                db, project, entry, config, quality_view=quality_view, memo=memo) if group["effective_on"] <= today]
             groups = []
             for group, quotes in valid:
                 mid = group["meeting_id"]
@@ -3684,12 +4389,17 @@ class BusinessMemory:
             return ok, effective, groups
 
         canonical_expansions = []
+        term_hits = []
         for entry in candidates:
             if entry["kind"] != "term":
                 continue
             score, term_hit = _recall_match(entry, context, query_terms)
-            if not score or not term_hit:
-                continue
+            if score and term_hit:
+                term_hits.append(entry)
+        if term_hits:
+            self._prefetch_meetings_and_sources(db, project, term_hits, memo)
+            self._prefetch_segments(db, term_hits, memo["segments"], include_dependencies=False)
+        for entry in term_hits:
             ok, effective, _ = validate_entry(entry)
             if not ok:
                 continue
@@ -3716,11 +4426,18 @@ class BusinessMemory:
         expanded_context = folded(" ".join((question, *canonical_expansions))) if canonical_expansions else context
         expanded_terms = _recall_query_terms(expanded_context) if canonical_expansions else query_terms
 
-        entries_by_meeting = {}
+        scored_candidates = []
         for entry in candidates:
-            score, term_hit = _recall_match(entry, expanded_context, expanded_terms)
-            if not score:
-                continue
+            score, _ = _recall_match(entry, expanded_context, expanded_terms)
+            if score:
+                scored_candidates.append((score, entry))
+        if scored_candidates:
+            unvalidated = [entry for _, entry in scored_candidates if entry["id"] not in qualified_cache]
+            if unvalidated:
+                self._prefetch_meetings_and_sources(db, project, unvalidated, memo)
+                self._prefetch_segments(db, unvalidated, memo["segments"], include_dependencies=False)
+        entries_by_meeting = {}
+        for score, entry in scored_candidates:
             ok, effective, groups = validate_entry(entry)
             if not ok:
                 continue
@@ -3773,13 +4490,13 @@ class BusinessMemory:
             "" if quality_view else
             "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
         )
-        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
-            AND json_extract(data,'$.status')='active'
-            {sql_quality}
+        rows = db.execute(f"""SELECT data FROM records
+            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+              AND substr(id, 1, instr(id, ':') - 1)=?
+              {sql_quality}
             ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
-        by_kind = {"rule": [], "verification": [], "term": []}
-        seen = set()
+                          (project, _MAX_RECALL_CANDIDATES))
+        candidates = []
         for row in rows:
             entry = json.loads(row[0])
             if (entry["meeting_id"] and entry["meeting_id"] != meeting_id
@@ -3787,8 +4504,16 @@ class BusinessMemory:
                 continue
             if not any(g["meeting_id"] == meeting_id and g["effective_on"] <= today for g in entry["groups"]):
                 continue
+            candidates.append(entry)
+        memo = self._new_memo()
+        if candidates:
+            self._prefetch_meetings_and_sources(db, project, candidates, memo)
+            self._prefetch_segments(db, candidates, memo["segments"], include_dependencies=False)
+        by_kind = {"rule": [], "verification": [], "term": []}
+        seen = set()
+        for entry in candidates:
             valid = [(group, quotes) for group, quotes in self._valid_groups(
-                db, project, entry, config, quality_view=quality_view) if group["effective_on"] <= today]
+                db, project, entry, config, quality_view=quality_view, memo=memo) if group["effective_on"] <= today]
             groups = [(group, quotes) for group, quotes in valid if group["meeting_id"] == meeting_id]
             effective = self._with_supported_fields(entry, groups)
             if (effective["effective_on"] > today or not self._qualified(entry, groups)
@@ -3827,20 +4552,28 @@ class BusinessMemory:
             "" if quality_view else
             "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
         )
-        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
-            AND json_extract(data,'$.status')='active'
-            AND json_extract(data,'$.origin')='corrected'
-            {sql_quality}
+        rows = db.execute(f"""SELECT data FROM records
+            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+              AND substr(id, 1, instr(id, ':') - 1)=?
+              AND json_extract(data,'$.origin')='corrected'
+              {sql_quality}
             ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
-        terms, seen = [], set()
+                          (project, _MAX_RECALL_CANDIDATES))
+        candidates = []
         for row in rows:
             entry = json.loads(row[0])
             if entry["superseded_on"] and entry["superseded_on"] <= today:
                 continue
+            candidates.append(entry)
+        memo = self._new_memo()
+        if candidates:
+            self._prefetch_meetings_and_sources(db, project, candidates, memo)
+            self._prefetch_segments(db, candidates, memo["segments"], include_dependencies=False)
+        terms, seen = [], set()
+        for entry in candidates:
             groups = [
                 (group, quotes)
-                for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view)
+                for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view, memo=memo)
                 if group["effective_on"] <= today
             ]
             effective = self._with_supported_fields(entry, groups)
@@ -3889,12 +4622,14 @@ class BusinessMemory:
         context, day = folded(question), datetime.fromtimestamp(as_of).date().isoformat()
         query_terms = _recall_query_terms(context)
         choices, anchor_hits = {}, []
-        rows = db.execute("""SELECT data FROM records WHERE kind=? AND id>? AND id<?
-            AND json_extract(data,'$.status')='active'
-            AND json_extract(data,'$.origin')='learned'
+        rows = db.execute("""SELECT data FROM records
+            WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+              AND substr(id, 1, instr(id, ':') - 1)=?
+              AND json_extract(data,'$.origin')='learned'
             ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
-                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+                          (project, _MAX_RECALL_CANDIDATES))
         candidates, validated_cache = [], {}
+        memo = self._new_memo()
         for row in rows:
             entry = json.loads(row[0])
             if (entry["meeting_id"] and entry["meeting_id"] != scope) or (
@@ -3906,7 +4641,7 @@ class BusinessMemory:
             if entry["id"] in validated_cache:
                 return validated_cache[entry["id"]]
             groups, bindings, group_bindings = [], {}, []
-            for group, quotes in self._valid_groups(db, project, entry, config, quality_view=True):
+            for group, quotes in self._valid_groups(db, project, entry, config, quality_view=True, memo=memo):
                 mid = group["meeting_id"]
                 published_at = group.get("published_at")
                 if (group.get("review_pipeline") != REVIEW_PIPELINE or published_at is None
@@ -4054,6 +4789,8 @@ class BusinessMemory:
                 require(entry["status"] == "forgotten", "这条记忆仍可用", 409)
                 self._delete(db, _FORGOTTEN, key)
                 self._delete(db, _ENTRY, key)
+                self._sync_seg_ref(db, project, entry_id, None)
+                db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?", (project, entry_id))
                 self._bump_memory(db, project)
                 return
             require(entry["status"] != "forgotten", "请先允许重新学习", 409)
@@ -4125,84 +4862,96 @@ class BusinessMemory:
             return {}
         deadline = time.monotonic() + _MATCH_SECONDS
         try:
-            with closing(sqlite3.connect(self.store.path.as_uri() + "?mode=ro", uri=True, timeout=0.008)) as db:
+            with self.store.read_transaction() as db:
+                db.execute("PRAGMA busy_timeout=8")
                 db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
-                db.execute("BEGIN")
-                project = actor["project_id"]
-                self.store._acl(db, actor, project, {"agent"})
-                context = self._selection_context(db, project, meeting, recipient_id)
-                if not context:
-                    return {}
-                config, current, as_of = context
-                prefixes = _recent_pairs(_canonical(text), 800)
-                rows = db.execute("""SELECT DISTINCT entry_id FROM wb_business_memory_terms
-                    WHERE project=? AND prefix IN (SELECT value FROM json_each(?))
-                    LIMIT ?""", (project, json.dumps(prefixes), _MAX_MATCH_CANDIDATES + 1)).fetchall()
-                if len(rows) > _MAX_MATCH_CANDIDATES:
-                    return {}
-                tombstones = self._project_rows(db, _FORGOTTEN, project)
-                matched = []
-                for (entry_id,) in rows:
-                    if time.monotonic() >= deadline:
+                try:
+                    project = actor["project_id"]
+                    self.store._acl(db, actor, project, {"agent"})
+                    context = self._selection_context(db, project, meeting, recipient_id)
+                    if not context:
                         return {}
-                    entry = self._read(db, _ENTRY, _entry_key(project, entry_id))
-                    if not entry or not self._in_period(entry, current, as_of):
-                        continue
-                    groups = [(group, quotes) for group, quotes in self._valid_groups(
-                        db, project, entry, config, before=current["created_at"]) if group["grounded"]]
-                    entry = self._with_supported_fields(entry, groups)
-                    if not self._in_period(entry, current, as_of):
-                        continue
-                    direct = self._match_entry(entry, text, current["id"])
-                    if direct is None:
-                        continue
-                    if not self._may_use(entry, groups, current["id"], tombstones):
-                        continue
-                    matched.append((entry, groups, direct))
-                direct_subjects = {_canonical(item["subject"]) for item, _, direct in matched if direct}
-                subjects = direct_subjects or {_canonical(item["subject"]) for item, _, _ in matched}
-                if len(subjects) != 1:
-                    return {}
-                matched = [(entry, groups) for entry, groups, _ in matched if _canonical(entry["subject"]) in subjects]
-                families = {}
-                for entry, groups in matched:
-                    families.setdefault(self._family(entry), []).append((entry, groups))
-                allowed, conflicts = [], []
-                for alternatives in families.values():
-                    local = [row for row in alternatives if row[0]["meeting_id"] == current["id"]]
-                    alternatives = local or alternatives
-                    claims = {_claim_text(entry["text"]) for entry, _ in alternatives}
-                    if len(claims) > 1:
-                        conflicts.extend({"id": entry["id"], "version": entry["version"]}
-                                         for entry, _ in alternatives)
-                        continue
-                    allowed.append(max(alternatives, key=lambda row: (row[0]["pinned"], row[0]["effective_on"])))
-                entries, refs, history = [], {}, []
-                remaining = _MAX_CONTEXT_CHARS
-                for entry, groups in sorted(allowed, key=lambda row: (not row[0]["pinned"], row[0]["key"])):
-                    if time.monotonic() >= deadline:
+                    config, current, as_of = context
+                    prefixes = _recent_pairs(_canonical(text), 800)
+                    rows = db.execute("""SELECT DISTINCT t.entry_id FROM json_each(?) AS p
+                        CROSS JOIN wb_business_memory_terms AS t ON t.project=? AND t.prefix=p.value
+                        LIMIT ?""", (json.dumps(prefixes), project, _MAX_MATCH_CANDIDATES + 1)).fetchall()
+                    if len(rows) > _MAX_MATCH_CANDIDATES:
                         return {}
-                    if detection and (not self._qualified_for_detection(entry, groups) or not _has(entry["key"], text)):
-                        continue
-                    view = self._plain(entry)
-                    length = sum(len(view[key]) for key in ("subject", "key", "scope", "text"))
-                    if len(entries) == _MAX_MATCH_ENTRIES or length > remaining:
-                        continue
-                    entries.append(view)
-                    remaining -= length
-                    refs[entry["id"]] = [self._dependency(quote) for _, quotes in groups for quote in quotes]
-                    if not detection and config["history"]:
-                        for _, quotes in groups:
-                            for quote in quotes:
-                                if len(history) < 2 and len(quote["quote"]) <= remaining:
-                                    history.append(quote)
-                                    remaining -= len(quote["quote"])
-                if time.monotonic() >= deadline or not (entries or conflicts):
-                    return {}
-                return {"epoch": config["epoch"], "memory_revision": config.get("memory_revision", ""),
-                        "recipient_id": recipient_id, "meeting_id": current["id"], "detection": detection,
-                        "permission": self._permission(current), "entries": entries, "references": refs,
-                        "conflicts": conflicts, "history_references": history}
+                    tombstones = self._project_rows(db, _FORGOTTEN, project)
+                    memo = self._new_memo()
+                    cand_entries = [
+                        entry for entry in self._read_entries(db, project, [eid for (eid,) in rows])
+                        if self._in_period(entry, current, as_of)
+                    ]
+                    if cand_entries:
+                        self._prefetch_meetings_and_sources(db, project, cand_entries, memo)
+                        self._prefetch_segments(db, cand_entries, memo["segments"], include_dependencies=False)
+                    matched = []
+                    for entry in cand_entries:
+                        if time.monotonic() >= deadline:
+                            return {}
+                        groups = [(group, quotes) for group, quotes in self._valid_groups(
+                            db, project, entry, config, before=current["created_at"], memo=memo) if group["grounded"]]
+                        entry = self._with_supported_fields(entry, groups)
+                        if not self._in_period(entry, current, as_of):
+                            continue
+                        direct = self._match_entry(entry, text, current["id"])
+                        if direct is None:
+                            continue
+                        if not self._may_use(entry, groups, current["id"], tombstones):
+                            continue
+                        matched.append((entry, groups, direct))
+                    direct_subjects = {_canonical(item["subject"]) for item, _, direct in matched if direct}
+                    subjects = direct_subjects or {_canonical(item["subject"]) for item, _, _ in matched}
+                    if len(subjects) != 1:
+                        return {}
+                    matched = [(entry, groups) for entry, groups, _ in matched if _canonical(entry["subject"]) in subjects]
+                    families = {}
+                    for entry, groups in matched:
+                        families.setdefault(self._family(entry), []).append((entry, groups))
+                    allowed, conflicts = [], []
+                    for alternatives in families.values():
+                        local = [row for row in alternatives if row[0]["meeting_id"] == current["id"]]
+                        alternatives = local or alternatives
+                        claims = {_claim_text(entry["text"]) for entry, _ in alternatives}
+                        if len(claims) > 1:
+                            conflicts.extend({"id": entry["id"], "version": entry["version"]}
+                                             for entry, _ in alternatives)
+                            continue
+                        allowed.append(max(alternatives, key=lambda row: (row[0]["pinned"], row[0]["effective_on"])))
+                    entries, refs, history = [], {}, []
+                    remaining = _MAX_CONTEXT_CHARS
+                    for entry, groups in sorted(allowed, key=lambda row: (not row[0]["pinned"], row[0]["key"])):
+                        if time.monotonic() >= deadline:
+                            return {}
+                        if detection and (not self._qualified_for_detection(entry, groups) or not _has(entry["key"], text)):
+                            continue
+                        view = self._plain(entry)
+                        length = sum(len(view[key]) for key in ("subject", "key", "scope", "text"))
+                        if len(entries) == _MAX_MATCH_ENTRIES or length > remaining:
+                            continue
+                        entries.append(view)
+                        remaining -= length
+                        refs[entry["id"]] = [self._dependency(quote) for _, quotes in groups for quote in quotes]
+                        if not detection and config["history"]:
+                            for _, quotes in groups:
+                                for quote in quotes:
+                                    if len(history) < 2 and len(quote["quote"]) <= remaining:
+                                        history.append(quote)
+                                        remaining -= len(quote["quote"])
+                    if time.monotonic() >= deadline or not (entries or conflicts):
+                        return {}
+                    return {"epoch": config["epoch"], "memory_revision": config.get("memory_revision", ""),
+                            "recipient_id": recipient_id, "meeting_id": current["id"], "detection": detection,
+                            "permission": self._permission(current), "entries": entries, "references": refs,
+                            "conflicts": conflicts, "history_references": history}
+                finally:
+                    db.set_progress_handler(None, 0)
+                    try:
+                        db.execute("PRAGMA busy_timeout=10000")
+                    except sqlite3.Error:
+                        pass
         except (sqlite3.OperationalError, LiveError):
             return {}
 
@@ -4226,11 +4975,12 @@ class BusinessMemory:
                 and (not selection["history_references"] or config["history"] and not detection), message, 409)
         all_dependencies = []
         tombstones = self._project_rows(db, _FORGOTTEN, project)
+        memo = self._new_memo()
         for selected in selection["entries"]:
             entry = self._read(db, _ENTRY, _entry_key(project, selected["id"]))
             require(entry, message, 409)
             groups = [(group, quotes) for group, quotes in self._valid_groups(
-                db, project, entry, config, before=meeting["created_at"]) if group["grounded"]]
+                db, project, entry, config, before=meeting["created_at"], memo=memo) if group["grounded"]]
             entry = self._with_supported_fields(entry, groups)
             require(self._plain(entry) == selected and self._in_period(entry, meeting, as_of), message, 409)
             dependencies = [self._dependency(quote) for _, quotes in groups for quote in quotes]
@@ -4244,12 +4994,13 @@ class BusinessMemory:
     def public_entries(self, db, project, selection):
         """Resolve model inputs to local details, including still-valid evidence links."""
         config = self._config(db, project)
+        memo = self._new_memo()
         entries = []
         for name in ("entries", "conflicts"):
             for selected in selection.get(name, []):
                 entry = self._read(db, _ENTRY, _entry_key(project, selected["id"]))
                 if entry and entry["version"] == selected["version"]:
-                    groups = self._valid_groups(db, project, entry, config)
+                    groups = self._valid_groups(db, project, entry, config, memo=memo)
                     view = self._present(entry, groups, as_of=_today())
                     if view["text"] and self._whole_artifact_supported(entry, groups):
                         if name == "conflicts":

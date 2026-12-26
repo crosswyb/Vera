@@ -1,5 +1,6 @@
 """Live Pass-2 ASR transcript refinement with strict deterministic safety guardrails."""
 
+import json
 import re
 import unicodedata
 from datetime import datetime
@@ -191,9 +192,46 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, on_devi
     -> (3) meeting title proper tokens -> (4) active non-trial BusinessMemory entries
     -> (5) common tech hotwords. The text refiner uses only (3) and (5).
     """
+    is_real_scope = meeting.get("data_scope", "real") == "real"
+    project_id = meeting.get("project_id")
+    meeting_id = meeting.get("id")
+    title = str(meeting.get("title") or "")
+    custom_hotwords = ()
+    if on_device and is_real_scope:
+        provider_settings = getattr(wb, "provider_settings", None)
+        if provider_settings is not None:
+            try:
+                custom_hotwords = tuple(getattr(provider_settings.current.speech, "custom_hotwords", ()))
+            except Exception:
+                custom_hotwords = ()
+
+    today = datetime.now().date().isoformat()
+    bm = getattr(wb, "business_memory", None)
+    cache_key = None
+    if bm is not None and hasattr(bm, "_hotwords_cache") and hasattr(bm, "_hotwords_cache_lock"):
+        try:
+            bm_epoch = bm._hotwords_epoch(db) if (on_device and is_real_scope) else ""
+            cache_key = (
+                project_id, meeting_id, title, is_real_scope,
+                limit, max_bytes, on_device, custom_hotwords, today, bm_epoch,
+            )
+            with bm._hotwords_cache_lock:
+                cached = bm._hotwords_cache.get(cache_key)
+                if cached is not None:
+                    return list(cached)
+        except Exception:
+            cache_key = None
+
     terms = []
     seen = set()
     used_bytes = 0
+
+    def saturated():
+        if len(terms) >= limit:
+            return True
+        if max_bytes is not None and used_bytes + (3 if terms else 0) + 2 > max_bytes:
+            return True
+        return False
 
     def add(value):
         nonlocal used_bytes
@@ -221,91 +259,180 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, on_devi
         terms.append(v)
         used_bytes += sep_bytes + term_bytes
 
-    is_real_scope = meeting.get("data_scope", "real") == "real"
     if on_device and is_real_scope:
-        provider_settings = getattr(wb, "provider_settings", None)
-        if provider_settings is not None:
-            try:
-                for term in getattr(provider_settings.current.speech, "custom_hotwords", ()):
-                    add(term)
-            except Exception:
-                pass
-    if on_device and is_real_scope and hasattr(wb, "memory_preferences"):
+        for term in custom_hotwords:
+            add(term)
+    if on_device and is_real_scope and hasattr(wb, "memory_preferences") and not saturated():
         try:
-            state = wb.memory_preferences._read(db, meeting["project_id"])
+            state = wb.memory_preferences._read(db, project_id)
             for rule in state.get("rules", ()):
                 if rule.get("kind") in {"alias", "term"}:
                     add(rule.get("value"))
+                    if saturated():
+                        break
         except Exception:
             pass
 
-    title_tokens = _extract_title_hotword_tokens(meeting.get("title"))
-    for token in title_tokens:
-        add(token)
+    title_tokens = _extract_title_hotword_tokens(title)
+    if not saturated():
+        for token in title_tokens:
+            add(token)
+            if saturated():
+                break
 
-    if on_device and is_real_scope and hasattr(wb, "business_memory"):
+    if on_device and is_real_scope and bm is not None and not saturated():
         try:
-            project_id = meeting["project_id"]
-            config = wb.business_memory._config(db, project_id)
+            config = bm._config(db, project_id)
             if config.get("enabled"):
-                today = datetime.now().date().isoformat()
                 seen_entry_ids = set()
-                entries = []
-                for entry in wb.business_memory._project_rows(db, "wb_business_memory_entry", project_id):
-                    eid = entry.get("id")
+                title_needles = [t.lower() for t in title_tokens if len(t) >= 2]
+                candidates = []
+                idx = 0
+
+                def _consider_meta(row_id, meta_json, has_groups):
+                    nonlocal idx
+                    (eid, status, state, q_only, entry_mid, ignored, sup_by, sup_on,
+                     eff_on, subj, scope, aliases, pinned, origin, kind, key) = json.loads(meta_json)
+                    if eid and eid in seen_entry_ids:
+                        return
                     if eid:
                         seen_entry_ids.add(eid)
-                    entries.append(entry)
-                for entry in wb.store._all(db, "wb_business_memory_entry"):
-                    if entry.get("project_id") == project_id and entry.get("id") not in seen_entry_ids:
-                        entries.append(entry)
-                title_needles = [t.lower() for t in title_tokens if len(t) >= 2]
-                qualified_entries = []
-                for idx, entry in enumerate(entries):
-                    status = entry.get("status") or entry.get("state")
-                    if status != "active" or entry.get("quality_only"):
-                        continue
-                    if entry.get("meeting_id") and entry["meeting_id"] != meeting["id"]:
-                        continue
-                    if meeting["id"] in (entry.get("ignored_meetings") or ()):
-                        continue
-                    if entry.get("superseded_by") or (entry.get("superseded_on") and entry["superseded_on"] <= today):
-                        continue
-                    if entry.get("effective_on") and entry["effective_on"] > today:
-                        continue
-                    if entry.get("origin") != "manual" and "groups" in entry:
-                        groups = wb.business_memory._valid_groups(db, project_id, entry, config, local_preview=True)
-                        if not wb.business_memory._qualified(entry, groups):
-                            continue
-                    hay = " ".join([
-                        str(entry.get("subject") or ""),
-                        str(entry.get("scope") or ""),
-                        *(str(a or "") for a in (entry.get("aliases") or ())),
-                    ]).lower()
-                    title_hit = any(tok in hay for tok in title_needles) if title_needles else False
-                    qualified_entries.append((
-                        -int(title_hit),
-                        -int(bool(entry.get("pinned"))),
-                        -int(entry.get("origin") in {"manual", "corrected"}),
-                        idx,
-                        entry,
-                    ))
-                qualified_entries.sort(key=lambda item: item[:4])
-                for _, _, _, _, entry in qualified_entries:
-                    subj = str(entry.get("subject") or "").strip()
-                    if 2 <= len(subj) <= 24 and not _PUNCT_SPACE_RE.search(subj):
-                        add(subj)
-                    if entry.get("kind") == "term" and _is_hotword_eligible_term_key(entry.get("key")):
-                        add(entry.get("key"))
-                    for alias in entry.get("aliases") or ():
+                    if (status or state) != "active" or q_only:
+                        return
+                    if entry_mid and entry_mid != meeting_id:
+                        return
+                    if ignored and meeting_id in ignored:
+                        return
+                    if sup_by or (sup_on and sup_on <= today):
+                        return
+                    if eff_on and eff_on > today:
+                        return
+                    out = []
+                    subj_s = str(subj or "").strip()
+                    if 2 <= len(subj_s) <= 24 and not _PUNCT_SPACE_RE.search(subj_s):
+                        out.append(subj_s)
+                    if kind == "term" and _is_hotword_eligible_term_key(key):
+                        out.append(str(key or "").strip())
+                    for alias in aliases or ():
                         alias_str = str(alias or "").strip()
                         if 2 <= len(alias_str) <= 24 and not _PUNCT_SPACE_RE.search(alias_str):
-                            add(alias_str)
+                            out.append(alias_str)
+                    if not out:
+                        idx += 1
+                        return
+                    if title_needles:
+                        hay = " ".join([
+                            str(subj or ""),
+                            str(scope or ""),
+                            *(str(a or "") for a in (aliases or ())),
+                        ]).lower()
+                        title_hit = any(tok in hay for tok in title_needles)
+                    else:
+                        title_hit = False
+                    candidates.append((
+                        -int(title_hit),
+                        -int(bool(pinned)),
+                        -int(origin in {"manual", "corrected"}),
+                        idx,
+                        row_id,
+                        origin,
+                        bool(has_groups),
+                        out,
+                    ))
+                    idx += 1
+
+                meta_expr = """json_extract(data,
+                    '$.id','$.status','$.state','$.quality_only','$.meeting_id',
+                    '$.ignored_meetings','$.superseded_by','$.superseded_on','$.effective_on',
+                    '$.subject','$.scope','$.aliases','$.pinned','$.origin','$.kind','$.key'),
+                    json_type(data,'$.groups') IS NOT NULL"""
+                prefix, upper = project_id + ":", project_id + ";"
+                for row_id, meta_json, has_groups in db.execute(
+                    f"SELECT id, {meta_expr} FROM records WHERE kind='wb_business_memory_entry' AND id>=? AND id<?",
+                    (prefix, upper),
+                ):
+                    _consider_meta(row_id, meta_json, has_groups)
+                for row_id, meta_json, has_groups in db.execute(
+                    f"""SELECT id, {meta_expr} FROM records
+                        WHERE kind='wb_business_memory_entry' AND instr(id, ':')=0
+                          AND json_extract(data,'$.project_id')=?""",
+                    (project_id,),
+                ):
+                    _consider_meta(row_id, meta_json, has_groups)
+                candidates.sort(key=lambda item: item[:4])
+                memo = bm._new_memo()
+
+                def _has_fitting_term(entry_terms):
+                    if not entry_terms:
+                        return False
+                    rem = (max_bytes - used_bytes - (3 if terms else 0)) if max_bytes is not None else None
+                    for raw_term in entry_terms:
+                        if rem is not None and len(raw_term) > rem:
+                            continue
+                        norm = unicodedata.normalize("NFC", raw_term).strip()
+                        if not (2 <= len(norm) <= 32) or norm.lower() in seen:
+                            continue
+                        if rem is None or len(norm.encode("utf-8")) <= rem:
+                            return True
+                    return False
+
+                wave_size = 32
+                idx_pos = 0
+                total_candidates = len(candidates)
+                while idx_pos < total_candidates and not saturated():
+                    wave = []
+                    while idx_pos < total_candidates and len(wave) < wave_size:
+                        _, _, _, _, row_id, origin, has_groups, entry_terms = candidates[idx_pos]
+                        idx_pos += 1
+                        if _has_fitting_term(entry_terms):
+                            wave.append((row_id, origin, has_groups, entry_terms))
+                    if not wave:
+                        break
+                    val_row_ids = [rid for rid, origin, has_groups, _ in wave if origin != "manual" and has_groups]
+                    full_by_rid = {}
+                    if val_row_ids:
+                        placeholders = ",".join("?" for _ in val_row_ids)
+                        for rid, raw in db.execute(
+                            f"SELECT id, data FROM records WHERE kind='wb_business_memory_entry' AND id IN ({placeholders})",
+                            val_row_ids,
+                        ):
+                            full_by_rid[rid] = json.loads(raw)
+                        need_val = list(full_by_rid.values())
+                        if need_val:
+                            bm._prefetch_meetings_and_sources(db, project_id, need_val, memo)
+                            bm._prefetch_segments(db, need_val, memo["segments"], include_dependencies=False)
+                    for row_id, origin, has_groups, entry_terms in wave:
+                        if saturated():
+                            break
+                        if not _has_fitting_term(entry_terms):
+                            continue
+                        if origin != "manual" and has_groups:
+                            entry = full_by_rid.get(row_id)
+                            if entry is None:
+                                continue
+                            groups = bm._valid_groups(db, project_id, entry, config, local_preview=True, memo=memo)
+                            if not bm._qualified(entry, groups):
+                                continue
+                        for term in entry_terms:
+                            add(term)
         except Exception:
             pass
 
-    for token in COMMON_TECH_HOTWORDS:
-        add(token)
+    if not saturated():
+        for token in COMMON_TECH_HOTWORDS:
+            add(token)
+            if saturated():
+                break
+
+    if cache_key is not None and bm is not None:
+        try:
+            with bm._hotwords_cache_lock:
+                bm._hotwords_cache.pop(cache_key, None)
+                while len(bm._hotwords_cache) >= 32:
+                    bm._hotwords_cache.pop(next(iter(bm._hotwords_cache)))
+                bm._hotwords_cache[cache_key] = tuple(terms)
+        except Exception:
+            pass
     return terms
 
 
