@@ -73,7 +73,8 @@ class FeishuMeetingIntegration(unittest.TestCase):
     def test_local_saved_research_is_delivered_during_meeting(self):
         self.configure()
         worker = self.app.extensions['feishu_worker']
-        worker.poll_interval = 0.02
+        # A timeout cannot rescue missed enqueue notifications during this test.
+        worker.poll_interval = 60
         worker.start()
         self.addCleanup(worker.close)
         meeting = self.wb.create(self.owner, NewMeeting(title='合成飞书验收', data_scope='synthetic'))
@@ -88,7 +89,7 @@ class FeishuMeetingIntegration(unittest.TestCase):
             jobs = self.client.get(self.base + 'settings', headers=self.headers).json['jobs']
             if jobs and jobs[0]['state'] == 'sent':
                 break
-            time.sleep(.05)
+            time.sleep(.005)
         self.assertEqual(jobs[0]['state'], 'sent')
         self.assertEqual(len(self.cli.created), 1)
         self.assertIn(result['brief']['short_answer'], self.cli.created[0][2])

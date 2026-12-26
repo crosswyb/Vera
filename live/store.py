@@ -6,6 +6,7 @@ re-enter through a lease, meeting generation and field-version check.
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -131,6 +132,7 @@ class LiveStore:
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
+        self._commit_notifications = {}
         self._auth_cache_version = -1
         self._auth_cache = {}
         self._member_acl_cache = {}
@@ -533,6 +535,10 @@ class LiveStore:
         except sqlite3.Error:
             pass
 
+    def notify_after_commit(self, db, callback):
+        """Wake a local worker after its outbox row is visible on a new connection."""
+        self._commit_notifications.setdefault(db, set()).add(callback)
+
     @contextmanager
     def transaction(self):
         db, poolable = self._acquire_conn(write=True)
@@ -567,6 +573,7 @@ class LiveStore:
                 reusable = False
             raise
         finally:
+            notifications = self._commit_notifications.pop(db, ())
             if speaker_fence is not None:
                 speaker_fence.end(db)
             if minutes_fence is not None:
@@ -577,6 +584,13 @@ class LiveStore:
                 except sqlite3.Error:
                     reusable = False
             self._release_conn(db, write=True, reusable=reusable)
+        # Exceptions (including a failed COMMIT) skip this block. A failed
+        # wakeup cannot turn an already committed save into an apparent failure.
+        for notify in notifications:
+            try:
+                notify()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Worker wakeup failed: %s", type(exc).__name__)
 
     @contextmanager
     def read_transaction(self, *, fenced=False):
