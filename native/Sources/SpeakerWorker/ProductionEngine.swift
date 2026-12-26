@@ -636,16 +636,22 @@ private func compactDominantSpeech(
 
 private func normalizeVector(_ v: [Float]) -> [Float]? {
     guard !v.isEmpty, v.allSatisfy(\.isFinite) else { return nil }
-    let norm = sqrt(v.reduce(0.0) { $0 + Double($1) * Double($1) })
+    var sq: Float = 0
+    vDSP_svesq(v, 1, &sq, vDSP_Length(v.count))
+    let norm = sqrt(Double(sq))
     guard norm.isFinite && norm > 1e-8 else { return nil }
-    return v.map { Float(Double($0) / norm) }
+    var inv = Float(1.0 / norm)
+    var out = [Float](repeating: 0, count: v.count)
+    vDSP_vsmul(v, 1, &inv, &out, 1, vDSP_Length(v.count))
+    return out
 }
 
 private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Double {
     guard a.count == b.count else { return -1.0 }
-    var dot = 0.0
-    for i in 0..<a.count { dot += Double(a[i]) * Double(b[i]) }
-    return dot
+    if a.isEmpty { return 0.0 }
+    var dot: Float = 0
+    vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(a.count))
+    return Double(dot)
 }
 
 private final class Community1Embedder {
@@ -1451,45 +1457,54 @@ private final class OfflineSpeakerClusterer {
     }
 
     private static func unitNormalized(_ v: [Float]) -> [Double] {
+        guard !v.isEmpty else { return [] }
+        var dVec = [Double](repeating: 0.0, count: v.count)
+        vDSP_vspdp(v, 1, &dVec, 1, vDSP_Length(v.count))
         var sq = 0.0
-        for x in v {
-            let d = Double(x)
-            sq += d * d
-        }
+        vDSP_svesqD(dVec, 1, &sq, vDSP_Length(dVec.count))
         let norm = sqrt(sq)
         if norm <= 1e-12 {
             return [Double](repeating: 0.0, count: v.count)
         }
-        let inv = 1.0 / norm
-        return v.map { Double($0) * inv }
+        var inv = 1.0 / norm
+        var out = [Double](repeating: 0.0, count: v.count)
+        vDSP_vsmulD(dVec, 1, &inv, &out, 1, vDSP_Length(v.count))
+        return out
     }
 
     private static func dotProduct(_ a: [Double], _ b: [Double]) -> Double {
         let n = min(a.count, b.count)
+        if n == 0 { return 0.0 }
         var s = 0.0
-        for i in 0..<n { s += a[i] * b[i] }
+        vDSP_dotprD(a, 1, b, 1, &s, vDSP_Length(n))
         return s
     }
 
     private static func l2Normalize(_ v: [Double]) -> [Double] {
+        guard !v.isEmpty else { return v }
         var sq = 0.0
-        for x in v { sq += x * x }
+        vDSP_svesqD(v, 1, &sq, vDSP_Length(v.count))
         let norm = sqrt(sq)
         if norm <= 1e-12 { return v }
-        let inv = 1.0 / norm
-        return v.map { $0 * inv }
+        var inv = 1.0 / norm
+        var out = [Double](repeating: 0.0, count: v.count)
+        vDSP_vsmulD(v, 1, &inv, &out, 1, vDSP_Length(v.count))
+        return out
     }
 
     /// Returns `[origIndex: groupID]` sorted descending by cluster size (`g1` = primary speaker).
     /// Items pruned as noisy/mixed singletons are omitted (caller marks them `unresolved`).
-    func cluster(_ items: [InputItem]) -> [Int: String] {
+    func cluster(_ inputs: [InputItem]) -> [Int: String] {
+        // A shorter row must never be copied with another row's length or
+        // attributed to a speaker. Malformed rows stay unresolved.
+        guard let dim = inputs.first(where: { !$0.embedding.isEmpty })?.embedding.count else { return [:] }
+        let items = inputs.filter { $0.embedding.count == dim && $0.embedding.allSatisfy(\.isFinite) }
         guard !items.isEmpty else { return [:] }
         if items.count == 1 {
             return [items[0].origIndex: "g1"]
         }
 
         let unitVecs = items.map { Self.unitNormalized($0.embedding) }
-        let dim = unitVecs[0].count
 
         // Initialize base clusters; for very large meetings (> 1,500 embedded segments),
         // pre-compress tight pairs (>= 0.78) so exact average-linkage AHC stays < 300 ms.
@@ -1549,46 +1564,99 @@ private final class OfflineSpeakerClusterer {
 
         let mCount = members.count
         var sumDot = [Double](repeating: 0.0, count: mCount * mCount)
-        for i in 0..<mCount {
-            let si = sums[i]
-            sumDot[i * mCount + i] = Self.dotProduct(si, si)
-            if i + 1 < mCount {
-                for j in (i + 1)..<mCount {
-                    let val = Self.dotProduct(si, sums[j])
-                    sumDot[i * mCount + j] = val
-                    sumDot[j * mCount + i] = val
-                }
-            }
-        }
-
-        var active = Array(0..<mCount)
-        while active.count > 1 {
-            var bestSim = -2.0
-            var bestAI = 0
-            var bestBI = 1
-            let activeCount = active.count
-            for ai in 0..<(activeCount - 1) {
-                let a = active[ai]
-                let rowBase = a * mCount
-                let sa = Double(sizes[a])
-                for bi in (ai + 1)..<activeCount {
-                    let b = active[bi]
-                    let avgSim = sumDot[rowBase + b] / (sa * Double(sizes[b]))
-                    if avgSim > bestSim {
-                        bestSim = avgSim
-                        bestAI = ai
-                        bestBI = bi
+        if dim > 0 {
+            var flatSums = [Double](repeating: 0.0, count: mCount * dim)
+            for i in 0..<mCount {
+                let rowOffset = i * dim
+                sums[i].withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        flatSums.withUnsafeMutableBufferPointer { dst in
+                            dst.baseAddress!.advanced(by: rowOffset).update(from: base, count: dim)
+                        }
                     }
                 }
             }
-            if bestSim < threshold {
+            var flatSumsT = [Double](repeating: 0.0, count: dim * mCount)
+            vDSP_mtransD(flatSums, 1, &flatSumsT, 1, vDSP_Length(dim), vDSP_Length(mCount))
+            vDSP_mmulD(
+                flatSums, 1,
+                flatSumsT, 1,
+                &sumDot, 1,
+                vDSP_Length(mCount), vDSP_Length(mCount), vDSP_Length(dim)
+            )
+        }
+
+        // Average-linkage AHC with a per-row right-neighbor cache. A merge
+        // invalidates only rows whose preferred partner was consumed or changed.
+        // Preserves exact deterministic tie-breaking (smallest `a`, then smallest `b > a`).
+        var active = Array(0..<mCount)
+        var bestPartner = [Int](repeating: -1, count: mCount)
+        var bestPartnerSim = [Double](repeating: -2.0, count: mCount)
+
+        func recomputeRowBest(_ rowCluster: Int, startPos: Int) {
+            let rowBase = rowCluster * mCount
+            let sizeA = Double(sizes[rowCluster])
+            var bestB = -1
+            var bestS = -2.0
+            let count = active.count
+            var bi = startPos
+            while bi < count {
+                let b = active[bi]
+                let avgSim = sumDot[rowBase + b] / (sizeA * Double(sizes[b]))
+                if avgSim > bestS {
+                    bestS = avgSim
+                    bestB = b
+                }
+                bi += 1
+            }
+            bestPartner[rowCluster] = bestB
+            bestPartnerSim[rowCluster] = bestS
+        }
+
+        for ai in 0..<(mCount - 1) {
+            recomputeRowBest(ai, startPos: ai + 1)
+        }
+
+        while active.count > 1 {
+            var bestSim = -2.0
+            var bestAI = 0
+            var bestBCluster = -1
+            let activeCount = active.count
+            for ai in 0..<(activeCount - 1) {
+                let a = active[ai]
+                let rowBest = bestPartnerSim[a]
+                if rowBest > bestSim {
+                    bestSim = rowBest
+                    bestAI = ai
+                    bestBCluster = bestPartner[a]
+                }
+            }
+            if bestSim < threshold || bestBCluster < 0 {
                 break
+            }
+            // active is strictly sorted ascending; binary search locates bestBCluster in O(log M).
+            var lo = bestAI + 1
+            var hi = activeCount - 1
+            var bestBI = lo
+            while lo <= hi {
+                let mid = (lo + hi) >> 1
+                let val = active[mid]
+                if val == bestBCluster {
+                    bestBI = mid
+                    break
+                } else if val < bestBCluster {
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
             }
             let a = active[bestAI]
             let b = active[bestBI]
             sizes[a] += sizes[b]
             members[a].append(contentsOf: members[b])
-            for d in 0..<dim { sums[a][d] += sums[b][d] }
+            if dim > 0 {
+                vDSP_vaddD(sums[a], 1, sums[b], 1, &sums[a], 1, vDSP_Length(dim))
+            }
             let rowA = a * mCount
             let rowB = b * mCount
             for c in active where c != a && c != b {
@@ -1597,6 +1665,34 @@ private final class OfflineSpeakerClusterer {
                 sumDot[c * mCount + a] = updated
             }
             active.remove(at: bestBI)
+            bestPartner[b] = -1
+            bestPartnerSim[b] = -2.0
+
+            // Refresh row `a` and only those rows `c < b` affected by merging `b` into `a`.
+            recomputeRowBest(a, startPos: bestAI + 1)
+            let sizeA = Double(sizes[a])
+            for ci in 0..<bestAI {
+                let c = active[ci]
+                let prevPartner = bestPartner[c]
+                if prevPartner == a || prevPartner == b {
+                    recomputeRowBest(c, startPos: ci + 1)
+                } else {
+                    let simCA = sumDot[c * mCount + a] / (Double(sizes[c]) * sizeA)
+                    if simCA > bestPartnerSim[c] || (simCA == bestPartnerSim[c] && a < prevPartner) {
+                        bestPartner[c] = a
+                        bestPartnerSim[c] = simCA
+                    }
+                }
+            }
+            // After removing bestBI, elements originally between a and b sit at (bestAI + 1)..<bestBI.
+            if bestAI + 1 < bestBI {
+                for ci in (bestAI + 1)..<bestBI {
+                    let c = active[ci]
+                    if bestPartner[c] == b {
+                        recomputeRowBest(c, startPos: ci + 1)
+                    }
+                }
+            }
         }
 
         // Smart singleton handling for non-trivial meetings (N >= 12).
