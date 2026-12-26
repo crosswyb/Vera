@@ -606,7 +606,21 @@ class SpeakerLocalService:
                         "AND name IN ('idx_spk_active_mtgs', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
                     )
                 }
-            if needed <= existing:
+                has_stat1 = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+                ).fetchone() is not None
+                analyzed = (
+                    {
+                        row[0]
+                        for row in db.execute(
+                            "SELECT idx FROM sqlite_stat1 "
+                            "WHERE idx IN ('idx_spk_active_mtgs', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
+                        )
+                    }
+                    if has_stat1
+                    else needed
+                )
+            if needed <= existing and (not has_stat1 or needed <= analyzed):
                 return
             with store.transaction() as db:
                 db.execute(
@@ -630,6 +644,8 @@ class SpeakerLocalService:
                        WHERE kind='wb_voice_local_profile'
                          AND json_extract(data, '$.state') != 'forgotten'"""
                 )
+                for idx_name in ("idx_spk_active_mtgs", "idx_spk_sample_state", "idx_spk_active_profiles"):
+                    db.execute(f"ANALYZE {idx_name}")
         except Exception:
             pass
 
