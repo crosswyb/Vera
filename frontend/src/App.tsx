@@ -47,8 +47,10 @@ import {
 } from './components/dialogs/ContentDialogs'
 import { ApiError, clearApiEtagCache, createApiClient } from './lib/api'
 import {
+  isRefining,
   mergeDeduplicatedSegments,
   mergeLiveVisibleSegments,
+  pendingRefinements,
   reconcileSnapshotForPoll,
   segmentEventSeq,
   segmentKey,
@@ -284,6 +286,7 @@ interface TranscriptGap {
   after: number
   before: number
   failures: number
+  refinementOnly?: boolean
 }
 
 interface TranscriptHistory {
@@ -292,6 +295,54 @@ interface TranscriptHistory {
   nextBefore: number | null
   hasMore: boolean
   gaps: TranscriptGap[]
+  recheckRefinements?: boolean
+}
+
+// A fallback can settle in place without a new event or revision. Only a
+// fresh snapshot (not a cached 304) warrants revisiting pending history.
+function queueRefinementChecks(history: TranscriptHistory, latestIds: Set<string>): TranscriptHistory {
+  const pending = pendingRefinements(history.segments)
+  if (!pending.length) return history
+  if (history.gaps.some(gap => gap.refinementOnly)) {
+    // Coalesce polls that arrived while the previous check was in flight.
+    return history.recheckRefinements ? history : { ...history, recheckRefinements: true }
+  }
+  const positions = pending
+    .filter(s => !s.interim && segmentKey(s) && !latestIds.has(segmentKey(s)))
+    .map(segmentEventSeq)
+    .filter((seq): seq is number => seq !== null && Number.isSafeInteger(seq) && seq > 0)
+    .sort((a, b) => a - b)
+  if (!positions.length) return history
+  const gaps = history.gaps.slice()
+  // Bound even sparse ranges to a single history page per request.
+  for (let i = 0; i < positions.length; i++) {
+    const after = positions[i] - 1
+    while (i + 1 < positions.length && positions[i + 1] - after <= 120) i++
+    gaps.push({ after, before: positions[i] + 1, failures: 0, refinementOnly: true })
+  }
+  return { ...history, gaps }
+}
+
+function applyRefinementCheck(history: TranscriptHistory, page: TranscriptPageResponse, current: MeetingSnapshot) {
+  const byId = new Map(page.segments.map(s => [segmentKey(s), s]))
+  const latestIds = new Set(current.segments.map(segmentKey))
+  const retracted = new Set(current.transcript_page?.retracted_ids ?? [])
+  const updates: TranscriptSegment[] = []
+  for (const row of pendingRefinements(history.segments)) {
+    const key = segmentKey(row)
+    const fresh = byId.get(key)
+    if (!key || !fresh || latestIds.has(key) || retracted.has(key) || isRefining(fresh) ||
+        fresh.retracted || fresh.type !== 'transcript.final' || fresh.revision !== row.revision ||
+        segmentEventSeq(fresh) !== segmentEventSeq(row) ||
+        (fresh.meeting_id && fresh.meeting_id !== history.meetingId)) continue
+    // The history response may predate a manual edit. Never replace text,
+    // speaker annotations or any other fields from this status-only read.
+    updates.push({ ...row, asr_state: fresh.asr_state, code: fresh.code })
+  }
+  const segments = updates.length ? mergeDeduplicatedSegments(history.segments, updates, retracted) : history.segments
+  const next = { ...history, segments, gaps: history.gaps.slice(1) }
+  if (!next.recheckRefinements || next.gaps.some(gap => gap.refinementOnly)) return next
+  return queueRefinementChecks({ ...next, recheckRefinements: false }, latestIds)
 }
 
 function advanceTranscriptWindow(
@@ -316,9 +367,11 @@ function advanceTranscriptWindow(
   const after = previous.segments.reduce((max, segment) => Math.max(max, segmentEventSeq(segment) ?? 0), 0)
   let gaps = history.gaps
   if (current.transcript_page?.has_more && before !== null && after > 0 && before > after + 1) {
-    gaps = [...gaps, { after, before, failures: 0 }]
+    const gap = { after, before, failures: 0 }
+    // A failed status refresh must never prevent fetching missing text.
+    gaps = gaps[0]?.refinementOnly && gaps[0].failures >= 2 ? [gap, ...gaps] : [...gaps, gap]
   }
-  if (!slidOut.length && !retracted.size && gaps === history.gaps) return history
+  if (!slidOut.length && !retracted.size && gaps === history.gaps) return queueRefinementChecks(history, latestIds)
   const prevEpoch = previous.transcript_page?.revision_epoch
   const curEpoch = current.transcript_page?.revision_epoch
   const revisionEpochUnchanged =
@@ -326,13 +379,13 @@ function advanceTranscriptWindow(
     Number.isSafeInteger(curEpoch) &&
     prevEpoch === curEpoch &&
     retracted.size === 0
-  return {
+  return queueRefinementChecks({
     ...history,
     gaps,
     segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted, {
       revisionEpochUnchanged,
     }),
-  }
+  }, latestIds)
 }
 
 type QuestionAttempt = {
@@ -482,7 +535,8 @@ export function App() {
   const activeOlderPage = olderPage?.meetingId === activeMeetingId ? olderPage : null
   const pendingGap = activeOlderPage?.gaps[0]
   const gapNeedsRetry = pendingGap && pendingGap.failures >= 2
-  const syncStatus = gapNeedsRetry ? '历史发言未补齐' : pendingGap ? '正在补齐历史发言…' : lastSyncLabel
+  const syncStatus = gapNeedsRetry ? '历史发言未补齐'
+    : pendingGap && !pendingGap.refinementOnly ? '正在补齐历史发言…' : lastSyncLabel
   const showingOlderPage = Boolean(activeOlderPage && activeOlderPage.segments.length > 0)
   const hasMoreOlder = activeOlderPage
     ? activeOlderPage.hasMore
@@ -1181,6 +1235,7 @@ export function App() {
     const controller = new AbortController()
     const { after, before } = pendingGap
     const fillGap = async () => {
+      const requestedAt = snapshotRef.current
       try {
         const page = await api<TranscriptPageResponse>(
           `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/segments?before=${before}&after=${after}`,
@@ -1191,18 +1246,27 @@ export function App() {
         if (page.has_more && (!next || next <= after || next >= before)) {
           throw new Error('补取发言的分页位置无效')
         }
-        const retracted = new Set(snapshotRef.current?.transcript_page?.retracted_ids ?? [])
+        const current = snapshotRef.current
+        if (!current || current.meeting.id !== activeMeetingId) return
+        const retracted = new Set(current.transcript_page?.retracted_ids ?? [])
         setOlderPage((history) => {
           if (!history || history.gaps[0] !== pendingGap) return history
+          if (pendingGap.refinementOnly) return applyRefinementCheck(history, page, current)
           const gaps = history.gaps.slice(1)
           if (next) gaps.unshift({ after, before: next, failures: 0 })
-          return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, page.segments, retracted) }
+          const filled = { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, page.segments, retracted) }
+          return requestedAt !== current && page.segments.some(isRefining)
+            ? queueRefinementChecks(filled, new Set(current.segments.map(segmentKey)))
+            : filled
         })
       } catch {
         if (controller.signal.aborted) return
         setOlderPage((history) => {
           if (!history || history.gaps[0] !== pendingGap) return history
           const retry = { ...pendingGap, failures: pendingGap.failures + 1 }
+          if (retry.refinementOnly && retry.failures >= 2) {
+            return { ...history, gaps: [...history.gaps.slice(1), retry] }
+          }
           return { ...history, gaps: [retry, ...history.gaps.slice(1)] }
         })
       }
@@ -2539,13 +2603,17 @@ export function App() {
         setOlderPage((prev) => {
           const existing = prev?.meetingId === targetMid ? prev : null
           const history = {
+            ...existing,
             meetingId: targetMid,
             segments: mergeDeduplicatedSegments(res.segments, existing?.segments ?? [], retracted),
             gaps: existing?.gaps ?? [],
             nextBefore: res.next_before ?? null,
             hasMore: Boolean(res.has_more),
           }
-          return existing ? history : advanceTranscriptWindow(history, activeSnapshot, current)
+          if (!existing) return advanceTranscriptWindow(history, activeSnapshot, current)
+          return activeSnapshot !== current && res.segments.some(isRefining)
+            ? queueRefinementChecks(history, new Set(current.segments.map(segmentKey)))
+            : history
         })
         setFollowLatest(false)
       } catch (err) {

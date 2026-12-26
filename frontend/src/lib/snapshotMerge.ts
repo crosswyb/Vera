@@ -26,6 +26,7 @@ export function segmentOrderKey(seg: TranscriptSegment): number | null {
 
 interface CanonicalSegmentMeta {
   keys: Set<string>
+  pending: TranscriptSegment[]
   owned: boolean
   hasOrderKeys: boolean
   lastOrderKey: number | null
@@ -40,6 +41,17 @@ export interface SegmentTailTransition {
 }
 
 const canonicalSegmentMeta = new WeakMap<TranscriptSegment[], CanonicalSegmentMeta>()
+
+export function isRefining(segment: TranscriptSegment): boolean {
+  return segment.asr_state === 'pending_refinement' || segment.code === 'pending_refinement'
+}
+
+// History may contain thousands of rows. The canonical merge already visits
+// each row and can maintain this small subset on an incremental tail update.
+export function pendingRefinements(segments: TranscriptSegment[]): readonly TranscriptSegment[] {
+  return canonicalSegmentMeta.get(segments)?.pending ?? segments.filter(isRefining)
+}
+
 // Keeping the predecessor strongly would retain every array copied during a
 // long meeting. The incremental lookup is optional once that array is gone.
 const segmentTailTransitions = new WeakMap<TranscriptSegment[], {
@@ -142,13 +154,16 @@ function fullMergeDeduplicatedSegments(
       : merged
 
   const keys = new Set<string>()
+  const pending: TranscriptSegment[] = []
   for (let i = 0; i < out.length; i++) {
     const k = segmentKey(out[i])
     if (k) keys.add(k)
+    if (isRefining(out[i])) pending.push(out[i])
   }
   const last = out.length > 0 ? out[out.length - 1] : undefined
   canonicalSegmentMeta.set(out, {
     keys,
+    pending,
     owned: true,
     hasOrderKeys: allHaveOrder,
     lastOrderKey: last && allHaveOrder ? segmentOrderKey(last) : null,
@@ -257,8 +272,15 @@ export function mergeDeduplicatedSegments(
           keys.add(segmentKey(seg))
         }
         const nextLast = next[next.length - 1]
+        let pending = replacesLast && isRefining(olderLast) ? olderMeta.pending.slice(0, -1) : olderMeta.pending
+        for (const segment of newer) {
+          if (!isRefining(segment)) continue
+          if (pending === olderMeta.pending) pending = pending.slice()
+          pending.push(segment)
+        }
         canonicalSegmentMeta.set(next, {
           keys,
+          pending,
           owned: true,
           hasOrderKeys: true,
           lastOrderKey: runningOrder,

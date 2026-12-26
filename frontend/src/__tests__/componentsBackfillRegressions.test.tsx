@@ -470,6 +470,110 @@ describe('Build 77 exception-path regressions', () => {
     }
   })
 
+  it('refreshes only pending refinements sliding out between polls, without replaying stale text or retractions', async () => {
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+    window.location.hash = '#meeting/m-refine'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-refine-code'
+    const meeting = { id: 'm-refine', title: '精修分页', state: 'active' }
+    const lines = Array.from({ length: 10 }, (_, i) => ({
+      meeting_id: meeting.id, segment_id: `s${i + 1}`, event_seq: i + 1, transcript_order: i + 1,
+      source: 'system', type: 'transcript.final', text: `原句${i + 1}`, revision: 2,
+      ...(i >= 1 && i <= 4 ? { [i === 1 ? 'code' : 'asr_state']: 'pending_refinement' } : {}),
+    }))
+    let phase = 0
+    let unchanged = 0
+    const ranges: string[] = []
+    let release = () => {}
+    const delayed = new Promise<void>((resolve) => { release = resolve })
+    const json = (data: unknown) => Response.json(data)
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/home')) return json({ member: { id: 'owner', role: 'owner' }, meetings: [meeting], materials: [] })
+      if (url.endsWith('/settings')) return json({ revision: 1, speech: { live_provider: 'apple_local' } })
+      if (url.endsWith('/snapshot')) {
+        const tag = `"refine-${phase}"`
+        if (new Headers(init?.headers).get('If-None-Match') === tag) {
+          unchanged++
+          return new Response(null, { status: 304, headers: { ETag: tag } })
+        }
+        const corrected = { ...lines[3], asr_state: undefined, event_seq: 11, revision: 3, text: '用户更正' }
+        return Response.json({
+          meeting, questions: [], documents: [],
+          segments: phase === 0 ? lines.slice(1, 6) : phase === 1 ? lines.slice(5) : [...lines.slice(6), corrected],
+          transcript_page: {
+            has_more: true, next_before: phase === 0 ? 2 : phase === 1 ? 6 : 7,
+            revision_epoch: phase >= 2 ? 1 : 0, retracted_ids: phase >= 2 ? ['s5'] : [],
+          },
+        }, { headers: { ETag: tag } })
+      }
+      if (url.endsWith('/segments?before=2')) return json({ segments: [lines[0]], has_more: false })
+      if (url.includes('/segments?')) {
+        ranges.push(url.split('?')[1])
+        if (url.endsWith('before=4&after=2')) {
+          const s = phase >= 3 ? { ...lines[2], asr_state: 'fallback_unrefined' } : lines[2]
+          return json({ segments: [s], has_more: false })
+        }
+        await delayed
+        return json({
+          segments: lines.slice(1, 5).map((s) => s.segment_id === 's3' ? s : {
+            ...s, asr_state: 'fallback_unrefined', code: 'fallback_unrefined', text: '过时副本',
+          }),
+          has_more: false,
+        })
+      }
+      return json({})
+    }) as typeof fetch
+    const viewport = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(60_000)
+    let unmount: (() => void) | undefined
+    vi.useFakeTimers()
+    const flush = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+    const poll = async () => {
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: meeting.id } }))
+      await flush(60)
+      await flush()
+    }
+    try {
+      ;({ unmount } = render(<App />))
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      await flush()
+      expect(screen.getAllByText('精修中')).toHaveLength(4)
+      phase = 1
+      await poll()
+      expect(ranges).toEqual(['before=6&after=1'])
+      phase = 2
+      await poll()
+      release()
+      await flush()
+      await flush()
+      await poll()
+      await flush(1100)
+      expect(unchanged).toBeGreaterThan(0)
+      expect(ranges).toEqual(['before=6&after=1', 'before=4&after=2'])
+      expect(screen.getByText('原句2')).toBeInTheDocument()
+      expect(screen.getByText('用户更正')).toBeInTheDocument()
+      expect(screen.queryByText('过时副本')).not.toBeInTheDocument()
+      expect(screen.queryByText('原句5')).not.toBeInTheDocument()
+      expect(screen.getByText('精修中').closest('[data-segment-id]')).toHaveAttribute('data-segment-id', 's3')
+      phase = 3
+      await poll()
+      expect(screen.queryByText('精修中')).not.toBeInTheDocument()
+      phase = 4
+      await poll()
+      expect(ranges).toEqual(['before=6&after=1', 'before=4&after=2', 'before=4&after=2'])
+    } finally {
+      release()
+      unmount?.()
+      viewport.mockRestore()
+      vi.useRealTimers()
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+    }
+  })
+
   it('enforces SpeechConsentDialog checkbox, vocabulary URL, and both-to-single re-consent', async () => {
     const settings: ServiceSettingsResponse = {
       revision: 3,

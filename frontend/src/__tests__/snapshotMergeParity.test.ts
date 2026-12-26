@@ -3,6 +3,7 @@ import {
   getSegmentTailTransition,
   mergeDeduplicatedSegments,
   mergeLiveVisibleSegments,
+  pendingRefinements,
 } from '../lib/snapshotMerge'
 import type { TranscriptSegment } from '../lib/types'
 
@@ -21,6 +22,22 @@ function line(event_seq: number, patch: Partial<TranscriptSegment> = {}): Transc
 const page = { meetingId: 'synthetic', revisionEpoch: 0 }
 
 describe('live transcript window parity', () => {
+  it('tracks exactly the pending history rows across tail replacements, appends, edits and retractions', () => {
+    const first = line(1, { code: 'pending_refinement' })
+    const last = line(2, { asr_state: 'pending_refinement' })
+    const original = mergeDeduplicatedSegments([], [first, last])
+    const settled = line(2, { asr_state: 'fallback_unrefined' })
+    const appended = line(3, { code: 'pending_refinement' })
+    const next = mergeDeduplicatedSegments(original, [settled, appended], undefined, { revisionEpochUnchanged: true })
+    expect(getSegmentTailTransition(original, next)?.stablePrefix).toBe(1)
+    expect(pendingRefinements(original)).toEqual([first, last])
+    expect(pendingRefinements(next)).toEqual([first, appended])
+    const revised = line(5, { segment_id: 's1', revision: 2, transcript_order: 1, text: '用户更正' })
+    const edited = mergeDeduplicatedSegments(next, [revised], new Set(['s3']))
+    expect(pendingRefinements(edited)).toEqual([])
+    expect(pendingRefinements(next)).toEqual([first, appended])
+  })
+
   it('shows a backfilled gap even when the first history row and the latest window are unchanged', () => {
     const older = mergeDeduplicatedSegments([], [line(1), line(2)])
     const latest = [line(5), line(6)]

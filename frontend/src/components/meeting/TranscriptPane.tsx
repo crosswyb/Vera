@@ -30,7 +30,7 @@ import {
   type SpeakerLabelPayload,
 } from './SpeakerSegmentControl'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
-import { getSegmentTailTransition } from '../../lib/snapshotMerge'
+import { getSegmentTailTransition, isRefining } from '../../lib/snapshotMerge'
 import type {
   MeetingRecord,
   QuestionRecord,
@@ -697,8 +697,6 @@ export const TranscriptPane = React.memo(function TranscriptPane({
               ? (questionsBySegment.get(segId) ?? []).filter(q => q.anchor_ref?.revision === seg.revision) : []
             const ts = formatShortClock(segmentTime(seg))
             const sourceLabel = seg.speaker || SPEECH_SOURCE_LABELS[seg.source] || seg.source
-            const isRefining =
-              seg.asr_state === 'pending_refinement' || seg.code === 'pending_refinement'
             const isDisputed = Boolean(seg.transcript_disputed)
             const speaker = speakerLocalView?.segments[segId]
             const applySpeakerAction = async (action:
@@ -779,7 +777,7 @@ export const TranscriptPane = React.memo(function TranscriptPane({
                     {seg.interim && (
                       <span className="text-[12px] text-[var(--accent-ink)]">识别中…</span>
                     )}
-                    {!seg.interim && isRefining && (
+                    {!seg.interim && isRefining(seg) && (
                       <span className="inline-flex items-center rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[12px] font-medium text-[var(--accent-ink)]">
                         精修中
                       </span>
