@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shlex
 import stat
 import sys
@@ -82,13 +83,27 @@ class PublishReleaseParallelTests(unittest.TestCase):
             "--notes-file", str(self.notes),
         ]
 
-    def test_pre_upload_checks_parallelize_disjoint_tracks_and_serialize_dmg_track(self):
+    def test_hash_workers_overlap_and_return_the_input_order_for_both_phases(self):
+        for paths in (self.archives, self.assets):
+            ready = threading.Barrier(len(paths), timeout=5)
+
+            def concurrent_digest(path):
+                ready.wait()
+                return path.name
+
+            with self.subTest(count=len(paths)), patch.object(publisher, "_sha256_file", side_effect=concurrent_digest):
+                self.assertEqual(publisher._hash_files_parallel(paths), [path.name for path in paths])
+
+    def test_pre_upload_checks_parallelize_disjoint_tracks_and_serialize_each_archive(self):
         lock = threading.Lock()
+        local_ready = threading.Barrier(3, timeout=5)
+        remote_ready = threading.Barrier(3, timeout=5)
         active_local = 0
         max_local = 0
         active_remote = 0
         max_remote = 0
         dmg_steps = []
+        zip_steps = []
         dmg_active = 0
         max_dmg_overlap = 0
         upload_started_after_remote = []
@@ -100,7 +115,7 @@ class PublishReleaseParallelTests(unittest.TestCase):
                 return self.receipt["source_revision"] if "rev-parse" in cmd else ""
 
             is_dmg_step = any(arg.endswith(".dmg") for arg in cmd) and cmd[0] in {sys.executable, "xcrun", "spctl"}
-            is_local = cmd[0] == sys.executable or cmd[0] in {"xcrun", "spctl"}
+            is_local = cmd[0] in {sys.executable, "xcrun", "spctl", "ditto", "codesign"}
             is_remote_read = cmd[:3] == ["gh", "repo", "view"] or cmd[:2] == ["gh", "api"]
 
             if is_local:
@@ -111,8 +126,23 @@ class PublishReleaseParallelTests(unittest.TestCase):
                         dmg_active += 1
                         max_dmg_overlap = max(max_dmg_overlap, dmg_active)
                         dmg_steps.append(cmd[0])
+                    elif "--source-root" not in cmd:
+                        zip_steps.append(cmd[0])
                 try:
-                    time.sleep(0.06 if not is_dmg_step else 0.02)
+                    if (is_dmg_step and cmd[0] == "xcrun") or (not is_dmg_step and cmd[0] == sys.executable):
+                        local_ready.wait()
+                    if cmd[0] == "ditto":
+                        self.assertEqual(cmd[-2], str(self.archives[1]))
+                        info = Path(cmd[-1]) / "真实交互.app/Contents/Info.plist"
+                        info.parent.mkdir(parents=True)
+                        info.write_bytes(plistlib.dumps({
+                            "CFBundleName": "真实交互",
+                            "CFBundleDisplayName": "真实交互",
+                            "CFBundleIdentifier": "com.zsjh.workbench",
+                            "CFBundleShortVersionString": self.receipt["version"],
+                            "CFBundleVersion": self.receipt["build"],
+                            "ZSJHSourceRevision": self.receipt["source_revision"],
+                        }))
                 finally:
                     with lock:
                         active_local -= 1
@@ -122,10 +152,13 @@ class PublishReleaseParallelTests(unittest.TestCase):
 
             if is_remote_read:
                 with lock:
+                    self.assertEqual(active_local, 0)
+                    self.assertEqual(zip_steps, [sys.executable, "ditto", "codesign", "xcrun", "spctl"])
+                    self.assertEqual(dmg_steps, ["xcrun", "spctl", sys.executable])
                     active_remote += 1
                     max_remote = max(max_remote, active_remote)
                 try:
-                    time.sleep(0.05)
+                    remote_ready.wait()
                 finally:
                     with lock:
                         active_remote -= 1
@@ -148,25 +181,14 @@ class PublishReleaseParallelTests(unittest.TestCase):
                 })
             raise AssertionError(f"Unexpected command: {cmd}")
 
-        def fake_verify_app(archive, receipt):
-            nonlocal active_local, max_local
-            with lock:
-                active_local += 1
-                max_local = max(max_local, active_local)
-            try:
-                time.sleep(0.06)
-            finally:
-                with lock:
-                    active_local -= 1
-
         with patch.object(publisher, "__file__", str(self.root / "native/scripts/publish-release.py")), \
                 patch.object(sys, "argv", self._argv()), \
                 patch.object(publisher, "run", side_effect=fake_run), \
-                patch.object(publisher, "verify_archived_app", side_effect=fake_verify_app), \
                 contextlib.redirect_stdout(io.StringIO()):
             publisher.main()
 
-        self.assertGreaterEqual(max_local, 4, "All 4 disjoint local tracks should overlap concurrently")
+        self.assertEqual(max_local, 3, "Source, DMG and ZIP checks must overlap")
+        self.assertEqual(zip_steps, [sys.executable, "ditto", "codesign", "xcrun", "spctl"])
         self.assertEqual(max_dmg_overlap, 1, "DMG checks must stay serialized on the DMG file")
         self.assertEqual(dmg_steps, ["xcrun", "spctl", sys.executable])
         self.assertGreaterEqual(max_remote, 3, "All 3 read-only gh checks should run in parallel")
@@ -174,6 +196,7 @@ class PublishReleaseParallelTests(unittest.TestCase):
 
     def test_local_verification_failure_blocks_remote_checks_and_upload(self):
         gh_calls = []
+        extraction = threading.Event()
 
         def fake_run(arguments):
             cmd = [str(a) for a in arguments]
@@ -182,17 +205,22 @@ class PublishReleaseParallelTests(unittest.TestCase):
             if cmd[0] == "gh":
                 gh_calls.append(cmd)
                 return ""
+            if cmd[0] == "ditto":
+                extraction.set()
+                return ""
             if cmd[0] == sys.executable and any(arg.endswith(".zip") for arg in cmd):
+                # Reproduce a slow rejection while any independent workers can proceed.
+                extraction.wait(0.2)
                 raise RuntimeError("Verification command release_privacy.py failed (exit 1)")
             return ""
 
         with patch.object(publisher, "__file__", str(self.root / "native/scripts/publish-release.py")), \
                 patch.object(sys, "argv", self._argv()), \
-                patch.object(publisher, "run", side_effect=fake_run), \
-                patch.object(publisher, "verify_archived_app"):
+                patch.object(publisher, "run", side_effect=fake_run):
             with self.assertRaisesRegex(RuntimeError, "release_privacy.py failed"):
                 publisher.main()
 
+        self.assertFalse(extraction.is_set(), "ZIP extraction started while privacy verification was pending")
         self.assertEqual(gh_calls, [])
 
     def test_remote_sha_mismatch_aborts_before_release_create(self):
@@ -221,7 +249,33 @@ class PublishReleaseParallelTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertEqual(gh_creates, [])
 
-    def test_post_upload_digest_mismatch_fails_without_writing_delivery_receipt(self):
+    def test_replacing_zip_after_local_verification_blocks_upload(self):
+        gh_creates = []
+
+        def fake_run(arguments):
+            cmd = [str(a) for a in arguments]
+            if cmd[0] == "git":
+                return self.receipt["source_revision"] if "rev-parse" in cmd else ""
+            if cmd[:3] == ["gh", "repo", "view"]:
+                self.archives[1].write_bytes(b"unverified replacement")
+                return json.dumps({"visibility": "PRIVATE"})
+            if cmd[:2] == ["gh", "api"]:
+                return self.receipt["source_revision"]
+            if cmd[:3] == ["gh", "release", "create"]:
+                gh_creates.append(cmd)
+                raise AssertionError("changed ZIP reached upload")
+            return ""
+
+        with patch.object(publisher, "__file__", str(self.root / "native/scripts/publish-release.py")), \
+                patch.object(sys, "argv", self._argv()), \
+                patch.object(publisher, "run", side_effect=fake_run), \
+                patch.object(publisher, "verify_archived_app"):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                publisher.main()
+        self.assertEqual(gh_creates, [])
+        self.assertFalse((self.directory / "delivery-verification.json").exists())
+
+    def test_post_upload_digest_or_local_input_change_blocks_delivery_receipt(self):
         def fake_run(arguments):
             cmd = [str(a) for a in arguments]
             if cmd[0] == "git":
@@ -231,11 +285,14 @@ class PublishReleaseParallelTests(unittest.TestCase):
             if cmd[:2] == ["gh", "api"]:
                 return self.receipt["source_revision"]
             if cmd[:3] == ["gh", "release", "view"]:
+                if replace_local:
+                    self.archives[1].write_bytes(b"unverified content matching the server")
                 return json.dumps({
                     "assets": [
                         {
                             "name": asset.name,
-                            "digest": "sha256:" + ("0" * 64 if idx == 0 else hashlib.sha256(asset.read_bytes()).hexdigest()),
+                            "digest": "sha256:" + ("0" * 64 if idx == 0 and not replace_local
+                                                  else hashlib.sha256(asset.read_bytes()).hexdigest()),
                         }
                         for idx, asset in enumerate(self.assets)
                     ],
@@ -247,9 +304,11 @@ class PublishReleaseParallelTests(unittest.TestCase):
                 patch.object(sys, "argv", self._argv()), \
                 patch.object(publisher, "run", side_effect=fake_run), \
                 patch.object(publisher, "verify_archived_app"):
-            with self.assertRaisesRegex(RuntimeError, "digest does not match"):
-                publisher.main()
-        self.assertFalse((self.directory / "delivery-verification.json").exists())
+            for replace_local, reason in ((False, "digest does not match"), (True, "changed")):
+                with self.subTest(replace_local=replace_local):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        publisher.main()
+                    self.assertFalse((self.directory / "delivery-verification.json").exists())
 
 
 SYNTHETIC_BACKEND_SCRIPT = r"""#!__PYTHON__
