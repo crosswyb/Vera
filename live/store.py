@@ -784,8 +784,122 @@ class LiveStore:
                             FROM wb_local_material_maintenance WHERE id=1""").fetchone()
         return bool(row and row[0] > row[1])
 
+    WB_META_INDEX_SPECS = {
+        "wb_segment": (
+            "wb_segment_meta",
+            frozenset(("trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5")),
+            frozenset((
+                "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
+                "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
+                "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
+                "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
+            )),
+        ),
+        "wb_question": (
+            "wb_question_meta",
+            frozenset(("trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2")),
+            frozenset(("trg_wb_q_meta_ins", "trg_wb_q_meta_upd", "trg_wb_q_meta_del")),
+        ),
+        "wb_document": (
+            "wb_document_meta",
+            frozenset(("trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2")),
+            frozenset(("trg_wb_d_meta_ins", "trg_wb_d_meta_upd", "trg_wb_d_meta_del")),
+        ),
+    }
+
+    # Schema and deletion must agree on the complete cleanup, including FTS.
+    # An older writer may have installed a different body under the same name.
+    WB_META_DELETE_TRIGGERS = {
+        "trg_wb_q_meta_del_v2": "CREATE TRIGGER trg_wb_q_meta_del_v2 AFTER DELETE ON records "
+                                "WHEN OLD.kind='wb_question' BEGIN DELETE FROM wb_question_meta WHERE id=OLD.id; END",
+        "trg_wb_d_meta_del_v2": "CREATE TRIGGER trg_wb_d_meta_del_v2 AFTER DELETE ON records "
+                                "WHEN OLD.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id; END",
+        "trg_wb_seg_meta_del_v5": """CREATE TRIGGER trg_wb_seg_meta_del_v5 AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
+                DELETE FROM wb_segment_meta WHERE id=OLD.id;
+                DELETE FROM wb_segment_fts WHERE rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
+                DELETE FROM wb_segment_fts_state WHERE id=OLD.id;
+            END""",
+    }
+
+    @classmethod
+    def meta_index_trusted(cls, db, kind, *, existing_triggers=None, existing_tables=None, meeting_id=None):
+        """Check projection prerequisites. Equal counts cannot establish ownership."""
+        spec = cls.WB_META_INDEX_SPECS.get(kind)
+        if spec is None:
+            return False
+        meta_tbl, expected_trgs, legacy_trgs = spec
+        if existing_tables is None:
+            existing_tables = {
+                r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        if meta_tbl not in existing_tables:
+            return False
+        if existing_triggers is None:
+            existing_triggers = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='records'"
+                )
+            }
+        if not (expected_trgs <= existing_triggers) or bool(legacy_trgs & existing_triggers):
+            return False
+        if meeting_id is not None:
+            # Both counts are indexed by meeting. Avoid scanning unrelated
+            # projects on each delete, including in the ordinary healthy case.
+            meta_count, rec_count = db.execute(
+                f"SELECT (SELECT COUNT(*) FROM {meta_tbl} WHERE meeting_id=?), "
+                "(SELECT COUNT(*) FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?)",
+                (meeting_id, kind, meeting_id),
+            ).fetchone()
+            if kind == "wb_segment" and meta_count > rec_count:
+                rec_count += db.execute(
+                    "SELECT COUNT(*) FROM records WHERE kind='wb_segment' AND id>=? AND id<? "
+                    "AND json_extract(data,'$.meeting_id') IS NULL",
+                    (meeting_id + ":", meeting_id + ";"),
+                ).fetchone()[0]
+            return meta_count == rec_count
+        meta_count, rec_count, has_null_mid = db.execute(
+            f"SELECT (SELECT COUNT(*) FROM {meta_tbl}), "
+            "(SELECT COUNT(*) FROM records WHERE kind=?), "
+            f"(SELECT 1 FROM {meta_tbl} WHERE meeting_id IS NULL LIMIT 1)",
+            (kind,),
+        ).fetchone()
+        return meta_count == rec_count and has_null_mid is None
+
+    @classmethod
+    def ensure_deletion_indexes(cls, db, mid=None):
+        # A downgrade can remove a trigger or a whole derived table while
+        # this process is open. Repair in the same write transaction before
+        # any record deletion, including the first, owner-scoped fence.
+        definitions = dict(db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='records'"
+        ))
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {"wb_segment_fts", "wb_segment_fts_state"}
+        required.update(spec[0] for spec in cls.WB_META_INDEX_SPECS.values())
+        if not required <= tables or any(
+            definitions.get(name) != sql for name, sql in cls.WB_META_DELETE_TRIGGERS.items()
+        ):
+            cls._init_derived_schema(db, force_rebuild=True)
+            return
+        if mid is None:
+            return
+        if not all(
+            cls.meta_index_trusted(db, kind, existing_triggers=definitions.keys(), existing_tables=tables, meeting_id=mid)
+            for kind in cls.WB_META_INDEX_SPECS
+        ) or db.execute(
+            """SELECT 1 FROM wb_segment_meta AS sm
+               LEFT JOIN wb_segment_fts_state AS st ON st.id=sm.id
+               LEFT JOIN wb_segment_fts AS f ON f.rowid=st.rowid
+               WHERE sm.meeting_id=? AND sm.type='transcript.final'
+                 AND (st.id IS NULL OR (f.rowid IS NOT NULL AND f.seg_key IS NOT sm.id))
+               LIMIT 1""",
+            (mid,),
+        ).fetchone():
+            cls._init_derived_schema(db, force_rebuild=True)
+
     @staticmethod
-    def _init_derived_schema(db):
+    def _init_derived_schema(db, *, force_rebuild=False):
         db.execute("""CREATE TABLE IF NOT EXISTS wb_question_meta(
             id TEXT PRIMARY KEY, meeting_id TEXT, title TEXT, state TEXT,
             origin TEXT, manual_requested INTEGER, created_at REAL, updated_at REAL
@@ -813,23 +927,16 @@ class LiveStore:
 
         # Pure built-in SQL triggers using ON CONFLICT DO UPDATE (safe under outer ON CONFLICT statements).
         expected_triggers = {
-            "trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2",
-            "trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2",
-            "trg_wb_seg_meta_ins_v5", "trg_wb_seg_meta_upd_v5", "trg_wb_seg_meta_del_v5",
             "trg_wb_auth_meta_ins", "trg_wb_auth_meta_upd", "trg_wb_auth_meta_del",
         }
-        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         # An older app can recreate V4 alongside V5. Upgrade again even if
         # every current trigger is present, so interim writes stay out of FTS.
-        legacy_triggers = {
-            "trg_wb_q_meta_ins", "trg_wb_q_meta_upd", "trg_wb_q_meta_del",
-            "trg_wb_d_meta_ins", "trg_wb_d_meta_upd", "trg_wb_d_meta_del",
-            "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
-            "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
-            "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
-            "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
-        }
-        triggers_rebuilt = not expected_triggers <= existing_triggers or bool(legacy_triggers & existing_triggers)
+        legacy_triggers = set()
+        for _, exp_trgs, leg_trgs in LiveStore.WB_META_INDEX_SPECS.values():
+            expected_triggers |= exp_trgs
+            legacy_triggers |= leg_trgs
+        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        triggers_rebuilt = force_rebuild or not expected_triggers <= existing_triggers or bool(legacy_triggers & existing_triggers)
         if triggers_rebuilt:
             for name in sorted((legacy_triggers | expected_triggers) & existing_triggers):
                 db.execute(f"DROP TRIGGER IF EXISTS {name}")
@@ -844,7 +951,6 @@ class LiveStore:
                     created_at=excluded.created_at, updated_at=excluded.updated_at;"""
             db.execute(f"CREATE TRIGGER trg_wb_q_meta_ins_v2 AFTER INSERT ON records WHEN NEW.kind='wb_question' BEGIN {q_upsert} END")
             db.execute(f"CREATE TRIGGER trg_wb_q_meta_upd_v2 AFTER UPDATE ON records WHEN NEW.kind='wb_question' BEGIN DELETE FROM wb_question_meta WHERE id=OLD.id AND OLD.id!=NEW.id; {q_upsert} END")
-            db.execute("CREATE TRIGGER trg_wb_q_meta_del_v2 AFTER DELETE ON records WHEN OLD.kind='wb_question' BEGIN DELETE FROM wb_question_meta WHERE id=OLD.id; END")
 
             d_upsert = """INSERT INTO wb_document_meta(id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at)
                 VALUES (NEW.id, json_extract(NEW.data,'$.meeting_id'), json_extract(NEW.data,'$.question_id'),
@@ -858,7 +964,6 @@ class LiveStore:
                     hash=excluded.hash, created_at=excluded.created_at;"""
             db.execute(f"CREATE TRIGGER trg_wb_d_meta_ins_v2 AFTER INSERT ON records WHEN NEW.kind='wb_document' BEGIN {d_upsert} END")
             db.execute(f"CREATE TRIGGER trg_wb_d_meta_upd_v2 AFTER UPDATE ON records WHEN NEW.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id AND OLD.id!=NEW.id; {d_upsert} END")
-            db.execute("CREATE TRIGGER trg_wb_d_meta_del_v2 AFTER DELETE ON records WHEN OLD.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id; END")
 
             seg_mid_expr = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END)"
             s_meta_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
@@ -890,11 +995,8 @@ class LiveStore:
                   AND id=NEW.id;
                 {s_fts_dirty}
             END""")
-            db.execute("""CREATE TRIGGER trg_wb_seg_meta_del_v5 AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
-                DELETE FROM wb_segment_meta WHERE id=OLD.id;
-                DELETE FROM wb_segment_fts WHERE rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
-                DELETE FROM wb_segment_fts_state WHERE id=OLD.id;
-            END""")
+            for sql in LiveStore.WB_META_DELETE_TRIGGERS.values():
+                db.execute(sql)
             db.execute("""CREATE TRIGGER trg_wb_auth_meta_ins AFTER INSERT ON records
                 WHEN NEW.kind IN ('member','credential')
                 BEGIN UPDATE wb_auth_meta SET version=version+1 WHERE singleton=1; END""")

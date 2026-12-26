@@ -710,16 +710,47 @@ class MeetingAskEvidence:
             (fts_query, json.dumps(list(allowed_mids)), limit),
         ).fetchall()
 
-    def _probe_fts_token_df(self, db, tokens):
+    def _probe_fts_token_df(self, db, tokens, *, cap=_FTS_RARE_DF_CAP + 1):
         """Bounded posting-list probe per token in one SQL round-trip without touching docsize/content."""
         probe = tokens[:_FTS_DF_PROBE_MAX_TOKENS]
-        cap = _FTS_RARE_DF_CAP + 1
+        if not probe:
+            return []
         exprs = ", ".join(
             f"(SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT {cap}))"
             for _ in probe
         )
         counts = db.execute("SELECT " + exprs, [f'"{tok}"' for tok in probe]).fetchone()
         return list(zip(probe, counts))
+
+    def _phase_two_queries(self, db, tokens, token_dfs):
+        # Never drop unprobed terms. A document matching both groups can rank
+        # above either group's top 400, so it must be scored on the full union.
+        def union(terms):
+            return " OR ".join(f'"{token}"' for token in terms)
+
+        if len(tokens) > len(token_dfs):
+            return (union(tokens),)
+        active = [token for token, count in token_dfs if count]
+        if len(active) <= 1:
+            return (union(active),) if active else ()
+        overflow = [token for token, count in token_dfs if count > _FTS_RARE_DF_CAP]
+        high = {
+            token for token, count in self._probe_fts_token_df(db, overflow, cap=_FTS_BM25_MAX_DF + 1)
+            if count > _FTS_BM25_MAX_DF
+        }
+        if not high or len(high) == len(active):
+            return (union(active),)
+        medium_query = union(token for token in active if token not in high)
+        high_query = union(token for token in active if token in high)
+        overlap = db.execute(
+            "SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT 1",
+            (f"({medium_query}) AND ({high_query})",),
+        ).fetchone()
+        if overlap:
+            return (union(active),)
+        # Disjoint postings retain their within-group rank. Keep a complete
+        # shortlist from each to avoid starving either group or any meeting.
+        return medium_query, high_query
 
     def _fetch_segments_batch(self, db, fetch_keys, segments_by_key, confirmed_nonempty):
         missing = [k for k in fetch_keys if k not in segments_by_key]
@@ -828,14 +859,17 @@ class MeetingAskEvidence:
             # and high-DF or budget-truncated tokens remain in the query.
             if not phase1_matched_meaningful and has_overflow:
                 phase1_conj = _fts_strict_conjunction(needles)
-                if phase1_conj is not None:
+                if phase1_conj is not None and db.execute(
+                    "SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT 1",
+                    (phase1_conj,),
+                ).fetchone():
                     absorb(self._run_fts_query(db, phase1_conj, allowed_mids, _FTS_PHASE1_LIMIT))
                 if len(hits_by_mid) < _FTS_PHASE1_MIN_MEETINGS:
-                    phase2 = " OR ".join(f'"{tok}"' for tok in tokens)
-                    rows = self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=False)
-                    added = absorb(rows)
-                    if len(added) < min(32, len(rows)) and len(rows) == _FTS_PHASE2_LIMIT:
-                        absorb(self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=True))
+                    for query in self._phase_two_queries(db, tokens, token_dfs):
+                        rows = self._run_fts_query(db, query, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=False)
+                        added = absorb(rows)
+                        if len(added) < min(32, len(rows)) and len(rows) == _FTS_PHASE2_LIMIT:
+                            absorb(self._run_fts_query(db, query, allowed_mids, _FTS_PHASE2_LIMIT))
 
             fetch_keys = list(seen_keys)
             if memory_anchors:

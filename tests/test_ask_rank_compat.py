@@ -70,6 +70,35 @@ class AskRankCompatibilityTests(unittest.TestCase):
         actual = self.evidence._run_fts_query(db, query, allowed or set(), 100, filter_mid_in_sql=allowed is not None)
         self.assertEqual([tuple(row) for row in actual], [tuple(row) for row in expected])
 
+    def test_phase_two_keeps_a_joint_hit_across_the_df_boundary(self):
+        # Each half alone ranks the longer exact phrase below every distractor.
+        # Ranking the union gives the only joint hit its proper boost.
+        needles = (("华为云",), (), ("华为", "为云"), ())
+        with self.store.transaction() as db:
+            for index in range(4001):
+                if not index:
+                    mid, text = "old", "华为云端"
+                else:
+                    mid, text = "recent", "华为甲" if index % 2 else "乙为云"
+                key = f"{mid}:{index}"
+                self.store._put(db, "wb_segment", key, {
+                    "meeting_id": mid, "segment_id": str(index), "event_seq": index + 1,
+                    "revision": 1, "type": "transcript.final", "text": text,
+                })
+                if index not in (2000, 3999, 4000):
+                    continue
+                self.store.sync_dirty_segment_fts(db)
+                with self.subTest(hits=index + 1):
+                    best = db.execute(
+                        "SELECT seg_key FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+                        "ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT 1",
+                        ('"华为" OR "为云"',),
+                    ).fetchone()[0]
+                    self.assertEqual(best, "old:0")
+                    hits, segments, _ = self.evidence._prefilter_fts_hits(db, {mid, "old"}, needles)
+                    self.assertIn(best, hits.get("old", []))
+                    self.assertEqual(segments[best]["text"], "华为云端")
+
     def test_high_frequency_ranking_matches_bm25_across_ties_lengths_and_filters(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
