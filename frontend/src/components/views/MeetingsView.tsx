@@ -20,6 +20,7 @@ import {
 } from '../liquid-glass/glass-dropdown-menu'
 import type { MeetingRecord } from '../../lib/types'
 import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
@@ -31,7 +32,7 @@ export interface MeetingsViewProps {
   refreshFailed: boolean
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onRetryRefresh: () => void
   onOpenMeeting: (meetingId: string) => void
   onOpenNewMeeting: () => void
@@ -63,6 +64,10 @@ export function MeetingsView({
   onSaveDeletedOriginal,
 }: MeetingsViewProps) {
   const [filter, setFilter] = useState<MeetingListFilter>('all')
+  const effectiveNowMs = useLiveClockMs(
+    meetings.some((m) => m.state === 'active'),
+    nowMs,
+  )
   const [sortAsc, setSortAsc] = useState(false)
 
   const activeMeeting = meetings.find((m) => m.state === 'active') ?? null
@@ -183,7 +188,7 @@ export function MeetingsView({
                 {activeMeeting.title}
               </h2>
               <p className="text-[12.5px] text-[var(--body-ink)] mono-num">
-                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, nowMs)}
+                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, effectiveNowMs)}
               </p>
             </div>
           </div>
@@ -268,7 +273,7 @@ export function MeetingsView({
           </div>
           <div role="list" className="divide-y divide-[var(--line)]">
             {filtered.map((m) => {
-              const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+              const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
               const isLive = m.state === 'active'
               return (
                 <div
