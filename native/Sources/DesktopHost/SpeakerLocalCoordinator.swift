@@ -580,6 +580,7 @@ actor SpeakerLocalCoordinator {
     private var stopped = false
     static let activePollIntervalMS = 800
     static let maxIdlePollIntervalMS = 60_000
+    private let idlePollLimitMS: Int
     private var pollIntervalMS = 800
     private var consecutivePendingFailures = 0
     private var lastReportedVaultHealthKey: String?
@@ -779,6 +780,7 @@ actor SpeakerLocalCoordinator {
         agentToken: String,
         localSpeakerToken: String,
         useLoginKeychainUnlock: Bool,
+        supportsBackendWake: Bool = false,
         isUnsignedStandardWorkspace: Bool = false,
         extraWorkerEnvironmentKeys: Set<String> = [],
         onMeetingUpdated: @escaping @Sendable (String) -> Void,
@@ -790,6 +792,8 @@ actor SpeakerLocalCoordinator {
         self.agentToken = agentToken
         self.localSpeakerToken = localSpeakerToken
         self.useLoginKeychainUnlock = useLoginKeychainUnlock
+        // Older backends rely on the optional UI wake. Leave claim time before the 60 s queue TTL.
+        self.idlePollLimitMS = supportsBackendWake ? Self.maxIdlePollIntervalMS : 30_000
         self.isUnsignedStandardWorkspace = isUnsignedStandardWorkspace
         self.extraWorkerEnvironmentKeys = extraWorkerEnvironmentKeys
         self.onMeetingUpdated = onMeetingUpdated
@@ -1151,6 +1155,10 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private func updatePollInterval(hasActiveWork: Bool) {
+        pollIntervalMS = hasActiveWork ? Self.activePollIntervalMS : min(pollIntervalMS * 2, idlePollLimitMS)
+    }
+
     private func tick() async {
         let polledSession = liveSessionID
         let polledAnalysis = activeWorkerBox
@@ -1272,11 +1280,7 @@ actor SpeakerLocalCoordinator {
             || wakePending
             || lastVaultHealthStatus != .ready
             || vaultHealthRetryNeeded
-        if hasActiveWork {
-            pollIntervalMS = Self.activePollIntervalMS
-        } else {
-            pollIntervalMS = min(pollIntervalMS * 2, Self.maxIdlePollIntervalMS)
-        }
+        updatePollInterval(hasActiveWork: hasActiveWork)
         guard enabled, await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
         if enrollmentTask == nil, polledEnrollment == nil {

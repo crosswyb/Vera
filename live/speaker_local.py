@@ -27,7 +27,7 @@ import unicodedata
 from bisect import bisect_left
 from copy import deepcopy
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from flask import g, jsonify, request
 from pydantic import Field, model_validator
@@ -626,6 +626,7 @@ class SpeakerLocalService:
     def __init__(self, wb, now=time.time):
         self.wb = wb
         self.now = now
+        self.on_work_available: Callable[[], None] | None = None
         self._verified_imports: dict[tuple[str, str], list[int]] = {}
         self._vault_health: dict[tuple[str, str], dict] = {}
         self._cache_lock = threading.Lock()
@@ -633,6 +634,11 @@ class SpeakerLocalService:
         self._reconcile_boot = getattr(wb, "boot_id", None) or secrets.token_hex(16)
         self._sample_cohort_cache: dict[tuple[sqlite3.Connection, str, str], tuple[int, dict]] = {}
         self._ensure_indexes()
+
+    def _wake_after_commit(self, db) -> None:
+        notify = self.on_work_available
+        if notify is not None:
+            self.wb.store.notify_after_commit(db, notify)
 
     def _ensure_indexes(self) -> None:
         store = getattr(self.wb, "store", None)
@@ -1497,6 +1503,8 @@ class SpeakerLocalService:
         else:
             updated["state"] = "removed"
         self.wb.store._put(db, SAMPLE_KIND, sid, updated)
+        if updated["state"] == "cleanup_pending":
+            self._wake_after_commit(db)
 
     def has_pending_work(self, db, project_id: str) -> bool:
         if _has_cleanup_pending_sample(db, project_id):
@@ -2688,6 +2696,7 @@ class SpeakerLocalService:
                 "error": None,
             }
             self.wb.store._put(db, SAMPLE_KIND, sid, sample)
+            self._wake_after_commit(db)
 
             return {
                 "profile_id": pid,
@@ -3803,6 +3812,7 @@ class SpeakerLocalService:
             }
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self._save_meeting_state_in(db, mid, mstate, overlay_sids)
+            self._wake_after_commit(db)
             return self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
 
     def apply_label(self, actor: dict, mid: str, req: MeetingLabelAction) -> dict:

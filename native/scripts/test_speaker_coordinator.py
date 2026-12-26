@@ -501,7 +501,9 @@ def check_poll_resilience(folder):
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         env.pop("VERA_SPEAKER_MODELS_DIR", None)
-        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--poll-resilience"],
+        # Also exercise a pre-wake backend. Other smoke cases use the paired 60 s cap.
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port),
+                                    "--poll-resilience", "--legacy-backend"],
                                    env=env, start_new_session=True)
         revoked_file = root / "revoked.jsonl"
 

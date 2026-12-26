@@ -176,6 +176,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var agentToken = ""
     private var speechToken = ""
     private var speakerLocalToken = ""
+    private var supportsSpeakerLocalWake = false
     private var speakerModelSnapshot: SpeakerModelSnapshotStatus?
     private var speakerMutatingModel = false
     private var speakerLastProgressPublish: ContinuousClock.Instant = .now
@@ -1138,6 +1139,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             VeraChildProcessRegistry.cleanupStaleLiveSocketDirectories()
         }
         speakerLocalToken = ""
+        supportsSpeakerLocalWake = false
     }
 
     private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?, unexpected: Bool = false) {
@@ -1483,7 +1485,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func backendLine(_ data: Data) {
-        guard readyWaiter != nil, let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard readyWaiter != nil else {
+            // The first serve() tick reads work queued before coordinator startup.
+            guard supportsSpeakerLocalWake, !closing, let coord = speakerLocalCoordinator,
+                  data == Data(#"{"type":"speaker_local_wake"}"#.utf8) else { return }
+            Task { await coord.wake() }
+            return
+        }
+        guard let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               value["type"] as? String == "ready", let candidate = value["port"] as? Int, (1...65_535).contains(candidate),
               let owner = value["owner_token"] as? String, !owner.isEmpty,
               let agent = value["agent_token"] as? String, !agent.isEmpty else { return }
@@ -1502,6 +1511,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         port = candidate; ownerToken = owner; agentToken = agent
         speechToken = value["speech_token"] as? String ?? ""
         speakerLocalToken = value["speaker_local_token"] as? String ?? ""
+        supportsSpeakerLocalWake = !speakerLocalToken.isEmpty && value["speaker_local_wake"] as? Bool == true
         completeReady(nil)
     }
 
@@ -1841,6 +1851,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 agentToken: agentToken,
                 localSpeakerToken: speakerLocalToken,
                 useLoginKeychainUnlock: !stateDirectoryIsCustom && hasTeamID,
+                supportsBackendWake: supportsSpeakerLocalWake,
                 isUnsignedStandardWorkspace: !stateDirectoryIsCustom && !hasTeamID,
                 onMeetingUpdated: { [weak self] mid in
                     Task { @MainActor [weak self] in

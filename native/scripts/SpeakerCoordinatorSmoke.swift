@@ -4,12 +4,14 @@ private struct SpeakerCoordinatorSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let port = Int(CommandLine.arguments[2])!
+        let supportsBackendWake = !CommandLine.arguments.contains("--legacy-backend")
         let revokedLog = root.appendingPathComponent("revoked.jsonl")
         let revokedLock = NSLock()
         let coordinator = SpeakerLocalCoordinator(
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
             useLoginKeychainUnlock: false,
+            supportsBackendWake: supportsBackendWake,
             extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "GROUP_QUERY_MODE"],
             onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
@@ -36,6 +38,7 @@ private struct SpeakerCoordinatorSmoke {
         )
         signal(SIGPIPE, SIG_IGN)
         await coordinator.verifyLoopbackProxyDisabled()
+        await coordinator.verifyIdleBackoff(supportsBackendWake: supportsBackendWake)
         if CommandLine.arguments.contains("--live") {
             try await coordinator.exerciseLive()
             return
@@ -69,6 +72,17 @@ private extension SpeakerTemplateStore {
 }
 
 private extension SpeakerLocalCoordinator {
+    func verifyIdleBackoff(supportsBackendWake: Bool) {
+        let cap = supportsBackendWake ? 60_000 : 30_000
+        precondition(pollIntervalMS == 800)
+        for attempt in 1...10 {
+            updatePollInterval(hasActiveWork: false)
+            precondition(pollIntervalMS == min(800 << attempt, cap))
+        }
+        updatePollInterval(hasActiveWork: true)
+        precondition(pollIntervalMS == 800)
+    }
+
     func verifyLoopbackProxyDisabled() {
         let proxyDict = session.configuration.connectionProxyDictionary
         precondition(proxyDict != nil && proxyDict!.isEmpty,
