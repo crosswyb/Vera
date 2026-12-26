@@ -35,6 +35,7 @@ public final class AnalyticalFBank: @unchecked Sendable {
     public static let highFreqHz: Double = 8_000.0
 
     public struct Scratch {
+        fileprivate static let alignFloats = 16 // 64 bytes -> guarantees 64-byte alignment for vDSP_fft_zrip
         fileprivate var audioTiled: [Float]
         fileprivate var frameDC: [Float]
         fileprivate var framePre: [Float]
@@ -44,11 +45,18 @@ public final class AnalyticalFBank: @unchecked Sendable {
 
         public init() {
             self.audioTiled = [Float](repeating: 0, count: AnalyticalFBank.windowSamples)
-            self.frameDC = [Float](repeating: 0, count: AnalyticalFBank.frameLength)
-            self.framePre = [Float](repeating: 0, count: AnalyticalFBank.frameLength)
-            self.fftReal = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize)
-            self.fftImag = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize)
+            self.frameDC = [Float](repeating: 0, count: AnalyticalFBank.frameLength + Self.alignFloats)
+            self.framePre = [Float](repeating: 0, count: AnalyticalFBank.frameLength + Self.alignFloats)
+            self.fftReal = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize + Self.alignFloats)
+            self.fftImag = [Float](repeating: 0, count: AnalyticalFBank.halfFFTSize + Self.alignFloats)
             self.powerMat = [Float](repeating: 0, count: AnalyticalFBank.frameCount * AnalyticalFBank.spectrumBins)
+        }
+
+        @inline(__always)
+        fileprivate static func align64(_ ptr: UnsafeMutablePointer<Float>) -> UnsafeMutablePointer<Float> {
+            let addr = UInt(bitPattern: ptr)
+            let shiftBytes = (64 - (addr & 63)) & 63
+            return ptr.advanced(by: Int(shiftBytes / UInt(MemoryLayout<Float>.stride)))
         }
     }
 
@@ -154,12 +162,17 @@ public final class AnalyticalFBank: @unchecked Sendable {
                             scratch.powerMat.withUnsafeMutableBufferPointer { pBuf in
                                 hammingWindow.withUnsafeBufferPointer { wBuf in
                                     guard let audioPtr = audioBuf.baseAddress,
-                                          let dcPtr = dcBuf.baseAddress,
-                                          let prePtr = preBuf.baseAddress,
-                                          let rPtr = rBuf.baseAddress,
-                                          let iPtr = iBuf.baseAddress,
+                                          let dcRaw = dcBuf.baseAddress,
+                                          let preRaw = preBuf.baseAddress,
+                                          let rRaw = rBuf.baseAddress,
+                                          let iRaw = iBuf.baseAddress,
                                           let powerPtr = pBuf.baseAddress,
                                           let winPtr = wBuf.baseAddress else { return }
+
+                                    let dcPtr = Scratch.align64(dcRaw)
+                                    let prePtr = Scratch.align64(preRaw)
+                                    let rPtr = Scratch.align64(rRaw)
+                                    let iPtr = Scratch.align64(iRaw)
 
                                     var split = DSPSplitComplex(realp: rPtr, imagp: iPtr)
                                     let frameLen = vDSP_Length(Self.frameLength)
