@@ -949,7 +949,7 @@ describe('50WH R3 Group 2: 4 adverse conditions (oversized, streaming, zero-heig
       const { container } = render(
         <VeraChatView
           api={api as never}
-          meetings={[]}
+          meetings={[{ id: 'syn-m-1', title: '合成会议 1', state: 'ended' }]}
           initialSessionId="syn-s-1"
           onNotify={vi.fn()}
           onOpenSettingsAI={vi.fn()}
