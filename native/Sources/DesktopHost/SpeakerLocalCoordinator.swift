@@ -579,8 +579,15 @@ actor SpeakerLocalCoordinator {
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
     static let activePollIntervalMS = 800
-    static let maxIdlePollIntervalMS = 60_000
+    static let maxEnabledIdlePollIntervalMS = 10_000
+    static let maxDisabledIdlePollIntervalMS = 60_000
+    static let maxIdlePollIntervalMS = maxDisabledIdlePollIntervalMS
     private var pollIntervalMS = 800
+
+    static func nextIdlePollIntervalMS(currentMS: Int, featureEnabled: Bool) -> Int {
+        let cap = featureEnabled ? maxEnabledIdlePollIntervalMS : maxDisabledIdlePollIntervalMS
+        return min(max(activePollIntervalMS, currentMS) * 2, cap)
+    }
     private var consecutivePendingFailures = 0
     private var lastReportedVaultHealthKey: String?
     private var lastVaultHealthStatus: VaultLoadStatus = .ready
@@ -1275,7 +1282,7 @@ actor SpeakerLocalCoordinator {
         if hasActiveWork {
             pollIntervalMS = Self.activePollIntervalMS
         } else {
-            pollIntervalMS = min(pollIntervalMS * 2, Self.maxIdlePollIntervalMS)
+            pollIntervalMS = Self.nextIdlePollIntervalMS(currentMS: pollIntervalMS, featureEnabled: enabled)
         }
         guard enabled, await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
