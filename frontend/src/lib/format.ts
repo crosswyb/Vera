@@ -299,49 +299,269 @@ export function libraryCurrentMetaText(meeting: MeetingRecord, serverOffsetMs = 
 
 export type DiffToken = { type: 'equal' | 'add' | 'del'; text: string }
 
-export function computeTextDiff(original: string, revised: string): DiffToken[] {
-  const tokenize = (s: string) => s.match(/[\u4e00-\u9fa5]|[A-Za-z0-9._-]+|\s+|./g) ?? []
-  const a = tokenize(original)
-  const b = tokenize(revised)
-  const n = a.length
-  const m = b.length
-  if (n * m > 200_000) {
-    if (original === revised) return [{ type: 'equal', text: original }]
-    return [
-      { type: 'del', text: original },
-      { type: 'add', text: revised },
-    ]
-  }
-  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1))
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
-    }
-  }
-  const raw: DiffToken[] = []
+const MAX_MYERS_EDIT_DISTANCE = 1500
+
+function isDiffWordCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 46 ||
+    code === 95 ||
+    code === 45
+  )
+}
+
+function isDiffSpaceCode(code: number): boolean {
+  if (code === 32 || (code >= 9 && code <= 13)) return true
+  if (code < 0x00a0) return false
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  )
+}
+
+function tokenizeDiffSlice(text: string): string[] {
+  const out: string[] = []
+  const len = text.length
   let i = 0
-  let j = 0
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      raw.push({ type: 'equal', text: a[i] })
-      i++
-      j++
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      raw.push({ type: 'del', text: a[i] })
-      i++
+  while (i < len) {
+    const code = text.charCodeAt(i)
+    if (isDiffWordCode(code)) {
+      let j = i + 1
+      while (j < len && isDiffWordCode(text.charCodeAt(j))) j++
+      out.push(text.slice(i, j))
+      i = j
+    } else if (isDiffSpaceCode(code)) {
+      let j = i + 1
+      while (j < len && isDiffSpaceCode(text.charCodeAt(j))) j++
+      out.push(text.slice(i, j))
+      i = j
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < len &&
+      text.charCodeAt(i + 1) >= 0xdc00 &&
+      text.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      out.push(text.slice(i, i + 2))
+      i += 2
     } else {
-      raw.push({ type: 'add', text: b[j] })
-      j++
+      out.push(text[i])
+      i++
     }
   }
-  while (i < n) raw.push({ type: 'del', text: a[i++] })
-  while (j < m) raw.push({ type: 'add', text: b[j++] })
+  return out
+}
+
+function appendDiffToken(target: DiffToken[], type: DiffToken['type'], text: string): void {
+  if (!text) return
+  const prev = target[target.length - 1]
+  if (prev && prev.type === type) prev.text += text
+  else target.push({ type, text })
+}
+
+export function computeTextDiff(original: string, revised: string): DiffToken[] {
+  if (original === revised) {
+    return original.length > 0 ? [{ type: 'equal', text: original }] : []
+  }
+  if (original.length === 0) return [{ type: 'add', text: revised }]
+  if (revised.length === 0) return [{ type: 'del', text: original }]
+
+  const origLen = original.length
+  const revLen = revised.length
+  const minLen = Math.min(origLen, revLen)
+
+  // Strip common prefix without splitting surrogate pairs or multi-char tokens (ASCII words / whitespace runs).
+  let prefixLen = 0
+  while (prefixLen < minLen && original.charCodeAt(prefixLen) === revised.charCodeAt(prefixLen)) {
+    prefixLen++
+  }
+  if (prefixLen > 0) {
+    const lastCode = original.charCodeAt(prefixLen - 1)
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      prefixLen--
+    } else if (
+      isDiffWordCode(lastCode) &&
+      ((prefixLen < origLen && isDiffWordCode(original.charCodeAt(prefixLen))) ||
+        (prefixLen < revLen && isDiffWordCode(revised.charCodeAt(prefixLen))))
+    ) {
+      while (prefixLen > 0 && isDiffWordCode(original.charCodeAt(prefixLen - 1))) {
+        prefixLen--
+      }
+    } else if (
+      isDiffSpaceCode(lastCode) &&
+      ((prefixLen < origLen && isDiffSpaceCode(original.charCodeAt(prefixLen))) ||
+        (prefixLen < revLen && isDiffSpaceCode(revised.charCodeAt(prefixLen))))
+    ) {
+      while (prefixLen > 0 && isDiffSpaceCode(original.charCodeAt(prefixLen - 1))) {
+        prefixLen--
+      }
+    }
+  }
+
+  // Strip common suffix on the remaining tail with the same token/surrogate boundary guarantees.
+  const maxSuffix = minLen - prefixLen
+  let suffixLen = 0
+  while (
+    suffixLen < maxSuffix &&
+    original.charCodeAt(origLen - 1 - suffixLen) === revised.charCodeAt(revLen - 1 - suffixLen)
+  ) {
+    suffixLen++
+  }
+  if (suffixLen > 0) {
+    const origTailStart = origLen - suffixLen
+    const revTailStart = revLen - suffixLen
+    const firstCode = original.charCodeAt(origTailStart)
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      suffixLen--
+    } else if (
+      isDiffWordCode(firstCode) &&
+      ((origTailStart > prefixLen && isDiffWordCode(original.charCodeAt(origTailStart - 1))) ||
+        (revTailStart > prefixLen && isDiffWordCode(revised.charCodeAt(revTailStart - 1))))
+    ) {
+      while (suffixLen > 0 && isDiffWordCode(original.charCodeAt(origLen - suffixLen))) {
+        suffixLen--
+      }
+    } else if (
+      isDiffSpaceCode(firstCode) &&
+      ((origTailStart > prefixLen && isDiffSpaceCode(original.charCodeAt(origTailStart - 1))) ||
+        (revTailStart > prefixLen && isDiffSpaceCode(revised.charCodeAt(revTailStart - 1))))
+    ) {
+      while (suffixLen > 0 && isDiffSpaceCode(original.charCodeAt(origLen - suffixLen))) {
+        suffixLen--
+      }
+    }
+  }
 
   const merged: DiffToken[] = []
-  for (const tok of raw) {
-    const prev = merged[merged.length - 1]
-    if (prev && prev.type === tok.type) prev.text += tok.text
-    else merged.push({ ...tok })
+  if (prefixLen > 0) {
+    appendDiffToken(merged, 'equal', original.slice(0, prefixLen))
+  }
+
+  const origMid = original.slice(prefixLen, origLen - suffixLen)
+  const revMid = revised.slice(prefixLen, revLen - suffixLen)
+
+  if (origMid.length === 0) {
+    appendDiffToken(merged, 'add', revMid)
+  } else if (revMid.length === 0) {
+    appendDiffToken(merged, 'del', origMid)
+  } else {
+    const a = tokenizeDiffSlice(origMid)
+    const b = tokenizeDiffSlice(revMid)
+    const n = a.length
+    const m = b.length
+    const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE)
+    const offset = maxD
+    const v = new Int32Array(2 * maxD + 1)
+    v.fill(-1)
+    const trace: Int32Array[] = []
+    let foundD = -1
+
+    // Step d = 0: initial diagonal snake from (0, 0)
+    let x0 = 0
+    while (x0 < n && x0 < m && a[x0] === b[x0]) x0++
+    v[offset] = x0
+    trace.push(Int32Array.of(x0))
+    if (x0 === n && x0 === m) {
+      foundD = 0
+    }
+
+    // Bounded Myers O((N+M)D) search on the grid [0..n] x [0..m]
+    for (let d = 1; d <= maxD && foundD < 0; d++) {
+      const snap = new Int32Array(d + 1)
+      snap.fill(-1)
+      let kStart = -d
+      if (kStart < -m) {
+        kStart = -m
+        if (((kStart + d) & 1) !== 0) kStart++
+      }
+      let kEnd = d
+      if (kEnd > n) {
+        kEnd = n
+        if (((kEnd + d) & 1) !== 0) kEnd--
+      }
+
+      for (let k = kStart; k <= kEnd; k += 2) {
+        const fromDownX = k < d && k + 1 <= n ? v[k + 1 + offset] : -1
+        const fromRightX = k > -d && k - 1 >= -m ? v[k - 1 + offset] : -1
+        const downValid = fromDownX >= 0 && fromDownX - (k + 1) < m
+        const rightValid = fromRightX >= 0 && fromRightX < n
+
+        if (!downValid && !rightValid) {
+          v[k + offset] = -1
+          continue
+        }
+
+        let x = !rightValid || (downValid && fromRightX < fromDownX) ? fromDownX : fromRightX + 1
+        let y = x - k
+        while (x < n && y < m && a[x] === b[y]) {
+          x++
+          y++
+        }
+        v[k + offset] = x
+        snap[(k + d) >> 1] = x
+        if (x === n && y === m) {
+          foundD = d
+          break
+        }
+      }
+      trace.push(snap)
+    }
+
+    if (foundD < 0) {
+      // Edit distance exceeds cap (two largely unrelated long texts): emit clean block replacement
+      appendDiffToken(merged, 'del', origMid)
+      appendDiffToken(merged, 'add', revMid)
+    } else {
+      const revOps: DiffToken[] = []
+      let x = n
+      let y = m
+      for (let d = foundD; d >= 1; d--) {
+        const k = x - y
+        const prevSnap = trace[d - 1]
+        const fromDownX = k < d && k + 1 <= n ? prevSnap[(k + d) >> 1] : -1
+        const fromRightX = k > -d && k - 1 >= -m ? prevSnap[(k + d - 2) >> 1] : -1
+        const downValid = fromDownX >= 0 && fromDownX - (k + 1) < m
+        const rightValid = fromRightX >= 0 && fromRightX < n
+        const chooseDown = !rightValid || (downValid && fromRightX < fromDownX)
+        const prevK = chooseDown ? k + 1 : k - 1
+        const prevX = chooseDown ? fromDownX : fromRightX
+        const prevY = prevX - prevK
+
+        while (x > prevX && y > prevY) {
+          revOps.push({ type: 'equal', text: a[x - 1] })
+          x--
+          y--
+        }
+        if (chooseDown) {
+          revOps.push({ type: 'add', text: b[prevY] })
+        } else {
+          revOps.push({ type: 'del', text: a[prevX] })
+        }
+        x = prevX
+        y = prevY
+      }
+      while (x > 0 && y > 0) {
+        revOps.push({ type: 'equal', text: a[x - 1] })
+        x--
+        y--
+      }
+      for (let i = revOps.length - 1; i >= 0; i--) {
+        appendDiffToken(merged, revOps[i].type, revOps[i].text)
+      }
+    }
+  }
+
+  if (suffixLen > 0) {
+    appendDiffToken(merged, 'equal', original.slice(origLen - suffixLen))
   }
   return merged
 }

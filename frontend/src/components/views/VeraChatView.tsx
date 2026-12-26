@@ -460,6 +460,416 @@ const VeraChatComposer = React.memo(
   }),
 )
 
+const EMPTY_APPROVE_CITATIONS: Array<{ title: string; ts: string; quote: string }> = []
+const EMPTY_DISPLAY_CITATIONS: Array<{
+  cit: AskCitation
+  title: string
+  ts: string
+  quote: string
+  clickable: boolean
+}> = []
+
+interface VeraSessionItemProps {
+  session: AskSessionSummary
+  active: boolean
+  busy: boolean
+  onSelect: (sessionId: string, buttonEl: HTMLButtonElement) => void
+}
+
+const VeraSessionItem = React.memo(function VeraSessionItem({
+  session,
+  active,
+  busy,
+  onSelect,
+}: VeraSessionItemProps) {
+  const formattedTime = useMemo(
+    () => (session.updated_at ? formatTime(session.updated_at) : ''),
+    [session.updated_at],
+  )
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={(e) => onSelect(session.session_id, e.currentTarget)}
+      className={`w-full text-left rounded-xl px-3 py-2 text-[12.5px] transition disabled:opacity-60 ${
+        active
+          ? 'bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] font-medium shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+          : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
+      }`}
+    >
+      <div className="truncate">
+        {session.title || '新对话'}
+        {session.pending_answer && (
+          <span className="ml-1 text-[11px] text-[var(--muted)]">
+            · {session.pending_answer === 'ready' ? '有待查看回答' : '回答生成中'}
+          </span>
+        )}
+      </div>
+      {formattedTime && (
+        <div className="text-[11px] text-[var(--muted)] mono-num mt-0.5">
+          {formattedTime}
+        </div>
+      )}
+    </button>
+  )
+})
+
+interface VeraChatTurnCardProps {
+  turn: AskTurn
+  interactiveBusy: boolean
+  currentSessionId: string | null
+  sessionOriginMeetingId: string | null
+  scopeMeetingId: string
+  onFollowupAction: (payload: Record<string, unknown>, followupTurnId: string) => void
+  onCitationClick: (cit: AskCitation) => void
+  onOpenAnswerFeedback: (opts: {
+    meetingId: string
+    sessionId: string
+    turnId: string
+    sourceMeetingId?: string
+  }) => void
+}
+
+const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
+  turn,
+  interactiveBusy,
+  currentSessionId,
+  sessionOriginMeetingId,
+  scopeMeetingId,
+  onFollowupAction,
+  onCitationClick,
+  onOpenAnswerFeedback,
+}: VeraChatTurnCardProps) {
+  const literalTitles = useMemo(() => answerTitles(turn), [turn])
+  const coverageLabel = useMemo(() => formatCoverageLabel(turn), [turn])
+  const approveMeetings = useMemo(
+    () => (turn.meetings ?? []).map((m) => m.title).filter(Boolean),
+    [turn.meetings],
+  )
+  const approveCitations = useMemo(() => {
+    if (turn.status !== 'approve' || !turn.citations || turn.citations.length === 0) {
+      return EMPTY_APPROVE_CITATIONS
+    }
+    return turn.citations.map((cit) => ({
+      title: citationTitle(cit, ''),
+      ts: citationTimestamp(cit),
+      quote: citationQuote(cit),
+    }))
+  }, [turn.status, turn.citations])
+  const displayCitations = useMemo(() => {
+    if (turn.status === 'approve' || !turn.citations || turn.citations.length === 0) {
+      return EMPTY_DISPLAY_CITATIONS
+    }
+    return turn.citations.map((cit, idx) => {
+      const mid = cit.meeting_id || scopeMeetingId
+      return {
+        cit,
+        title: citationTitle(cit, `引用 ${idx + 1}`),
+        ts: citationTimestamp(cit),
+        quote: citationQuote(cit),
+        clickable: Boolean(mid && (cit.kind === 'summary' || cit.anchor || cit.segment_id)),
+      }
+    })
+  }, [turn.status, turn.citations, scopeMeetingId])
+  const feedbackSourceMeetingId = useMemo(() => {
+    if (turn.source_meeting_id) return turn.source_meeting_id
+    for (const c of turn.citations ?? []) {
+      if (c.meeting_id) return c.meeting_id
+    }
+    return ''
+  }, [turn.source_meeting_id, turn.citations])
+
+  const canSubmitFeedback = Boolean(
+    turn.status === 'answered' &&
+      turn.answer &&
+      currentSessionId &&
+      sessionOriginMeetingId &&
+      feedbackSourceMeetingId,
+  )
+
+  return (
+    <div data-turn-id={turn.turn_id} className="max-w-[780px] mx-auto space-y-3">
+      {turn.question && (
+        <div className="flex justify-end">
+          <div className="max-w-[86%] rounded-[18px] rounded-tr-[6px] bg-[var(--accent-solid)] text-white px-4 py-2.5 text-[14px] leading-relaxed [text-wrap:pretty]">
+            {turn.question}
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-4 space-y-3">
+        {turn.status === 'choose' && turn.candidates && (
+          <div className="space-y-2.5">
+            <p className="text-[13.5px] font-medium text-[var(--text)]">
+              请选择要纳入本次回答的往期会议：
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {turn.candidates.map((cand) => (
+                <button
+                  key={cand.meeting_id}
+                  type="button"
+                  disabled={interactiveBusy}
+                  onClick={() =>
+                    onFollowupAction(
+                      {
+                        turn_id: turn.turn_id,
+                        meeting_id: cand.meeting_id,
+                      },
+                      turn.turn_id,
+                    )
+                  }
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left hover:border-[var(--accent)] transition"
+                >
+                  <div className="text-[13px] font-medium text-[var(--text)]">
+                    {cand.title}
+                  </div>
+                  {(cand.date || cand.reason) && (
+                    <div className="text-[11.5px] text-[var(--muted)] mono-num mt-0.5">
+                      {cand.reason || cand.date}
+                    </div>
+                  )}
+                </button>
+              ))}
+            </div>
+            <div>
+              <button
+                type="button"
+                disabled={interactiveBusy}
+                onClick={() =>
+                  onFollowupAction(
+                    {
+                      turn_id: turn.turn_id,
+                      cancel: true,
+                    },
+                    turn.turn_id,
+                  )
+                }
+                className="mac-btn-ghost !h-[30px] !px-2.5 text-[12px] hover:!text-[var(--danger)]"
+              >
+                取消本轮
+              </button>
+            </div>
+          </div>
+        )}
+
+        {turn.status === 'approve' && (
+          <div className="space-y-3">
+            <div className="text-[13.5px] font-medium text-[var(--text)]">
+              发送往期会议摘录前请确认授权
+            </div>
+            {approveMeetings.length > 0 && (
+              <p className="text-[12.5px] text-[var(--muted)]">
+                涉及会议：{approveMeetings.join('、')}
+              </p>
+            )}
+            {turn.recipient && (
+              <p className="text-[12.5px] text-[var(--muted)]">
+                接收模型服务：
+                {typeof turn.recipient === 'string'
+                  ? turn.recipient
+                  : [turn.recipient.name || turn.recipient.label, turn.recipient.base_url]
+                      .filter(Boolean)
+                      .join(' · ')}
+              </p>
+            )}
+            {turn.topic && (
+              <p className="text-[12px] text-[var(--muted)]">
+                沿用议题：{turn.topic}
+              </p>
+            )}
+            {(approveCitations.length > 0 || (turn.excerpts && turn.excerpts.length > 0)) && (
+              <div className="space-y-1.5 max-h-44 overflow-y-auto vera-scroll">
+                {approveCitations.map((cit, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-[12.5px]"
+                  >
+                    {(cit.title || cit.ts) && (
+                      <div className="text-[11.5px] font-medium text-[var(--muted)] mb-0.5">
+                        {[cit.title, cit.ts].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    <p className="text-[var(--body-ink)] leading-relaxed">{cit.quote}</p>
+                  </div>
+                ))}
+                {(turn.excerpts ?? []).map((ex, idx) => (
+                  <div
+                    key={`ex-${idx}`}
+                    className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-[12.5px]"
+                  >
+                    {(ex.title || ex.meeting_title) && (
+                      <div className="text-[11.5px] font-medium text-[var(--muted)] mb-0.5">
+                        {ex.title || ex.meeting_title}
+                      </div>
+                    )}
+                    <p className="text-[var(--body-ink)] leading-relaxed">{ex.text}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-[11.5px] text-[var(--muted)]">
+              如需纠正回答格式，本轮可用相同摘录再请求一次。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={interactiveBusy}
+                onClick={() =>
+                  onFollowupAction(
+                    {
+                      turn_id: turn.turn_id,
+                      approval_id: turn.approval_id,
+                    },
+                    turn.turn_id,
+                  )
+                }
+                className="mac-btn-primary !h-[32px] !px-3.5 text-[12.5px]"
+              >
+                仅允许本次发送
+              </button>
+              {turn.can_use_available && (
+                <button
+                  type="button"
+                  disabled={interactiveBusy}
+                  onClick={() =>
+                    onFollowupAction(
+                      {
+                        turn_id: turn.turn_id,
+                        use_available: true,
+                      },
+                      turn.turn_id,
+                    )
+                  }
+                  className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
+                >
+                  仅用已授权会议回答
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={interactiveBusy}
+                onClick={() =>
+                  onFollowupAction(
+                    {
+                      turn_id: turn.turn_id,
+                      cancel: true,
+                    },
+                    turn.turn_id,
+                  )
+                }
+                className="mac-btn-ghost !h-[32px] !px-3 text-[12.5px] hover:!text-[var(--danger)]"
+              >
+                取消本轮
+              </button>
+            </div>
+          </div>
+        )}
+
+        {turn.memory_basis && turn.answer && (
+          <div className="space-y-2">
+            <p className="whitespace-pre-line">{turn.answer}</p>
+            {turn.memory_basis.length > 0 && (
+              <details className="text-sm">
+                <summary>依据：业务记忆（不是会议原话）</summary>
+                {turn.memory_basis.map((card) => (
+                  <div key={card.id} className="py-2">
+                    <p>{card.text}</p>
+                    <small>
+                      {card.scope || '通用'} · 生效 {card.effective_on} · 版本 {card.version}
+                    </small>
+                  </div>
+                ))}
+              </details>
+            )}
+          </div>
+        )}
+        {turn.answer && !turn.memory_basis && (
+          <MarkdownView
+            content={turn.answer}
+            literalRanges={turn.answer_literals}
+            literalText={literalTitles}
+          />
+        )}
+
+        {turn.uncertainty && turn.uncertainty.length > 0 && (
+          <ul className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 space-y-1 text-[12.5px] text-[var(--muted)]">
+            {turn.uncertainty.map((item, idx) => (
+              <li key={idx} className="leading-relaxed">
+                {item}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {displayCitations.length > 0 && (
+          <div className="space-y-1.5 pt-2 border-t border-[var(--line)]">
+            {displayCitations.map((item, idx) => (
+              <div
+                key={idx}
+                className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 space-y-1"
+              >
+                {item.clickable ? (
+                  <button
+                    type="button"
+                    onClick={() => onCitationClick(item.cit)}
+                    className="inline-flex items-center gap-1.5 text-left text-[12px] font-medium text-[var(--accent-ink)] hover:underline"
+                  >
+                    <span>{item.title}</span>
+                    {item.ts && (
+                      <span className="text-[11px] text-[var(--muted)] mono-num">· {item.ts}</span>
+                    )}
+                  </button>
+                ) : (
+                  <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text)]">
+                    <span>{item.title}</span>
+                    {item.ts && (
+                      <span className="text-[11px] text-[var(--muted)] mono-num">· {item.ts}</span>
+                    )}
+                  </div>
+                )}
+                {item.cit.transcript_disputed ? (
+                  <p className="text-[12px] text-[var(--muted)] leading-relaxed">
+                    转写存在分歧，点击上方出处核对原音。
+                  </p>
+                ) : (
+                  item.quote && (
+                    <p className="text-[12px] text-[var(--muted)] leading-relaxed line-clamp-2">
+                      {item.quote}
+                    </p>
+                  )
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {(coverageLabel || canSubmitFeedback) && (
+          <div className="flex items-center justify-between gap-3 pt-1 text-[12px] text-[var(--muted)]">
+            <span className="truncate">{coverageLabel}</span>
+            {canSubmitFeedback && currentSessionId && sessionOriginMeetingId && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenAnswerFeedback({
+                    meetingId: sessionOriginMeetingId,
+                    sessionId: currentSessionId,
+                    turnId: turn.turn_id,
+                    sourceMeetingId: feedbackSourceMeetingId,
+                  })
+                }
+                className="inline-flex items-center gap-1 shrink-0 hover:text-[var(--text)] transition"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5" />
+                反馈写法
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+})
+
 export function VeraChatView({
   allowLocalVault,
   api,
@@ -515,13 +925,56 @@ export function VeraChatView({
   const [statusMsg, setStatusMsg] = useState('')
   const [statusIsError, setStatusIsError] = useState(false)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
+  const chatScrollRef = useRef<HTMLDivElement | null>(null)
+  const turnsListRef = useRef<HTMLDivElement | null>(null)
+  const sessionsScrollRef = useRef<HTMLDivElement | null>(null)
+  const sessionsListRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
+  const prevTurnsCountRef = useRef(0)
+  const prevSessionIdRef = useRef<string | null>(initialSessionId ?? null)
+  const sessionLocateSeqRef = useRef(0)
+  const [sessionLocateKey, setSessionLocateKey] = useState<string | null>(() =>
+    initialSessionId ? `0:${initialSessionId}` : null,
+  )
   const apiRef = useRef(api)
   apiRef.current = api
+  const scopeMeetingIdRef = useRef(scopeMeetingId)
+  scopeMeetingIdRef.current = scopeMeetingId
+  const onOpenSummaryRevisionRef = useRef(onOpenSummaryRevision)
+  onOpenSummaryRevisionRef.current = onOpenSummaryRevision
+  const onOpenTranscriptSourceRef = useRef(onOpenTranscriptSource)
+  onOpenTranscriptSourceRef.current = onOpenTranscriptSource
+  const onOpenAnswerFeedbackRef = useRef(onOpenAnswerFeedback)
+  onOpenAnswerFeedbackRef.current = onOpenAnswerFeedback
   const mountedRef = useRef(true)
   const busyRef = useRef(false)
   const requestSeqRef = useRef(0)
   const entrySessionRef = useRef(initialSessionId)
   const awaitingDisplayRef = useRef<{ sessionId: string; turnId: string; question?: string } | null>(null)
+
+  const requestSessionLocate = useCallback((sid: string) => {
+    sessionLocateSeqRef.current += 1
+    setSessionLocateKey(`${sessionLocateSeqRef.current}:${sid}`)
+  }, [])
+
+  const isSessionItemVisible = useCallback((index: number, buttonEl?: HTMLElement | null): boolean => {
+    const scroller = sessionsScrollRef.current
+    if (!scroller) return true
+    if (buttonEl) {
+      const scrollerRect = scroller.getBoundingClientRect()
+      const btnRect = buttonEl.getBoundingClientRect()
+      if (scrollerRect.height > 0 && btnRect.height > 0) {
+        return btnRect.top >= scrollerRect.top - 1 && btnRect.bottom <= scrollerRect.bottom + 1
+      }
+    }
+    const vpHeight = scroller.clientHeight > 0 ? scroller.clientHeight : 640
+    const top = scroller.scrollTop
+    const bottom = top + vpHeight
+    const stride = 54 + 4
+    const itemTop = index * stride
+    const itemBottom = itemTop + 54
+    return itemTop >= top - 1 && itemBottom <= bottom + 1
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
@@ -690,8 +1143,11 @@ export function VeraChatView({
     if (entrySessionRef.current === initialSessionId) return
     entrySessionRef.current = initialSessionId
     // Route changes supersede the older request even while its controls are disabled.
-    if (initialSessionId) void openSession(initialSessionId, true)
-  }, [initialSessionId])
+    if (initialSessionId) {
+      requestSessionLocate(initialSessionId)
+      void openSession(initialSessionId, true)
+    }
+  }, [initialSessionId, requestSessionLocate])
 
   useEffect(() => {
     const handleVisibilityChange = () => {
@@ -731,9 +1187,86 @@ export function VeraChatView({
     }
   }, [selectedModelId, models])
 
-  useEffect(() => {
+  const getSessionKey = useCallback(
+    (index: number) => sessions[index]?.session_id ?? String(index),
+    [sessions],
+  )
+  const selectedSessionIdx = useMemo(() => {
+    if (!currentSessionId) return null
+    const idx = sessions.findIndex((s) => s.session_id === currentSessionId)
+    return idx >= 0 ? idx : null
+  }, [sessions, currentSessionId])
+
+  const sessionsVirtual = useVirtualWindow({
+    count: sessionsOpen ? sessions.length : 0,
+    estimateSize: 54,
+    itemGap: 4,
+    scrollRef: sessionsScrollRef,
+    listRef: sessionsListRef,
+    overscan: 5,
+    threshold: 30,
+    measureVariable: true,
+    getItemKey: getSessionKey,
+    locateIndex: selectedSessionIdx,
+    locateKey: sessionsOpen && sessions.length > 30 ? sessionLocateKey : null,
+    locateAlign: 'start',
+    resetKey: sessionsOpen ? 'open' : 'closed',
+  })
+
+  const getTurnKey = useCallback(
+    (index: number) => turns[index]?.turn_id ?? String(index),
+    [turns],
+  )
+  const turnsVirtual = useVirtualWindow({
+    count: turns.length,
+    estimateSize: 180,
+    itemGap: 20,
+    scrollRef: chatScrollRef,
+    listRef: turnsListRef,
+    overscan: 4,
+    threshold: 24,
+    measureVariable: true,
+    getItemKey: getTurnKey,
+    resetKey: currentSessionId ?? '__new__',
+    initialAlign: 'bottom',
+  })
+
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null
+  const lastTurnKey = lastTurn
+    ? `${lastTurn.turn_id}:${lastTurn.status ?? ''}:${lastTurn.answer?.length ?? 0}:${lastTurn.citations?.length ?? 0}`
+    : ''
+  const turnsScrollToEndRef = useRef(turnsVirtual.scrollToEnd)
+  turnsScrollToEndRef.current = turnsVirtual.scrollToEnd
+  const turnsVirtualizedRef = useRef(turnsVirtual.isVirtualized)
+  turnsVirtualizedRef.current = turnsVirtual.isVirtualized
+
+  useLayoutEffect(() => {
+    const sessionChanged = prevSessionIdRef.current !== currentSessionId
+    const countIncreased = turns.length > prevTurnsCountRef.current
+    prevSessionIdRef.current = currentSessionId
+    prevTurnsCountRef.current = turns.length
+
+    if (sessionChanged || countIncreased || pendingQuestion) {
+      stickToBottomRef.current = true
+    }
+    if (!stickToBottomRef.current) return
+    if (turns.length === 0 && !pendingQuestion) return
+
+    if (turnsVirtualizedRef.current) {
+      turnsScrollToEndRef.current()
+    }
     chatEndRef.current?.scrollIntoView?.({ behavior: 'smooth' })
-  }, [turns.length, pendingQuestion])
+  }, [currentSessionId, turns.length, lastTurnKey, pendingQuestion])
+
+  const handleChatScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    if (maxScroll <= 0) {
+      stickToBottomRef.current = true
+      return
+    }
+    stickToBottomRef.current = maxScroll - el.scrollTop <= 120
+  }, [])
 
   const createSessionForScope = async (seq: number): Promise<string | null> => {
     // Only bind meeting_entry=True when explicitly entered from a meeting detail view.
@@ -749,6 +1282,7 @@ export function VeraChatView({
     })
     if (!mountedRef.current || requestSeqRef.current !== seq) return null
     setCurrentSessionId(created.session_id)
+    requestSessionLocate(created.session_id)
     setRecoveredAnswer(null)
     setSessionOriginMeetingId(scopeMeetingId || null)
     return created.session_id
@@ -798,7 +1332,10 @@ export function VeraChatView({
       if (mountedRef.current && requestSeqRef.current === seq) {
         const list = listRes.sessions ?? []
         setSessions(list)
-        if (list[0]) await loadSessionWithSeq(list[0].session_id, seq)
+        if (list[0]) {
+          requestSessionLocate(list[0].session_id)
+          await loadSessionWithSeq(list[0].session_id, seq)
+        }
       }
       onNotify('已删除会话')
     } catch (err) {
@@ -914,30 +1451,74 @@ export function VeraChatView({
 
   const sendAskPayloadRef = useRef(sendAskPayload)
   sendAskPayloadRef.current = sendAskPayload
+  const openSessionRef = useRef(openSession)
+  openSessionRef.current = openSession
+  const sessionsRef = useRef(sessions)
+  sessionsRef.current = sessions
 
   const handleSubmitQuestion = useCallback(async (question: string) => {
     await sendAskPayloadRef.current({ question }, { isFollowupAction: false, questionText: question })
   }, [])
+
+  const handleFollowupAction = useCallback(
+    (payload: Record<string, unknown>, followupTurnId: string) => {
+      void sendAskPayloadRef.current(payload, { isFollowupAction: true, followupTurnId })
+    },
+    [],
+  )
+
+  const handleCitationClick = useCallback((cit: AskCitation) => {
+    const mid = cit.meeting_id || scopeMeetingIdRef.current
+    if (!mid) return
+    if (cit.kind === 'summary' || cit.anchor) {
+      onOpenSummaryRevisionRef.current(mid, cit.anchor)
+    } else if (cit.segment_id) {
+      onOpenTranscriptSourceRef.current(mid, cit.segment_id)
+    }
+  }, [])
+
+  const handleAnswerFeedback = useCallback(
+    (opts: {
+      meetingId: string
+      sessionId: string
+      turnId: string
+      sourceMeetingId?: string
+    }) => {
+      onOpenAnswerFeedbackRef.current(opts)
+    },
+    [],
+  )
+
+  const handleSelectSession = useCallback(
+    (sid: string, buttonEl: HTMLButtonElement) => {
+      const idx = sessionsRef.current.findIndex((item) => item.session_id === sid)
+      if (idx >= 0 && !isSessionItemVisible(idx, buttonEl)) {
+        requestSessionLocate(sid)
+      }
+      void openSessionRef.current(sid)
+    },
+    [isSessionItemVisible, requestSessionLocate],
+  )
 
   const scopeMeeting = useMemo(
     () => meetings.find((m) => m.id === scopeMeetingId) ?? null,
     [meetings, scopeMeetingId],
   )
 
-  const canLocateCitation = (cit: AskCitation): boolean => {
-    const mid = cit.meeting_id || scopeMeetingId
-    return Boolean(mid && (cit.kind === 'summary' || cit.anchor || cit.segment_id))
-  }
+  const activeSpeakerTurn =
+    speakerTransient &&
+    speakerTransient.sid === currentSessionId &&
+    speakerTransient.scope === scopeMeetingId &&
+    privateLease.gate.valid(speakerTransient.stamp)
+      ? speakerTransient.turn
+      : null
 
-  const handleCitationClick = (cit: AskCitation) => {
-    const mid = cit.meeting_id || scopeMeetingId
-    if (!mid) return
-    if (cit.kind === 'summary' || cit.anchor) {
-      onOpenSummaryRevision(mid, cit.anchor)
-    } else if (cit.segment_id) {
-      onOpenTranscriptSource(mid, cit.segment_id)
-    }
-  }
+  const renderedSessions = sessionsVirtual.isVirtualized
+    ? sessions.slice(sessionsVirtual.startIndex, sessionsVirtual.endIndex)
+    : sessions
+  const renderedTurns = turnsVirtual.isVirtualized
+    ? turns.slice(turnsVirtual.startIndex, turnsVirtual.endIndex)
+    : turns
 
   return (
     <section
@@ -961,40 +1542,49 @@ export function VeraChatView({
               新建
             </button>
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto vera-scroll p-2 space-y-1">
+          <div
+            ref={sessionsVirtual.scrollRef}
+            data-glass-skip={sessions.length > 40 ? '' : undefined}
+            className="flex-1 min-h-0 overflow-y-auto vera-scroll p-2"
+          >
             {sessions.length === 0 ? (
               <p className="py-8 text-center text-[12.5px] text-[var(--muted)]">暂无历史会话</p>
             ) : (
-              sessions.map((s) => {
-                const active = s.session_id === currentSessionId
-                return (
-                  <button
-                    key={s.session_id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void openSession(s.session_id)}
-                    className={`w-full text-left rounded-xl px-3 py-2 text-[12.5px] transition disabled:opacity-60 ${
-                      active
-                        ? 'bg-[var(--surface)] border border-[var(--border)] text-[var(--text)] font-medium shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                        : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
-                    }`}
-                  >
-                    <div className="truncate">
-                      {s.title || '新对话'}
-                      {s.pending_answer && (
-                        <span className="ml-1 text-[11px] text-[var(--muted)]">
-                          · {s.pending_answer === 'ready' ? '有待查看回答' : '回答生成中'}
-                        </span>
-                      )}
+              <div ref={sessionsListRef} className="flex flex-col">
+                {sessionsVirtual.paddingTop > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className="shrink-0"
+                    style={{ height: sessionsVirtual.paddingTop }}
+                  />
+                )}
+                {renderedSessions.map((s, offset) => {
+                  const absIdx = sessionsVirtual.isVirtualized
+                    ? sessionsVirtual.startIndex + offset
+                    : offset
+                  return (
+                    <div
+                      key={s.session_id}
+                      ref={sessionsVirtual.getItemRef(s.session_id)}
+                      className={absIdx < sessions.length - 1 ? 'mb-1' : undefined}
+                    >
+                      <VeraSessionItem
+                        session={s}
+                        active={s.session_id === currentSessionId}
+                        busy={busy}
+                        onSelect={handleSelectSession}
+                      />
                     </div>
-                    {s.updated_at && (
-                      <div className="text-[11px] text-[var(--muted)] mono-num mt-0.5">
-                        {formatTime(s.updated_at)}
-                      </div>
-                    )}
-                  </button>
-                )
-              })
+                  )
+                })}
+                {sessionsVirtual.paddingBottom > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className="shrink-0"
+                    style={{ height: sessionsVirtual.paddingBottom }}
+                  />
+                )}
+              </div>
             )}
           </div>
         </aside>
@@ -1006,7 +1596,13 @@ export function VeraChatView({
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
-              onClick={() => setSessionsOpen((v) => !v)}
+              onClick={() => {
+                const next = !sessionsOpen
+                setSessionsOpen(next)
+                if (next && currentSessionId) {
+                  requestSessionLocate(currentSessionId)
+                }
+              }}
               aria-label="切换会话列表"
               aria-expanded={sessionsOpen}
               className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
@@ -1054,13 +1650,15 @@ export function VeraChatView({
         {/* Conversation stream */}
         <div
           id="ask-chat"
+          ref={turnsVirtual.scrollRef}
+          onScroll={handleChatScroll}
           data-glass-skip={turns.length > 40 ? '' : undefined}
           role="region"
           aria-label="当前会话"
-          className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-5"
+          className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5"
         >
           {recoveredAnswer?.sessionId === currentSessionId && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5">
               <span className="text-[12.5px] text-[var(--muted)]">
                 {recoveredAnswer.status === 'ready'
                   ? '这条回答已生成。查看时会再次核对会议授权。'
@@ -1080,311 +1678,53 @@ export function VeraChatView({
                 支持跨会议综合回答，点击回答中的引用可直接定位原话或纪要段落。
               </p>
             </div>
-          ) : (
-            turns.map((stored) => {
-              const turn=speakerTransient&&stored.turn_id===speakerTransient.turn.turn_id&&
-                speakerTransient.sid===currentSessionId&&speakerTransient.scope===scopeMeetingId&&
-                privateLease.gate.valid(speakerTransient.stamp)?speakerTransient.turn:stored
-              const citedMeetingIds = Array.from(
-                new Set((turn.citations ?? []).map((c) => c.meeting_id).filter(Boolean)),
-              )
-              const feedbackSourceMeetingId =
-                turn.source_meeting_id || citedMeetingIds[0] || ''
-              const canSubmitFeedback = Boolean(
-                turn.status === 'answered' &&
-                  turn.answer &&
-                  currentSessionId &&
-                  sessionOriginMeetingId &&
-                  feedbackSourceMeetingId,
-              )
-              const coverageLabel = formatCoverageLabel(turn)
-              const approveMeetings = (turn.meetings ?? []).map((m) => m.title).filter(Boolean)
-              const showCitations = Boolean(
-                turn.status !== 'approve' && turn.citations && turn.citations.length > 0,
-              )
-
-              return (
-                <div key={turn.turn_id} className="max-w-[780px] mx-auto space-y-3">
-                  {turn.question && (
-                    <div className="flex justify-end">
-                      <div className="max-w-[86%] rounded-[18px] rounded-tr-[6px] bg-[var(--accent-solid)] text-white px-4 py-2.5 text-[14px] leading-relaxed [text-wrap:pretty]">
-                        {turn.question}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-4 space-y-3">
-                    {turn.status === 'choose' && turn.candidates && (
-                      <div className="space-y-2.5">
-                        <p className="text-[13.5px] font-medium text-[var(--text)]">
-                          请选择要纳入本次回答的往期会议：
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          {turn.candidates.map((cand) => (
-                            <button
-                              key={cand.meeting_id}
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendAskPayload(
-                                  {
-                                    turn_id: turn.turn_id,
-                                    meeting_id: cand.meeting_id,
-                                  },
-                                  { isFollowupAction: true, followupTurnId: turn.turn_id },
-                                )
-                              }
-                              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left hover:border-[var(--accent)] transition"
-                            >
-                              <div className="text-[13px] font-medium text-[var(--text)]">
-                                {cand.title}
-                              </div>
-                              {(cand.date || cand.reason) && (
-                                <div className="text-[11.5px] text-[var(--muted)] mono-num mt-0.5">
-                                  {cand.reason || cand.date}
-                                </div>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                        <div>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendAskPayload(
-                                {
-                                  turn_id: turn.turn_id,
-                                  cancel: true,
-                                },
-                                { isFollowupAction: true, followupTurnId: turn.turn_id },
-                              )
-                            }
-                            className="mac-btn-ghost !h-[30px] !px-2.5 text-[12px] hover:!text-[var(--danger)]"
-                          >
-                            取消本轮
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {turn.status === 'approve' && (
-                      <div className="space-y-3">
-                        <div className="text-[13.5px] font-medium text-[var(--text)]">
-                          发送往期会议摘录前请确认授权
-                        </div>
-                        {approveMeetings.length > 0 && (
-                          <p className="text-[12.5px] text-[var(--muted)]">
-                            涉及会议：{approveMeetings.join('、')}
-                          </p>
-                        )}
-                        {turn.recipient && (
-                          <p className="text-[12.5px] text-[var(--muted)]">
-                            接收模型服务：
-                            {typeof turn.recipient === 'string'
-                              ? turn.recipient
-                              : [turn.recipient.name || turn.recipient.label, turn.recipient.base_url]
-                                  .filter(Boolean)
-                                  .join(' · ')}
-                          </p>
-                        )}
-                        {turn.topic && (
-                          <p className="text-[12px] text-[var(--muted)]">
-                            沿用议题：{turn.topic}
-                          </p>
-                        )}
-                        {((turn.citations && turn.citations.length > 0) ||
-                          (turn.excerpts && turn.excerpts.length > 0)) && (
-                          <div className="space-y-1.5 max-h-44 overflow-y-auto vera-scroll">
-                            {(turn.citations ?? []).map((cit, idx) => {
-                              const title = citationTitle(cit, '')
-                              const ts = citationTimestamp(cit)
-                              const quote = citationQuote(cit)
-                              return (
-                                <div
-                                  key={idx}
-                                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-[12.5px]"
-                                >
-                                  {(title || ts) && (
-                                    <div className="text-[11.5px] font-medium text-[var(--muted)] mb-0.5">
-                                      {[title, ts].filter(Boolean).join(' · ')}
-                                    </div>
-                                  )}
-                                  <p className="text-[var(--body-ink)] leading-relaxed">{quote}</p>
-                                </div>
-                              )
-                            })}
-                            {(turn.excerpts ?? []).map((ex, idx) => (
-                              <div
-                                key={`ex-${idx}`}
-                                className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-[12.5px]"
-                              >
-                                {(ex.title || ex.meeting_title) && (
-                                  <div className="text-[11.5px] font-medium text-[var(--muted)] mb-0.5">
-                                    {ex.title || ex.meeting_title}
-                                  </div>
-                                )}
-                                <p className="text-[var(--body-ink)] leading-relaxed">{ex.text}</p>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        <p className="text-[11.5px] text-[var(--muted)]">
-                          如需纠正回答格式，本轮可用相同摘录再请求一次。
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendAskPayload(
-                                {
-                                  turn_id: turn.turn_id,
-                                  approval_id: turn.approval_id,
-                                },
-                                { isFollowupAction: true, followupTurnId: turn.turn_id },
-                              )
-                            }
-                            className="mac-btn-primary !h-[32px] !px-3.5 text-[12.5px]"
-                          >
-                            仅允许本次发送
-                          </button>
-                          {turn.can_use_available && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendAskPayload(
-                                  {
-                                    turn_id: turn.turn_id,
-                                    use_available: true,
-                                  },
-                                  { isFollowupAction: true, followupTurnId: turn.turn_id },
-                                )
-                              }
-                              className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
-                            >
-                              仅用已授权会议回答
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendAskPayload(
-                                {
-                                  turn_id: turn.turn_id,
-                                  cancel: true,
-                                },
-                                { isFollowupAction: true, followupTurnId: turn.turn_id },
-                              )
-                            }
-                            className="mac-btn-ghost !h-[32px] !px-3 text-[12.5px] hover:!text-[var(--danger)]"
-                          >
-                            取消本轮
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {turn.memory_basis && turn.answer && (
-                      <div className="space-y-2">
-                        <p className="whitespace-pre-line">{turn.answer}</p>
-                        {turn.memory_basis.length > 0 && <details className="text-sm">
-                          <summary>依据：业务记忆（不是会议原话）</summary>
-                          {turn.memory_basis.map(card => <div key={card.id} className="py-2">
-                            <p>{card.text}</p><small>{card.scope || '通用'} · 生效 {card.effective_on} · 版本 {card.version}</small>
-                          </div>)}
-                        </details>}
-                      </div>
-                    )}
-                    {turn.answer && !turn.memory_basis && (
-                      <MarkdownView content={turn.answer} literalRanges={turn.answer_literals} literalText={answerTitles(turn)} />
-                    )}
-
-                    {turn.uncertainty && turn.uncertainty.length > 0 && (
-                      <ul className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 space-y-1 text-[12.5px] text-[var(--muted)]">
-                        {turn.uncertainty.map((item, idx) => (
-                          <li key={idx} className="leading-relaxed">
-                            {item}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-
-                    {showCitations && (
-                      <div className="space-y-1.5 pt-2 border-t border-[var(--line)]">
-                        {(turn.citations ?? []).map((cit, idx) => {
-                          const title = citationTitle(cit, `引用 ${idx + 1}`)
-                          const ts = citationTimestamp(cit)
-                          const quote = citationQuote(cit)
-                          const clickable = canLocateCitation(cit)
-                          return (
-                            <div
-                              key={idx}
-                              className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 space-y-1"
-                            >
-                              {clickable ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleCitationClick(cit)}
-                                  className="inline-flex items-center gap-1.5 text-left text-[12px] font-medium text-[var(--accent-ink)] hover:underline"
-                                >
-                                  <span>{title}</span>
-                                  {ts && <span className="text-[11px] text-[var(--muted)] mono-num">· {ts}</span>}
-                                </button>
-                              ) : (
-                                <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text)]">
-                                  <span>{title}</span>
-                                  {ts && <span className="text-[11px] text-[var(--muted)] mono-num">· {ts}</span>}
-                                </div>
-                              )}
-                              {cit.transcript_disputed ? (
-                                <p className="text-[12px] text-[var(--muted)] leading-relaxed">
-                                  转写存在分歧，点击上方出处核对原音。
-                                </p>
-                              ) : (
-                                quote && (
-                                  <p className="text-[12px] text-[var(--muted)] leading-relaxed line-clamp-2">
-                                    {quote}
-                                  </p>
-                                )
-                              )}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    {(coverageLabel || canSubmitFeedback) && (
-                      <div className="flex items-center justify-between gap-3 pt-1 text-[12px] text-[var(--muted)]">
-                        <span className="truncate">{coverageLabel}</span>
-                        {canSubmitFeedback && currentSessionId && sessionOriginMeetingId && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenAnswerFeedback({
-                                meetingId: sessionOriginMeetingId,
-                                sessionId: currentSessionId,
-                                turnId: turn.turn_id,
-                                sourceMeetingId: feedbackSourceMeetingId,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 shrink-0 hover:text-[var(--text)] transition"
-                          >
-                            <MessageSquarePlus className="w-3.5 h-3.5" />
-                            反馈写法
-                          </button>
-                        )}
-                      </div>
-                    )}
+          ) : turns.length > 0 ? (
+            <div ref={turnsListRef} className="flex flex-col">
+              {turnsVirtual.paddingTop > 0 && (
+                <div
+                  aria-hidden="true"
+                  className="shrink-0"
+                  style={{ height: turnsVirtual.paddingTop }}
+                />
+              )}
+              {renderedTurns.map((stored, offset) => {
+                const absIdx = turnsVirtual.isVirtualized ? turnsVirtual.startIndex + offset : offset
+                const turn =
+                  activeSpeakerTurn && stored.turn_id === activeSpeakerTurn.turn_id
+                    ? activeSpeakerTurn
+                    : stored
+                const interactiveBusy =
+                  turn.status === 'choose' || turn.status === 'approve' ? busy : false
+                return (
+                  <div
+                    key={stored.turn_id}
+                    ref={turnsVirtual.getItemRef(stored.turn_id)}
+                    className={absIdx < turns.length - 1 ? 'mb-5' : undefined}
+                  >
+                    <VeraChatTurnCard
+                      turn={turn}
+                      interactiveBusy={interactiveBusy}
+                      currentSessionId={currentSessionId}
+                      sessionOriginMeetingId={sessionOriginMeetingId}
+                      scopeMeetingId={scopeMeetingId}
+                      onFollowupAction={handleFollowupAction}
+                      onCitationClick={handleCitationClick}
+                      onOpenAnswerFeedback={handleAnswerFeedback}
+                    />
                   </div>
-                </div>
-              )
-            })
-          )}
+                )
+              })}
+              {turnsVirtual.paddingBottom > 0 && (
+                <div
+                  aria-hidden="true"
+                  className="shrink-0"
+                  style={{ height: turnsVirtual.paddingBottom }}
+                />
+              )}
+            </div>
+          ) : null}
           {pendingQuestion && (
-            <div className="max-w-[780px] mx-auto space-y-3">
+            <div className={`max-w-[780px] mx-auto space-y-3${turns.length > 0 ? ' mt-5' : ''}`}>
               <div className="flex justify-end">
                 <div className="max-w-[86%] rounded-[18px] rounded-tr-[6px] bg-[var(--accent-solid)] text-white px-4 py-2.5 text-[14px] leading-relaxed [text-wrap:pretty]">
                   {pendingQuestion}

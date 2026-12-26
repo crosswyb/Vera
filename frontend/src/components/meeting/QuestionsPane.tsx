@@ -275,14 +275,19 @@ const QuestionClusterItem = memo(function QuestionClusterItem({
         </span>
       </button>
       {isExpanded ? (
-        <div ref={innerListRef} className="space-y-1.5">
+        <div ref={innerListRef} className="flex flex-col">
           {innerVirtual.paddingTop > 0 && (
-            <div aria-hidden="true" style={{ height: innerVirtual.paddingTop, marginBlockEnd: 0 }} />
+            <div aria-hidden="true" className="shrink-0" style={{ height: innerVirtual.paddingTop }} />
           )}
-          {renderedRows.map((row) => {
+          {renderedRows.map((row, offset) => {
+            const absIdx = innerVirtual.isVirtualized ? innerVirtual.startIndex + offset : offset
             const key = `${row.q.meeting_id ?? ''}:${row.q.id}`
             return (
-              <div key={key} ref={innerVirtual.getItemRef(key)}>
+              <div
+                key={key}
+                ref={innerVirtual.getItemRef(key)}
+                className={absIdx < cluster.rows.length - 1 ? 'mb-1.5' : undefined}
+              >
                 <QuestionCard
                   row={row}
                   active={selectedIdInCluster === row.q.id}
@@ -293,7 +298,7 @@ const QuestionClusterItem = memo(function QuestionClusterItem({
             )
           })}
           {innerVirtual.paddingBottom > 0 && (
-            <div aria-hidden="true" style={{ height: innerVirtual.paddingBottom }} />
+            <div aria-hidden="true" className="shrink-0" style={{ height: innerVirtual.paddingBottom }} />
           )}
         </div>
       ) : (
@@ -582,9 +587,9 @@ export const QuestionsPane = memo(function QuestionsPane({
           </div>
         ) : (
           <>
-            <div ref={visibleListRef} className="space-y-2">
+            <div ref={visibleListRef} className="flex flex-col">
               {visibleVirtual.paddingTop > 0 && (
-                <div aria-hidden="true" style={{ height: visibleVirtual.paddingTop, marginBlockEnd: 0 }} />
+                <div aria-hidden="true" className="shrink-0" style={{ height: visibleVirtual.paddingTop }} />
               )}
               {renderedVisibleClusters.map((cluster, offset) => {
                 const absIdx = visibleVirtual.isVirtualized ? visibleVirtual.startIndex + offset : offset
@@ -614,13 +619,17 @@ export const QuestionsPane = memo(function QuestionsPane({
                   />
                 )
                 return (
-                  <div key={key} ref={visibleVirtual.getItemRef(cluster.id)}>
+                  <div
+                    key={key}
+                    ref={visibleVirtual.getItemRef(cluster.id)}
+                    className={absIdx < visibleClusters.length - 1 ? 'mb-2' : undefined}
+                  >
                     {itemNode}
                   </div>
                 )
               })}
               {visibleVirtual.paddingBottom > 0 && (
-                <div aria-hidden="true" style={{ height: visibleVirtual.paddingBottom }} />
+                <div aria-hidden="true" className="shrink-0" style={{ height: visibleVirtual.paddingBottom }} />
               )}
             </div>
 
@@ -680,14 +689,19 @@ export const QuestionsPane = memo(function QuestionsPane({
                 </button>
 
                 {isCollapsedExpanded && (
-                  <div ref={collapsedListRef} className="space-y-2">
+                  <div ref={collapsedListRef} className="flex flex-col">
                     {collapsedVirtual.paddingTop > 0 && (
-                      <div aria-hidden="true" style={{ height: collapsedVirtual.paddingTop, marginBlockEnd: 0 }} />
+                      <div aria-hidden="true" className="shrink-0" style={{ height: collapsedVirtual.paddingTop }} />
                     )}
-                    {renderedCollapsedRows.map((row) => {
+                    {renderedCollapsedRows.map((row, offset) => {
+                      const absIdx = collapsedVirtual.isVirtualized ? collapsedVirtual.startIndex + offset : offset
                       const key = `${row.q.meeting_id ?? ''}:${row.q.id}`
                       return (
-                        <div key={key} ref={collapsedVirtual.getItemRef(key)}>
+                        <div
+                          key={key}
+                          ref={collapsedVirtual.getItemRef(key)}
+                          className={absIdx < view.collapsed.length - 1 ? 'mb-2' : undefined}
+                        >
                           <QuestionCard
                             row={row}
                             active={selectedQuestionId === row.q.id}
@@ -698,7 +712,7 @@ export const QuestionsPane = memo(function QuestionsPane({
                       )
                     })}
                     {collapsedVirtual.paddingBottom > 0 && (
-                      <div aria-hidden="true" style={{ height: collapsedVirtual.paddingBottom }} />
+                      <div aria-hidden="true" className="shrink-0" style={{ height: collapsedVirtual.paddingBottom }} />
                     )}
                   </div>
                 )}
