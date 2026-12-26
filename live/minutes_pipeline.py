@@ -676,13 +676,15 @@ def make_facts(claims, verdicts, catalogue, mid):
                     bucket = by.setdefault(c["value"], {})
                     for r in c["source_refs"]:
                         bucket[_ref_key(r)] = r
-                if k in rec["fields"]:
-                    bucket = by.setdefault(rec["fields"][k], {})
-                    for r in rec["field_sources"][k]:
-                        bucket[_ref_key(r)] = r
+            # Preserve the pre-cache order: grouped alternatives from both
+            # passes precede individual values and their supporting quotes.
             for c in variants.get(k, ()):
                 bucket = by.setdefault(c["value"], {})
                 for r in c["source_refs"]:
+                    bucket[_ref_key(r)] = r
+            if k in rec["fields"]:
+                bucket = by.setdefault(rec["fields"][k], {})
+                for r in rec["field_sources"][k]:
                     bucket[_ref_key(r)] = r
             if k in fields:
                 bucket = by.setdefault(fields[k], {})
