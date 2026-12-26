@@ -2,6 +2,8 @@
 
 import argparse
 import atexit
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import secrets
 import select
 import shutil
 import signal
+import socket
 import socketserver
 import sqlite3
 import stat
@@ -19,7 +22,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout, __version__ as filelock_version
-from werkzeug.serving import ThreadedWSGIServer
+from werkzeug.exceptions import InternalServerError
+from werkzeug.serving import BaseWSGIServer, ThreadedWSGIServer, WSGIRequestHandler
 
 from live.local_files import (
     StateDirectoryError,
@@ -33,14 +37,340 @@ from live.store import GHOST_REFERENCE_TABLES, SCHEMA_USER_VERSION, LiveStore
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class _BoundedRequestStream:
+    """Content-Length-bounded wsgi.input stream enabling safe HTTP/1.1 keep-alive."""
+
+    def __init__(self, stream, length: int):
+        self._stream = stream
+        self.remaining = length
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = self._stream.read(size)
+        self.remaining = max(0, self.remaining - len(data))
+        return data
+
+    def readline(self, size: int | None = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = self._stream.readline(size)
+        self.remaining = max(0, self.remaining - len(data))
+        return data
+
+    def readlines(self, hint: int | None = -1) -> list[bytes]:
+        lines: list[bytes] = []
+        total = 0
+        while self.remaining > 0:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint > 0 and total >= hint:
+                break
+        return lines
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+
+class _LoopbackWSGIRequestHandler(WSGIRequestHandler):
+    """HTTP/1.1 keep-alive + TCP_NODELAY WSGI handler for loopback traffic."""
+
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    keep_alive_timeout = 15.0
+    keep_alive_max_requests = 1000
+
+    def handle(self) -> None:
+        self.close_connection = True
+        self._requests_handled = 0
+        try:
+            self._handle_one_loopback_request(idle_wait=False)
+            while not self.close_connection:
+                if (
+                    self.server._closing
+                    or self._requests_handled >= self.keep_alive_max_requests
+                ):
+                    break
+                self._handle_one_loopback_request(idle_wait=True)
+        except (ConnectionError, TimeoutError, socket.timeout) as exc:
+            self.connection_dropped(exc)
+        except OSError:
+            if not self.server._closing:
+                raise
+
+    def _handle_one_loopback_request(self, *, idle_wait: bool) -> None:
+        self.server._register_idle_socket(self.connection)
+        try:
+            self.connection.settimeout(self.keep_alive_timeout)
+            self.raw_requestline = self.rfile.readline(65537)
+        except (TimeoutError, socket.timeout, ConnectionError, OSError):
+            self.close_connection = True
+            return
+        finally:
+            self.server._unregister_idle_socket(self.connection)
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
+
+        if len(self.raw_requestline) > 65536:
+            self.requestline = ""
+            self.request_version = ""
+            self.command = ""
+            self.close_connection = True
+            self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+            return
+        if not self.raw_requestline:
+            self.close_connection = True
+            return
+        if not self.parse_request():
+            self.close_connection = True
+            return
+        self._requests_handled += 1
+        self.run_wsgi()
+        self.wfile.flush()
+
+    def _bounded_body_stream(self) -> _BoundedRequestStream | None:
+        if self.headers.get("Transfer-Encoding"):
+            return None
+        cl_values = self.headers.get_all("Content-Length") or []
+        if not cl_values:
+            return _BoundedRequestStream(self.rfile, 0)
+        if len(cl_values) != 1:
+            return None
+        raw_len = cl_values[0].strip()
+        if not raw_len.isdigit():
+            return None
+        return _BoundedRequestStream(self.rfile, int(raw_len))
+
+    def run_wsgi(self) -> None:
+        if self.headers.get("Expect", "").lower().strip(" \t") == "100-continue":
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            self.wfile.flush()
+
+        self.environ = environ = self.make_environ()
+        bounded = self._bounded_body_stream()
+        if bounded is not None:
+            environ["wsgi.input"] = bounded
+            environ["wsgi.input_terminated"] = True
+
+        status_set: str | None = None
+        headers_set: list[tuple[str, str]] | None = None
+        status_sent: str | None = None
+        headers_sent: list[tuple[str, str]] | None = None
+        chunk_response = False
+
+        def write(data: bytes) -> None:
+            nonlocal status_sent, headers_sent, chunk_response
+            assert status_set is not None, "write() before start_response"
+            assert headers_set is not None, "write() before start_response"
+            if status_sent is None:
+                status_sent = status_set
+                headers_sent = headers_set
+                try:
+                    code_str, msg = status_sent.split(None, 1)
+                except ValueError:
+                    code_str, msg = status_sent, ""
+                code = int(code_str)
+                self.send_response(code, msg)
+                header_keys: set[str] = set()
+                app_requested_close = False
+                for key, value in headers_sent:
+                    self.send_header(key, value)
+                    low = key.lower()
+                    header_keys.add(low)
+                    if low == "connection" and "close" in value.lower():
+                        app_requested_close = True
+
+                bodyless = (
+                    environ["REQUEST_METHOD"] == "HEAD"
+                    or (100 <= code < 200)
+                    or code in {204, 304}
+                )
+                if not ("content-length" in header_keys or bodyless) and self.protocol_version >= "HTTP/1.1":
+                    chunk_response = True
+                    self.send_header("Transfer-Encoding", "chunked")
+
+                keep_alive = (
+                    not self.close_connection
+                    and not app_requested_close
+                    and not chunk_response
+                    and bounded is not None
+                    and bounded.remaining == 0
+                    and not self.server._closing
+                    and self._requests_handled < self.keep_alive_max_requests
+                    and self.server._can_keep_alive()
+                )
+                if keep_alive:
+                    if "connection" not in header_keys:
+                        self.send_header("Connection", "keep-alive")
+                    if "keep-alive" not in header_keys:
+                        remaining_reqs = max(1, self.keep_alive_max_requests - self._requests_handled)
+                        self.send_header("Keep-Alive", f"timeout={int(self.keep_alive_timeout)}, max={remaining_reqs}")
+                else:
+                    self.close_connection = True
+                    if "connection" not in header_keys:
+                        self.send_header("Connection", "close")
+                self.end_headers()
+
+            assert isinstance(data, bytes), "applications must write bytes"
+            if data:
+                if chunk_response:
+                    self.wfile.write(hex(len(data))[2:].encode())
+                    self.wfile.write(b"\r\n")
+                self.wfile.write(data)
+                if chunk_response:
+                    self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+        def start_response(status, headers, exc_info=None):
+            nonlocal status_set, headers_set
+            if exc_info:
+                try:
+                    if headers_sent:
+                        raise exc_info[1].with_traceback(exc_info[2])
+                finally:
+                    exc_info = None
+            elif headers_set:
+                raise AssertionError("Headers already set")
+            status_set = status
+            headers_set = headers
+            return write
+
+        def execute(app) -> None:
+            application_iter = app(environ, start_response)
+            try:
+                for data in application_iter:
+                    write(data)
+                if not headers_sent:
+                    write(b"")
+                if chunk_response:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            finally:
+                if bounded is None or bounded.remaining != 0:
+                    self.close_connection = True
+                if hasattr(application_iter, "close"):
+                    application_iter.close()
+
+        try:
+            execute(self.server.app)
+        except (ConnectionError, TimeoutError, socket.timeout) as exc:
+            self.close_connection = True
+            self.connection_dropped(exc, environ)
+        except Exception as exc:
+            self.close_connection = True
+            if self.server.passthrough_errors:
+                raise
+            try:
+                if status_sent is None:
+                    status_set = None
+                    headers_set = None
+                execute(InternalServerError())
+            except Exception:
+                pass
+            from werkzeug.debug.tbtools import DebugTraceback
+
+            msg = DebugTraceback(exc).render_traceback_text()
+            self.server.log("error", f"Error on request:\n{msg}")
+
+
 class LoopbackWSGIServer(ThreadedWSGIServer):
-    """Loopback-only WSGI server that skips reverse-DNS lookups during bind."""
+    """Loopback-only WSGI server with HTTP/1.1 keep-alive, TCP_NODELAY, and bounded thread pool."""
+
+    max_workers = 32
+
+    def __init__(self, host, port, app, handler=None, **kwargs):
+        self._closing = False
+        self._state_lock = threading.Lock()
+        self._active_workers = 0
+        self._keep_alive_limit = max(1, self.max_workers // 2)
+        self._idle_sockets: set[socket.socket] = set()
+        self._pool = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="vera-loopback-http",
+        )
+        super().__init__(host, port, app, handler=handler or _LoopbackWSGIRequestHandler, **kwargs)
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
+
+    def _can_keep_alive(self) -> bool:
+        with self._state_lock:
+            return not self._closing and self._active_workers <= self._keep_alive_limit
+
+    def _register_idle_socket(self, sock: socket.socket) -> None:
+        with self._state_lock:
+            if self._closing:
+                try:
+                    sock.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+                return
+            self._idle_sockets.add(sock)
+
+    def _unregister_idle_socket(self, sock: socket.socket) -> None:
+        with self._state_lock:
+            self._idle_sockets.discard(sock)
+
+    def _wake_idle_sockets(self) -> None:
+        with self._state_lock:
+            self._closing = True
+            sockets = tuple(self._idle_sockets)
+            self._idle_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+    def process_request(self, request, client_address):
+        with self._state_lock:
+            if self._closing:
+                self.shutdown_request(request)
+                return
+            self._active_workers += 1
+        try:
+            self._pool.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            with self._state_lock:
+                self._active_workers = max(0, self._active_workers - 1)
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            with self._state_lock:
+                self._active_workers = max(0, self._active_workers - 1)
+
+    def shutdown(self):
+        self._wake_idle_sockets()
+        super().shutdown()
+
+    def server_close(self):
+        self._wake_idle_sockets()
+        BaseWSGIServer.server_close(self)
+        self._pool.shutdown(wait=True)
 
 
 def make_loopback_server(port, app):

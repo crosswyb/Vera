@@ -263,6 +263,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._home_cache = OrderedDict()
         self._home_cache_version = (-1, -1)
         self._interim_write_local = threading.local()
+        self._question_seg_index_lock = threading.Lock()
+        self._question_seg_index = OrderedDict()
+        self._question_seg_version = 0
+        self._question_seg_unchanged_local = threading.local()
 
         def _on_store_invalidate(external=False):
             if external or not getattr(self._interim_write_local, "active", False):
@@ -274,6 +278,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 with self._home_cache_lock:
                     self._home_cache.clear()
                     self._home_cache_version = (-1, -1)
+            if external or not (
+                getattr(self._interim_write_local, "active", False)
+                or getattr(self._question_seg_unchanged_local, "active", False)
+            ):
+                with self._question_seg_index_lock:
+                    self._question_seg_version += 1
+                    self._question_seg_index.clear()
 
         store.add_invalidation_listener(_on_store_invalidate)
         configured_root = str(Path(root).expanduser().resolve())
@@ -421,11 +432,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     @contextmanager
     def _interim_aware_transaction(self):
         self._interim_write_local.active = False
+        self._question_seg_unchanged_local.active = False
         try:
             with self.store.transaction() as db:
+                self._question_seg_unchanged_local.active = True
                 yield db
         finally:
             self._interim_write_local.active = False
+            self._question_seg_unchanged_local.active = False
 
     def _clear_ephemeral_level(self, mid):
         with self._ephemeral_lock:
@@ -2038,7 +2052,76 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                            self._public_utterance(segment), semantic)
         return segment
 
-    def _refresh_transcript_dependents(self, db, meeting, previous, *, reconsider=False, automatic=False, new_revisions=None):
+    _QUESTION_SEG_INDEX_MAXSIZE = 32
+
+    def _affected_questions_for_segments(self, db, mid, revisions, *, tx_clean=False):
+        if not revisions:
+            return []
+        if not tx_clean:
+            affected = []
+            for question in self._items(db, "wb_question", mid):
+                refs = question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", [])
+                refs += question.get("transcript_dependencies", [])
+                if any(ref["segment_id"] in revisions for ref in refs):
+                    affected.append(question)
+            return affected
+        self.store.sync_external_version()
+        with self._question_seg_index_lock:
+            q_ver = self._question_seg_version
+            cached = self._question_seg_index.get(mid)
+            if cached is not None and cached[0] == q_ver:
+                self._question_seg_index.move_to_end(mid)
+                seg_map = cached[1]
+            else:
+                seg_map = None
+        if seg_map is None:
+            seg_map = {}
+            affected = []
+            for question in self._items(db, "wb_question", mid):
+                qid = question["id"]
+                refs = question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", [])
+                refs += question.get("transcript_dependencies", [])
+                matched = False
+                for ref in refs:
+                    sid = ref["segment_id"]
+                    if sid in revisions:
+                        matched = True
+                    bucket = seg_map.get(sid)
+                    if bucket is None:
+                        seg_map[sid] = {qid}
+                    else:
+                        bucket.add(qid)
+                if matched:
+                    affected.append(question)
+            with self._question_seg_index_lock:
+                if self._question_seg_version == q_ver:
+                    self._question_seg_index[mid] = (q_ver, seg_map)
+                    self._question_seg_index.move_to_end(mid)
+                    while len(self._question_seg_index) > self._QUESTION_SEG_INDEX_MAXSIZE:
+                        self._question_seg_index.popitem(last=False)
+            return affected
+        matched_qids = set()
+        for sid in revisions:
+            qids = seg_map.get(sid)
+            if qids:
+                matched_qids.update(qids)
+        if not matched_qids:
+            return []
+        ordered_qids = sorted(matched_qids)
+        affected = []
+        for offset in range(0, len(ordered_qids), 200):
+            chunk = ordered_qids[offset:offset + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in db.execute(
+                f"SELECT data FROM records WHERE kind='wb_question' AND id IN ({placeholders}) ORDER BY id",
+                chunk,
+            ):
+                affected.append(json.loads(row[0]))
+        return affected
+
+    def _refresh_transcript_dependents(self, db, meeting, previous, *, reconsider=False, automatic=False, new_revisions=None, _question_index_clean=False):
+        tx_ctx = self.store.tx_cache_context(db)
+        tx_clean_at_entry = _question_index_clean or bool(tx_ctx and tx_ctx[0])
         from live.transcript_relisten import invalidate_relisten_support
         previous = invalidate_relisten_support(self, db, meeting, previous)
         mid = meeting["id"]
@@ -2071,12 +2154,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if ask := getattr(self, "meeting_ask", None):
             ask.purge_segments(db, mid, meeting["project_id"], revisions)
         self.business_memory.invalidate_segments(db, meeting, revisions)
-        affected_questions = []
-        for question in self._items(db, "wb_question", mid):
-            refs = question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", [])
-            refs += question.get("transcript_dependencies", [])
-            if any(ref["segment_id"] in revisions for ref in refs):
-                affected_questions.append(question)
+        affected_questions = self._affected_questions_for_segments(
+            db, mid, revisions, tx_clean=tx_clean_at_entry,
+        )
         previous_by_id = {segment["id"]: segment for segment in previous}
         docs_staled = False
         for question in affected_questions:
@@ -2631,10 +2711,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         if recording["epoch"] == value.capture_epoch and recording["state"] == "recording":
                             path = self.writer_for(m).path(recording["path"])
                             recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
-            event = interim_ack or self.store._append(
-                db, m, source, value.type, principal["id"], data,
-                is_transcript and value.type != "transcript.interim",
-            )
             if is_transcript and interim_ack is None:
                 s_ms = segment.get("audio_start_ms")
                 e_ms = segment.get("audio_end_ms")
@@ -2650,10 +2726,28 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and (speakers := getattr(self, "speaker_local", None))
                     and speakers.needs_replay_in(db, m, segment)
                 )
-                event.update(_transcript_meta(segment, needs_cls=needs_cls))
+                m["seq"] += 1
+                event = {
+                    "id": m["id"] + ":" + str(m["seq"]),
+                    "seq": m["seq"],
+                    "meeting_id": m["id"],
+                    "source_event_id": source,
+                    "type": value.type,
+                    "actor_ref": principal["id"],
+                    "received_at": time.time(),
+                    "payload": data,
+                    **_transcript_meta(segment, needs_cls=needs_cls),
+                }
+                if value.type != "transcript.interim":
+                    m["semantic_seq"] = m["seq"]
                 db.execute(
-                    "UPDATE events SET data=? WHERE meeting=? AND seq=?",
-                    (json.dumps(event, ensure_ascii=False, separators=(",", ":")), mid, event["seq"]),
+                    "INSERT INTO events VALUES(?,?,?,?)",
+                    (m["id"], m["seq"], source, json.dumps(event, ensure_ascii=False, separators=(",", ":"))),
+                )
+            else:
+                event = interim_ack or self.store._append(
+                    db, m, source, value.type, principal["id"], data,
+                    is_transcript and value.type != "transcript.interim",
                 )
             if (value.type == "transcript.final" and
                     (previous_segment is None or previous_segment["type"] == "transcript.interim")):
@@ -2682,6 +2776,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         reconsider=(already_scanned and substantive),
                         automatic=True,
                         new_revisions=new_revs,
+                        _question_index_clean=True,
                     )
                     refresh_index = bool(staled)
                     if already_scanned and not substantive:
@@ -2697,7 +2792,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             if m.get("coordinator_state") == "pending":
                                 m["coordinator_state"] = "idle"
                 else:
-                    staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
+                    staled = self._refresh_transcript_dependents(
+                        db, m, [previous_segment], new_revisions=new_revs, _question_index_clean=True,
+                    )
                     refresh_index = bool(staled) or value.type != "transcript.retracted"
                 self._save(db, m)
             reading_import = bool(
