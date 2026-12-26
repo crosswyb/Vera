@@ -87,7 +87,7 @@ class FeishuMeetingIntegration(unittest.TestCase):
             jobs = self.client.get(self.base + 'settings', headers=self.headers).json['jobs']
             if jobs and jobs[0]['state'] == 'sent':
                 break
-            time.sleep(.05)
+            time.sleep(.005)
         self.assertEqual(jobs[0]['state'], 'sent')
         self.assertEqual(len(self.cli.created), 1)
         self.assertIn(result['brief']['short_answer'], self.cli.created[0][2])

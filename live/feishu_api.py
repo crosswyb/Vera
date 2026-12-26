@@ -12,26 +12,54 @@ from live.store import require
 
 
 class FeishuWorker:
-    def __init__(self, sync):
+    def __init__(self, sync, *, poll_interval=2.0):
         self.sync = sync
+        self.poll_interval = poll_interval
         self.stopped = threading.Event()
+        self._wake = threading.Event()
+        self._woken_early = False
         self.thread = threading.Thread(target=self._run, name="feishu-delivery", daemon=True)
+
+    def notify(self):
+        self._woken_early = True
+        self._wake.set()
 
     def _run(self):
         while not self.stopped.is_set():
+            woken = self._woken_early
+            self._woken_early = False
+            self._wake.clear()
             try:
                 if self.sync.process_one():
                     continue
             except Exception as exc:
                 # Subprocess details may contain private identifiers or text.
                 logging.getLogger(__name__).warning("Feishu delivery loop: %s", type(exc).__name__)
-            self.stopped.wait(2)
+            if self.stopped.is_set():
+                break
+            if woken:
+                # A producer may notify inside an open DB transaction just before COMMIT;
+                # re-check briefly so the newly committed job dispatches immediately.
+                for _ in range(10):
+                    if self._wake.wait(0.005) or self.stopped.is_set():
+                        break
+                    try:
+                        if self.sync.process_one():
+                            break
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Feishu delivery loop: %s", type(exc).__name__)
+                else:
+                    if not self.stopped.is_set():
+                        self._wake.wait(self.poll_interval)
+                continue
+            self._wake.wait(self.poll_interval)
 
     def start(self):
         self.thread.start()
 
     def close(self):
         self.stopped.set()
+        self._wake.set()
         self.thread.join(timeout=2)
 
 
@@ -39,7 +67,9 @@ def register_feishu(app, wb):
     cli = app.config.get('WORKBENCH_FEISHU_CLIENT') or FeishuCLI()
     sync = FeishuSync(wb.store, cli)
     wb.feishu_sync = sync
-    app.extensions['feishu_worker'] = FeishuWorker(sync)
+    worker = FeishuWorker(sync)
+    sync.on_work_available = worker.notify
+    app.extensions['feishu_worker'] = worker
 
     api = Blueprint('feishu', __name__, url_prefix='/live/v2/feishu')
 

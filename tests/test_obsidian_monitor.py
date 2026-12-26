@@ -26,6 +26,8 @@ class BackgroundIndexTests(unittest.TestCase):
         self.app.config.update(TESTING=True)
         install(self.app, self.wb, init)
         self.s = register_obsidian(self.app, self.wb, lambda p, m: None)
+        self.s.index_monitor.settle = 0.02
+        self.s.index_monitor.poll_interval = 0.01
         self.addCleanup(self.s.close)
 
     def vault(self, name):
@@ -60,7 +62,7 @@ class BackgroundIndexTests(unittest.TestCase):
         while time.monotonic() < end:
             if func():
                 return
-            time.sleep(0.02)
+            time.sleep(0.005)
         self.fail("timed out waiting for observable background update")
 
     def test_authorized_start_and_two_vault_events_without_queries_revoke_close(self):
@@ -110,7 +112,13 @@ class BackgroundIndexTests(unittest.TestCase):
             count = sum(root == str(adir.parent) for root, _ in touched)
             anote.write_text("撤权之后")
             self.wait_for(lambda: a not in monitor.signals)
-            time.sleep(0.25)
+            # Trigger a live authorized vault update so the monitor runs full event+scan
+            # cycles after vault `a` was revoked, proving `a` is no longer read.
+            if hasattr(select, "kqueue"):
+                (bdir / "新乙.md").write_text("新乙再次更新")
+                self.wait_for(lambda: "新乙再次更新" in self.indexed(b))
+            else:
+                time.sleep(0.05)
             self.assertEqual(
                 sum(root == str(adir.parent) for root, _ in touched), count
             )
@@ -133,12 +141,14 @@ class BackgroundIndexTests(unittest.TestCase):
         newer = Flask("resume")
         newer.config.update(TESTING=True)
         self.s = register_obsidian(newer, self.wb, lambda p, m: None)
+        self.s.index_monitor.settle = 0.02
+        self.s.index_monitor.poll_interval = 0.01
         self.addCleanup(self.s.close)
         self.wait_for(lambda: "停机修改" in self.indexed(v))
         m = self.s.index_monitor
         with patch.object(Signals, "changed", return_value=False):
             # Shorter synthetic reconciliation interval; no search and no vnode events.
-            m.period = 0.3
+            m.period = 0.05
             with m.condition:
                 m.generation += 1
                 m.condition.notify_all()
