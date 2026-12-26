@@ -23,7 +23,7 @@ from live.speaker_attribution import LOCAL_CLIENTS, SPEAKER_GRANT, _delete_range
 from live.speaker_named_reading import NAMED_READING, NAMED_VERSION, SpeakerNamedReading
 from live.speaker_restore_fence import SpeakerRestoreFence, speaker_state_current
 from live.speaker_subject_binding import remove_meeting_bindings
-from live.store import LiveError, WB_SPK_OWNER_LOOKUP, require
+from live.store import LiveError, WB_SPK_OWNER_LOOKUP, WB_SPK_SAMPLE_ACTIVE_WHERE, require
 
 SAMPLE = "wb_speaker_profile_sample"
 PROFILE = "wb_speaker_profile"
@@ -457,10 +457,37 @@ class SpeakerCleanup:
         with self.wb.store.read_transaction() as db:
             _, owner = self._native_owner(db, actor)
             items = []
-            for sid, row in _rows(db, (SAMPLE,), owner["project_id"], owner=owner["id"]):
-                if self._is_native_pending(row) and not self._current_lease(row):
-                    items.append(self._opaque(sid, row))
-                if len(items) == 20:
+            cursor = None
+            while len(items) < 20:
+                if cursor is None:
+                    rows = db.execute(
+                        f"""SELECT id,data FROM records WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}
+                        AND json_extract(data,'$.project_id')=?
+                        AND json_extract(data,'$.state')='cleanup_pending'
+                        AND json_extract(data,'$.owner_id')=?
+                        ORDER BY id LIMIT 48""",
+                        (owner["project_id"], owner["id"]),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        f"""SELECT id,data FROM records WHERE {WB_SPK_SAMPLE_ACTIVE_WHERE}
+                        AND json_extract(data,'$.project_id')=?
+                        AND json_extract(data,'$.state')='cleanup_pending'
+                        AND json_extract(data,'$.owner_id')=?
+                        AND id>?
+                        ORDER BY id LIMIT 48""",
+                        (owner["project_id"], owner["id"], cursor),
+                    ).fetchall()
+                if not rows:
+                    break
+                cursor = rows[-1][0]
+                for sid, raw in rows:
+                    row = json.loads(raw)
+                    if self._is_native_pending(row) and not self._current_lease(row):
+                        items.append(self._opaque(sid, row))
+                        if len(items) == 20:
+                            break
+                if len(rows) < 48:
                     break
             return {"project_id": owner["project_id"], "owner_id": owner["id"], "items": items}
 

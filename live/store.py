@@ -534,6 +534,7 @@ class LiveStore:
         self._tx_local = threading.local()
         self._version_probe_lock = threading.RLock()
         self._probe_conn = None
+        self._probe_conn_file_id = None
         self._last_probe_dv = None
         self._invalidation_listeners = []
         self.external_version = 0
@@ -1231,34 +1232,78 @@ class LiveStore:
         except sqlite3.Error:
             return None
 
+    def _close_probe_conn(self):
+        probe = self._probe_conn
+        self._probe_conn = None
+        self._probe_conn_file_id = None
+        if probe is not None:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                pass
+
+    def _database_file_id(self):
+        st = os.stat(self.path)
+        return st.st_dev, st.st_ino
+
     def _read_probe_data_version(self):
-        if not self.path.exists():
+        try:
+            current_file_id = self._database_file_id()
+        except OSError:
+            self._close_probe_conn()
+            self._last_probe_dv = None
+            return None
+        if self._probe_conn is not None and self._probe_conn_file_id != current_file_id:
+            self._close_probe_conn()
+            self._last_probe_dv = None
             return None
         try:
             if self._probe_conn is None:
                 conn = _ORIG_SQLITE_CONNECT(
                     self.path, timeout=2, isolation_level=None, check_same_thread=False
                 )
-                conn.execute("PRAGMA query_only=ON")
+                try:
+                    conn.execute("PRAGMA query_only=ON")
+                    row = conn.execute("PRAGMA data_version").fetchone()
+                    if self._database_file_id() != current_file_id:
+                        conn.close()
+                        self._last_probe_dv = None
+                        return None
+                except (OSError, sqlite3.Error):
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._last_probe_dv = None
+                    return None
                 self._probe_conn = conn
+                self._probe_conn_file_id = current_file_id
+                return int(row[0]) if row else None
             row = self._probe_conn.execute("PRAGMA data_version").fetchone()
             return int(row[0]) if row else None
         except sqlite3.Error:
-            if self._probe_conn is not None:
-                try:
-                    self._probe_conn.close()
-                except sqlite3.Error:
-                    pass
-                self._probe_conn = None
+            self._close_probe_conn()
+            self._last_probe_dv = None
             return None
 
     def sync_external_version(self):
         """Detect out-of-process SQLite commits via lightweight PRAGMA data_version."""
         with self._version_probe_lock:
+            had_probe = self._probe_conn is not None
+            old_file_id = self._probe_conn_file_id
             dv = self._read_probe_data_version()
             # Counter values from different connections are unrelated. If the
             # probe failed or was closed, invalidate both now and on reconnect.
             changed = dv is None or dv != self._last_probe_dv
+            if dv is None and had_probe and self._probe_conn is None:
+                try:
+                    cur_id = self._database_file_id()
+                except OSError:
+                    cur_id = None
+                if cur_id is not None and cur_id != old_file_id:
+                    # Atomic inode swap detected: reopen probe immediately on the new
+                    # inode while still treating this observation as an external change.
+                    dv = self._read_probe_data_version()
             self._last_probe_dv = dv
             if changed:
                 self.bump_write_version(external=True)
@@ -1282,7 +1327,14 @@ class LiveStore:
         # Old keys include the previous write version and can never be hit again.
         cache = getattr(self, "_minutes_query_cache", None)
         if cache is not None:
-            cache.clear()
+            if external:
+                cache.clear()
+            else:
+                clear_volatile = getattr(cache, "clear_volatile", None)
+                if clear_volatile is not None:
+                    clear_volatile()
+                else:
+                    cache.clear()
 
     def bump_auth_version(self, db_version=None):
         with self._version_lock:
@@ -1350,6 +1402,7 @@ class LiveStore:
         with self._version_probe_lock:
             probe = self._probe_conn
             self._probe_conn = None
+            self._probe_conn_file_id = None
             self._last_probe_dv = None
         if probe is not None:
             try:
@@ -1396,6 +1449,15 @@ class LiveStore:
             self._reclaim_connections()
         patched_connect = sqlite3.connect is not _ORIG_SQLITE_CONNECT
         if not patched_connect:
+            try:
+                file_id = self._database_file_id()
+            except OSError as exc:
+                raise sqlite3.OperationalError("Workbench database is unavailable") from exc
+            # A retired inode can still answer queries, including membership
+            # checks. Never lend that handle to a new reader or writer.
+            if self._probe_conn_file_id is not None and self._probe_conn_file_id != file_id:
+                self.sync_external_version()
+            retired = []
             with self._pool_lock:
                 if write:
                     pool = self._write_pool
@@ -1403,8 +1465,15 @@ class LiveStore:
                     pool = self._fenced_read_pool
                 else:
                     pool = self._unfenced_read_pool
-                if pool:
-                    return pool.pop(), True
+                while pool and pool[-1].file_identity != file_id:
+                    stale = pool.pop()
+                    self._read_conn_dv.pop(id(stale), None)
+                    retired.append(stale)
+                pooled = pool.pop() if pool else None
+            for stale in retired:
+                stale.close()
+            if pooled is not None:
+                return pooled, True
         if patched_connect:
             db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
         else:
@@ -1418,8 +1487,9 @@ class LiveStore:
             )
         try:
             if isinstance(db, _PooledConnection):
-                identity = os.stat(self._resolved_path)
-                db.file_identity = (identity.st_dev, identity.st_ino)
+                db.file_identity = self._database_file_id()
+                if not patched_connect and db.file_identity != file_id:
+                    raise sqlite3.OperationalError("Workbench database changed while opening")
                 db.store_ref = weakref.ref(self)
                 db.handles = weakref.WeakSet()
             db.row_factory = sqlite3.Row
@@ -1497,17 +1567,28 @@ class LiveStore:
         """Wake a local worker after its outbox row is visible on a new connection."""
         self._commit_notifications.setdefault(db, set()).add(callback)
 
-    def snapshot_external_version(self, db):
+    def snapshot_external_version(self, db, *, passive=False):
         """Return a cross-connection generation only for an unchanged snapshot."""
         tx = getattr(self._tx_local, "active", {}).get(db)
         if tx is None:
             return None
         with self._version_probe_lock:
+            if passive:
+                # A pending external commit makes the source cache ineligible.
+                # Leave normal version publication to the writer or next sync.
+                if self.write_version != tx[2]:
+                    return None
+                dv = self._read_probe_data_version()
+                if dv is None or self._last_probe_dv is None:
+                    # A failed probe or inode change needs a new baseline.
+                    self.sync_external_version()
+                    return None
+                return self.external_version if dv == self._last_probe_dv else None
             return self.external_version if self.sync_external_version() == tx[2] else None
 
     def tx_cache_context(self, db):
         active = getattr(self._tx_local, "active", None)
-        if not active or db not in active:
+        if not active or db not in active or getattr(db, "writable_blob_opened", False):
             return None
         is_read_only, before_changes, entry_wv, entry_files = active[db]
         if is_read_only and entry_files is None:
@@ -1544,6 +1625,8 @@ class LiveStore:
                 # version detects another connection committing before we can
                 # record our post-commit probe. Never compare different handles.
                 with self._version_probe_lock:
+                    if isinstance(db, _PooledConnection) and db.file_identity != self._database_file_id():
+                        raise LiveError("数据库已更换，请刷新后重试", 409)
                     before = self._read_probe_data_version()
                     external = before is None or before != self._last_probe_dv
                     writer_dv = self._connection_data_version(db) if changes else None
