@@ -12,7 +12,10 @@ private struct SpeakerCoordinatorSmoke {
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
             useLoginKeychainUnlock: false,
             supportsBackendWake: supportsBackendWake,
-            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "GROUP_QUERY_MODE"],
+            extraWorkerEnvironmentKeys: [
+                "FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "GROUP_QUERY_MODE",
+                "LIVE_READY_DELAY", "UTILITY_MODE", "UTILITY_CRASH_ON_REQ",
+            ],
             onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
                 let obj: [String: Any] = [
@@ -52,12 +55,23 @@ private struct SpeakerCoordinatorSmoke {
             try await coordinator.exercisePollResilience(root: root)
             return
         }
+        if CommandLine.arguments.contains("--r4-parallel-attach") {
+            try await coordinator.exerciseR4ParallelAttachAndCancel(root: root)
+            return
+        }
+        if CommandLine.arguments.contains("--r4-stale-idle") {
+            await coordinator.verifyCancelledIdleCallback()
+            return
+        }
         let loop = Task { await coordinator.serve() }
         let wakeFlag = root.appendingPathComponent("wake")
         while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
             if FileManager.default.fileExists(atPath: wakeFlag.path) {
                 try? FileManager.default.removeItem(at: wakeFlag)
                 await coordinator.wake()
+                if CommandLine.arguments.contains("--r4-poll-race") {
+                    try Data().write(to: root.appendingPathComponent("wake-ack"))
+                }
             }
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -93,6 +107,14 @@ private extension SpeakerLocalCoordinator {
     }
 
     func verifyLoopbackProxyDisabled() {
+        let child = Self.makeWorkerEnvironment(extraKeys: [], hostEnvironment: [
+            "VERA_SPEAKER_COREML_CACHE_DIR": "/fixture/models",
+            "VERA_SPEAKER_EPHEMERAL_SCRATCH": "1",
+            "SECRET_API_KEY_LEAK_PROBE": "fixture",
+        ])
+        precondition(child["VERA_SPEAKER_COREML_CACHE_DIR"] == "/fixture/models"
+                     && child["VERA_SPEAKER_EPHEMERAL_SCRATCH"] == "1"
+                     && child["SECRET_API_KEY_LEAK_PROBE"] == nil)
         let proxyDict = session.configuration.connectionProxyDictionary
         precondition(proxyDict != nil && proxyDict!.isEmpty,
                      "SpeakerLocalCoordinator URLSession must explicitly disable system proxies via connectionProxyDictionary = [:], got \(String(describing: proxyDict))")
@@ -340,7 +362,75 @@ private extension SpeakerLocalCoordinator {
             try await Task.sleep(for: .milliseconds(30))
         }
         loop.cancel()
-        await shutdown()
+        shutdown()
         await loop.value
+    }
+
+    func verifyCancelledIdleCallback() async {
+        let pipe = Pipe()
+        let replacement = UtilityWorkerSession(process: Process(), stdinHandle: pipe.fileHandleForWriting,
+                                               stdoutHandle: pipe.fileHandleForReading)
+        utilityWorker = replacement
+        // Model the old sleep completing just before the actor cancels it for a new request.
+        let expired = Task { self.reapUtilityWorkerIfIdle() }
+        expired.cancel()
+        await expired.value
+        precondition(utilityWorker === replacement, "Cancelled idle callback discarded the replacement worker")
+        utilityWorker = nil
+    }
+
+    func exerciseR4ParallelAttachAndCancel(root: URL) async throws {
+        // 1. Verify dual-track attachLiveSession runs concurrently via withTaskGroup:
+        // Mock worker sleeps 0.35s before emitting ready; serial takes >= 0.70s, parallel finishes < 0.65s!
+        let parallelSID = "ls_41_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_par", sessionID: parallelSID)
+        let t0 = ContinuousClock.now
+        let targets = await attachLiveSession(
+            meetingID: "m", epoch: "e_par", sessionID: parallelSID,
+            sources: [.microphone, .system], helperPID: getpid()
+        )
+        let elapsed = t0.duration(to: .now)
+        precondition(targets.count == 2 && targets.map(\.source) == [.microphone, .system],
+                     "Expected 2 ordered live targets, got \(targets)")
+        precondition(elapsed < .milliseconds(650),
+                     "Dual-track attachLiveSession took \(elapsed) (>= 650ms -> not running in parallel!)")
+        // The helper has not acknowledged yet. A duplicate attach must not orphan the first pair.
+        let duplicate = await attachLiveSession(
+            meetingID: "m", epoch: "e_par", sessionID: parallelSID,
+            sources: [.microphone, .system], helperPID: getpid()
+        )
+        precondition(duplicate.isEmpty && targets.allSatisfy { liveWorkers[$0.source]?.process.processIdentifier == $0.workerPID },
+                     "Duplicate attach replaced a live worker before acknowledgement")
+        stopLiveSession(sessionID: parallelSID)
+        precondition(liveWorkers.isEmpty && startingWorkers.isEmpty)
+
+        // 2. Mid-flight cancellation / session preemption during attachLiveSession must terminate BOTH
+        // starting workers and clean up socket directories with zero orphan processes!
+        let cancelSID = "ls_42_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_cancel", sessionID: cancelSID)
+        let attachTask = Task {
+            await self.attachLiveSession(
+                meetingID: "m", epoch: "e_cancel", sessionID: cancelSID,
+                sources: [.microphone, .system], helperPID: getpid()
+            )
+        }
+        // Wait until both mock workers have recorded their PIDs in live_pids.log
+        let pidsFile = root.appendingPathComponent("live_pids.log")
+        let waitStart = ContinuousClock.now
+        while ContinuousClock.now - waitStart < .seconds(2) {
+            if let txt = try? String(contentsOf: pidsFile, encoding: .utf8) {
+                let count = txt.split(separator: "\n").count
+                if count >= 4 { break } // 2 from test 1 + 2 from test 2
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        // Preempt with stopLiveSession + task cancel while both workers are still initializing!
+        stopLiveSession(sessionID: cancelSID)
+        attachTask.cancel()
+        let cancelledTargets = await attachTask.value
+        precondition(cancelledTargets.isEmpty && liveWorkers.isEmpty && startingWorkers.isEmpty,
+                     "Cancelled attachLiveSession must return [] and leave zero live/starting workers")
+        shutdown()
+        print("R4 parallel attachLiveSession (\(elapsed)) + mid-flight cancel zero-orphan PASS")
     }
 }

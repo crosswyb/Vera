@@ -173,6 +173,7 @@ private func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk
 
     while true {
         dstBuf.frameLength = 0
+        let previousPosition = file.framePosition
         var readFailed = false
         var err: NSError?
         let status = converter.convert(to: dstBuf, error: &err) { _, outStatus in
@@ -205,6 +206,9 @@ private func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk
         }
         if status == .endOfStream || (dstBuf.frameLength == 0 && file.framePosition >= totalFrames) {
             break
+        }
+        if dstBuf.frameLength == 0 && file.framePosition == previousPosition {
+            throw WorkerEngineError.audioLoadFailed
         }
     }
 }
@@ -272,6 +276,7 @@ private final class SequentialAudioWindowReader {
     private func decodeMore() throws {
         guard !eofReached else { return }
         dstBuf.frameLength = 0
+        let previousPosition = file.framePosition
         var readFailed = false
         var err: NSError?
         let status = converter.convert(to: dstBuf, error: &err) { _, outStatus in
@@ -304,6 +309,8 @@ private final class SequentialAudioWindowReader {
         }
         if status == .endOfStream || (dstBuf.frameLength == 0 && file.framePosition >= totalFrames) {
             eofReached = true
+        } else if dstBuf.frameLength == 0 && file.framePosition == previousPosition {
+            throw WorkerEngineError.audioLoadFailed
         }
     }
 
@@ -520,12 +527,14 @@ private func selectAndTaperDominantSteps(
     samples16k: ArraySlice<Float>,
     summary: MaskWindowSummary,
     speechRMS: Double,
-    frameRMS: [Double]
+    frameRMS: [Double],
+    firstStepOffsetSamples: Int = 0
 ) -> [Float] {
     let totalSamples = samples16k.count
     guard totalSamples > 0 else { return [] }
     let base = samples16k.startIndex
-    let stepCount = min(summary.windowMasks.count, (totalSamples + 1599) / 1600)
+    // Offline PCM starts at the exact segment timestamp. Masks start at the preceding 100 ms boundary.
+    let stepCount = min(summary.windowMasks.count, (firstStepOffsetSamples + totalSamples + 1599) / 1600)
     guard stepCount > 0 else { return [] }
 
     let domMask: UInt16 = summary.dominantSlot.map { UInt16(1) << UInt16($0) } ?? 0
@@ -546,8 +555,8 @@ private func selectAndTaperDominantSteps(
             minVoicedSubframes = 3
         }
         guard maskAllowed else { continue }
-        let fLo = s * 10
-        let fHi = min(frameRMS.count, fLo + 10)
+        let fLo = max(0, s * 1600 - firstStepOffsetSamples) / 160
+        let fHi = min(frameRMS.count, ((s + 1) * 1600 - firstStepOffsetSamples + 159) / 160)
         guard fHi > fLo else { continue }
         var voicedSub = 0
         for f in fLo..<fHi where frameRMS[f] >= speechRMS {
@@ -571,8 +580,8 @@ private func selectAndTaperDominantSteps(
             runIdx += 1
             runEndStep = selectedSteps[runIdx]
         }
-        let sampleLo = runStartStep * 1600
-        let sampleHi = min(totalSamples, (runEndStep + 1) * 1600)
+        let sampleLo = max(0, runStartStep * 1600 - firstStepOffsetSamples)
+        let sampleHi = min(totalSamples, (runEndStep + 1) * 1600 - firstStepOffsetSamples)
         if sampleHi > sampleLo {
             var runSamples = Array(samples16k[(base + sampleLo)..<(base + sampleHi)])
             if hasPriorRun && out.count >= taperLen && runSamples.count >= taperLen {
@@ -596,7 +605,8 @@ private func selectAndTaperDominantSteps(
 private func compactDominantSpeech(
     samples16k: ArraySlice<Float>,
     summary: MaskWindowSummary,
-    ambientNoiseRMS: Double?
+    ambientNoiseRMS: Double?,
+    firstStepOffsetSamples: Int = 0
 ) -> (samples: [Float], voicedMS: Int, enrollEligible: Bool, rejectedMultiSpeaker: Bool) {
     if (summary.singleSpeakerSteps >= 12 && summary.dominantSlotShare < 0.60) ||
        (summary.singleSpeakerSteps >= 6 && summary.dominantSlotSteps < 12 && summary.dominantSlotShare < 0.60) {
@@ -610,7 +620,8 @@ private func compactDominantSpeech(
         samples16k: samples16k,
         summary: summary,
         speechRMS: lockedSpeechRMS,
-        frameRMS: frameRMS
+        frameRMS: frameRMS,
+        firstStepOffsetSamples: firstStepOffsetSamples
     )
     var compactedVoiced = voicedDurationMS(out[...], speechRMS: lockedSpeechRMS)
 
@@ -631,7 +642,7 @@ private func compactDominantSpeech(
        summary.singleSpeakerSteps >= 10 &&
        summary.dominantSlotShare >= 0.75,
        let fullDomSlot = summary.dominantSlot {
-        let prefixSteps = min(summary.windowMasks.count, 100)
+        let prefixSteps = min(summary.windowMasks.count, firstStepOffsetSamples == 0 ? 100 : 101)
         let prefixSummary = summarizeMaskWindow(smoothedMasks: summary.windowMasks, loStep: 0, hiStep: prefixSteps)
         if prefixSummary.overlapFraction < 0.25 &&
            prefixSummary.singleSpeakerSteps >= 10 &&
@@ -649,7 +660,8 @@ private func compactDominantSpeech(
                     samples16k: prefixSlice,
                     summary: prefixSummary,
                     speechRMS: pSpeechRMS,
-                    frameRMS: pFrameRMS
+                    frameRMS: pFrameRMS,
+                    firstStepOffsetSamples: firstStepOffsetSamples
                 )
                 prefixCount = pOut.count
                 prefixVoiced = voicedDurationMS(pOut[...], speechRMS: pSpeechRMS)
@@ -1886,41 +1898,147 @@ private final class OfflineSpeakerClusterer {
 
         if items.count > 1_500 {
             let maxMicro = 1_500
-            var microCentroids: [[Double]] = []
-            microCentroids.reserveCapacity(maxMicro)
+            members.reserveCapacity(maxMicro)
+            sums.reserveCapacity(maxMicro)
+            sizes.reserveCapacity(maxMicro)
+            var microCentroidsD = [Double](repeating: 0.0, count: maxMicro * dim)
+            var microCentroidsF32 = [Float](repeating: 0.0, count: maxMicro * dim)
+            var microCount = 0
+            var uF32 = [Float](repeating: 0.0, count: dim)
+            var scoresF32 = [Float](repeating: 0.0, count: maxMicro)
+            let boundaryMarginF32: Float = 1e-4
+
+            func writeMicroCentroidRow(_ m: Int, fromSum sumVec: [Double]) {
+                guard dim > 0 else { return }
+                var sq = 0.0
+                vDSP_svesqD(sumVec, 1, &sq, vDSP_Length(dim))
+                let norm = sqrt(sq)
+                let rowOffset = m * dim
+                microCentroidsD.withUnsafeMutableBufferPointer { dstD in
+                    guard let baseD = dstD.baseAddress else { return }
+                    let rowPtrD = baseD.advanced(by: rowOffset)
+                    if norm > 1e-12 {
+                        var inv = 1.0 / norm
+                        vDSP_vsmulD(sumVec, 1, &inv, rowPtrD, 1, vDSP_Length(dim))
+                    } else {
+                        sumVec.withUnsafeBufferPointer { src in
+                            if let s = src.baseAddress { rowPtrD.update(from: s, count: dim) }
+                        }
+                    }
+                    microCentroidsF32.withUnsafeMutableBufferPointer { dstF in
+                        if let baseF = dstF.baseAddress {
+                            vDSP_vdpsp(rowPtrD, 1, baseF.advanced(by: rowOffset), 1, vDSP_Length(dim))
+                        }
+                    }
+                }
+            }
+
             for idx in 0..<items.count {
                 let u = unitVecs[idx]
                 var bestM: Int?
-                var bestS = 0.78
                 var bestOverallM: Int?
-                var bestOverallS = -2.0
-                for m in 0..<microCentroids.count {
-                    let s = Self.dotProduct(microCentroids[m], u)
-                    if s > bestOverallS {
-                        bestOverallS = s
-                        bestOverallM = m
+
+                if microCount > 0 && dim > 0 {
+                    vDSP_vdpsp(u, 1, &uF32, 1, vDSP_Length(dim))
+                    microCentroidsF32.withUnsafeBufferPointer { matBuf in
+                        uF32.withUnsafeBufferPointer { vecBuf in
+                            scoresF32.withUnsafeMutableBufferPointer { outBuf in
+                                vDSP_mmul(
+                                    matBuf.baseAddress!, 1,
+                                    vecBuf.baseAddress!, 1,
+                                    outBuf.baseAddress!, 1,
+                                    vDSP_Length(microCount), 1, vDSP_Length(dim)
+                                )
+                            }
+                        }
                     }
-                    if s >= bestS {
-                        bestS = s
-                        bestM = m
+
+                    var top1Score: Float = -Float.greatestFiniteMagnitude
+                    var top1Idx = 0
+                    var top2Score: Float = -Float.greatestFiniteMagnitude
+                    scoresF32.withUnsafeBufferPointer { sBuf in
+                        let ptr = sBuf.baseAddress!
+                        for m in 0..<microCount {
+                            let s = ptr[m]
+                            if s > top1Score {
+                                top2Score = top1Score
+                                top1Score = s
+                                top1Idx = m
+                            } else if s > top2Score {
+                                top2Score = s
+                            }
+                        }
+                    }
+
+                    let nearThreshold = abs(top1Score - 0.78) < boundaryMarginF32
+                    let nearTie = microCount > 1 && (top1Score - top2Score) < boundaryMarginF32
+                    if !nearThreshold && !nearTie {
+                        bestOverallM = top1Idx
+                        if top1Score >= 0.78 {
+                            bestM = top1Idx
+                        }
+                    } else {
+                        // Exact Double verification for any candidate within margin of top1Score or 0.78,
+                        // preserving exact deterministic tie-breaking (> for bestOverallS, >= for bestS).
+                        var bestS = 0.78
+                        var bestOverallS = -2.0
+                        let cutoff = min(top1Score - boundaryMarginF32, 0.78 - boundaryMarginF32)
+                        microCentroidsD.withUnsafeBufferPointer { matD in
+                            u.withUnsafeBufferPointer { uBuf in
+                                guard let baseD = matD.baseAddress, let uPtr = uBuf.baseAddress else { return }
+                                for m in 0..<microCount where scoresF32[m] >= cutoff {
+                                    var s = 0.0
+                                    vDSP_dotprD(baseD.advanced(by: m * dim), 1, uPtr, 1, &s, vDSP_Length(dim))
+                                    if s > bestOverallS {
+                                        bestOverallS = s
+                                        bestOverallM = m
+                                    }
+                                    if s >= bestS {
+                                        bestS = s
+                                        bestM = m
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+
                 if let m = bestM {
                     members[m].append(idx)
                     sizes[m] += 1
-                    for d in 0..<dim { sums[m][d] += u[d] }
-                    microCentroids[m] = Self.l2Normalize(sums[m])
-                } else if microCentroids.count < maxMicro {
+                    if dim > 0 {
+                        vDSP_vaddD(sums[m], 1, u, 1, &sums[m], 1, vDSP_Length(dim))
+                        writeMicroCentroidRow(m, fromSum: sums[m])
+                    }
+                } else if microCount < maxMicro {
+                    let m = microCount
+                    microCount += 1
                     members.append([idx])
                     sums.append(u)
                     sizes.append(1)
-                    microCentroids.append(u)
+                    if dim > 0 {
+                        let rowOffset = m * dim
+                        microCentroidsD.withUnsafeMutableBufferPointer { dstD in
+                            u.withUnsafeBufferPointer { src in
+                                if let d = dstD.baseAddress, let s = src.baseAddress {
+                                    d.advanced(by: rowOffset).update(from: s, count: dim)
+                                }
+                            }
+                        }
+                        microCentroidsF32.withUnsafeMutableBufferPointer { dstF in
+                            if let f = dstF.baseAddress {
+                                vDSP_vdpsp(u, 1, f.advanced(by: rowOffset), 1, vDSP_Length(dim))
+                            }
+                        }
+                    }
                 } else if let m = bestOverallM {
                     // Hard-cap micro-clusters at 1,500 so sumDot never exceeds ~18 MB even on noisy 8k-seg inputs.
                     members[m].append(idx)
                     sizes[m] += 1
-                    for d in 0..<dim { sums[m][d] += u[d] }
-                    microCentroids[m] = Self.l2Normalize(sums[m])
+                    if dim > 0 {
+                        vDSP_vaddD(sums[m], 1, u, 1, &sums[m], 1, vDSP_Length(dim))
+                        writeMicroCentroidRow(m, fromSum: sums[m])
+                    }
                 }
             }
         } else {
@@ -2205,6 +2323,7 @@ private struct AnalyzeFileResponse: Encodable {
 
 private struct EmbedCutRequest: Decodable {
     let mode: String
+    let request_id: String?
     let model_dir: String
     let audio_path: String
     let start_ms: Int
@@ -2214,6 +2333,7 @@ private struct EmbedCutRequest: Decodable {
 
 private struct EmbedCutResponse: Encodable {
     let ok: Bool
+    let request_id: String?
     let voiced_ms: Int
     let engine_ms: Int
     let model_generation: String
@@ -2241,10 +2361,287 @@ private struct LiveCommand: Decodable {
 }
 
 private func inspectOverlapAndSlot(smoothedMasks: [UInt16], startMS: Int, endMS: Int) -> MaskWindowSummary {
-    guard endMS > startMS else { return .empty }
-    let lo = max(0, startMS / 100)
-    let hi = max(lo + 1, (endMS + 99) / 100)
+    guard startMS >= 0, endMS > startMS else { return .empty }
+    let lo = startMS / 100
+    let hi = min(smoothedMasks.count, (endMS - 1) / 100 + 1)
     return summarizeMaskWindow(smoothedMasks: smoothedMasks, loStep: lo, hiStep: hi)
+}
+
+private struct Pass1Island: Equatable {
+    let startStep: Int // inclusive 100ms step
+    let endStep: Int   // exclusive 100ms step
+}
+
+/// Plans step-aligned (100ms) Pass-1 LS-EEND decode islands for sparse tracks.
+/// Returns `nil` when full-file streaming must be used (short audio or coverage >= maxCoverageRatio).
+private func planPass1Islands(
+    segments: [(startMS: Int, endMS: Int)],
+    totalDurationMS: Int,
+    leadPadMS: Int = 1_500,
+    tailPadMS: Int = 1_000,
+    mergeGapMS: Int = 6_000,
+    maxCoverageRatio: Double = 0.45
+) -> [Pass1Island]? {
+    guard totalDurationMS >= 10_000 else { return nil }
+    let totalSteps = (totalDurationMS - 1) / 100 + 1
+    var rawIslands: [Pass1Island] = []
+    rawIslands.reserveCapacity(segments.count)
+    for seg in segments {
+        guard seg.endMS > seg.startMS, seg.startMS >= 0, seg.startMS < totalDurationMS else { continue }
+        let sMS = max(0, seg.startMS - max(0, leadPadMS))
+        let end = min(totalDurationMS, seg.endMS)
+        let eMS = end + min(max(0, tailPadMS), totalDurationMS - end)
+        let sStep = sMS / 100
+        let eStep = (eMS - 1) / 100 + 1
+        rawIslands.append(Pass1Island(startStep: sStep, endStep: eStep))
+    }
+    if rawIslands.isEmpty { return [] }
+    rawIslands.sort { a, b in
+        a.startStep != b.startStep ? a.startStep < b.startStep : a.endStep < b.endStep
+    }
+    let gapSteps = max(0, mergeGapMS / 100)
+    var merged: [Pass1Island] = []
+    merged.reserveCapacity(rawIslands.count)
+    for item in rawIslands {
+        if let last = merged.last, item.startStep <= last.endStep + gapSteps {
+            merged[merged.count - 1] = Pass1Island(
+                startStep: last.startStep,
+                endStep: max(last.endStep, item.endStep)
+            )
+        } else {
+            merged.append(item)
+        }
+    }
+    let coveredSteps = merged.reduce(0) { $0 + ($1.endStep - $1.startStep) }
+    guard Double(coveredSteps) / Double(totalSteps) < maxCoverageRatio else {
+        return nil
+    }
+    return merged
+}
+
+private enum Pass1IslandSeekError: Error {
+    case unsupportedFormat
+    case seekDrift
+    case truncatedDecode
+}
+
+/// Validate the decoded interval against the real EOF, including an incomplete last 100 ms step.
+/// finish() adds right context. Smooth it with the observed masks, then publish only real steps.
+private func checkedPass1Masks(
+    _ rawMasks: [UInt16], island: Pass1Island, decodedSamples: Int64, fileEnd16k: Int64
+) -> ArraySlice<UInt16>? {
+    let expected = min(Int64(island.endStep) * 1_600, fileEnd16k) - Int64(island.startStep) * 1_600
+    let steps = island.endStep - island.startStep
+    guard expected > 0, decodedSamples >= expected, rawMasks.count >= steps else { return nil }
+    return ProductionLSEEND.medianSmooth(rawMasks).prefix(steps)
+}
+
+/// Runs Pass-1 LS-EEND strictly across sparse islands using a single reused AVAudioFile + AVAudioConverter
+/// with 100ms source-rate AAC preroll and strict seek/length verification. Returns `nil` to signal seamless
+/// fallback to full-file streaming whenever dense, unseekable, or seek/PTS accuracy cannot be guaranteed.
+private func runPass1SparseIslands(
+    audioURL: URL,
+    segments: [AnalyzeFileRequest.SegmentInput],
+    lseend: ProductionLSEEND
+) throws -> (smoothed: [UInt16], stepRMS: [Float], islands: [Pass1Island])? {
+    if ProcessInfo.processInfo.environment["VERA_PASS1_FORCE_FULL_STREAM"] == "1" {
+        return nil
+    }
+    let file = try AVAudioFile(forReading: audioURL)
+    let srcFmt = file.processingFormat
+    let totalFrames = file.length
+    guard totalFrames > 0, srcFmt.sampleRate > 0 else { return nil }
+    let formatID = file.fileFormat.settings[AVFormatIDKey] as? UInt32
+    let safeFormats: Set<UInt32> = [
+        kAudioFormatLinearPCM,
+        kAudioFormatMPEG4AAC,
+        kAudioFormatAppleLossless,
+        kAudioFormatFLAC,
+    ]
+    guard let formatID, safeFormats.contains(formatID) else { return nil }
+
+    guard let totalDurationMS = Int(exactly: (Double(totalFrames) * 1000.0 / srcFmt.sampleRate).rounded(.up)),
+          let fileEnd16k = Int64(exactly: (Double(totalFrames) * 16_000.0 / srcFmt.sampleRate).rounded(.down)),
+          totalDurationMS > 0, fileEnd16k > 0 else { return nil }
+    let totalSteps = (totalDurationMS - 1) / 100 + 1
+    let segBounds = segments.map { (startMS: $0.start_ms, endMS: $0.end_ms) }
+    guard let islands = planPass1Islands(segments: segBounds, totalDurationMS: totalDurationMS) else {
+        return nil
+    }
+    if islands.isEmpty {
+        return ([], [], [])
+    }
+
+    if ProcessInfo.processInfo.environment["VERA_PASS1_SIMULATE_SEEK_FAIL"] == "1" {
+        return nil
+    }
+
+    guard let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+          let converter = AVAudioConverter(from: srcFmt, to: dstFmt) else {
+        return nil
+    }
+
+    let chunkSeconds = 4.0
+    let srcChunkFrames = AVAudioFrameCount(max(4_096, min(262_144, Int((srcFmt.sampleRate * chunkSeconds).rounded()))))
+    let dstChunkFrames = AVAudioFrameCount(max(4_096, Int((16_000.0 * chunkSeconds).rounded()) + 2_048))
+    guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: srcChunkFrames),
+          let dstBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: dstChunkFrames) else {
+        return nil
+    }
+
+    var globalSmoothed = [UInt16](repeating: 0, count: totalSteps)
+    var globalRMS = [Float](repeating: 0.0, count: totalSteps)
+    var chunk8k: [Float] = []
+    chunk8k.reserveCapacity(36_000)
+
+    let maxSeekDriftSrc = max(16, Int64(srcFmt.sampleRate * 0.02)) // 20 ms tolerance
+    let ratio = srcFmt.sampleRate / 16_000.0
+
+    do {
+        for (islandIdx, island) in islands.enumerated() {
+            if islandIdx > 0 {
+                try lseend.reset()
+            }
+            let islandStart16k = Int64(island.startStep) * 1_600
+            let islandEnd16k = Int64(island.endStep) * 1_600
+            let islandSteps = island.endStep - island.startStep
+            let preroll16k: Int64 = islandStart16k > 0 ? 1_600 : 0
+            let seek16k = max(0, islandStart16k - preroll16k)
+            let seekSrc = max(0, min(totalFrames, Int64((Double(seek16k) * ratio).rounded(.down))))
+            file.framePosition = seekSrc
+            let actualPos = file.framePosition
+            if abs(actualPos - seekSrc) > maxSeekDriftSrc {
+                throw Pass1IslandSeekError.seekDrift
+            }
+            converter.reset()
+
+            var decoded16kCursor = Int64((Double(actualPos) * 16_000.0 / srcFmt.sampleRate).rounded())
+            guard decoded16kCursor <= islandStart16k else { throw Pass1IslandSeekError.seekDrift }
+            var islandSamplesConsumed: Int64 = 0
+            var rawMasks: [UInt16] = []
+            rawMasks.reserveCapacity(islandSteps + 12)
+            var rmsSteps: [Float] = []
+            rmsSteps.reserveCapacity(islandSteps + 1)
+            var stepEnergyAcc = 0.0
+            var stepSampleCount = 0
+            var carryOddSample: Float? = nil
+
+            while decoded16kCursor < islandEnd16k {
+                dstBuf.frameLength = 0
+                let previousPosition = file.framePosition
+                var readFailed = false
+                var convErr: NSError?
+                let status = converter.convert(to: dstBuf, error: &convErr) { _, outStatus in
+                    if file.framePosition >= totalFrames {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    let left = totalFrames - file.framePosition
+                    let toRead = AVAudioFrameCount(min(Int64(srcChunkFrames), left))
+                    srcBuf.frameLength = 0
+                    do {
+                        try file.read(into: srcBuf, frameCount: toRead)
+                    } catch {
+                        readFailed = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    if srcBuf.frameLength == 0 {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return srcBuf
+                }
+                if readFailed || convErr != nil || status == .error {
+                    throw Pass1IslandSeekError.truncatedDecode
+                }
+                let nFrames = Int(dstBuf.frameLength)
+                if nFrames > 0, let ptr = dstBuf.floatChannelData?[0] {
+                    let chunkStart = decoded16kCursor
+                    let chunkEnd = chunkStart + Int64(nFrames)
+                    decoded16kCursor = chunkEnd
+                    if chunkEnd > islandStart16k && chunkStart < islandEnd16k {
+                        let lo = Int(max(0, islandStart16k - chunkStart))
+                        let hi = Int(min(Int64(nFrames), islandEnd16k - chunkStart))
+                        if hi > lo {
+                            let count = hi - lo
+                            islandSamplesConsumed += Int64(count)
+                            for sIdx in lo..<hi {
+                                let s = Double(ptr[sIdx])
+                                stepEnergyAcc += s * s
+                                stepSampleCount += 1
+                                if stepSampleCount == 1600 {
+                                    let rms = sqrt(stepEnergyAcc / 1600.0)
+                                    rmsSteps.append(rms.isFinite ? Float(rms) : 0)
+                                    stepEnergyAcc = 0.0
+                                    stepSampleCount = 0
+                                }
+                            }
+                            chunk8k.removeAll(keepingCapacity: true)
+                            var i = lo
+                            if let carry = carryOddSample {
+                                chunk8k.append(0.5 * (carry + ptr[lo]))
+                                carryOddSample = nil
+                                i = lo + 1
+                            }
+                            while i + 1 < hi {
+                                chunk8k.append(0.5 * (ptr[i] + ptr[i + 1]))
+                                i += 2
+                            }
+                            if i < hi {
+                                carryOddSample = ptr[i]
+                            }
+                            if !chunk8k.isEmpty {
+                                rawMasks.append(contentsOf: try lseend.push(chunk8k))
+                            }
+                        }
+                    }
+                }
+                if status == .endOfStream || (nFrames == 0 && file.framePosition >= totalFrames) {
+                    break
+                }
+                if nFrames == 0 && file.framePosition == previousPosition {
+                    throw Pass1IslandSeekError.truncatedDecode
+                }
+            }
+
+            rawMasks.append(contentsOf: try lseend.finish())
+            guard let islandSmoothed = checkedPass1Masks(
+                rawMasks, island: island, decodedSamples: islandSamplesConsumed, fileEnd16k: fileEnd16k
+            ) else {
+                throw Pass1IslandSeekError.truncatedDecode
+            }
+            globalSmoothed.replaceSubrange(island.startStep..<island.endStep, with: islandSmoothed)
+            let writeRMSCount = min(rmsSteps.count, totalSteps - island.startStep)
+            for k in 0..<writeRMSCount {
+                globalRMS[island.startStep + k] = rmsSteps[k]
+            }
+        }
+        return (globalSmoothed, globalRMS, islands)
+    } catch is Pass1IslandSeekError {
+        return nil
+    }
+}
+
+/// Quiet evidence is causal and valid only within a continuous decoded interval.
+private func pass1AmbientByStep(smoothed: [UInt16], stepRMS: [Float], islands: [Pass1Island]?) -> [Double?] {
+    let count = min(smoothed.count, stepRMS.count)
+    var ambient = [Double?](repeating: nil, count: count + 1)
+    for island in islands ?? [Pass1Island(startStep: 0, endStep: count)] {
+        var running = 0.0
+        var quietSteps = 0
+        for step in island.startStep..<island.endStep {
+            if quietSteps >= 5 { ambient[step] = running }
+            let rms = Double(stepRMS[step])
+            if smoothed[step] == 0 && rms >= 0.0001 && rms <= 0.0045 {
+                running = quietSteps == 0 ? rms : 0.90 * running + 0.10 * rms
+                quietSteps += 1
+            }
+        }
+        if island.endStep == count && quietSteps >= 5 { ambient[count] = running }
+    }
+    return ambient
 }
 
 private func handleAnalyzeFile(_ data: Data) throws {
@@ -2252,11 +2649,17 @@ private func handleAnalyzeFile(_ data: Data) throws {
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
 
-    // Pass 1: Bounded 4s streaming decode -> exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND.
+    // Pass 1: On-demand sparse-track islands (<45% coverage) or bounded 4s full streaming decode ->
+    // exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND.
     // Scoped inside autoreleasepool so LS-EEND CoreML model & temp dir deallocate BEFORE Pass 2 loads Community-1.
-    let (smoothed, stepRMS, pass1MS): ([UInt16], [Float], Int) = try autoreleasepool {
+    let (smoothed, stepRMS, pass1MS, pass1Islands): ([UInt16], [Float], Int, [Pass1Island]?) = try autoreleasepool {
         let p1Start = DispatchTime.now().uptimeNanoseconds
         let lseend = try ProductionLSEEND(modelDir: modelDir)
+        if let sparse = try runPass1SparseIslands(audioURL: audioURL, segments: req.segments, lseend: lseend) {
+            let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
+            return (sparse.smoothed, sparse.stepRMS, elapsed, sparse.islands)
+        }
+        try lseend.reset()
         var rawMasks: [UInt16] = []
         var rmsSteps: [Float] = []
         var stepEnergyAcc: Double = 0.0
@@ -2299,29 +2702,10 @@ private func handleAnalyzeFile(_ data: Data) throws {
         rawMasks.append(contentsOf: try lseend.finish())
         let sm = ProductionLSEEND.medianSmooth(rawMasks)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-        return (sm, rmsSteps, elapsed)
+        return (sm, rmsSteps, elapsed, nil)
     }
 
-    // Build causal 1:1 time-aligned ambient noise floor from smoothed mask == 0 steps.
-    let alignedCount = min(smoothed.count, stepRMS.count)
-    var ambientByStep = [Double?](repeating: nil, count: alignedCount + 1)
-    var runningAmbient = 0.0
-    var quietSteps = 0
-    for s in 0..<alignedCount {
-        ambientByStep[s] = (quietSteps >= 5) ? runningAmbient : nil
-        if smoothed[s] == 0 {
-            let r = Double(stepRMS[s])
-            if r.isFinite && r >= 0.0001 && r <= 0.0045 {
-                if quietSteps == 0 {
-                    runningAmbient = r
-                } else {
-                    runningAmbient = 0.90 * runningAmbient + 0.10 * r
-                }
-                quietSteps += 1
-            }
-        }
-    }
-    ambientByStep[alignedCount] = (quietSteps >= 5) ? runningAmbient : nil
+    let ambientByStep = pass1AmbientByStep(smoothed: smoothed, stepRMS: stepRMS, islands: pass1Islands)
 
     // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments + offline AHC clustering.
     let p2Start = DispatchTime.now().uptimeNanoseconds
@@ -2384,7 +2768,8 @@ private func handleAnalyzeFile(_ data: Data) throws {
     for origIdx in sortedIndices {
         try autoreleasepool {
             let seg = req.segments[origIdx]
-            guard seg.end_ms > seg.start_ms, seg.start_ms >= 0 else {
+            guard seg.end_ms > seg.start_ms, seg.start_ms >= 0, seg.end_ms <= Int.max / 16,
+                  seg.start_ms / 100 < smoothed.count else {
                 working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: false)
                 return
             }
@@ -2395,13 +2780,16 @@ private func handleAnalyzeFile(_ data: Data) throws {
             }
             let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
             guard !samples.isEmpty else {
-                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: nil)
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: false)
                 return
             }
             let ambIdx = min(max(0, seg.start_ms / 100), ambientByStep.count - 1)
             let ambient = ambientByStep[ambIdx]
             let slice = samples[samples.startIndex..<samples.endIndex]
-            let compacted = compactDominantSpeech(samples16k: slice, summary: summary, ambientNoiseRMS: ambient)
+            let compacted = compactDominantSpeech(
+                samples16k: slice, summary: summary, ambientNoiseRMS: ambient,
+                firstStepOffsetSamples: (seg.start_ms % 100) * 16
+            )
             if compacted.rejectedMultiSpeaker {
                 working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
             } else if compacted.samples.count >= 24_000 && compacted.voicedMS >= 1_500 {
@@ -2439,11 +2827,28 @@ private func handleAnalyzeFile(_ data: Data) throws {
     var lastSlotEndMS: [Int: Int] = [:]
     var lastSlotGroup: [Int: String] = [:]
     var outputsByOrigIndex = [SegmentResultOutput?](repeating: nil, count: req.segments.count)
+    var activeIslandCursor = 0
+    var lastIslandID: Int? = nil
 
     for origIdx in sortedIndices {
         guard let item = working[origIdx] else { continue }
         let sMS = item.input.start_ms
         let eMS = item.input.end_ms
+        if let islands = pass1Islands, !islands.isEmpty {
+            let segStep = max(0, sMS / 100)
+            while activeIslandCursor < islands.count && islands[activeIslandCursor].endStep <= segStep {
+                activeIslandCursor += 1
+            }
+            let curIslandID: Int? = (activeIslandCursor < islands.count && segStep >= islands[activeIslandCursor].startStep)
+                ? activeIslandCursor
+                : nil
+            if curIslandID != lastIslandID {
+                slotToGroupVotes.removeAll(keepingCapacity: true)
+                lastSlotEndMS.removeAll(keepingCapacity: true)
+                lastSlotGroup.removeAll(keepingCapacity: true)
+                lastIslandID = curIslandID
+            }
+        }
         if item.quality == "speech", let vec = item.embedding {
             if let finalGroup = assignedByOrigIndex[item.origIndex] {
                 if let slot = item.dominantSlot {
@@ -2591,19 +2996,57 @@ private func loadMonoAudioFullStreamSlice(_ url: URL, startMS: Int, endMS: Int) 
     return out
 }
 
-private func handleEmbedCut(_ data: Data) throws {
-    let req = try JSONDecoder().decode(EmbedCutRequest.self, from: data)
+private final class UtilityModelCache {
+    private var cachedModelDir: String?
+    private var lseend: ProductionLSEEND?
+    private var embedder: Community1Embedder?
+
+    func getLSEEND(modelDir: URL) throws -> ProductionLSEEND {
+        if cachedModelDir != modelDir.path {
+            invalidate()
+            cachedModelDir = modelDir.path
+        }
+        if let existing = lseend {
+            try existing.reset()
+            return existing
+        }
+        let loaded = try ProductionLSEEND(modelDir: modelDir)
+        lseend = loaded
+        return loaded
+    }
+
+    func getEmbedder(modelDir: URL) throws -> Community1Embedder {
+        if cachedModelDir != modelDir.path {
+            invalidate()
+            cachedModelDir = modelDir.path
+        }
+        if let existing = embedder {
+            return existing
+        }
+        let loaded = try Community1Embedder(modelDir: modelDir)
+        embedder = loaded
+        return loaded
+    }
+
+    func invalidate() {
+        lseend = nil
+        embedder = nil
+        cachedModelDir = nil
+    }
+}
+
+private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?) throws -> EmbedCutResponse {
     let duration = req.end_ms - req.start_ms
     guard req.start_ms >= 0, duration >= 2_500, duration <= 30_000 else {
         throw WorkerEngineError.invalidRequest("window_duration")
     }
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
-    // Instantiate CoreML models before t0 so engine_ms measures per-cut decode + inference latency.
-    let lseend = try ProductionLSEEND(modelDir: modelDir)
-    let embedder = try Community1Embedder(modelDir: modelDir)
-    let t0 = DispatchTime.now().uptimeNanoseconds
 
+    // Pre-model audio decode & exact lower-bound voiced pre-filter:
+    // Reject truncated, missing, or silent cuts (<2s above hard 0.0016 speechRMS floor) in ~1-2ms
+    // BEFORE loading LS-EEND, FBank, or Embedding CoreML models.
+    let decodeStart = DispatchTime.now().uptimeNanoseconds
     let prerollStartMS = max(0, req.start_ms - 500)
     let decoded16k: [Float]
     if req.full_decode_reference == true {
@@ -2612,6 +3055,30 @@ private func handleEmbedCut(_ data: Data) throws {
         decoded16k = try loadMonoAudioWindow(audioURL, startMS: prerollStartMS, endMS: req.end_ms)
     }
     guard !decoded16k.isEmpty else { throw WorkerEngineError.audioLoadFailed }
+
+    let cutSampleOffset = min(decoded16k.count, max(0, req.start_ms - prerollStartMS) * 16)
+    let cutSamples = decoded16k[cutSampleOffset..<decoded16k.count]
+    guard !cutSamples.isEmpty else { throw WorkerEngineError.audioLoadFailed }
+    guard cutSamples.count >= 32_000 else {
+        throw WorkerEngineError.invalidRequest("insufficient_speech")
+    }
+    // computeLockedSpeechThreshold clamps speechRMS >= 0.0016 unconditionally, and selectAndTaperDominantSteps
+    // selects a tapered subset of cutSamples on exact 100ms (10x10ms) boundaries, so compacted.voicedMS can
+    // never exceed voicedDurationMS(cutSamples, speechRMS: 0.0016).
+    let maxPossibleVoicedMS = voicedDurationMS(cutSamples, speechRMS: 0.0016)
+    guard maxPossibleVoicedMS >= 2_000 else {
+        throw WorkerEngineError.invalidRequest("insufficient_speech")
+    }
+    let decodeElapsedNS = DispatchTime.now().uptimeNanoseconds - decodeStart
+
+    // Lazy-load LS-EEND first; preserve full Tier-A single-speaker purity validation.
+    let lseend: ProductionLSEEND
+    if let cache {
+        lseend = try cache.getLSEEND(modelDir: modelDir)
+    } else {
+        lseend = try ProductionLSEEND(modelDir: modelDir)
+    }
+    let lseendStart = DispatchTime.now().uptimeNanoseconds
 
     var rawMasks = try lseend.push(decimate16kTo8k(decoded16k))
     rawMasks.append(contentsOf: try lseend.finish())
@@ -2639,9 +3106,6 @@ private func handleEmbedCut(_ data: Data) throws {
         ambientNoise = nil
     }
 
-    let cutSampleOffset = min(decoded16k.count, max(0, req.start_ms - prerollStartMS) * 16)
-    let cutSamples = decoded16k[cutSampleOffset..<decoded16k.count]
-    guard !cutSamples.isEmpty else { throw WorkerEngineError.audioLoadFailed }
     let cutStepOffset = max(0, req.start_ms - prerollStartMS) / 100
     let cutStepCount = max(1, (cutSamples.count + 1599) / 1600)
     let cutSummary = summarizeMaskWindow(
@@ -2663,18 +3127,150 @@ private func handleEmbedCut(_ data: Data) throws {
           compacted.voicedMS >= 2_000 else {
         throw WorkerEngineError.invalidRequest("insufficient_speech")
     }
+    let lseendElapsedNS = DispatchTime.now().uptimeNanoseconds - lseendStart
 
+    // Lazy-load Community-1 FBank + Embedding ONLY after LS-EEND single-speaker purity passes.
+    let embedder: Community1Embedder
+    if let cache {
+        embedder = try cache.getEmbedder(modelDir: modelDir)
+    } else {
+        embedder = try Community1Embedder(modelDir: modelDir)
+    }
+    let embedStart = DispatchTime.now().uptimeNanoseconds
     let vec = try embedder.extract(samples16k: compacted.samples[...])
-    let engineMS = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
-    let response = EmbedCutResponse(
+    let embedElapsedNS = DispatchTime.now().uptimeNanoseconds - embedStart
+
+    let engineMS = Int((decodeElapsedNS + lseendElapsedNS + embedElapsedNS) / 1_000_000)
+    return EmbedCutResponse(
         ok: true,
+        request_id: req.request_id,
         voiced_ms: compacted.voicedMS,
         engine_ms: engineMS,
         model_generation: SpeakerModelManifest.productionEmbeddingGeneration.uuidString,
         embedding: vec
     )
+}
+
+private func handleEmbedCut(_ data: Data) throws {
+    let req = try JSONDecoder().decode(EmbedCutRequest.self, from: data)
+    let response = try executeEmbedCut(req, cache: nil)
     let encoded = try JSONEncoder().encode(response)
     try FileHandle.standardOutput.write(contentsOf: encoded + Data([10]))
+}
+
+private func workerErrorCode(for error: Error) -> String {
+    switch error {
+    case WorkerEngineError.invalidRequest(let r): return r
+    case WorkerEngineError.audioLoadFailed: return "audio_load_failed"
+    case WorkerEngineError.modelUnavailable, SpeakerPinnedCoreML.Rejection.unavailable: return "model_unavailable"
+    case SpeakerPinnedCoreML.Rejection.unapproved: return "model_unapproved"
+    default: return "worker_error"
+    }
+}
+
+private func writeUtilityError(requestID: String?, code: String) {
+    var obj: [String: Any] = ["ok": false, "error": code]
+    if let requestID { obj["request_id"] = requestID }
+    if let data = try? JSONSerialization.data(withJSONObject: obj) {
+        try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+    }
+}
+
+/// Persistent single-instance NDJSON utility session for repeated `embed_cut` calls.
+/// Keeps verified LS-EEND + Community-1 models resident in memory across cuts and exits cleanly on
+/// idle timeout (default 60s), parent exit (`host_pid`), stdin EOF, `shutdown` command, or SIGTERM.
+private func handleUtilitySession() throws {
+    let args = CommandLine.arguments
+    var idleTimeoutMS: UInt64 = 60_000
+    var hostPID: Int32 = 0
+    if let idx = args.firstIndex(of: "--idle-timeout-ms"), idx + 1 < args.count,
+       let parsed = UInt64(args[idx + 1]) {
+        idleTimeoutMS = max(500, min(600_000, parsed))
+    }
+    if let idx = args.firstIndex(of: "--host-pid"), idx + 1 < args.count,
+       let parsed = Int32(args[idx + 1]), parsed > 1 {
+        hostPID = parsed
+    }
+
+    let readyBytes = Data("{\"type\":\"ready\",\"protocol\":1}\n".utf8)
+    try FileHandle.standardOutput.write(contentsOf: readyBytes)
+
+    let cache = UtilityModelCache()
+    defer { cache.invalidate() }
+
+    var splitter = ByteLineSplitter(maxLineBytes: 1_048_576, initialCapacity: 4_096)
+    var readBuf = [UInt8](repeating: 0, count: 16_384)
+    var lastActivityNS = DispatchTime.now().uptimeNanoseconds
+    var shouldExit = false
+
+    while !shouldExit {
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 250)
+        if rc < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if rc == 0 {
+            let ppid = getppid()
+            if ppid <= 1 || (hostPID > 1 && ppid != hostPID) {
+                break
+            }
+            let idleMS = (DispatchTime.now().uptimeNanoseconds - lastActivityNS) / 1_000_000
+            if idleMS >= idleTimeoutMS {
+                break
+            }
+            continue
+        }
+        let n = readBuf.withUnsafeMutableBytes { raw in
+            Darwin.read(STDIN_FILENO, raw.baseAddress!, raw.count)
+        }
+        if n <= 0 {
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+        let chunk = Data(readBuf[0..<n])
+        let ok = splitter.append(chunk) { line in
+            guard !shouldExit else { return }
+            lastActivityNS = DispatchTime.now().uptimeNanoseconds
+            if line.isEmpty { return }
+            guard let meta = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                writeUtilityError(requestID: nil, code: "invalid_json")
+                return
+            }
+            let reqID = meta["request_id"] as? String
+            let cmd = meta["cmd"] as? String
+            let mode = meta["mode"] as? String
+            if cmd == "shutdown" || mode == "shutdown" {
+                let ack = Data("{\"ok\":true,\"status\":\"shutdown\"}\n".utf8)
+                try? FileHandle.standardOutput.write(contentsOf: ack)
+                shouldExit = true
+                return
+            }
+            guard mode == "embed_cut" else {
+                writeUtilityError(requestID: reqID, code: "unknown_mode")
+                return
+            }
+            autoreleasepool {
+                do {
+                    let req = try JSONDecoder().decode(EmbedCutRequest.self, from: line)
+                    let response = try executeEmbedCut(req, cache: cache)
+                    let encoded = try JSONEncoder().encode(response)
+                    try FileHandle.standardOutput.write(contentsOf: encoded + Data([10]))
+                } catch {
+                    let code = workerErrorCode(for: error)
+                    if code == "model_unavailable" || code == "model_unapproved" {
+                        cache.invalidate()
+                    }
+                    writeUtilityError(requestID: reqID, code: code)
+                }
+            }
+            lastActivityNS = DispatchTime.now().uptimeNanoseconds
+        }
+        if !ok {
+            writeUtilityError(requestID: nil, code: "line_too_long")
+            break
+        }
+    }
 }
 
 /// Fixed-capacity circular ring buffer for 16 kHz mono Float32 PCM (O(1) append, zero memmove shifts).
@@ -3747,6 +4343,11 @@ func runProductionSpeakerWorker() -> Never {
             SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
             exit(0)
         }
+        if CommandLine.arguments.contains("--utility-session") {
+            try handleUtilitySession()
+            SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
+            exit(0)
+        }
         let raw = FileHandle.standardInput.readDataToEndOfFile()
         guard !raw.isEmpty,
               let meta = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
@@ -3764,14 +4365,7 @@ func runProductionSpeakerWorker() -> Never {
         SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
         exit(0)
     } catch {
-        let code: String
-        switch error {
-        case WorkerEngineError.invalidRequest(let r): code = r
-        case WorkerEngineError.audioLoadFailed: code = "audio_load_failed"
-        case WorkerEngineError.modelUnavailable, SpeakerPinnedCoreML.Rejection.unavailable: code = "model_unavailable"
-        case SpeakerPinnedCoreML.Rejection.unapproved: code = "model_unapproved"
-        default: code = "worker_error"
-        }
+        let code = workerErrorCode(for: error)
         let payload = "{\"ok\":false,\"error\":\"\(code)\"}\n"
         FileHandle.standardOutput.write(Data(payload.utf8))
         cleanupLiveSocketIfPresent()

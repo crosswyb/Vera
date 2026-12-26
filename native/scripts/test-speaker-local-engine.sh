@@ -579,11 +579,12 @@ print(f"Real CoreML Far-Field & Purity Gate OK: far_voiced={by_id['far-speech'][
 PY
 
 # 4. Live-session E2E: socket reconnect from same source_pid, large non-blocking prebuffer burst
-# (decoupled from LS-EEND), speech classification, and SIGTERM CoreML scratch cleanup.
-python3 - "$worker" "$tmp/models" "$tmp/s1a.wav" <<'PY'
-import array, errno, glob, json, os, socket, struct, subprocess, sys, time, wave
+# (decoupled from LS-EEND), speech classification, deterministic 0700 verified CoreML cache reuse,
+# and SIGTERM CoreML scratch cleanup (both deterministic cache and VERA_SPEAKER_EPHEMERAL_SCRATCH=1).
+python3 - "$worker" "$tmp/models" "$tmp/s1a.wav" "$tmp/coreml-cache" <<'PY'
+import array, errno, glob, json, os, socket, stat, struct, subprocess, sys, time, wave
 
-worker, models_dir, wav_path = sys.argv[1], sys.argv[2], sys.argv[3]
+worker, models_dir, wav_path, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 sock_path = f"/tmp/vera-live-e2e-{os.getpid()}.sock"
 if os.path.exists(sock_path):
     os.unlink(sock_path)
@@ -601,12 +602,15 @@ samples = samples[:48_000]
 dur_ms = int(len(samples) * 1000 // 16000)
 
 before_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*"))
+det_env = dict(os.environ, VERA_SPEAKER_COREML_CACHE_DIR=cache_dir)
+det_env.pop("VERA_SPEAKER_EPHEMERAL_SCRATCH", None)
 proc = subprocess.Popen(
     [worker, "--production-mode", "--live-session"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     text=True,
+    env=det_env,
 )
 try:
     init_cfg = {
@@ -624,8 +628,25 @@ try:
     ready = json.loads(ready_line)
     assert ready.get("type") == "ready", f"Expected ready event, got: {ready}"
 
-    during_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
-    assert len(during_dirs) >= 1, "Expected isolated CoreML scratch dirs while live worker is running"
+    # Verify deterministic 0700 CoreML verified cache slots exist and no staging/ephemeral dirs leak.
+    assert os.path.isdir(cache_dir), f"Expected deterministic cache dir: {cache_dir}"
+    assert (stat.S_IMODE(os.lstat(cache_dir).st_mode) & 0o077) == 0, "Cache root must be 0700"
+    slot_dirs = [d for d in os.listdir(cache_dir) if d.startswith(f"u{os.geteuid()}-")]
+    # Analytical FBank does not open FBank.mlmodelc. Check exact bundle names,
+    # not merely a slot count that an unrelated or duplicated entry can satisfy.
+    expected = {"ls_eend_dih3_step.mlmodelc", "Embedding.mlmodelc"}
+    if det_env.get("VERA_SPEAKER_COREML_FBANK") == "1":
+        expected.add("FBank.mlmodelc")
+    observed = set()
+    for sd in slot_dirs:
+        path = os.path.join(cache_dir, sd)
+        mode = os.lstat(path).st_mode
+        assert stat.S_ISDIR(mode) and stat.S_IMODE(mode) == 0o700, f"Slot {sd} must be 0700"
+        entries = os.listdir(path)
+        assert len(entries) == 1 and entries[0] in expected, (sd, entries)
+        assert stat.S_ISDIR(os.lstat(os.path.join(path, entries[0])).st_mode)
+        observed.add(entries[0])
+    assert observed == expected and len(slot_dirs) == len(expected), (observed, expected, slot_dirs)
 
     def encode_packet(start_frame, chunk):
         header = struct.pack("<IQI", 0x5653504B, start_frame, len(chunk))
@@ -678,18 +699,174 @@ try:
     assert len(payload["embedding"]) == 256, len(payload["embedding"])
     c2.close()
 
-    # Terminate via SIGTERM (same path as coordinator teardown) and assert zero leaked scratch dirs.
+    # Terminate via SIGTERM (same path as coordinator teardown) and assert zero leaked scratch/staging dirs.
     proc.terminate()
     rc = proc.wait(timeout=5)
     assert rc == 0, f"Expected clean SIGTERM exit 0, got {rc}"
     leaked_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
     assert not leaked_dirs, f"Leaked CoreML scratch directories after SIGTERM: {leaked_dirs}"
+    leaked_staging = [d for d in os.listdir(cache_dir) if d.startswith(".staging-")]
+    assert not leaked_staging, f"Leaked CoreML staging directories after SIGTERM: {leaked_staging}"
     assert not os.path.exists(sock_path), f"Live capture socket leaked after SIGTERM: {sock_path}"
-    print(f"Real CoreML Live E2E OK: reconnected, burst={len(samples)} samples (eagain={eagain_retries}), voiced={payload['voiced_ms']}ms, cleaned {len(during_dirs)} scratch dirs on SIGTERM")
+
+    # Verify VERA_SPEAKER_EPHEMERAL_SCRATCH=1 legacy ephemeral scratch contract + SIGTERM cleanup.
+    eph_sock = f"/tmp/vera-live-eph-{os.getpid()}.sock"
+    if os.path.exists(eph_sock):
+        os.unlink(eph_sock)
+    eph_env = dict(os.environ, VERA_SPEAKER_EPHEMERAL_SCRATCH="1")
+    eph_proc = subprocess.Popen(
+        [worker, "--production-mode", "--live-session"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=eph_env,
+    )
+    try:
+        eph_cfg = dict(init_cfg, capture_socket=eph_sock)
+        eph_proc.stdin.write(json.dumps(eph_cfg) + "\n")
+        eph_proc.stdin.flush()
+        eph_ready = json.loads(eph_proc.stdout.readline())
+        assert eph_ready.get("type") == "ready", eph_ready
+        during_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
+        assert len(during_dirs) >= 1, "Expected ephemeral CoreML scratch dirs when VERA_SPEAKER_EPHEMERAL_SCRATCH=1"
+        eph_proc.terminate()
+        assert eph_proc.wait(timeout=5) == 0
+        leaked_eph = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
+        assert not leaked_eph, f"Leaked ephemeral CoreML scratch directories after SIGTERM: {leaked_eph}"
+        assert not os.path.exists(eph_sock), f"Ephemeral live capture socket leaked after SIGTERM: {eph_sock}"
+    finally:
+        if eph_proc.poll() is None:
+            eph_proc.kill()
+            eph_proc.wait(timeout=5)
+        if os.path.exists(eph_sock):
+            os.unlink(eph_sock)
+
+    print(f"Real CoreML Live E2E OK: reconnected, burst={len(samples)} samples (eagain={eagain_retries}), voiced={payload['voiced_ms']}ms, deterministic 0700 cache ({len(slot_dirs)} slots) + ephemeral SIGTERM cleanup PASS")
 finally:
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=5)
     if os.path.exists(sock_path):
         os.unlink(sock_path)
+PY
+
+# 5. R4 real-CoreML verification: embed_cut silent pre-filter, --utility-session persistent reuse & idle reap,
+#    and Pass-1 sparse-track 3-minute island equivalence vs full-stream + seek-failure fallback.
+python3 - "$worker" "$tmp/models" "$tmp" "$tmp/coreml-cache" <<'PY'
+import json, math, os, random, struct, subprocess, sys, time, wave
+
+worker, models_dir, tmp, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+env = dict(os.environ, VERA_SPEAKER_COREML_CACHE_DIR=cache_dir)
+env.pop("VERA_SPEAKER_EPHEMERAL_SCRATCH", None)
+
+# 5A. Silent embed_cut pre-filter must reject in < 250ms WITHOUT loading CoreML models.
+sil_wav = os.path.join(tmp, "silent_4s.wav")
+with wave.open(sil_wav, "wb") as wf:
+    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+    wf.writeframes(b"\x00\x00" * (16000 * 5))
+t0 = time.perf_counter()
+sil_proc = subprocess.run(
+    [worker, "--production-mode"],
+    input=json.dumps({"mode": "embed_cut", "model_dir": models_dir, "audio_path": sil_wav, "start_ms": 0, "end_ms": 4000}).encode(),
+    capture_output=True, check=False, env=env,
+)
+sil_ms = (time.perf_counter() - t0) * 1000.0
+sil_out = json.loads(sil_proc.stdout.decode())
+assert sil_proc.returncode == 69 and sil_out.get("ok") is False and sil_out.get("error") == "insufficient_speech", (sil_proc.returncode, sil_out)
+assert sil_ms < 250.0, f"Silent embed_cut pre-filter too slow: {sil_ms:.1f}ms"
+
+# 5B. --utility-session persistent reuse (2 speech cuts + 1 silent cut + 1 mixed multi_speaker_segment) + 900ms idle auto-exit.
+uproc = subprocess.Popen(
+    [worker, "--production-mode", "--utility-session", "--host-pid", str(os.getpid()), "--idle-timeout-ms", "900"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+)
+try:
+    ready = json.loads(uproc.stdout.readline())
+    assert ready.get("type") == "ready", ready
+    def send_util(payload):
+        uproc.stdin.write(json.dumps(payload) + "\n")
+        uproc.stdin.flush()
+        return json.loads(uproc.stdout.readline())
+
+    r1 = send_util({"mode": "embed_cut", "request_id": "u1", "model_dir": models_dir, "audio_path": os.path.join(tmp, "s1a.wav"), "start_ms": 0, "end_ms": 4500})
+    r2 = send_util({"mode": "embed_cut", "request_id": "u2", "model_dir": models_dir, "audio_path": os.path.join(tmp, "s1a.wav"), "start_ms": 0, "end_ms": 4500})
+    assert r1.get("ok") is True and r2.get("ok") is True and r1["request_id"] == "u1" and r2["request_id"] == "u2"
+    dot = sum(x * y for x, y in zip(r1["embedding"], r2["embedding"]))
+    assert dot >= 0.9999, f"Repeated utility embed_cut must be deterministic (LS-EEND reset), got cos={dot}"
+
+    rsil = send_util({"mode": "embed_cut", "request_id": "u3", "model_dir": models_dir, "audio_path": sil_wav, "start_ms": 0, "end_ms": 4000})
+    assert rsil.get("ok") is False and rsil.get("error") == "insufficient_speech" and rsil["request_id"] == "u3", rsil
+
+    analyze_req = json.load(open(os.path.join(tmp, "analyze_req.json")))
+    s1_seg, s2_seg = analyze_req["segments"][0], analyze_req["segments"][1]
+    rmix = send_util({
+        "mode": "embed_cut", "request_id": "u4", "model_dir": models_dir,
+        "audio_path": os.path.join(tmp, "meeting.wav"),
+        "start_ms": (s1_seg["start_ms"] + s1_seg["end_ms"]) // 2,
+        "end_ms": (s2_seg["start_ms"] + s2_seg["end_ms"]) // 2,
+    })
+    assert rmix.get("ok") is False and rmix.get("error") == "multi_speaker_segment" and rmix["request_id"] == "u4", rmix
+
+    # Do not send shutdown; verify idle timeout auto-reaps worker cleanly within 3s.
+    rc = uproc.wait(timeout=3.5)
+    assert rc == 0, f"Utility worker idle auto-exit returned {rc}"
+finally:
+    if uproc.poll() is None:
+        uproc.kill()
+        uproc.wait(timeout=5)
+
+# 5C. Pass-1 sparse-track 3-minute M4A island equivalence vs forced full-stream + seek-failure fallback.
+with wave.open(os.path.join(tmp, "s1a.wav"), "rb") as wf:
+    s1_raw = wf.readframes(wf.getnframes())
+with wave.open(os.path.join(tmp, "s2a.wav"), "rb") as wf:
+    s2_raw = wf.readframes(wf.getnframes())
+rng = random.Random(20261226)
+quiet_1s = struct.pack("<16000h", *(int(max(-32767, min(32767, rng.gauss(0.0, 12.0)))) for _ in range(16000)))
+sparse_wav = os.path.join(tmp, "sparse3m.wav")
+sparse_m4a = os.path.join(tmp, "sparse3m.m4a")
+placements = [(5, s1_raw, "sp-1"), (45, s2_raw, "sp-2"), (100, s1_raw, "sp-3"), (155, s2_raw, "sp-4")]
+segs = []
+cursor = 0
+with wave.open(sparse_wav, "wb") as wf:
+    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+    for start_s, clip_raw, sid in placements:
+        gap = start_s * 16000 - cursor
+        while gap >= 16000: wf.writeframes(quiet_1s); gap -= 16000
+        if gap > 0: wf.writeframes(quiet_1s[:gap * 2])
+        wf.writeframes(clip_raw)
+        n_clip = len(clip_raw) // 2
+        segs.append({"segment_id": sid, "start_ms": start_s * 1000, "end_ms": start_s * 1000 + int(round(n_clip * 1000.0 / 16000.0))})
+        cursor = start_s * 16000 + n_clip
+    rem = 180 * 16000 - cursor
+    while rem >= 16000: wf.writeframes(quiet_1s); rem -= 16000
+    if rem > 0: wf.writeframes(quiet_1s[:rem * 2])
+subprocess.run(["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", sparse_wav, sparse_m4a], check=True)
+
+req_bytes = json.dumps({"mode": "analyze_file", "model_dir": models_dir, "audio_path": sparse_m4a, "segments": segs}).encode()
+island_out = json.loads(subprocess.run([worker, "--production-mode"], input=req_bytes, capture_output=True, check=True, env=env).stdout.decode())
+full_out = json.loads(subprocess.run([worker, "--production-mode"], input=req_bytes, capture_output=True, check=True, env=dict(env, VERA_PASS1_FORCE_FULL_STREAM="1")).stdout.decode())
+fallback_out = json.loads(subprocess.run([worker, "--production-mode"], input=req_bytes, capture_output=True, check=True, env=dict(env, VERA_PASS1_SIMULATE_SEEK_FAIL="1")).stdout.decode())
+
+def cos(a, b):
+    return sum(x * y for x, y in zip(a, b)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b)))
+
+for label, cand, min_cos in [("island", island_out, 0.95), ("seek_fallback", fallback_out, 0.9999)]:
+    assert cand["ok"] is True and len(cand["segments"]) == 4
+    gmap = {}
+    assert full_out["ok"] is True and len(full_out["segments"]) == 4
+    assert [r["segment_id"] for r in full_out["segments"]] == [s["segment_id"] for s in segs]
+    assert len({r["group"] for r in full_out["segments"]}) == 2, "Two source speakers must remain distinct"
+    for fs, cs in zip(full_out["segments"], cand["segments"]):
+        assert fs["segment_id"] == cs["segment_id"], (label, fs["segment_id"], cs["segment_id"])
+        assert fs["quality"] == cs["quality"] == "speech", (label, fs, cs)
+        assert isinstance(fs["enroll_eligible"], bool) and fs["enroll_eligible"] is cs["enroll_eligible"], (label, fs["segment_id"], "enroll_eligible")
+        gmap.setdefault(fs["group"], cs["group"])
+        assert gmap[fs["group"]] == cs["group"], (label, gmap, fs, cs)
+        c = cos(fs["embedding"], cs["embedding"])
+        assert c >= min_cos, (label, fs["segment_id"], c)
+    assert len(gmap) == len(set(gmap.values())), (label, "merged different speakers", gmap)
+assert cos(island_out["segments"][1]["embedding"], island_out["segments"][3]["embedding"]) >= 0.98, "Repeated speaker across sparse M4A islands must stay self-consistent"
+assert island_out["pass1_ms"] < full_out["pass1_ms"], f"Expected island Pass-1 ({island_out['pass1_ms']}ms) < full ({full_out['pass1_ms']}ms)"
+print(f"Real CoreML R4 Gates OK: silent_prefilter={sil_ms:.1f}ms, utility_session_reuse+purity+idle_reap PASS, sparse3m_m4a_pass1 island={island_out['pass1_ms']}ms vs full={full_out['pass1_ms']}ms (fallback parity PASS)")
 PY

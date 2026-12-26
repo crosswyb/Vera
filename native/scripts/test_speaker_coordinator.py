@@ -26,13 +26,51 @@ NATIVE = Path(__file__).resolve().parents[1]
 SAMPLE = "a" * 32
 PROFILE = "b" * 32
 WORKER = r"""
-import json, os, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 assert "SECRET_API_KEY_LEAK_PROBE" not in os.environ, "host secret leaked into SpeakerWorker environment"
 root = Path(os.environ["FIXTURE_DIR"])
+if "--utility-session" in sys.argv and os.environ.get("UTILITY_MODE") == "1":
+    print(json.dumps({"type": "ready", "protocol": 1}), flush=True)
+    with (root / "utility_pids.log").open("a") as f:
+        f.write(f"{os.getpid()}\n")
+    crash_target = int(os.environ.get("UTILITY_CRASH_ON_REQ", "0"))
+    req_idx = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        if req.get("cmd") == "shutdown" or req.get("mode") == "shutdown":
+            print(json.dumps({"ok": True, "status": "shutdown"}), flush=True)
+            sys.exit(0)
+        req_idx += 1
+        with (root / "utility_requests.log").open("a") as f:
+            f.write(json.dumps({"pid": os.getpid(), "req_idx": req_idx, "request_id": req.get("request_id")}) + "\n")
+        if crash_target > 0 and req_idx == crash_target and not (root / "utility_crashed_once").exists():
+            (root / "utility_crashed_once").touch()
+            os.kill(os.getpid(), signal.SIGKILL)
+        delay = float(os.environ.get("DELAY_embed_cut", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        out = dict(
+            ok=True,
+            request_id=req.get("request_id"),
+            embedding=[0.125] * 256,
+            voiced_ms=3100,
+            engine_ms=5,
+            model_generation="C01E0001-7EAB-44F3-B082-000000008201",
+        )
+        print(json.dumps(out), flush=True)
+    sys.exit(0)
 if "--live-session" in sys.argv:
     first = json.loads(sys.stdin.readline())
     assert first["mode"] == "live_session"
+    with (root / "live_pids.log").open("a") as f:
+        f.write(f"{os.getpid()}\n")
+    ready_delay = float(os.environ.get("LIVE_READY_DELAY", "0"))
+    if ready_delay > 0:
+        time.sleep(ready_delay)
     print('{"type":"ready"}', flush=True)
     buffered = []
     flushed = False
@@ -176,6 +214,8 @@ class Fixture(BaseHTTPRequestHandler):
             )
         elif url.path.endswith("/vault-health"):
             state.setdefault("vault_health", []).append(data)
+            if "health_release" in state:
+                state["health_release"].wait(timeout=5)
             reply = dict(ok=True)
         elif url.path.endswith("/live-config"):
             state["config_started"] = True
@@ -249,15 +289,27 @@ class Fixture(BaseHTTPRequestHandler):
                     state["heartbeats"].append(time.monotonic())
                 job = dict(job_id="offline", meeting_id="m")
                 active = not state["disabled"]
+                if "enroll_queue" in state:
+                    pending_enrolls = list(state["enroll_queue"]) if active else []
+                else:
+                    pending_enrolls = [sample] if active and not state["receipt"] else []
                 can_analyze = active and state["offline"] and not state["claimed"] and (
                     not state.get("group_query_test") or state["receipt"] is not None
                 )
                 reply = dict(feature_enabled=active, project_id="project", owner_id="owner",
-                             enrollments=[sample] if active and not state["receipt"] else [],
+                             enrollments=pending_enrolls,
                              active_analysis_job_id="offline" if active and state["claimed"] else None,
                              active_claim_token="lease" if active and state["claimed"] else None,
                              analyses=[job] if can_analyze else [],
                              removals=[])
+                if state.get("withdrawn"):
+                    reply.update(enrollments=[], vault_cohort_digest="after-withdrawal", active_samples=[
+                        dict(profile_id=PROFILE, sample_id="c" * 32, physical_version=1,
+                             model_generation="C01E0001-7EAB-44F3-B082-000000008201")])
+                if state["mode"] == "stale_queue" and len(state["polls"]) <= 2:
+                    index = len(state["polls"])
+                    (state["root"] / f"poll-{index}").touch()
+                    wait_until((state["root"] / f"release-{index}").exists, 6, "poll not released")
         elif url.path.endswith("/claim"):
             state["claimed"] = True
             if state.get("group_query_test"):
@@ -292,15 +344,20 @@ class Fixture(BaseHTTPRequestHandler):
             reply = dict(ok=True)
         elif url.path.endswith("/receipt"):
             state["receipt"] = data
-            if state["mode"] == "lost":
+            if "enroll_queue" in state and state["enroll_queue"]:
+                state.setdefault("receipts", []).append(data)
+                state["enroll_queue"].pop(0)
+                reply = dict(state="active")
+            elif state["mode"] == "lost":
                 self.close_connection = True
                 return
-            if state["mode"] == "staged":
+            elif state["mode"] == "staged":
                 state["disabled"] = True
                 time.sleep(1.6)
                 self.send_error(409)
                 return
-            reply = dict(state="active")
+            else:
+                reply = dict(state="active")
         elif url.path.endswith("/status"):
             state["checked"] = True
             reply = dict(state="inactive" if state["disabled"] else "active" if state["receipt"] else "pending")
@@ -381,7 +438,7 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False
     audio = root / "sample.caf"
     audio.write_bytes(b"isolated fixture")
     st = audio.stat()
-    state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=disabled, checked=False,
+    state = dict(root=root, polls=[], heartbeats=[], receipt=None, claimed=False, disabled=disabled, checked=False,
                  mode=mode, complete=None, identity=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
                  offline=mode in {"cancel", "slow"} or group_query_test,
                  group_query_test=group_query_test)
@@ -394,11 +451,17 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20, disabled=False
         if extra_env:
             env.update(extra_env)
         env.pop("VERA_SPEAKER_MODELS_DIR", None)
-        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port)], env=env,
+        args = ["--r4-poll-race"] if mode == "stale_queue" else []
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), *args], env=env,
                                    start_new_session=True)
         try:
             yield root, state
         finally:
+            if mode == "stale_queue":
+                for index in (1, 2):
+                    (root / f"release-{index}").touch()
+            if "health_release" in state:
+                state["health_release"].set()
             (root / "finish").touch()
             try:
                 assert process.wait(timeout=4) == 0
@@ -685,6 +748,171 @@ def check_group_queries_and_proxy_bypass(folder):
     print("Group queries IPC + rejected_by_segment + legacy fallback + loopback proxy bypass PASS", flush=True)
 
 
+def check_r4_stale_idle(folder):
+    root = folder / "stale_idle"
+    root.mkdir()
+    subprocess.run([folder / "Smoke", root, "1", "--r4-stale-idle"], check=True, timeout=5,
+                   env=dict(os.environ, VERA_WORKBENCH_STATE_DIR=str(root)))
+    print("R4 cancelled idle callback leaves replacement intact PASS", flush=True)
+
+
+def check_r4_stale_queue(folder):
+    with run_fixture(folder, "stale_queue", extra_env={"UTILITY_MODE": "1"}) as (root, state):
+        wait_until((root / "poll-1").exists, 4, "first queue snapshot missing")
+        state["disabled"] = True
+        (root / "wake").touch()
+        wait_until((root / "wake-ack").exists, 2, "coordinator failed to notice queue change")
+        (root / "release-1").touch()
+        wait_until((root / "poll-2").exists, 2, "stale queue was not refreshed")
+        time.sleep(.35)
+        assert not (root / "utility_requests.log").exists() and not (root / "embed_cut").exists(), (
+            "Superseded queue started inference after disable wake")
+        (root / "release-2").touch()
+        print("R4 stale pending snapshot skipped after wake PASS", flush=True)
+
+
+def check_r4_sample_withdrawal(folder):
+    with run_fixture(folder, "withdrawal", extra_env={"UTILITY_MODE": "1"}) as (root, state):
+        marker = root / "utility_pids.log"
+        wait_until(lambda: (root / "utility_requests.log").exists() and running(marker), 4, "no utility request")
+        state.update(health_release=threading.Event(), withdrawn=True)
+        (root / "wake").touch()
+        wait_until(lambda: state.get("vault_health"), 3, "vault health check missing")
+        wait_until(lambda: not running(marker), 1.5, "withdrawn enrollment waited for unrelated vault report")
+        assert not state["receipt"] and not list(root.rglob("*.vsc")) and not (root / "embed_cut").exists()
+        state["health_release"].set()
+        print("R4 sample withdrawn before slow vault report PASS", flush=True)
+
+
+def check_r4_disable_requeue(folder):
+    with run_fixture(folder, "r4_requeue", cut_seconds=.6, extra_env={
+        "UTILITY_MODE": "1", "VERA_SPEAKER_UTILITY_IDLE_SECONDS": "60",
+    }) as (root, state):
+        marker = root / "utility_pids.log"
+        requests = root / "utility_requests.log"
+        wait_until(lambda: requests.exists() and running(marker), 4, "utility worker did not start")
+        state["disabled"] = True
+        (root / "wake").touch()
+        wait_until(lambda: not running(marker), 1.5, "disabled utility request still running")
+        assert not state["receipt"] and not list(root.rglob("*.vsc"))
+        state["disabled"] = False
+        (root / "wake").touch()
+        wait_until(lambda: state["receipt"], 4, "newly authorized sample did not resume")
+        reqs = [json.loads(line) for line in requests.read_text().splitlines()]
+        assert len(reqs) == 2 and reqs[0]["pid"] != reqs[1]["pid"], reqs
+        assert state["receipt"]["outcome"] == "active" and len(list(root.rglob("*.vsc"))) == 1
+        assert not (root / "embed_cut").exists(), "cancellation fell back to a one-shot worker"
+        idle = root / "idle_pid"
+        idle.write_text(str(reqs[1]["pid"]))
+        assert running(idle)
+        state["disabled"] = True
+        (root / "wake").touch()
+        wait_until(lambda: not running(idle), 1.5, "disabled warm worker outlived consent")
+        print("R4 disable active request, re-enqueue and stop warm worker PASS", flush=True)
+
+
+def check_r4_parallel_attach_and_utility_worker(folder):
+    """Verify R4 parallel dual-track attachLiveSession + mid-flight cancel zero-orphan,
+    plus persistent utility worker reuse, SIGKILL crash transparent recovery, and idle auto-reap."""
+    # 1. Parallel attachLiveSession + mid-flight cancel zero-orphan
+    root_par = folder / "r4_parallel"
+    root_par.mkdir()
+    seed_isolated_speaker_models(root_par)
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        service.state = dict(root=root_par, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root_par), VERA_WORKBENCH_STATE_DIR=str(root_par),
+                   LIVE_READY_DELAY="0.35", SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
+        proc = subprocess.Popen([folder / "Smoke", root_par, str(service.server_port), "--r4-parallel-attach"],
+                                env=env, start_new_session=True)
+        try:
+            assert proc.wait(timeout=15) == 0
+            pids = [int(x) for x in (root_par / "live_pids.log").read_text().splitlines() if x.strip()]
+            assert len(pids) == 4, f"Expected 4 spawned live worker PIDs (2 parallel + 2 cancelled), got {pids}"
+            def all_dead():
+                for pid in pids:
+                    try:
+                        os.kill(pid, 0)
+                        return False
+                    except ProcessLookupError:
+                        continue
+                return True
+            wait_until(all_dead, 2.0, f"Orphan live workers survived cancel/stop: {pids}")
+            print(f"R4 parallel attachLiveSession + cancel zero-orphan PASS (4 PIDs cleanly terminated)", flush=True)
+        finally:
+            service.shutdown()
+            try:
+                os.killpg(proc.pid, 15)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=4)
+
+    # 2. Persistent utility worker reuse, crash recovery on req #3, and 1.2s idle auto-reap
+    root_util = folder / "r4_utility"
+    root_util.mkdir()
+    seed_isolated_speaker_models(root_util)
+    audio = root_util / "sample.caf"
+    audio.write_bytes(b"isolated fixture")
+    st = audio.stat()
+    identity = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+    enroll_queue = [
+        dict(sample_id="1" * 32, profile_id=PROFILE, sample_version=1, start_ms=0, end_ms=3200,
+             audio_path="sample.caf", audio_identity=identity),
+        dict(sample_id="2" * 32, profile_id=PROFILE, sample_version=1, start_ms=0, end_ms=3200,
+             audio_path="sample.caf", audio_identity=identity),
+        dict(sample_id="3" * 32, profile_id=PROFILE, sample_version=1, start_ms=0, end_ms=3200,
+             audio_path="sample.caf", audio_identity=identity),
+    ]
+    with LoopbackThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        state = service.state = dict(
+            polls=[], heartbeats=[], receipt=None, receipts=[], enroll_queue=enroll_queue,
+            claimed=False, disabled=False, checked=False, mode="utility", complete=None,
+            identity=identity, offline=False,
+        )
+        threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root_util), VERA_WORKBENCH_STATE_DIR=str(root_util),
+                   UTILITY_MODE="1", UTILITY_CRASH_ON_REQ="3", DELAY_embed_cut="0.02",
+                   VERA_SPEAKER_UTILITY_IDLE_SECONDS="1.2",
+                   SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
+        proc = subprocess.Popen([folder / "Smoke", root_util, str(service.server_port)],
+                                env=env, start_new_session=True)
+        try:
+            wait_until(lambda: len(state["receipts"]) == 3, 12.0,
+                       f"Expected 3 active receipts via utility worker (including crash recovery), got {state['receipts']}")
+            assert all(r["outcome"] == "active" for r in state["receipts"]), state["receipts"]
+            reqs = [json.loads(line) for line in (root_util / "utility_requests.log").read_text().splitlines() if line.strip()]
+            # Req 1 and Req 2 MUST share the exact same warm PID; Req 3 crashed and respawned transparently on a new PID!
+            assert len(reqs) == 4, f"Expected 4 utility attempts (2 warm + 1 crash + 1 transparent retry), got {reqs}"
+            assert reqs[0]["pid"] == reqs[1]["pid"] == reqs[2]["pid"], f"Expected same warm utility PID for first 3 calls: {reqs}"
+            assert reqs[3]["pid"] != reqs[0]["pid"], f"Expected respawned utility PID after SIGKILL crash: {reqs}"
+            respawned_pid = reqs[3]["pid"]
+            # Wait for 1.2s idle auto-reap -> respawned utility worker must exit on its own!
+            def pid_dead(pid):
+                try:
+                    os.kill(pid, 0)
+                    return False
+                except ProcessLookupError:
+                    return True
+            wait_until(lambda: pid_dead(respawned_pid), 4.0, f"Idle utility worker PID {respawned_pid} did not auto-reap!")
+            print(f"R4 persistent utility worker PASS (2 warm hits on PID {reqs[0]['pid']}, transparent SIGKILL recovery -> PID {respawned_pid}, 1.2s idle auto-reap)", flush=True)
+        finally:
+            (root_util / "finish").touch()
+            try:
+                assert proc.wait(timeout=5) == 0
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, 15)
+                proc.wait(timeout=4)
+                raise
+            finally:
+                service.shutdown()
+                try:
+                    os.killpg(proc.pid, 15)
+                except ProcessLookupError:
+                    pass
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vera-coordinator-") as tmp:
         folder = Path(tmp)
@@ -695,4 +923,9 @@ if __name__ == "__main__":
         check_mask_retry_and_flush(folder)
         check_poll_resilience(folder)
         check_idle_backoff(folder)
+        check_r4_stale_idle(folder)
+        check_r4_stale_queue(folder)
+        check_r4_sample_withdrawal(folder)
+        check_r4_disable_requeue(folder)
+        check_r4_parallel_attach_and_utility_worker(folder)
         check_group_queries_and_proxy_bypass(folder)

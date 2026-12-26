@@ -634,10 +634,239 @@ private struct SpeakerWindowSmoke {
         print("offline BLAS AHC parity & 1200-segment scale (\(elapsed)) PASS")
     }
 
+    static func verifyPass1SparseIslandPlanner() {
+        // 1. Short audio (< 10s) stays on full stream (nil)
+        precondition(planPass1Islands(segments: [(1_000, 3_000)], totalDurationMS: 9_000) == nil,
+                     "short audio < 10s must stay on full stream")
+        // 2. Empty or out-of-bounds segments -> empty island list
+        precondition(planPass1Islands(segments: [], totalDurationMS: 60_000) == [],
+                     "empty segments must return []")
+        precondition(planPass1Islands(segments: [(70_000, 75_000)], totalDurationMS: 60_000) == [],
+                     "out-of-bounds segments must return []")
+        // 3. Dense track (>= 45% coverage) stays on full stream (nil)
+        let denseSegs = (0..<10).map { (startMS: $0 * 10_000, endMS: $0 * 10_000 + 5_000) }
+        precondition(planPass1Islands(segments: denseSegs, totalDurationMS: 100_000) == nil,
+                     "dense track >= 45% must stay on full stream")
+        // 4. Sparse track: two segments separated by 3.5s (<= 4s short-segment fallback window) MUST merge into 1 island,
+        // while a third segment 30s later forms a distinct 2nd island.
+        let sparse = planPass1Islands(
+            segments: [
+                (startMS: 10_000, endMS: 14_000),
+                (startMS: 17_500, endMS: 19_000),
+                (startMS: 60_000, endMS: 64_000),
+            ],
+            totalDurationMS: 180_000
+        )
+        precondition(
+            sparse == [
+                Pass1Island(startStep: 85, endStep: 200),
+                Pass1Island(startStep: 585, endStep: 650),
+            ],
+            "unexpected sparse island plan: \(String(describing: sparse))"
+        )
+        // 5. Boundary clamping at start (0) and end (totalSteps)
+        let clamped = planPass1Islands(
+            segments: [(startMS: 200, endMS: 2_000), (startMS: 178_500, endMS: 179_800)],
+            totalDurationMS: 180_000
+        )
+        precondition(
+            clamped == [
+                Pass1Island(startStep: 0, endStep: 30),
+                Pass1Island(startStep: 1770, endStep: 1800),
+            ],
+            "unexpected boundary-clamped islands: \(String(describing: clamped))"
+        )
+        let edge = planPass1Islands(
+            segments: [(59_925, Int.max), (8_000, 8_100), (7_925, 8_125), (7_925, 8_125), (-1, 100)],
+            totalDurationMS: 60_001
+        )
+        precondition(edge == [Pass1Island(startStep: 64, endStep: 92), Pass1Island(startStep: 584, endStep: 601)],
+                     "overlapping, unsorted and duplicate segments must retain the last partial step")
+        precondition(planPass1Islands(segments: [(1_500, 3_500)], totalDurationMS: 10_000) == nil,
+                     "exactly 45% coverage must stay on full stream")
+        print("Pass-1 sparse island planner (dense guard, 6s merge / 4s fallback preservation, boundary clamping) PASS")
+    }
+
+    static func verifySparsePass1Evidence() {
+        let raw = [UInt16](repeating: 1, count: 20) + [3, 3, 1, 0]
+        let last = Pass1Island(startStep: 577, endStep: 600)
+        let fileEnd: Int64 = 600 * 1_600
+        let expected = ProductionLSEEND.medianSmooth(raw).prefix(23)
+        let tail = checkedPass1Masks(raw, island: last, decodedSamples: 23 * 1_600, fileEnd16k: fileEnd)
+        precondition(tail == expected && tail?.last == 1, "smooth the flush context before trimming the last mask")
+        for start in [576, 577] {
+            let window = Pass1Island(startStep: start, endStep: start + 23)
+            precondition(checkedPass1Masks(raw, island: window, decodedSamples: 0, fileEnd16k: fileEnd) == nil,
+                         "EOF and penultimate islands must not conceal missing audio")
+            precondition(checkedPass1Masks(raw, island: window, decodedSamples: 22 * 1_600, fileEnd16k: fileEnd) == nil,
+                         "a lost 100 ms step must force full-stream retry")
+        }
+        let partialEnd = fileEnd - 1_280
+        precondition(checkedPass1Masks(raw, island: last, decodedSamples: 22 * 1_600 + 320, fileEnd16k: partialEnd) == expected,
+                     "a real 20 ms final step must count as covered")
+        precondition(checkedPass1Masks(Array(raw.prefix(22)), island: last, decodedSamples: 23 * 1_600, fileEnd16k: fileEnd) == nil,
+                     "a missing mask cannot be treated as silence")
+
+        let masks = [UInt16](repeating: 0, count: 30)
+        let rms = [Float](repeating: 0.0003, count: 6) + [Float](repeating: 0, count: 18) + [Float](repeating: 0.003, count: 6)
+        let full = pass1AmbientByStep(smoothed: masks, stepRMS: rms, islands: nil)
+        let sparse = pass1AmbientByStep(smoothed: masks, stepRMS: rms,
+                                       islands: [Pass1Island(startStep: 0, endStep: 6), Pass1Island(startStep: 24, endStep: 30)])
+        precondition(full[24] != nil && sparse[5] == full[5] && sparse[24] == nil && sparse[28] == nil,
+                     "a skipped gap must not transfer old room noise to a fresh island")
+        precondition(abs((sparse[29] ?? 0) - Double(rms[24])) < 1e-10,
+                     "only prior quiet frames in this island establish the new floor")
+
+        // [75, 1600) starts partway through a global 100 ms step. The last 400 ms are overlapping speech.
+        let timeline = [UInt16](repeating: 1, count: 12) + [UInt16](repeating: 3, count: 4)
+        let summary = inspectOverlapAndSlot(smoothedMasks: timeline, startMS: 75, endMS: 1_600)
+        let pcm = [Float](repeating: 0.2, count: 18_000) + [Float](repeating: -0.2, count: 6_400)
+        let selected = compactDominantSpeech(samples16k: pcm[...], summary: summary, ambientNoiseRMS: nil,
+                                             firstStepOffsetSamples: 75 * 16)
+        precondition(selected.samples.count == 18_000 && selected.samples.allSatisfy { $0 > 0 } &&
+                     selected.voicedMS == 1_125 && !selected.enrollEligible,
+                     "step alignment must exclude all overlapping PCM, including the 75 ms at the boundary")
+        let beyond = inspectOverlapAndSlot(smoothedMasks: timeline, startMS: 1_500, endMS: Int.max)
+        precondition(beyond.windowMasks == [3], "unexpected timestamps must not allocate masks beyond the file")
+        print("sparse EOF, smoothing context, ambient reset and non-aligned overlap boundaries PASS")
+    }
+
+    static func verifyOfflineClustererN5000BLASEquivalence() {
+        // Exact Double reference of the N > 1500 micro-clustering compression step to verify
+        // 100% deterministic equivalence of the flat Float32 vDSP_mmul + Double boundary path,
+        // including adversarial values at 0.78 +/- 1e-7 and exact equal-score ties!
+        let dim = 256
+        var rng: UInt64 = 0x5234424C4153
+        func nextSigned() -> Double {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Double(Int64(bitPattern: rng) >> 11) * (1.0 / Double(1 << 52))
+        }
+        func makeUnit(_ raw: [Double]) -> [Float] {
+            let norm = sqrt(raw.reduce(0.0) { $0 + $1 * $1 })
+            return raw.map { Float($0 / norm) }
+        }
+        let numCenters = 1_200
+        var centers: [[Double]] = []
+        centers.reserveCapacity(numCenters)
+        for _ in 0..<numCenters {
+            var v = [Double](repeating: 0.0, count: dim)
+            for d in 0..<dim { v[d] = nextSigned() }
+            let norm = sqrt(v.reduce(0.0) { $0 + $1 * $1 })
+            centers.append(v.map { $0 / norm })
+        }
+        // Build 5,000 items including adversarial exact-0.78 boundary vectors and exact ties
+        var items: [OfflineSpeakerClusterer.InputItem] = []
+        items.reserveCapacity(5_000)
+        // Adversarial pair 0,1: orthogonal e0, e1; item 2 is exact tie (0.85, 0.85) -> ties both;
+        // item 3 sits at cos(e0) = 0.7800001 (just above 0.78); item 4 sits at cos(e0) = 0.7799999 (just below 0.78).
+        var e0 = [Double](repeating: 0, count: dim); e0[0] = 1.0
+        var e1 = [Double](repeating: 0, count: dim); e1[1] = 1.0
+        var tie01 = [Double](repeating: 0, count: dim); tie01[0] = 0.70710678; tie01[1] = 0.70710678
+        var justAbove = [Double](repeating: 0, count: dim); justAbove[0] = 0.7800001; justAbove[2] = sqrt(1.0 - 0.7800001 * 0.7800001)
+        var justBelow = [Double](repeating: 0, count: dim); justBelow[0] = 0.7799999; justBelow[3] = sqrt(1.0 - 0.7799999 * 0.7799999)
+        let advVecs = [e0, e1, tie01, justAbove, justBelow]
+        for (i, v) in advVecs.enumerated() {
+            items.append(.init(origIndex: i, embedding: makeUnit(v), voicedMS: 3_000))
+        }
+        for i in advVecs.count..<5_000 {
+            let base = centers[i % numCenters]
+            var v = [Double](repeating: 0.0, count: dim)
+            for d in 0..<dim { v[d] = base[d] + nextSigned() * 0.05 }
+            items.append(.init(origIndex: i, embedding: makeUnit(v), voicedMS: 3_000))
+        }
+
+        // Reference exact Double micro-clustering on the same inputs (verifying micro-cluster membership bit-for-bit!)
+        func refUnit(_ v: [Float]) -> [Double] {
+            let d = v.map(Double.init)
+            let norm = sqrt(d.reduce(0.0) { $0 + $1 * $1 })
+            return norm > 1e-12 ? d.map { $0 / norm } : [Double](repeating: 0, count: d.count)
+        }
+        func refNorm(_ d: [Double]) -> [Double] {
+            let norm = sqrt(d.reduce(0.0) { $0 + $1 * $1 })
+            return norm > 1e-12 ? d.map { $0 / norm } : d
+        }
+        let refUnitVecs = items.map { refUnit($0.embedding) }
+        var refSums: [[Double]] = []
+        var refCentroids: [[Double]] = []
+        var refSizes: [Int] = []
+        var refMembers: [[Int]] = []
+        let tRef0 = DispatchTime.now().uptimeNanoseconds
+        for idx in 0..<items.count {
+            let u = refUnitVecs[idx]
+            var bestM: Int?
+            var bestS = 0.78
+            var bestOverallM: Int?
+            var bestOverallS = -2.0
+            for m in 0..<refCentroids.count {
+                var s = 0.0
+                vDSP_dotprD(refCentroids[m], 1, u, 1, &s, vDSP_Length(dim))
+                if s > bestOverallS { bestOverallS = s; bestOverallM = m }
+                if s >= bestS { bestS = s; bestM = m }
+            }
+            if let m = bestM {
+                refMembers[m].append(idx)
+                refSizes[m] += 1
+                vDSP_vaddD(refSums[m], 1, u, 1, &refSums[m], 1, vDSP_Length(dim))
+                refCentroids[m] = refNorm(refSums[m])
+            } else if refCentroids.count < 1_500 {
+                refMembers.append([idx])
+                refSums.append(u)
+                refSizes.append(1)
+                refCentroids.append(u)
+            } else if let m = bestOverallM {
+                refMembers[m].append(idx)
+                refSizes[m] += 1
+                vDSP_vaddD(refSums[m], 1, u, 1, &refSums[m], 1, vDSP_Length(dim))
+                refCentroids[m] = refNorm(refSums[m])
+            }
+        }
+        let refMicroMS = Double(DispatchTime.now().uptimeNanoseconds - tRef0) / 1_000_000.0
+
+        // Run production OfflineSpeakerClusterer (which compresses via flat Float32 vDSP_mmul + Double boundary check)
+        let prodClusterer = OfflineSpeakerClusterer(threshold: 0.42)
+        let tProd0 = DispatchTime.now().uptimeNanoseconds
+        let prodAssigned = prodClusterer.cluster(items)
+        let prodTotalMS = Double(DispatchTime.now().uptimeNanoseconds - tProd0) / 1_000_000.0
+        precondition(prodAssigned.count == 5_000, "expected 5000 clustered items, got \(prodAssigned.count)")
+
+        // Verify exact partition identity of all 5,000 items' micro-clusters against reference Double loop!
+        // Setting threshold=0.999 & absorbThreshold=0.999 prevents post-micro AHC/absorption so clusters == micro-clusters.
+        let microOnlyClusterer = OfflineSpeakerClusterer(
+            threshold: 0.999,
+            absorbThreshold: 0.999,
+            distinctGuestMaxSim: 0.999,
+            distinctGuestMinVoicedMS: 0,
+            maxDistinctSingletonGuests: 2_000
+        )
+        let microAssigned = microOnlyClusterer.cluster(items)
+        precondition(microAssigned.count == 5_000, "expected 5000 micro-assigned items, got \(microAssigned.count)")
+        var prodPartition: [String: [Int]] = [:]
+        for (origIdx, gid) in microAssigned {
+            prodPartition[gid, default: []].append(origIdx)
+        }
+        let prodSets = Set(prodPartition.values.map { $0.sorted() })
+        let refSets = Set(refMembers.map { $0.sorted() })
+        precondition(prodSets == refSets, "N=5000 flat Float32 vDSP_mmul micro-cluster partition diverged from exact Double reference!")
+        precondition(microAssigned[3] == microAssigned[0], "0.7800001 must merge with e0 at 0.78 micro-cluster threshold")
+        precondition(microAssigned[4] != microAssigned[0], "0.7799999 must NOT merge with e0 at 0.78 micro-cluster threshold")
+        // Both centroids score 0.8 against [1,0]. The legacy >= comparison selects the later one.
+        let tied: [OfflineSpeakerClusterer.InputItem] = (0..<1_501).map { i in
+            let vector: [Float] = i == 2 ? [1, 0] : [0.8, i.isMultiple(of: 2) ? 0.6 : -0.6]
+            return .init(origIndex: i, embedding: vector, voicedMS: 3_000)
+        }
+        let tiedGroups = microOnlyClusterer.cluster(tied)
+        precondition(tiedGroups.count == tied.count && tiedGroups[2] == tiedGroups[1] && tiedGroups[2] != tiedGroups[0],
+                     "a true tie above the 0.78 threshold must keep the original later-wins ordering")
+        print(String(format: "offline N=5000 flat Float32 vDSP_mmul + Double boundary 100%% exact partition parity PASS (refMicro=%.1fms, prodTotal=%.1fms)", refMicroMS, prodTotalMS))
+    }
+
     static func main() throws {
         verifyOnlineClustererAndCompaction()
         LiveAudioState.verifyLockDecoupledPeekAndFlush()
         verifyOfflineClustererParityAndSpeed()
+        verifyPass1SparseIslandPlanner()
+        verifySparsePass1Evidence()
+        verifyOfflineClustererN5000BLASEquivalence()
         guard CommandLine.arguments.count > 1 else { return }
         let models = URL(fileURLWithPath: CommandLine.arguments[1])
         let state = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))
