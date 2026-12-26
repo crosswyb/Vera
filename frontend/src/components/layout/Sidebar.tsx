@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import type { MeetingRecord, NativeState, RouteKind } from '../../lib/types'
 import { formatDurationCompactZh, meetingClock, meetingDurationInfo } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export interface SidebarProps {
   collapsed: boolean
@@ -26,7 +27,7 @@ export interface SidebarProps {
   recentIds: string[]
   nativeState: NativeState | null
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onNavigate: (route: RouteKind, meetingId?: string) => void
   onOpenNewMeeting: () => void
   onOpenImportAudio: () => void
@@ -94,6 +95,7 @@ export function Sidebar({
   onOpenImportAudio,
 }: SidebarProps) {
   const activeMeetings = meetings.filter((m) => m.state === 'active')
+  const effectiveNowMs = useLiveClockMs(activeMeetings.length > 0, nowMs)
   const liveMeeting =
     activeMeetings.find((m) => m.id === nativeState?.meetingId) ?? activeMeetings[0] ?? null
   const bgRec = nativeState?.backgroundRecording
@@ -113,7 +115,7 @@ export function Sidebar({
     ? recentMeetings
     : meetings.filter((m) => m.id !== liveMeeting?.id).slice(0, 4)
 
-  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, nowMs) : null
+  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, effectiveNowMs) : null
   const isLiveSelected = Boolean(liveMeeting && route === 'meeting' && activeMeetingId === liveMeeting.id)
   const isCapturingLive = Boolean(
     liveMeeting &&
@@ -340,7 +342,7 @@ export function Sidebar({
             </div>
             <div className="space-y-0.5">
               {fallbackRecent.map((m) => {
-                const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+                const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
                 const compactDur = formatDurationCompactZh(dur?.seconds)
                 const isSelected = route === 'meeting' && activeMeetingId === m.id
                 return (

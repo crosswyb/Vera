@@ -33,7 +33,7 @@ export interface TopBarProps {
   layout: LayoutPreference
   nativeState: NativeState | null
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   searchQuery: string
   searchInputRef: React.RefObject<HTMLInputElement | null>
   meetingSearchResult: MeetingSearchResult | null
