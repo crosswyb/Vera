@@ -1,10 +1,12 @@
 """Origin revocations for copied vault material. No note body, title, path or meeting ID is stored in tombstones."""
 
+from dataclasses import dataclass
 import hashlib
 import html
 import json
 import re
 import secrets
+from types import MappingProxyType
 import unicodedata
 from live.obsidian_files import frontmatter_all_vera_ids
 from live.store import (
@@ -99,35 +101,74 @@ def archive_on_disconnect(db, v):
         )
 
 
+_LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*>]\s*|\[[ x]\]\s*|引文[：:]\s*)+")
+_LINE_WIKILINK_RE = re.compile(r"\s*(?:·\s*)?\[\[.*?\]\]\s*$")
+_LINE_BLOCK_RE = re.compile(r"\s+\^[\w-]+\s*$")
+_EMPTY_FROZENSET = frozenset()
+_EMPTY_CURR = MappingProxyType({})
+
+
 def normalized(line):
-    return unicodedata.normalize("NFKC", line).casefold().strip()
+    if not line.isascii():
+        line = unicodedata.normalize("NFKC", line)
+    return line.casefold().strip()
+
+
+def _line_hashes_from_norm(raw, raw_hash=None):
+    if not raw:
+        return ()
+    h_raw = (
+        raw_hash
+        if raw_hash is not None
+        else hashlib.sha256(raw.encode()).hexdigest()
+    )
+    still = html.unescape(raw) if "&" in raw else raw
+    still = _LINE_PREFIX_RE.sub("", still)
+    if "[[" in still:
+        still = _LINE_WIKILINK_RE.sub("", still)
+    if "^" in still:
+        still = _LINE_BLOCK_RE.sub("", still)
+    still = still.strip()
+    if not still or still == raw:
+        return (h_raw,)
+    return (h_raw, hashlib.sha256(still.encode()).hexdigest())
 
 
 def line_hashes(line):
-    raw = normalized(line)
-    still = html.unescape(raw)
-    still = re.sub(r"^\s*(?:[-*>]\s*|\[[ x]\]\s*|引文[：:]\s*)+", "", still)
-    still = re.sub(r"\s*(?:·\s*)?\[\[.*?\]\]\s*$", "", still)
-    still = re.sub(r"\s+\^[\w-]+\s*$", "", still)
-    return {hashlib.sha256(v.encode()).hexdigest() for v in {raw, still.strip()} if v}
+    return set(_line_hashes_from_norm(normalized(line)))
 
 
 def masked(key, kind, value):
     return hashlib.sha256((key + "\0" + kind + "\0" + value).encode()).hexdigest()
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class Denials:
+    keys: tuple[str, ...]
+    tokens: frozenset[str]
+    curr: MappingProxyType
+    _curr_line: frozenset[str]
+    _line_prefixes: tuple[bytes, ...]
+
     def __init__(self, v_or_keys, tokens, curr):
         if isinstance(v_or_keys, dict):
-            self.keys = [v_or_keys.get("suppression_salt", "")]
+            keys = (v_or_keys.get("suppression_salt", ""),)
         else:
-            self.keys = list(v_or_keys)
-        self.keys = [k for k in self.keys if k]
-        self.tokens = tokens
-        self.curr = curr
+            keys = tuple(v_or_keys)
+        keys = tuple(k for k in keys if k)
+        current = (
+            MappingProxyType({k: frozenset(val) for k, val in curr.items()})
+            if curr
+            else _EMPTY_CURR
+        )
+        object.__setattr__(self, "keys", keys)
+        object.__setattr__(self, "tokens", frozenset(tokens))
+        object.__setattr__(self, "curr", current)
+        object.__setattr__(self, "_curr_line", current.get("line", _EMPTY_FROZENSET))
+        object.__setattr__(self, "_line_prefixes", tuple((k + "\0line\0").encode() for k in keys))
 
     def has(self, kind, value):
-        return value in self.curr.get(kind, set()) or bool(
+        return value in self.curr.get(kind, _EMPTY_FROZENSET) or bool(
             self.tokens
             and any(masked(k, kind, value) in self.tokens for k in self.keys)
         )
@@ -138,10 +179,25 @@ class Denials:
         vids = frontmatter_all_vera_ids(data)
         return any(self.has("page", vid) for vid in vids)
 
-    def line(self, text):
+    def line(self, text, *, norm=None, raw_hash=None):
         if not self.tokens and not self.curr:
             return False
-        return any(self.has("line", h) for h in line_hashes(text))
+        raw = normalized(text) if norm is None else norm
+        hashes = _line_hashes_from_norm(raw, raw_hash)
+        if not hashes:
+            return False
+        curr_line = self._curr_line
+        tokens = self.tokens
+        prefixes = self._line_prefixes
+        for h in hashes:
+            if h in curr_line:
+                return True
+            if tokens and prefixes:
+                hb = h.encode()
+                for pref in prefixes:
+                    if hashlib.sha256(pref + hb).hexdigest() in tokens:
+                        return True
+        return False
 
 
 def load(db, p, v, known):

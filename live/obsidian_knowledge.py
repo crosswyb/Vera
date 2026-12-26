@@ -8,8 +8,8 @@ import time
 import unicodedata
 
 from live.obsidian_render import opaque
-from live.obsidian_vault import KNOW, VaultService, scoped, tags
-from live.store import LiveError, database_files_signature, require
+from live.obsidian_vault import KNOW, VaultService, scoped, tags, vault_cache_signature
+from live.store import LiveError, require
 
 
 TYPES = {
@@ -252,11 +252,6 @@ def _is_cacheable_projection(service):
     )
 
 
-def _active_witness_token(store, db):
-    fence = getattr(store, "_minutes_restore_fence", None)
-    return fence.token(db) if fence is not None else None
-
-
 def _active_speaker_fence_sig(store, db):
     if getattr(store, "_speaker_restore_fence", None) is not None:
         from live.speaker_restore_fence import speaker_state_current
@@ -270,34 +265,13 @@ def _active_cache_probe(service, db, p, v):
     if cache is None:
         return None
     store = service.store
-    from live.minutes_restore import check_current
-
-    # Always enforce the restore fence before touching or returning any cached snapshot.
-    check_current(store, db)
-    tx_ctx = getattr(store, "tx_cache_context", None)
-    info = tx_ctx(db) if tx_ctx else None
-    if info is None:
+    signature = vault_cache_signature(store, db)
+    if signature is None:
         return None
-    clean, entry_wv, entry_files = info
-    if not clean:
-        return None
-    cur_wv = store.sync_external_version()
-    if cur_wv != entry_wv or store.write_version != entry_wv:
-        return None
-    db_path = store._resolved_path
-    files = database_files_signature(db_path)
-    if files[0] is None or (entry_files is not None and entry_files != files):
-        return None
-    data_version = db.execute("PRAGMA data_version").fetchone()[0]
-    witness = _active_witness_token(store, db)
-    disk_sig = (files, witness)
     speaker_fence_sig = _active_speaker_fence_sig(store, db)
     caps = getattr(service.wb, "capabilities", None) or {}
     key = (
-        db_path,
-        data_version,
-        entry_wv,
-        disk_sig,
+        signature,
         speaker_fence_sig,
         bool(caps.get("minutes_v2")),
         caps.get("model_request_limit"),
@@ -310,20 +284,7 @@ def _active_cache_probe(service, db, p, v):
         tuple(sorted((v.get("knowledge_modes") or {}).items())),
         tuple(v.get("outputs") or ()),
     )
-    return cache, key, db_path, entry_wv, disk_sig
-
-
-def _active_cache_still_valid(store, db, db_path, write_version, disk_sig):
-    info = store.tx_cache_context(db)
-    if info is None or store.sync_external_version() != write_version:
-        return False
-    clean, entry_wv, _ = info
-    if not clean or entry_wv != write_version or store.write_version != write_version:
-        return False
-    return (
-        database_files_signature(db_path),
-        _active_witness_token(store, db),
-    ) == disk_sig
+    return cache, key
 
 
 class Knowledge:
@@ -345,7 +306,7 @@ class Knowledge:
         ):
             probe = _active_cache_probe(self.service, db, p, v)
             if probe is not None:
-                cache, key, _, _, _ = probe
+                cache, key = probe
                 hit = cache.get(key)
                 if hit is not None:
                     return list(hit) if _readonly else _clone_active(hit)
@@ -370,10 +331,8 @@ class Knowledge:
                 continue
             out.append((r, f, meeting["title"]))
         if probe is not None:
-            cache, key, db_path, write_version, disk_sig = probe
-            if _active_cache_still_valid(
-                self.store, db, db_path, write_version, disk_sig
-            ):
+            cache, key = probe
+            if _active_cache_probe(self.service, db, p, v) == probe:
                 size_estimate = sum(
                     len(r.get("body", "")) + len(f.get("body", "")) + len(title) + 512
                     for r, f, title in out
@@ -579,9 +538,40 @@ class Knowledge:
             return self._projection(db, p, mid, v, rid, group)
 
     def _projection(self, db, p, mid, v, rid, group):
+        from live.minutes_restore import check_current
+
+        check_current(self.store, db)
+        if v["paused"] or not v["enabled"] or "knowledge" not in v["outputs"]:
+            raise LiveError("该会议证据、范围或授权已变化，知识未发布", 409)
+        existing = scoped(db, KNOW, p, v["id"])
+        target = next(
+            (
+                r
+                for r in existing
+                if r["id"] == rid
+                and r["meeting_id"] == mid
+                and r.get("state") == "accepted"
+            ),
+            None,
+        )
+        require(target is not None, "该会议证据、范围或授权已变化，知识未发布", 409)
+        target_type = target.get("type")
+        target_topic_canon = canonical(target.get("topic"))
+        target_scope_canon = canonical(target.get("scope"))
+        narrowed = [
+            r
+            for r in existing
+            if r["id"] == rid
+            or (
+                r.get("state") == "accepted"
+                and r.get("type") == target_type
+                and canonical(r.get("topic")) == target_topic_canon
+                and canonical(r.get("scope")) == target_scope_canon
+            )
+        ]
         srcs = [
             (r, f, t)
-            for r, f, t in self.active(db, p, v, _readonly=True)
+            for r, f, t in self.active(db, p, v, narrowed, _readonly=True)
             if group_id(v["id"], f, r["scope"]) == group
         ]
         active = next(
@@ -665,9 +655,21 @@ class Knowledge:
             f = derive(current).get(kid)
             require(f, "候选不存在", 404)
             existing = scoped(db, KNOW, p, vid)
-            old = self.active(
-                db, p, v, existing, _existing_from_db=True, _readonly=True
-            )
+            f_type = f["type"]
+            f_topic_canon = canonical(f["title"])
+            narrowed = [
+                r
+                for r in existing
+                if r.get("state") == "accepted"
+                and (
+                    (
+                        r.get("type") == f_type
+                        and canonical(r.get("topic")) == f_topic_canon
+                    )
+                    or (r.get("meeting_id") == mid and r.get("fact_id") == kid)
+                )
+            ]
+            old = self.active(db, p, v, narrowed, _readonly=True)
             item = self.compare(p, v, mid, f, existing, old)
             require(item["mode"] != "off", "这类知识已关闭", 403)
             rid = opaque(vid, mid, kid, f["source_hash"])

@@ -172,9 +172,6 @@ class IndexMonitor:
                 self.thread.start()
 
     def cycle(self, s, vid, p, epoch, signal, budget):
-        from live.obsidian_suppression import load
-        from live.obsidian_vault import ART, scoped
-
         last_ver = None
         last_gen = None
         last_ts = 0.0
@@ -222,11 +219,10 @@ class IndexMonitor:
 
         full_authorize()
         with s.store.read_transaction(fenced=True) as db:
+            from live.obsidian_vault import load_artifact_suppression
+
             v = s.grant(db, p, vid)
-            records = scoped(db, ART, p, vid)
-            denied = load(db, p, v, records)
-            known = {r["path"] for r in records if r["state"] == "written"}
-            lines = {h for r in records for h in r.get("line_hashes", [])}
+            _, known, lines, denied = load_artifact_suppression(s, db, p, v)
         fs = VaultFS(v["root"], v["identity"])
         idx = s.indexes.get(vid, epoch)
         with idx.lock:
