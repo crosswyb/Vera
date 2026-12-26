@@ -86,6 +86,55 @@ it('distinguishes 2/0/1, rechecks on navigation, then restores both scroll posit
   expect(screen.getByText('可见段')).not.toHaveAttribute('data-evidence-focus')
 })
 
+it('shows the cited text only for its own read source, without declaring an official original', () => {
+  render(tree(context(), { ...q, result: {
+    answer: '见引用片段', evidence_status: 'supported',
+    sources: [
+      { id: 'used', read_status: 'read', title: '正文', url: 'https://example.com/used' },
+      { id: 'other', read_status: 'read', title: '另一来源', url: 'https://example.com/other' },
+      { id: 'unread', read_status: 'unread', title: '仅有标题', url: 'https://example.com/unread' },
+      { id: 'unsafe', read_status: 'read', title: '无效链接', url: 'javascript:bad' },
+    ],
+    claims: [
+      { text: '分步执行', source_id: 'used', quote: '通过步骤和条件组织任务。' },
+      { text: '空白', source_id: 'other', quote: '  ' },
+      { text: '未读取', source_id: 'unread', quote: '不可显示的引文' },
+      { text: '无效地址', source_id: 'unsafe', quote: '不可信引文' },
+    ],
+  } }))
+  fireEvent.click(screen.getByText('外部来源'))
+  expect(screen.getByText('已引用正文片段')).toBeInTheDocument()
+  expect(screen.getByText('通过步骤和条件组织任务。')).toBeInTheDocument()
+  expect(screen.queryByText('不可显示的引文')).toBeNull()
+  expect(screen.queryByText('不可信引文')).toBeNull()
+  expect(screen.getAllByText(/原文未核实/)).toHaveLength(3)
+  expect(screen.queryByText('已找到对应原文')).toBeNull()
+})
+
+it('keeps official-original verification bound to the exact source, address and read status', () => {
+  const url = 'https://example.com/standard'
+  const source = { id: 'official', read_status: 'read', title: '公开条文', url }
+  const result = {
+    answer: '见原文', sources: [source],
+    claims: [{ text: '规范', source_id: source.id, quote: '标准正文。' }],
+    original_evidence: { state: 'verified', source_id: source.id, url },
+  }
+  const ctx = context()
+  const view = render(tree(ctx, { ...q, result }))
+  fireEvent.click(screen.getByText('外部来源'))
+  expect(screen.getByText('已找到对应原文')).toBeInTheDocument()
+  view.rerender(tree(ctx, { ...q, result: { ...result, original_evidence: undefined,
+    sources: [source, { ...source, url: url + '/ambiguous' }] } }))
+  expect(screen.queryByText('已引用正文片段')).toBeNull()
+  expect(screen.queryByText('标准正文。')).toBeNull()
+  for (const change of [{ url: url + '/other' }, { id: 'other' }, { read_status: 'unread' }]) {
+    view.rerender(tree(ctx, { ...q, result: { ...result, sources: [{ ...source, ...change }] } }))
+    expect(screen.queryByText('已找到对应原文')).toBeNull()
+    expect(screen.queryByText('已引用正文片段')).toBeNull()
+    expect(screen.getByText(/原文未核实/)).toBeInTheDocument()
+  }
+})
+
 it('separates unverified final sources, explicit second anchor and quote-free provenance', async () => {
   const ctx = context()
   vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))

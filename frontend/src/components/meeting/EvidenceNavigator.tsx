@@ -4,7 +4,7 @@ import { ExternalLink, X } from 'lucide-react'
 import { SpeakerEvidenceName } from './SpeakerOutputs'
 import { ApiError } from '../../lib/api'
 import { formatShortClock, safeURL, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
-import type { QuestionResultPayload, QuestionRecord, SourceItem, TranscriptReference } from '../../lib/types'
+import type { QuestionResultPayload, QuestionRecord, TranscriptReference } from '../../lib/types'
 
 import { issue, loaded, questionPresentation, type Kind, type EvidenceContext } from './questionPresentation'
 export { evidenceScope, type EvidenceContext } from './questionPresentation'
@@ -18,26 +18,45 @@ const groups = [
   ['source_refs', '提问出处', '未关联提问片段。'],
 ] as const
 
-function SourceCards({ records, original }: { records: SourceItem[]; original?: QuestionResultPayload['original_evidence'] }) {
+function SourceCards({ answer }: { answer: QuestionResultPayload | null }) {
+  const { sources: records, claims, original_evidence: original } = answer ?? {}
+  if (!Array.isArray(records)) return null
   return records.map((source, index) => {
     const href = safeURL(source?.url)
     const id = source?.id || source?.source_id
-    const verified = id && original?.source_id === id && original?.state === 'verified' &&
-      original.url === source.url && source.read_status === 'read'
+    const link = href && !href.username && !href.password ? href : null
+    const readable = link && typeof id === 'string' && id.trim() && source.read_status === 'read' &&
+      records.filter(item => (item?.id || item?.source_id) === id).length === 1
+    const verified = readable && original?.source_id === id && original.state === 'verified' &&
+      original.url === source.url
+
+    // Ordinary citations are validated against the read text. Only a separate
+    // official-document lookup can confirm a particular original or clause.
+    const quotes = readable && !original && Array.isArray(claims)
+      ? claims
+          .filter(claim => claim?.source_id === id && typeof claim.quote === 'string' && claim.quote.trim())
+          .map(claim => claim.quote)
+      : []
+    let status = '已列入回答，原文未核实'
+    if (verified) status = '已找到对应原文'
+    else if (quotes.length) status = '已引用正文片段'
     return (
       <div key={index} className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3 space-y-1.5 break-words">
         <div className="flex items-center justify-between gap-2">
           <strong className="text-[13px]">{source?.title || source?.domain || '来源 ' + (index + 1)}</strong>
-          {href && !href.username && !href.password && (
-            <a href={href.href} target="_blank" rel="noopener noreferrer"
+          {link && (
+            <a href={link.href} target="_blank" rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-xs text-[var(--accent-ink)] hover:underline shrink-0">
               打开<ExternalLink className="w-3 h-3" />
             </a>
           )}
         </div>
-        <p className="text-xs text-[var(--muted)]">{verified ? '已找到对应原文' : '已列入回答，原文未核实'}</p>
+        <p className="text-xs text-[var(--muted)]">{status}</p>
         <p className="text-xs text-[var(--muted)]">{[source?.domain, source?.published_at].filter(Boolean).join(' · ')}</p>
-        <p className="text-[12.5px] text-[var(--body-ink)]">{source?.quote || source?.snippet || source?.excerpt}</p>
+        <div className="text-[12.5px] text-[var(--body-ink)]">
+          {quotes.length ? [...new Set(quotes)].map(quote => <p key={quote}>{quote}</p>)
+            : source?.quote || source?.snippet || source?.excerpt}
+        </div>
       </div>
     )
   })
@@ -184,7 +203,7 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
       ) : list.length === 0 ? (
         <p className="text-[var(--muted)]">{groups.find(([key]) => key === group)?.[2]}</p>
       ) : group === 'sources' ? (
-        <SourceCards records={lists.sources!} original={answer?.original_evidence} />
+        <SourceCards answer={answer} />
       ) : (
         <>
           <p className="text-xs text-[var(--muted)]">{group === 'source_refs' ? '提问关联的发言，不计入回答证据。' : '回答采用的本场引文，点开核对当前原话。'}</p>
