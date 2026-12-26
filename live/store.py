@@ -576,6 +576,7 @@ class LiveStore:
                     "idx_wb_obs_art_mtok", "idx_wb_obs_art_xmid", "idx_wb_obs_art_know_sources", "idx_wb_obs_bind_reusable",
                     "idx_wb_spk_owner_rec", "idx_wb_spk_sample_proj_active",
                     "idx_wb_spk_ev_hist_active", "idx_wb_spk_ev_link_person",
+                    "idx_obs_binding_source_binding",
                 }
                 for obsolete in (
                     "idx_events_non_interim",
@@ -699,6 +700,9 @@ class LiveStore:
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
                     ON records(json_extract(data,'$.project_id'), json_extract(data,'$.analysis_job.job_id'))
                     WHERE kind='wb_voice_local_meeting' AND json_extract(data,'$.analysis_job.job_id') IS NOT NULL""")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_obs_binding_source_binding
+                    ON records(json_extract(data,'$.vault_id'), json_extract(data,'$.source_binding'))
+                    WHERE kind='wb_obsidian_binding' AND json_extract(data,'$.source_binding') IS NOT NULL""")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
