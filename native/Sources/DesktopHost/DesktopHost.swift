@@ -257,7 +257,28 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var captureStoppedAt: Date?
     private var recordingStatusTimer: Timer?
     private var lastMeeting: String?
+    private struct PendingLiveClassifyDispatch {
+        let coord: SpeakerLocalCoordinator
+        let meetingID: String
+        let epoch: String
+        let sessionID: String
+        let source: AudioSourceKind
+        let segmentID: String
+        let startMS: Int
+        let endMS: Int
+        let revision: Int
+        let acousticRevision: Int
+    }
+    private static let maxKnownEndedMeetings = 2_000
+    private static let maxMeetingStateETagEntries = 256
+    private static let maxPendingLiveClassifyQueue = 512
     private var knownEndedMeetings: Set<String> = []
+    private var knownEndedMeetingOrder: [String] = []
+    private var knownEndedMeetingHead = 0
+    private var captureStateEndpointUnsupported = false
+    private var meetingStateETagCache: [String: (etag: String, state: String)] = [:]
+    private var pendingLiveClassifyQueue: [PendingLiveClassifyDispatch] = []
+    private var liveClassifyDrainTask: Task<Void, Never>?
     private var captureState = "idle" { didSet { publishNativeState() } }
     private var modelState = "unknown" { didSet { publishNativeState() } }
     private var fileModelState = "unknown" { didSet { publishNativeState() } }
@@ -602,10 +623,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 showStartupProgress("正在连接音频组件…")
                 try launchHelper()
                 showStartupProgress("正在加载应用…")
-                try? await refreshSpeechConfiguration()
                 replaySavedCaptures()
                 loadWorkbench()
                 status = "未在收听"
+                Task { try? await self.refreshSpeechConfiguration() }
                 checkModel()
                 checkQwenModel()
                 checkSpeakerModels()
@@ -1161,11 +1182,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     self.releaseInterruptedCapture()
                     try self.launchHelper()
                 }
-                try? await self.refreshSpeechConfiguration()
                 guard self.hostReady else { throw DesktopError(message: "本机组件尚未就绪，请重试连接。") }
                 self.resumeCaptureDeliveryAfterReconnect()
                 self.startupFailed = false
                 self.loadWorkbench(fragment: self.recoveryFragment)
+                Task { [weak self] in try? await self?.refreshSpeechConfiguration() }
                 if self.activeOutbox == nil {
                     self.status = "本机服务已重新连接"
                     self.checkModel()
@@ -1224,6 +1245,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func bootBackend() async throws {
+        captureStateEndpointUnsupported = false
+        meetingStateETagCache.removeAll()
+        clearKnownEndedMeetings()
         refreshLatchedMinutesV2()
         let backendEnvironment: [String: String]
         do {
@@ -2992,7 +3016,53 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func meetingState(_ id: String) async throws -> String {
-        (try await meetingSnapshot(id)["meeting"] as? [String: Any])?["state"] as? String ?? "unknown"
+        guard validMeetingID(id) else { throw DesktopError(message: "会议标识无效。") }
+        guard !privateStateRejected else { throw DesktopError(message: Self.privateStateError) }
+        if !captureStateEndpointUnsupported {
+            do {
+                let data = try await request("/internal/live/v2/meetings/\(id)/capture-state")
+                if let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let meetingObj = value["meeting"] as? [String: Any]
+                    let returnedID = (value["id"] as? String)
+                        ?? (value["meeting_id"] as? String)
+                        ?? (meetingObj?["id"] as? String)
+                    let state = (value["state"] as? String) ?? (meetingObj?["state"] as? String)
+                    if returnedID == id, let state, !state.isEmpty {
+                        return state
+                    }
+                }
+            } catch let failure as HTTPFailure where failure.status == 404 || failure.status == 405 {
+                captureStateEndpointUnsupported = true
+            }
+        }
+        var urlRequest = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/live/v2/meetings/\(id)/snapshot")!)
+        urlRequest.setValue("Bearer " + agentToken, forHTTPHeaderField: "Authorization")
+        if let cached = meetingStateETagCache[id] {
+            urlRequest.setValue(cached.etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await session.data(for: urlRequest)
+        guard let http = response as? HTTPURLResponse else {
+            throw DesktopError(message: "会议服务响应无效。")
+        }
+        if http.statusCode == 304, let cached = meetingStateETagCache[id] {
+            return cached.state
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw HTTPFailure(status: http.statusCode)
+        }
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let meeting = value["meeting"] as? [String: Any],
+              meeting["id"] as? String == id else {
+            throw DesktopError(message: "会议服务返回了不匹配的会议。")
+        }
+        let state = meeting["state"] as? String ?? "unknown"
+        if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+            if meetingStateETagCache[id] == nil && meetingStateETagCache.count >= Self.maxMeetingStateETagEntries {
+                meetingStateETagCache.removeAll(keepingCapacity: true)
+            }
+            meetingStateETagCache[id] = (etag: etag, state: state)
+        }
+        return state
     }
 
     private func validateCaptureMeeting(_ id: String, inputKind: String = "live", replacing: Bool = false) async throws {
@@ -3671,11 +3741,32 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private func rememberEndedMeeting(_ id: String) {
+        guard knownEndedMeetings.insert(id).inserted else { return }
+        knownEndedMeetingOrder.append(id)
+        while knownEndedMeetings.count > Self.maxKnownEndedMeetings,
+              knownEndedMeetingHead < knownEndedMeetingOrder.count {
+            let evicted = knownEndedMeetingOrder[knownEndedMeetingHead]
+            knownEndedMeetingHead += 1
+            knownEndedMeetings.remove(evicted)
+        }
+        if knownEndedMeetingHead >= 512 {
+            knownEndedMeetingOrder.removeFirst(knownEndedMeetingHead)
+            knownEndedMeetingHead = 0
+        }
+    }
+
+    private func clearKnownEndedMeetings() {
+        knownEndedMeetings.removeAll(keepingCapacity: false)
+        knownEndedMeetingOrder.removeAll(keepingCapacity: false)
+        knownEndedMeetingHead = 0
+    }
+
     private func isReadOnlyEndedMeeting(_ id: String) async -> Bool {
         if knownEndedMeetings.contains(id) { return true }
         guard let state = try? await meetingState(id) else { return false }
         if state == "ended" {
-            knownEndedMeetings.insert(id)
+            rememberEndedMeeting(id)
             return true
         }
         return false
@@ -3688,7 +3779,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let resolve = stateProvider ?? { [self] id in try await self.meetingState(id) }
         guard let selectedState = try? await resolve(selected) else { return false }
         if selectedState == "ended" {
-            knownEndedMeetings.insert(selected)
+            rememberEndedMeeting(selected)
             return false
         }
         return true
@@ -4156,7 +4247,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return sid
     }
 
-    private func cancelSpeakerAttachment() {
+    private func enqueueLiveSegmentClassification(_ dispatch: PendingLiveClassifyDispatch) {
+        if pendingLiveClassifyQueue.count >= Self.maxPendingLiveClassifyQueue {
+            pendingLiveClassifyQueue.removeFirst(pendingLiveClassifyQueue.count - Self.maxPendingLiveClassifyQueue + 1)
+        }
+        pendingLiveClassifyQueue.append(dispatch)
+        guard liveClassifyDrainTask == nil else { return }
+        liveClassifyDrainTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, !self.pendingLiveClassifyQueue.isEmpty {
+                let item = self.pendingLiveClassifyQueue.removeFirst()
+                await item.coord.classifyLiveSegment(
+                    meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
+                    source: item.source, segmentID: item.segmentID, startMS: item.startMS, endMS: item.endMS,
+                    revision: item.revision, acousticRevision: item.acousticRevision
+                )
+            }
+            self?.liveClassifyDrainTask = nil
+        }
+    }
+
+    private func cancelSpeakerAttachment(preserveLiveClassifications: Bool = false) {
         speakerAttachTask?.cancel()
         speakerAttachTask = nil
         speakerReconnectTask?.cancel()
@@ -4164,6 +4274,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         activeSpeakerTargets = []
         speakerReconnectCount = 0
         attachedSpeakerSources = []
+        if !preserveLiveClassifications {
+            pendingLiveClassifyQueue.removeAll()
+            liveClassifyDrainTask?.cancel()
+            liveClassifyDrainTask = nil
+        }
         if let pending = pendingSpeakerArm {
             pendingSpeakerArm = nil
             pending.continuation.resume(returning: nil)
@@ -4501,6 +4616,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             let data = try Data(contentsOf: record)
             let sessionID = activeSpeakerSessionID
             let audioResp = try await postAudio(manifest.meetingID, data)
+            var classifyDispatch: PendingLiveClassifyDispatch?
             if let coord = speakerLocalCoordinator, let sessionID, sessionID == activeSpeakerSessionID,
                manifest.meetingID == activeMeeting, manifest.epoch == activeEpoch,
                let revision = audioResp?["current_revision"] as? Int,
@@ -4513,18 +4629,21 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                let srcRaw = obj["source"] as? String,
                let src = AudioSourceKind(rawValue: srcRaw),
                src == .microphone || src == .system {
-                await coord.classifyLiveSegment(
-                    meetingID: manifest.meetingID, epoch: manifest.epoch, sessionID: sessionID,
+                classifyDispatch = PendingLiveClassifyDispatch(
+                    coord: coord, meetingID: manifest.meetingID, epoch: manifest.epoch, sessionID: sessionID,
                     source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS,
                     revision: revision, acousticRevision: acousticRevision
                 )
             }
             try Task.checkCancellation()
             try FileManager.default.removeItem(at: record)
+            if let classifyDispatch {
+                enqueueLiveSegmentClassification(classifyDispatch)
+            }
         }
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("seal.json").path) else { return nil }
         let seal = try CaptureEventOutbox.Seal.read(from: directory)
-        guard try CaptureEventOutbox.pending(in: directory).isEmpty else { return nil }
+        guard try CaptureEventOutbox.pendingCount(in: directory) == 0 else { return nil }
         let finishingSession = (activeMeeting == manifest.meetingID && activeEpoch == manifest.epoch)
             ? activeSpeakerSessionID : nil
         let body = try JSONSerialization.data(withJSONObject: ["capture_epoch": manifest.epoch,
@@ -4537,12 +4656,31 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if result != "failed" { try? FileManager.default.removeItem(at: directory) }
         if activeMeeting == manifest.meetingID, activeEpoch == manifest.epoch, activeSpeakerSessionID == finishingSession {
-            cancelSpeakerAttachment()
+            let gracefulFinish = (result == "complete" || result == "with_gaps")
+            let pendingForSession: [PendingLiveClassifyDispatch]
+            let activeDrainTask: Task<Void, Never>?
+            if gracefulFinish, let sid = finishingSession {
+                pendingForSession = pendingLiveClassifyQueue.filter { $0.sessionID == sid }
+                pendingLiveClassifyQueue.removeAll { $0.sessionID == sid }
+                activeDrainTask = liveClassifyDrainTask
+            } else {
+                pendingForSession = []
+                activeDrainTask = nil
+            }
+            cancelSpeakerAttachment(preserveLiveClassifications: gracefulFinish)
             activeSpeakerSessionID = nil
             speakerLiveWarning = nil
             if let coord = speakerLocalCoordinator, let sid = finishingSession {
                 Task {
-                    if result == "complete" || result == "with_gaps" {
+                    if gracefulFinish {
+                        await activeDrainTask?.value
+                        for item in pendingForSession {
+                            await item.coord.classifyLiveSegment(
+                                meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
+                                source: item.source, segmentID: item.segmentID, startMS: item.startMS, endMS: item.endMS,
+                                revision: item.revision, acousticRevision: item.acousticRevision
+                            )
+                        }
                         await coord.finishLiveSession(sessionID: sid)
                     } else {
                         await coord.stopLiveSession(sessionID: sid)

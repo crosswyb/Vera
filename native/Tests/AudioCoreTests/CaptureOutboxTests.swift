@@ -73,5 +73,80 @@ final class CaptureOutboxTests: XCTestCase {
         XCTAssertTrue(seal.saved); XCTAssertTrue(seal.hadAudio)
         try FileManager.default.removeItem(at: records[0])
         XCTAssertEqual(try CaptureEventOutbox.pending(in: outbox), Array(records.dropFirst()))
+        XCTAssertEqual(try CaptureEventOutbox.pendingCount(in: outbox), records.count - 1)
+    }
+
+    func testPendingCountHonorsPreexistingLegacyFilesAndIgnoresInterruptedTmp() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifest = CaptureEventOutbox.Manifest(meetingID: "meeting", epoch: "epoch", sources: [.system])
+        try manifest.write(to: directory)
+
+        // Pre-populate one N-1 legacy .event.json file and one simulated crash-left .tmp file.
+        var legacy = AudioEvent(meetingID: "meeting", captureEpoch: "epoch", streamID: "system", seq: 1,
+                                type: "transcript.final", source: .system)
+        legacy.segmentID = "legacy-1"; legacy.revision = 1; legacy.text = "旧版本落盘事件"
+        legacy.audioStartMS = 0; legacy.audioEndMS = 100
+        try JSONEncoder().encode(legacy).write(to: directory.appendingPathComponent("000000000000.event.json"))
+        try Data("{\"truncated".utf8).write(to: directory.appendingPathComponent(".000000000001.event.json.tmp"))
+
+        XCTAssertEqual(try CaptureEventOutbox.pendingCount(in: directory), 1)
+        XCTAssertEqual(try CaptureEventOutbox.pending(in: directory).map(\.lastPathComponent), ["000000000000.event.json"])
+
+        // Writer with eventLimit=2 should accept only 1 more final before coalescing into an asr.gap.
+        let writer = CaptureEventOutbox.Writer(directory: directory, manifest: manifest, eventLimit: 2)
+        for seq in 2...4 {
+            var ev = AudioEvent(meetingID: "meeting", captureEpoch: "epoch", streamID: "system", seq: seq,
+                                type: "transcript.final", source: .system)
+            ev.segmentID = "new-\(seq)"; ev.revision = 1; ev.text = "新事件 \(seq)"
+            ev.audioStartMS = (seq - 1) * 100; ev.audioEndMS = seq * 100
+            writer.submit(ev)
+        }
+        writer.seal()
+        try await writer.flush()
+
+        let pending = try CaptureEventOutbox.pending(in: directory)
+        XCTAssertEqual(try CaptureEventOutbox.pendingCount(in: directory), pending.count)
+        let decoded = try pending.map { try JSONDecoder().decode(AudioEvent.self, from: Data(contentsOf: $0)) }
+        XCTAssertEqual(decoded.filter { $0.type == "transcript.final" }.count, 2)
+        XCTAssertEqual(decoded.filter { $0.type == "asr.gap" }.count, 1)
+        XCTAssertTrue(try CaptureEventOutbox.Seal.read(from: directory).saved)
+    }
+
+    func testBacklogReconnectResumesImmediatelyAfterExternalDrain() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifest = CaptureEventOutbox.Manifest(meetingID: "meeting", epoch: "epoch", sources: [.system])
+        try manifest.write(to: directory)
+
+        let writer = CaptureEventOutbox.Writer(directory: directory, manifest: manifest, eventLimit: 3, queueLimit: 32)
+        for seq in 1...5 {
+            var ev = AudioEvent(meetingID: "meeting", captureEpoch: "epoch", streamID: "system", seq: seq,
+                                type: "transcript.final", source: .system)
+            ev.segmentID = "s\(seq)"; ev.revision = 1; ev.text = "断网积压 \(seq)"
+            ev.audioStartMS = (seq - 1) * 100; ev.audioEndMS = seq * 100
+            writer.submit(ev)
+        }
+        try await writer.flush()
+        let firstBatch = try CaptureEventOutbox.pending(in: directory)
+        XCTAssertEqual(firstBatch.count, 3)
+
+        // Simulate DesktopHost reconnecting and draining 2 acknowledged events externally.
+        try FileManager.default.removeItem(at: firstBatch[0])
+        try FileManager.default.removeItem(at: firstBatch[1])
+        XCTAssertEqual(try CaptureEventOutbox.pendingCount(in: directory), 1)
+
+        // Submitting immediately must observe the drained space without waiting on any stale cache.
+        var resumed = AudioEvent(meetingID: "meeting", captureEpoch: "epoch", streamID: "system", seq: 6,
+                                 type: "transcript.final", source: .system)
+        resumed.segmentID = "s6"; resumed.revision = 1; resumed.text = "重连恢复"
+        resumed.audioStartMS = 500; resumed.audioEndMS = 600
+        writer.submit(resumed)
+        try await writer.flush()
+
+        let afterResume = try CaptureEventOutbox.pending(in: directory)
+        XCTAssertEqual(afterResume.count, 2)
+        let lastEvent = try JSONDecoder().decode(AudioEvent.self, from: Data(contentsOf: XCTUnwrap(afterResume.last)))
+        XCTAssertEqual(lastEvent.segmentID, "s6")
     }
 }

@@ -551,13 +551,13 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
 
 // All IDs are host-provided and opaque. Neither URLs nor names can come from
 // a script message. Different immutable generations have different filenames.
-struct SpeakerVaultScope: Codable, Equatable {
+struct SpeakerVaultScope: Codable, Equatable, Hashable {
     let project: UUID
     let owner: UUID
     let domain: UUID
 }
 
-struct SpeakerSampleVersion: Codable, Equatable {
+struct SpeakerSampleVersion: Codable, Equatable, Hashable {
     let scope: SpeakerVaultScope
     let profile: UUID
     let source: UUID
@@ -612,6 +612,9 @@ final class SpeakerVault {
     private let synchronizeDirectory: (Int32) -> Int32
     // Cleanup may not read, create or otherwise probe a key (even when injected).
     private let keys: (any SpeakerMasterKeyProvider)?
+    private var cachedDomainKey: SymmetricKey?
+    private let receiptDecoder = JSONDecoder()
+    private let receiptEncoder = JSONEncoder()
     private let ownerSessionActive: () -> Bool
     private var invalidated = false
     private let mayUse: (SpeakerSampleVersion, SpeakerVaultUse) -> Bool
@@ -655,18 +658,20 @@ final class SpeakerVault {
                 try Self.assertExcludedFromBackup(location)
                 if mode == .create {
                     let intent = CreationIntentReceipt(version: 1, scope: scope, inode: identity.inode, keychainPath: target?.path)
-                    try Self.putReceipt(intent, ".creating", fd)
+                    try Self.putReceipt(intent, ".creating", fd, encoder: receiptEncoder)
                     guard synchronizeDirectory(fd) == 0, fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
-                    _ = try keys?.create(domain: scope.domain)
+                    self.cachedDomainKey = try keys?.create(domain: scope.domain)
                 } else {
                     guard Self.containsOnlyCreationIntent(fd) else { throw SpeakerVaultError.conflict }
-                    let intent: CreationIntentReceipt = try Self.getReceipt(".creating", fd)
+                    let intent: CreationIntentReceipt = try Self.getReceipt(".creating", fd, decoder: receiptDecoder)
                     guard intent.version == 1, intent.scope == scope, intent.inode == identity.inode,
                           intent.keychainPath == target?.path else {
                         throw SpeakerVaultError.conflict
                     }
-                    if (try? keys?.read(domain: scope.domain)) == nil {
-                        _ = try keys?.create(domain: scope.domain)
+                    if let existingKey = try? keys?.read(domain: scope.domain) {
+                        self.cachedDomainKey = existingKey
+                    } else {
+                        self.cachedDomainKey = try keys?.create(domain: scope.domain)
                     }
                 }
                 // Pin the post-SecItemAdd committed file-keychain inode so
@@ -681,11 +686,11 @@ final class SpeakerVault {
                 } else {
                     pinnedTarget = nil
                 }
-                try Self.putReceipt(DirectoryReceipt(scope:scope, identity:identity, keychain:pinnedTarget), ".domain", fd)
+                try Self.putReceipt(DirectoryReceipt(scope:scope, identity:identity, keychain:pinnedTarget), ".domain", fd, encoder: receiptEncoder)
                 _ = unlinkat(fd, ".creating", 0)
                 guard synchronizeDirectory(fd) == 0, fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
             } else {
-                let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
+                let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd, decoder: receiptDecoder)
                 guard receipt.scope == scope, receipt.identity.inode == identity.inode else { throw SpeakerVaultError.unsafeDirectory }
                 if mode == .use {
                     try Self.assertExcludedFromBackup(location)
@@ -701,7 +706,7 @@ final class SpeakerVault {
                         keychainMatches = false
                     }
                     guard let keys, keychainMatches else { throw SpeakerVaultError.unavailable }
-                    _ = try keys.read(domain: scope.domain)
+                    self.cachedDomainKey = try keys.read(domain: scope.domain)
                 }
             }
             self.identity = identity
@@ -715,8 +720,27 @@ final class SpeakerVault {
         self.domain = domain
     }
 
-    deinit { close(directory); close(parent) }
-    func invalidate() { invalidated = true }
+    deinit { cachedDomainKey = nil; close(directory); close(parent) }
+    func invalidate() { invalidated = true; cachedDomainKey = nil }
+
+    private func domainMasterKey() throws -> SymmetricKey {
+        guard !invalidated, let keys else { throw SpeakerVaultError.unavailable }
+        if let fileKeys = keys as? FileKeychainSpeakerKeys {
+            // Preserve live inode-replacement detection (~1 us lstat) while avoiding N+1 securityd IPC calls.
+            do {
+                try fileKeys.target.verify()
+            } catch {
+                cachedDomainKey = nil
+                throw error
+            }
+        }
+        if let cached = cachedDomainKey {
+            return cached
+        }
+        let loaded = try keys.read(domain: scope.domain)
+        cachedDomainKey = loaded
+        return loaded
+    }
 
     private static func containsOnlyCreationIntent(_ dirFD: Int32) -> Bool {
         let dupFD = dup(dirFD)
@@ -763,7 +787,7 @@ final class SpeakerVault {
             && info.st_nlink == 1 && info.st_mode & 0o077 == 0
     }
 
-    private static func getReceipt<T: Decodable>(_ name: String, _ dir: Int32) throws -> T {
+    private static func getReceipt<T: Decodable>(_ name: String, _ dir: Int32, decoder: JSONDecoder = JSONDecoder()) throws -> T {
         let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw SpeakerVaultError.unavailable }
         defer { close(fd) }
@@ -775,15 +799,15 @@ final class SpeakerVault {
         guard let data = try handle.read(upToCount: Int(info.st_size) + 1), data.count == Int(info.st_size) else {
             throw SpeakerVaultError.corrupt
         }
-        return try JSONDecoder().decode(T.self, from:data)
+        return try decoder.decode(T.self, from: data)
     }
 
-    private static func putReceipt<T: Encodable>(_ receipt: T, _ name: String, _ dir: Int32) throws {
+    private static func putReceipt<T: Encodable>(_ receipt: T, _ name: String, _ dir: Int32, encoder: JSONEncoder = JSONEncoder()) throws {
         let fd = openat(dir, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw SpeakerVaultError.conflict }
         defer { close(fd) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        try handle.write(contentsOf: JSONEncoder().encode(receipt))
+        try handle.write(contentsOf: encoder.encode(receipt))
         guard fsync(fd) == 0, fsync(dir) == 0 else { throw SpeakerVaultError.unavailable }
     }
 
@@ -806,10 +830,10 @@ final class SpeakerVault {
     /// quarantined, not deleted based solely on a name.
     func stage(_ cleartext: Data, as ref: SpeakerSampleVersion) throws {
         try require(ref, .stage)
-        guard !cleartext.isEmpty, cleartext.count <= Self.maxSample, let keys else {
+        guard !cleartext.isEmpty, cleartext.count <= Self.maxSample, keys != nil else {
             throw SpeakerVaultError.corrupt
         }
-        let key = try keys.read(domain: scope.domain)
+        let key = try domainMasterKey()
         guard let bytes = try AES.GCM.seal(cleartext, using:key, authenticating:ref.aad).combined else {
             throw SpeakerVaultError.corrupt
         }
@@ -822,7 +846,7 @@ final class SpeakerVault {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, Self.regularInfo(info) else { throw SpeakerVaultError.corrupt }
-        try Self.putReceipt(WriteReceipt(ref:ref, file:SpeakerFileIdentity(info)), ref.marker, directory)
+        try Self.putReceipt(WriteReceipt(ref:ref, file:SpeakerFileIdentity(info)), ref.marker, directory, encoder: receiptEncoder)
         try FileHandle(fileDescriptor:fd, closeOnDealloc:false).write(contentsOf:bytes)
         guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
         try require(ref, .stage)
@@ -834,7 +858,7 @@ final class SpeakerVault {
     }
 
     private func receipt(_ ref: SpeakerSampleVersion) throws -> WriteReceipt {
-        let receipt: WriteReceipt = try Self.getReceipt(ref.marker, directory)
+        let receipt: WriteReceipt = try Self.getReceipt(ref.marker, directory, decoder: receiptDecoder)
         guard receipt.ref == ref else { throw SpeakerVaultError.corrupt }
         return receipt
     }
@@ -848,9 +872,9 @@ final class SpeakerVault {
         var info = stat()
         if fstatat(directory, ref.intent, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             guard errno == ENOENT else { throw SpeakerVaultError.unavailable }
-            try Self.putReceipt(intent,ref.intent,directory)
+            try Self.putReceipt(intent, ref.intent, directory, encoder: receiptEncoder)
         } else {
-            let previous: IntentReceipt = try Self.getReceipt(ref.intent,directory)
+            let previous: IntentReceipt = try Self.getReceipt(ref.intent, directory, decoder: receiptDecoder)
             guard previous.ref == ref, previous.directory.inode == identity.inode, synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.corrupt }
         }
     }
@@ -862,7 +886,7 @@ final class SpeakerVault {
             guard errno == ENOENT else { throw SpeakerVaultError.unavailable }
             return false
         }
-        let intent: IntentReceipt = try Self.getReceipt(ref.intent,directory)
+        let intent: IntentReceipt = try Self.getReceipt(ref.intent, directory, decoder: receiptDecoder)
         guard intent.ref == ref, intent.directory.inode == identity.inode else { throw SpeakerVaultError.corrupt }
         return true
     }
@@ -897,8 +921,7 @@ final class SpeakerVault {
 
     private func decrypt(_ ref: SpeakerSampleVersion) throws -> Data {
         let receipt = try receipt(ref)
-        guard let keys else { throw SpeakerVaultError.unavailable }
-        let key = try keys.read(domain: scope.domain)
+        let key = try domainMasterKey()
         let fd = openat(directory, ref.filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw SpeakerVaultError.unavailable }
         defer { close(fd) }
@@ -910,7 +933,12 @@ final class SpeakerVault {
         guard let blob = try file.read(upToCount:Int(info.st_size) + 1), blob.count == Int(info.st_size) else {
             throw SpeakerVaultError.corrupt
         }
-        return try AES.GCM.open(AES.GCM.SealedBox(combined:blob), using:key, authenticating:ref.aad)
+        do {
+            return try AES.GCM.open(AES.GCM.SealedBox(combined:blob), using:key, authenticating:ref.aad)
+        } catch {
+            cachedDomainKey = nil
+            throw error
+        }
     }
 
     /// Host ledger first denies read/stage and permits this exact cleanup.

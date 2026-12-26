@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A capture's reliable events stay on disk until the desktop receives a
@@ -102,10 +103,100 @@ public enum CaptureEventOutbox {
         (type == "audio.recording" && state == "failed") || (type == "audio.error" && code == "recording_failed")
     }
 
+    private static let eventSuffixBytes: [UInt8] = Array(".event.json".utf8)
+
+    private static func hasEventSuffix(_ dName: UnsafePointer<CChar>, length: Int) -> Bool {
+        let suffixLen = eventSuffixBytes.count
+        guard length >= suffixLen else { return false }
+        let start = length - suffixLen
+        for i in 0..<suffixLen {
+            if UInt8(bitPattern: dName[start + i]) != eventSuffixBytes[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func pendingCount(in directory: URL) throws -> Int {
+        guard let dir = Darwin.opendir(directory.path) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.closedir(dir) }
+        var count = 0
+        while let entry = Darwin.readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            if nameLen >= eventSuffixBytes.count {
+                let matched = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+                        hasEventSuffix(cStr, length: nameLen)
+                    }
+                }
+                if matched { count += 1 }
+            }
+        }
+        return count
+    }
+
     public static func pending(in directory: URL) throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasSuffix(".event.json") }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard let dir = Darwin.opendir(directory.path) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.closedir(dir) }
+        var names: [String] = []
+        while let entry = Darwin.readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            if nameLen >= eventSuffixBytes.count {
+                let name: String? = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+                        guard hasEventSuffix(cStr, length: nameLen) else { return nil }
+                        return String(cString: cStr)
+                    }
+                }
+                if let name { names.append(name) }
+            }
+        }
+        names.sort()
+        return names.map { directory.appendingPathComponent($0, isDirectory: false) }
+    }
+
+    private static func writeAtomically(_ data: Data, named filename: String, in directory: URL) throws {
+        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(dirFD) }
+        let tmpName = ".\(filename).tmp"
+        let fd = Darwin.openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        do {
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    offset += written
+                }
+            }
+            if Darwin.close(fd) != 0 {
+                closed = true
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            closed = true
+            if Darwin.renameat(dirFD, tmpName, dirFD, filename) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            if !closed { _ = Darwin.close(fd) }
+            _ = Darwin.unlinkat(dirFD, tmpName, 0)
+            throw error
+        }
     }
 
     public static func replaceable(_ type: String) -> Bool {
@@ -132,6 +223,19 @@ public enum CaptureEventOutbox {
         private var sealing = false
         // Accessed only on the disk queue. A failed atomic publication can be
         // retried without recording the coalesced gaps a second time.
+        private struct DirectoryScanStamp: Equatable {
+            let dev: dev_t
+            let ino: UInt64
+            let size: off_t
+            let mtimeSec: Int
+            let mtimeNsec: Int
+            let ctimeSec: Int
+            let ctimeNsec: Int
+        }
+        private let encoder = JSONEncoder()
+        private var cachedPendingCount: Int?
+        private var cachedDirStamp: DirectoryScanStamp?
+        private var cachedDirScannedAt: ContinuousClock.Instant?
         private var sealedValue: Seal?
         private var sealError: Error?
 
@@ -186,12 +290,17 @@ public enum CaptureEventOutbox {
                 }
                 do {
                     let limit = eventLimit + (final ? 0 : 128)
-                    if (try CaptureEventOutbox.pending(in: directory)).count >= limit {
+                    let currentPending = try resolvePendingCount(limit: limit)
+                    if currentPending >= limit {
                         recordDeliveryFailure(event, final: final)
                     } else {
                         try record(event)
+                        cachedPendingCount = currentPending + 1
+                        cachedDirStamp = nil
                     }
                 } catch {
+                    cachedPendingCount = nil
+                    cachedDirStamp = nil
                     recordDeliveryFailure(event, final: final)
                 }
             }
@@ -225,7 +334,8 @@ public enum CaptureEventOutbox {
                     sealedValue = Seal(saved: complete, hadAudio: recordedAudio, recordingProof: proof)
                 }
                 do {
-                    try JSONEncoder().encode(sealedValue).write(to: directory.appendingPathComponent("seal.json"), options: .atomic)
+                    let data = try encoder.encode(sealedValue)
+                    try CaptureEventOutbox.writeAtomically(data, named: "seal.json", in: directory)
                     sealError = nil
                 } catch {
                     sealError = error
@@ -265,10 +375,47 @@ public enum CaptureEventOutbox {
             if notify { onBacklog() }
         }
 
+        private func currentDirectoryStamp() throws -> DirectoryScanStamp {
+            var st = stat()
+            guard stat(directory.path, &st) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return DirectoryScanStamp(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec
+            )
+        }
+
+        private func resolvePendingCount(limit: Int) throws -> Int {
+            // `cachedPendingCount` is an upper bound while this writer is the sole producer:
+            // draining removes files externally, so `< limit` holds without rescanning disk.
+            if let cached = cachedPendingCount, cached < limit {
+                return cached
+            }
+            let stamp = try currentDirectoryStamp()
+            if let cached = cachedPendingCount, cached >= limit,
+               let lastStamp = cachedDirStamp, lastStamp == stamp,
+               let scannedAt = cachedDirScannedAt,
+               scannedAt.duration(to: .now) < .milliseconds(100) {
+                return cached
+            }
+            let scanned = try CaptureEventOutbox.pendingCount(in: directory)
+            cachedPendingCount = scanned
+            cachedDirStamp = stamp
+            cachedDirScannedAt = .now
+            return scanned
+        }
+
         private func record(_ event: AudioEvent) throws {
             nextRecord += 1
             let name = String(format: "%012d.event.json", nextRecord)
-            try JSONEncoder().encode(event).write(to: directory.appendingPathComponent(name), options: .atomic)
+            let data = try encoder.encode(event)
+            try CaptureEventOutbox.writeAtomically(data, named: name, in: directory)
         }
     }
 }

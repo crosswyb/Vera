@@ -504,10 +504,10 @@ private actor SpeakerTemplateStore {
             }
             refs.append((pid, SpeakerSampleVersion(scope: scope, profile: pUUID, source: sUUID, modelGeneration: gen, version: ver)))
         }
-        let allowedRefs = refs.map(\.ref)
-        guard allowedRefs.count == activeSamples.count else {
+        guard refs.count == activeSamples.count else {
             return recordReadFailure(.sampleUnreadable, signature: signature)
         }
+        let allowedRefs = Set(refs.map(\.ref))
         let vault: SpeakerVault
         do {
             vault = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
@@ -735,7 +735,18 @@ actor SpeakerLocalCoordinator {
     private var pendingLiveSegments: [PendingLiveSegment] = []
     private var expectedSources: Set<AudioSourceKind> = []
     private var startingWorkers: [AudioSourceKind: Process] = [:]
+    private struct AcceptedLiveSegmentMeta {
+        let source: AudioSourceKind
+        let startMS: Int
+        let endMS: Int
+        let revision: Int
+        let acousticRevision: Int
+    }
+    private static let maxRecentAcceptedSegments = 256
     private var latestRequests: [String: PendingLiveSegment] = [:]
+    private var recentAcceptedSegments: [String: AcceptedLiveSegmentMeta] = [:]
+    private var recentAcceptedOrder: [String] = []
+    private var recentAcceptedHead = 0
     private var inFlightLiveMeta: [String: PendingLiveSegment] = [:]
     private var liveDeliveries: [String: Task<Void, Never>] = [:]
     private var liveRetryTasks: [String: Task<Void, Never>] = [:]
@@ -2008,6 +2019,31 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private func rememberAcceptedSegment(_ item: PendingLiveSegment) {
+        let meta = AcceptedLiveSegmentMeta(
+            source: item.source,
+            startMS: item.startMS,
+            endMS: item.endMS,
+            revision: item.revision,
+            acousticRevision: item.acousticRevision
+        )
+        let isNew = recentAcceptedSegments[item.segmentID] == nil
+        recentAcceptedSegments[item.segmentID] = meta
+        if isNew {
+            recentAcceptedOrder.append(item.segmentID)
+            while recentAcceptedSegments.count > Self.maxRecentAcceptedSegments,
+                  recentAcceptedHead < recentAcceptedOrder.count {
+                let evicted = recentAcceptedOrder[recentAcceptedHead]
+                recentAcceptedHead += 1
+                recentAcceptedSegments.removeValue(forKey: evicted)
+            }
+            if recentAcceptedHead >= 128 {
+                recentAcceptedOrder.removeFirst(recentAcceptedHead)
+                recentAcceptedHead = 0
+            }
+        }
+    }
+
     func classifyLiveSegment(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind,
                              segmentID: String, startMS: Int, endMS: Int, revision: Int, acousticRevision: Int) {
         guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
@@ -2023,6 +2059,16 @@ actor SpeakerLocalCoordinator {
             pendingLiveSegments.removeAll { $0.requestID == last.requestID }
             maskDeferredSegments.removeAll { $0.segmentID == segmentID }
             if let worker = liveWorkers[last.source] {
+                for group in worker.embeddingsByGroup.keys {
+                    worker.embeddingsByGroup[group]?.removeAll { $0.segmentID == segmentID }
+                }
+            }
+        } else if let prev = recentAcceptedSegments[segmentID] {
+            guard revision >= prev.revision else { return }
+            if prev.source == source, prev.startMS == startMS, prev.endMS == endMS,
+               prev.acousticRevision == acousticRevision { return }
+            recentAcceptedSegments.removeValue(forKey: segmentID)
+            if let worker = liveWorkers[prev.source] {
                 for group in worker.embeddingsByGroup.keys {
                     worker.embeddingsByGroup[group]?.removeAll { $0.segmentID == segmentID }
                 }
@@ -2265,6 +2311,7 @@ actor SpeakerLocalCoordinator {
             }
             return
         }
+        let latestMatch = (latestRequests[item.segmentID]?.requestID == item.requestID)
         if let group = sentGroup {
             if !pendingOld.isEmpty {
                 worker.pendingMergedGroups[group]?.subtract(pendingOld)
@@ -2283,7 +2330,6 @@ actor SpeakerLocalCoordinator {
                         absorbedEv.append(contentsOf: removed)
                     }
                 }
-                let latestMatch = (latestRequests[item.segmentID]?.requestID == item.requestID)
                 let newSample = latestMatch ? evidence?.sample : nil
                 if !absorbedEv.isEmpty || newSample != nil {
                     let curTarget = worker.embeddingsByGroup[group] ?? []
@@ -2294,6 +2340,12 @@ actor SpeakerLocalCoordinator {
                     )
                 }
             }
+        }
+        // Evict terminally accepted segments from `latestRequests` so long meetings never leak 8,000+ entries,
+        // while keeping `maskDeferredSegments` entries intact for post-flush recovery in `finishLiveSession`.
+        if latestMatch && !maskDeferredSegments.contains(where: { $0.requestID == item.requestID }) {
+            latestRequests.removeValue(forKey: item.segmentID)
+            rememberAcceptedSegment(item)
         }
         if let rawAnchors = response?["anchored_groups"] as? [String] {
             liveAnchoredGroupsBySource[item.source] = rawAnchors
@@ -2394,6 +2446,9 @@ actor SpeakerLocalCoordinator {
         liveAnchoredGroupsBySource = [:]
         pendingLiveSegments = []
         latestRequests = [:]
+        recentAcceptedSegments = [:]
+        recentAcceptedOrder = []
+        recentAcceptedHead = 0
         inFlightLiveMeta = [:]
         expectedSources = []
         liveSessionFlushed = false

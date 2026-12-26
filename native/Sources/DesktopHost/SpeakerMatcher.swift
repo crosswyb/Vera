@@ -1,6 +1,7 @@
 // Local open-set matcher. Nothing in this file reads a microphone, persists a
 // template, learns from predictions, or conforms to Codable. Run off capture.
 // The host owns the ledger and serializes decisions with its projection writes.
+import Accelerate
 import Foundation
 
 struct SpeakerMatcher {
@@ -210,9 +211,95 @@ struct SpeakerMatcher {
     private static func normalizeVector(_ vector: [Float], dimension: Int = 256) -> [Double]? {
         guard vector.count == dimension, vector.allSatisfy({ $0.isFinite }) else { return nil }
         let values = vector.map(Double.init)
-        let norm = sqrt(values.reduce(0) { $0 + $1 * $1 })
+        var sumSq = 0.0
+        vDSP_svesqD(values, 1, &sumSq, vDSP_Length(dimension))
+        let norm = sqrt(sumSq)
         guard norm.isFinite && norm > 1e-8 else { return nil }
-        return values.map { $0 / norm }
+        var invNorm = 1.0 / norm
+        var out = [Double](repeating: 0.0, count: dimension)
+        vDSP_vsmulD(values, 1, &invNorm, &out, 1, vDSP_Length(dimension))
+        return out
+    }
+
+    /// SIMD L2-normalizes a `dimension`-element `Float` vector into `dst`.
+    /// Falls back to `Double` accumulation only for extreme exponents (overflow/underflow/non-finite)
+    /// so validation parity with `normalizeVector` is preserved across all inputs.
+    @discardableResult
+    private static func normalizeVectorFloat32(
+        _ vector: [Float],
+        dimension: Int = 256,
+        into dst: UnsafeMutablePointer<Float>
+    ) -> Bool {
+        guard vector.count == dimension else { return false }
+        var sumSq: Float = 0
+        vector.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            vDSP_svesq(base, 1, &sumSq, vDSP_Length(dimension))
+            if sumSq.isFinite && sumSq > 1e-16 {
+                var invNorm = Float(1.0 / sqrt(Double(sumSq)))
+                vDSP_vsmul(base, 1, &invNorm, dst, 1, vDSP_Length(dimension))
+            }
+        }
+        if sumSq.isFinite && sumSq > 1e-16 {
+            return true
+        }
+        guard let fallback = normalizeVector(vector, dimension: dimension) else { return false }
+        for i in 0..<dimension {
+            dst[i] = Float(fallback[i])
+        }
+        return true
+    }
+
+    private static func dotFloat32(
+        _ a: UnsafePointer<Float>,
+        _ b: UnsafePointer<Float>,
+        dimension: Int = 256
+    ) -> Double {
+        var result: Float = 0
+        vDSP_dotpr(a, 1, b, 1, &result, vDSP_Length(dimension))
+        return Double(result)
+    }
+
+    /// Transposes an `R x D` row-major matrix into `D x R` for `vDSP_mmul` Gram products.
+    private static func transposeMatrix(_ mat: [Float], rows: Int, cols: Int) -> [Float] {
+        var transposed = [Float](repeating: 0, count: rows * cols)
+        mat.withUnsafeBufferPointer { src in
+            transposed.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                vDSP_mtrans(s, 1, d, 1, vDSP_Length(cols), vDSP_Length(rows))
+            }
+        }
+        return transposed
+    }
+
+    /// Computes `rowCount x totalRows` tile of `mat[rowOffset..<rowOffset+rowCount] * matT` via Accelerate `vDSP_mmul`.
+    private static func gramTile(
+        _ mat: [Float],
+        transposed matT: [Float],
+        totalRows: Int,
+        dimension: Int,
+        rowOffset: Int,
+        rowCount: Int,
+        into out: inout [Float]
+    ) {
+        mat.withUnsafeBufferPointer { src in
+            matT.withUnsafeBufferPointer { rhs in
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let a = src.baseAddress, let b = rhs.baseAddress, let c = dst.baseAddress else { return }
+                    vDSP_mmul(
+                        a.advanced(by: rowOffset * dimension),
+                        1,
+                        b,
+                        1,
+                        c,
+                        1,
+                        vDSP_Length(rowCount),
+                        vDSP_Length(totalRows),
+                        vDSP_Length(dimension)
+                    )
+                }
+            }
+        }
     }
 
     private func normalized(_ vector: [Float], dimension: Int) -> [Double]? {
@@ -294,7 +381,8 @@ struct SpeakerMatcher {
                     return .anonymous(.unavailable)
                 }
                 for (i, query) in queries.enumerated() {
-                    let cosine = zip(reference, query).reduce(0.0) { $0 + $1.0 * $1.1 }
+                    var cosine = 0.0
+                    vDSP_dotprD(reference, 1, query, 1, &cosine, vDSP_Length(point.encoder.dimension))
                     perWindow[i].append(cosine)
                 }
             }
@@ -348,54 +436,106 @@ struct SpeakerMatcher {
         rejectedProfileIDs: Set<String> = []
     ) -> LocalSuggestionMatch? {
         guard !queries.isEmpty, !templatesByProfile.isEmpty else { return nil }
-        let normQueries = queries.compactMap { Self.normalizeVector($0, dimension: 256) }
-        guard !normQueries.isEmpty else { return nil }
+        let dim = 256
+        var queryMat = [Float](repeating: 0, count: queries.count * dim)
+        var validCount = 0
+        queryMat.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            for raw in queries {
+                if Self.normalizeVectorFloat32(raw, dimension: dim, into: base.advanced(by: validCount * dim)) {
+                    validCount += 1
+                }
+            }
+        }
+        guard validCount > 0 else { return nil }
 
         // When >= 4 utterance embeddings are accumulated for a group, anchor outlier detection on the
         // medoid query (maximizing non-negative pairwise cosine support) rather than the arithmetic mean
         // (since dot(A, normalize(A + B)) = 0.707 >= 0.45 even when A and B are orthogonal!).
-        var activeQueries = normQueries
-        if normQueries.count >= 4 {
+        var activeIndices: [Int]
+        if validCount >= 4 {
+            let queryMatT = Self.transposeMatrix(queryMat, rows: validCount, cols: dim)
+            let tileRows = min(validCount, 1024)
+            var gramBuf = [Float](repeating: 0, count: tileRows * validCount)
             var bestMedoidIdx = 0
             var bestSupport = -1.0
-            for i in 0..<normQueries.count {
-                var support = 0.0
-                for j in 0..<normQueries.count {
-                    let dot = zip(normQueries[i], normQueries[j]).reduce(0.0) { $0 + $1.0 * $1.1 }
-                    if dot > 0 { support += dot }
+            var rowStart = 0
+            while rowStart < validCount {
+                let count = min(tileRows, validCount - rowStart)
+                Self.gramTile(queryMat, transposed: queryMatT, totalRows: validCount, dimension: dim, rowOffset: rowStart, rowCount: count, into: &gramBuf)
+                gramBuf.withUnsafeBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    for localRow in 0..<count {
+                        let rowBase = localRow * validCount
+                        var support = 0.0
+                        for j in 0..<validCount {
+                            let dot = Double(ptr[rowBase + j])
+                            if dot > 0 { support += dot }
+                        }
+                        if support > bestSupport {
+                            bestSupport = support
+                            bestMedoidIdx = rowStart + localRow
+                        }
+                    }
                 }
-                if support > bestSupport {
-                    bestSupport = support
-                    bestMedoidIdx = i
+                rowStart += count
+            }
+            var inliers: [Int] = []
+            inliers.reserveCapacity(validCount)
+            queryMat.withUnsafeBufferPointer { mat in
+                guard let base = mat.baseAddress else { return }
+                let medoidPtr = base.advanced(by: bestMedoidIdx * dim)
+                for j in 0..<validCount {
+                    if Self.dotFloat32(medoidPtr, base.advanced(by: j * dim), dimension: dim) >= 0.45 {
+                        inliers.append(j)
+                    }
                 }
             }
-            let medoid = normQueries[bestMedoidIdx]
-            let inliers = normQueries.filter { q in
-                zip(medoid, q).reduce(0.0) { $0 + $1.0 * $1.1 } >= 0.45
-            }
-            guard inliers.count * 4 >= normQueries.count * 3 else { return nil }
-            activeQueries = inliers
+            guard inliers.count * 4 >= validCount * 3 else { return nil }
+            activeIndices = inliers
+        } else {
+            activeIndices = Array(0..<validCount)
         }
 
         // Average normalized inlier query vectors for multi-turn stability, then re-normalize.
-        var avg = [Double](repeating: 0.0, count: 256)
-        for q in activeQueries {
-            for i in 0..<256 { avg[i] += q[i] }
+        var avg = [Double](repeating: 0.0, count: dim)
+        queryMat.withUnsafeBufferPointer { mat in
+            guard let base = mat.baseAddress else { return }
+            for idx in activeIndices {
+                let row = base.advanced(by: idx * dim)
+                for d in 0..<dim { avg[d] += Double(row[d]) }
+            }
         }
-        let avgNorm = sqrt(avg.reduce(0.0) { $0 + $1 * $1 })
+        var avgSumSq = 0.0
+        vDSP_svesqD(avg, 1, &avgSumSq, vDSP_Length(dim))
+        let avgNorm = sqrt(avgSumSq)
         guard avgNorm.isFinite && avgNorm > 1e-8 else { return nil }
-        let query = avg.map { $0 / avgNorm }
+        var query = [Float](repeating: 0, count: dim)
+        let invAvgNorm = 1.0 / avgNorm
+        for d in 0..<dim { query[d] = Float(avg[d] * invAvgNorm) }
 
         var ranked: [(profileID: String, score: Double)] = []
-        for (pid, vectors) in templatesByProfile {
-            var scores: [Double] = []
-            for raw in vectors {
-                guard let normVec = Self.normalizeVector(raw, dimension: 256) else { continue }
-                let dot = zip(query, normVec).reduce(0.0) { $0 + $1.0 * $1.1 }
-                if dot.isFinite { scores.append(dot) }
+        ranked.reserveCapacity(templatesByProfile.count)
+        var scratch = [Float](repeating: 0, count: dim)
+        query.withUnsafeBufferPointer { qBuf in
+            scratch.withUnsafeMutableBufferPointer { sBuf in
+                guard let qPtr = qBuf.baseAddress, let sPtr = sBuf.baseAddress else { return }
+                for (pid, vectors) in templatesByProfile {
+                    var bestScore = -Double.infinity
+                    var found = false
+                    for raw in vectors {
+                        guard Self.normalizeVectorFloat32(raw, dimension: dim, into: sPtr) else { continue }
+                        let dot = Self.dotFloat32(qPtr, sPtr, dimension: dim)
+                        if dot.isFinite && (!found || dot > bestScore) {
+                            bestScore = dot
+                            found = true
+                        }
+                    }
+                    if found {
+                        ranked.append((pid, bestScore))
+                    }
+                }
             }
-            guard let bestTemplateScore = scores.max() else { continue }
-            ranked.append((pid, bestTemplateScore))
         }
         guard !ranked.isEmpty else { return nil }
         ranked.sort { $0.score != $1.score ? $0.score > $1.score : $0.profileID < $1.profileID }
@@ -419,22 +559,34 @@ struct SpeakerMatcher {
         templatesByProfile: [String: [[Float]]],
         threshold: Double = templateCollisionThreshold
     ) -> String? {
-        guard let cand = Self.normalizeVector(candidate, dimension: 256) else { return nil }
+        let dim = 256
+        var cand = [Float](repeating: 0, count: dim)
+        let candOK = cand.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return false }
+            return Self.normalizeVectorFloat32(candidate, dimension: dim, into: ptr)
+        }
+        guard candOK else { return nil }
         var bestPID: String?
         var bestScore = -2.0
-        for (pid, vectors) in templatesByProfile where pid != targetProfileID {
-            var maxDot = -2.0
-            for raw in vectors {
-                guard let vec = Self.normalizeVector(raw, dimension: 256) else { continue }
-                let dot = zip(cand, vec).reduce(0.0) { $0 + $1.0 * $1.1 }
-                if dot.isFinite && dot > maxDot {
-                    maxDot = dot
+        var scratch = [Float](repeating: 0, count: dim)
+        cand.withUnsafeBufferPointer { cBuf in
+            scratch.withUnsafeMutableBufferPointer { sBuf in
+                guard let cPtr = cBuf.baseAddress, let sPtr = sBuf.baseAddress else { return }
+                for (pid, vectors) in templatesByProfile where pid != targetProfileID {
+                    var maxDot = -2.0
+                    for raw in vectors {
+                        guard Self.normalizeVectorFloat32(raw, dimension: dim, into: sPtr) else { continue }
+                        let dot = Self.dotFloat32(cPtr, sPtr, dimension: dim)
+                        if dot.isFinite && dot > maxDot {
+                            maxDot = dot
+                        }
+                    }
+                    guard maxDot >= threshold else { continue }
+                    if maxDot > bestScore || (maxDot == bestScore && (bestPID == nil || pid < bestPID!)) {
+                        bestScore = maxDot
+                        bestPID = pid
+                    }
                 }
-            }
-            guard maxDot >= threshold else { continue }
-            if maxDot > bestScore || (maxDot == bestScore && (bestPID == nil || pid < bestPID!)) {
-                bestScore = maxDot
-                bestPID = pid
             }
         }
         return bestPID
@@ -446,26 +598,57 @@ struct SpeakerMatcher {
     ) -> [[String]] {
         let sortedPIDs = templatesByProfile.keys.sorted()
         guard sortedPIDs.count >= 2 else { return [] }
-        var normByPID: [String: [[Double]]] = [:]
+        let dim = 256
+        var totalTemplates = 0
         for pid in sortedPIDs {
-            let valid = (templatesByProfile[pid] ?? []).compactMap { Self.normalizeVector($0, dimension: 256) }
-            if !valid.isEmpty {
-                normByPID[pid] = valid
+            totalTemplates += templatesByProfile[pid]?.count ?? 0
+        }
+        guard totalTemplates >= 2 else { return [] }
+
+        var mat = [Float](repeating: 0, count: totalTemplates * dim)
+        var profiles: [(pid: String, start: Int, count: Int)] = []
+        profiles.reserveCapacity(sortedPIDs.count)
+        var rowCursor = 0
+        mat.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            for pid in sortedPIDs {
+                guard let vectors = templatesByProfile[pid], !vectors.isEmpty else { continue }
+                let start = rowCursor
+                for raw in vectors {
+                    if Self.normalizeVectorFloat32(raw, dimension: dim, into: base.advanced(by: rowCursor * dim)) {
+                        rowCursor += 1
+                    }
+                }
+                if rowCursor > start {
+                    profiles.append((pid: pid, start: start, count: rowCursor - start))
+                }
             }
         }
-        let activePIDs = sortedPIDs.filter { normByPID[$0] != nil }
-        guard activePIDs.count >= 2 else { return [] }
+        guard profiles.count >= 2 else { return [] }
+        let totalRows = rowCursor
+        let matT = Self.transposeMatrix(mat, rows: totalRows, cols: dim)
+
+        let tileRows = min(totalRows, 1024)
+        var gramBuf = [Float](repeating: 0, count: tileRows * totalRows)
+        var currentTileStart = -1
+        var currentTileEnd = -1
         var collisions: [[String]] = []
-        for i in 0..<(activePIDs.count - 1) {
-            let pidA = activePIDs[i]
-            guard let vecsA = normByPID[pidA] else { continue }
-            for j in (i + 1)..<activePIDs.count {
-                let pidB = activePIDs[j]
-                guard let vecsB = normByPID[pidB] else { continue }
+
+        for i in 0..<(profiles.count - 1) {
+            let profA = profiles[i]
+            for j in (i + 1)..<profiles.count {
+                let profB = profiles[j]
                 var collided = false
-                outer: for a in vecsA {
-                    for b in vecsB {
-                        let dot = zip(a, b).reduce(0.0) { $0 + $1.0 * $1.1 }
+                outer: for rA in profA.start..<(profA.start + profA.count) {
+                    if rA < currentTileStart || rA >= currentTileEnd {
+                        let count = min(tileRows, totalRows - rA)
+                        Self.gramTile(mat, transposed: matT, totalRows: totalRows, dimension: dim, rowOffset: rA, rowCount: count, into: &gramBuf)
+                        currentTileStart = rA
+                        currentTileEnd = rA + count
+                    }
+                    let rowOffset = (rA - currentTileStart) * totalRows
+                    for rB in profB.start..<(profB.start + profB.count) {
+                        let dot = Double(gramBuf[rowOffset + rB])
                         if dot.isFinite && dot >= threshold {
                             collided = true
                             break outer
@@ -473,7 +656,7 @@ struct SpeakerMatcher {
                     }
                 }
                 if collided {
-                    collisions.append([pidA, pidB])
+                    collisions.append([profA.pid, profB.pid])
                 }
             }
         }

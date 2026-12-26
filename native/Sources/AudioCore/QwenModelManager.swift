@@ -256,7 +256,6 @@ public actor QwenModelManager {
         let memBytes = ProcessInfo.processInfo.physicalMemory
         let lowMem = memBytes < QwenModelManifest.recommendedMemoryBytes
         let freeDisk = Self.availableDiskBytes(near: storageDirectory)
-        let hasCache = detectLocalCacheSnapshot() != nil
 
         if !supported {
             return QwenModelSnapshotStatus(
@@ -280,7 +279,7 @@ public actor QwenModelManager {
                 totalBytes: totalBytes,
                 speedBytesPerSec: currentSpeedBytesPerSec,
                 activeSourceLabel: currentSourceLabel,
-                hasLocalCache: hasCache,
+                hasLocalCache: false,
                 lowMemoryWarning: lowMem,
                 physicalMemoryBytes: memBytes,
                 freeDiskBytes: freeDisk,
@@ -294,7 +293,7 @@ public actor QwenModelManager {
                 supportedArchitecture: true,
                 downloadedBytes: totalBytes,
                 totalBytes: totalBytes,
-                hasLocalCache: hasCache,
+                hasLocalCache: false,
                 lowMemoryWarning: lowMem,
                 physicalMemoryBytes: memBytes,
                 freeDiskBytes: freeDisk,
@@ -302,6 +301,7 @@ public actor QwenModelManager {
             )
         }
 
+        let hasCache = detectLocalCacheSnapshot() != nil
         let partial = Self.existingDownloadedBytes(in: storageDirectory, files: files)
         return QwenModelSnapshotStatus(
             status: lastErrorMessage == nil ? "not_installed" : "error",

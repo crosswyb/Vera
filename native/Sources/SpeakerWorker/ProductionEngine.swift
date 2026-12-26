@@ -2126,12 +2126,148 @@ private func handleEmbedCut(_ data: Data) throws {
     try FileHandle.standardOutput.write(contentsOf: encoded + Data([10]))
 }
 
+/// Fixed-capacity circular ring buffer for 16 kHz mono Float32 PCM (O(1) append, zero memmove shifts).
+private struct FloatCircularRingBuffer {
+    let capacity: Int
+    private var storage: [Float]
+    private var writeCursor = 0
+    private(set) var count = 0
+
+    init(capacity: Int) {
+        self.capacity = capacity
+        self.storage = [Float](repeating: 0, count: capacity)
+    }
+
+    var isEmpty: Bool { count == 0 }
+
+    mutating func clear() {
+        writeCursor = 0
+        count = 0
+    }
+
+    mutating func replace(with samples: [Float]) {
+        clear()
+        _ = append(samples[...])
+    }
+
+    /// Appends `samples` and returns the number of oldest buffered samples overwritten (evicted).
+    @discardableResult
+    mutating func append(_ samples: ArraySlice<Float>) -> Int {
+        let n = samples.count
+        guard n > 0 else { return 0 }
+        let evicted = max(0, count + n - capacity)
+        if n >= capacity {
+            let tailStart = samples.index(samples.endIndex, offsetBy: -capacity)
+            let tail = samples[tailStart...]
+            tail.withUnsafeBufferPointer { src in
+                storage.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    d.update(from: s, count: capacity)
+                }
+            }
+            writeCursor = 0
+            count = capacity
+            return evicted
+        }
+        let firstPart = min(n, capacity - writeCursor)
+        let secondPart = n - firstPart
+        samples.withUnsafeBufferPointer { src in
+            storage.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                d.advanced(by: writeCursor).update(from: s, count: firstPart)
+                if secondPart > 0 {
+                    d.update(from: s.advanced(by: firstPart), count: secondPart)
+                }
+            }
+        }
+        writeCursor = (writeCursor + n) % capacity
+        count = min(capacity, count + n)
+        return evicted
+    }
+
+    /// Appends `zeroCount` zeros in-place without temporary allocation, returning evicted sample count.
+    @discardableResult
+    mutating func appendZeros(_ zeroCount: Int) -> Int {
+        guard zeroCount > 0 else { return 0 }
+        let evicted = max(0, count + zeroCount - capacity)
+        if zeroCount >= capacity {
+            storage.withUnsafeMutableBufferPointer { dst in
+                guard let d = dst.baseAddress else { return }
+                d.update(repeating: 0, count: capacity)
+            }
+            writeCursor = 0
+            count = capacity
+            return evicted
+        }
+        let firstPart = min(zeroCount, capacity - writeCursor)
+        let secondPart = zeroCount - firstPart
+        storage.withUnsafeMutableBufferPointer { dst in
+            guard let d = dst.baseAddress else { return }
+            d.advanced(by: writeCursor).update(repeating: 0, count: firstPart)
+            if secondPart > 0 {
+                d.update(repeating: 0, count: secondPart)
+            }
+        }
+        writeCursor = (writeCursor + zeroCount) % capacity
+        count = min(capacity, count + zeroCount)
+        return evicted
+    }
+
+    func readSlice(_ lo: Int, _ hi: Int) -> [Float] {
+        let len = hi - lo
+        guard len > 0, lo >= 0, hi <= count else { return [] }
+        let oldest = (count == capacity) ? writeCursor : 0
+        let start = (oldest + lo) % capacity
+        let firstPart = min(len, capacity - start)
+        let secondPart = len - firstPart
+        var out = [Float](repeating: 0, count: len)
+        storage.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                d.update(from: s.advanced(by: start), count: firstPart)
+                if secondPart > 0 {
+                    d.advanced(by: firstPart).update(from: s, count: secondPart)
+                }
+            }
+        }
+        return out
+    }
+
+    func computeRMS(_ lo: Int, _ hi: Int) -> Double {
+        let len = hi - lo
+        guard len > 0, lo >= 0, hi <= count else { return 0.0 }
+        let oldest = (count == capacity) ? writeCursor : 0
+        let start = (oldest + lo) % capacity
+        let firstPart = min(len, capacity - start)
+        let secondPart = len - firstPart
+        var energy = 0.0
+        storage.withUnsafeBufferPointer { src in
+            guard let s = src.baseAddress else { return }
+            for i in 0..<firstPart {
+                let d = Double(s[start + i])
+                energy += d * d
+            }
+            for i in 0..<secondPart {
+                let d = Double(s[i])
+                energy += d * d
+            }
+        }
+        let rms = sqrt(energy / Double(len))
+        return rms.isFinite ? rms : 0.0
+    }
+}
+
 /// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + time-aligned 10 Hz LS-EEND masks,
 /// with authorized-start floor, explicit dropped-frame gap subtraction, and condition-based watermark waiting.
 private final class LiveAudioState: @unchecked Sendable {
     private let cond = NSCondition()
     private let maxSamples = 45 * 16_000
-    private var ring: [Float] = []
+    private var ringBuffer: FloatCircularRingBuffer
+    // Compatibility accessor used by concatenated white-box unit smoke tests.
+    private var ring: [Float] {
+        get { ringBuffer.readSlice(0, ringBuffer.count) }
+        set { ringBuffer.replace(with: newValue) }
+    }
     private var ringStartFrame: UInt64 = 0
     private var authorizedStartFrame: UInt64
     private var authorizedPinned: Bool
@@ -2174,7 +2310,7 @@ private final class LiveAudioState: @unchecked Sendable {
             self.authorizedStartFrame = 0
             self.authorizedPinned = false
         }
-        self.ring.reserveCapacity(maxSamples)
+        self.ringBuffer = FloatCircularRingBuffer(capacity: maxSamples)
     }
 
     func signalStop() {
@@ -2351,7 +2487,7 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Enforce authorizedStartFrame floor: drop any pre-authorization frames (No Look-Behind G3).
         var effStart = startFrame
-        var effSamples = samples
+        var effSamples = samples[...]
         if authorizedPinned {
             let pktEnd = startFrame + UInt64(samples.count)
             if pktEnd <= authorizedStartFrame {
@@ -2360,43 +2496,44 @@ private final class LiveAudioState: @unchecked Sendable {
             if startFrame < authorizedStartFrame {
                 let skip = Int(authorizedStartFrame - startFrame)
                 effStart = authorizedStartFrame
-                effSamples = Array(samples.dropFirst(skip))
+                effSamples = samples.dropFirst(skip)
             }
         } else {
             authorizedStartFrame = startFrame
             authorizedPinned = true
         }
 
-        // 1. Maintain exact 16 kHz ring buffer timeline & record explicit gap ranges (dropped packets != speech).
-        if ring.isEmpty {
+        // 1. Maintain exact 16 kHz circular ring buffer timeline & record explicit gap ranges (dropped packets != speech).
+        if ringBuffer.isEmpty {
             ringStartFrame = effStart
         } else {
-            let expected = ringStartFrame + UInt64(ring.count)
+            let expected = ringStartFrame + UInt64(ringBuffer.count)
             if effStart > expected {
                 let gap = effStart - expected
                 gapRanges.append((start: expected, end: effStart))
                 if gap >= UInt64(maxSamples) {
-                    ring.removeAll(keepingCapacity: true)
+                    ringBuffer.clear()
                     ringStartFrame = effStart
                 } else {
-                    ring.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
+                    let gapEvicted = ringBuffer.appendZeros(Int(gap))
+                    ringStartFrame += UInt64(gapEvicted)
                 }
             } else if effStart < expected {
                 // Overlapping/duplicate packet: trim already-ingested prefix.
                 let overlap = Int(expected - effStart)
                 if overlap >= effSamples.count { return }
                 effStart = expected
-                effSamples = Array(effSamples.dropFirst(overlap))
+                effSamples = effSamples.dropFirst(overlap)
             }
         }
-        ring.append(contentsOf: effSamples)
-        if ring.count > maxSamples {
-            let trim = ring.count - maxSamples
-            ring.removeFirst(trim)
-            ringStartFrame += UInt64(trim)
+        let evicted = ringBuffer.append(effSamples)
+        if evicted > 0 {
+            ringStartFrame += UInt64(evicted)
         }
-        gapRanges.removeAll { $0.end <= ringStartFrame }
-        maxIngestedFrame = max(maxIngestedFrame, ringStartFrame + UInt64(ring.count))
+        if !gapRanges.isEmpty {
+            gapRanges.removeAll { $0.end <= ringStartFrame }
+        }
+        maxIngestedFrame = max(maxIngestedFrame, ringStartFrame + UInt64(ringBuffer.count))
 
         // 2. Maintain time-aligned 10 Hz LS-EEND masks asynchronously off the socket read loop.
         var maskStart = effStart
@@ -2419,10 +2556,10 @@ private final class LiveAudioState: @unchecked Sendable {
         } else if maskStart < masksFeedEndFrame {
             let overlap = Int(masksFeedEndFrame - maskStart)
             if overlap >= maskSamples.count {
-                maskSamples = []
+                maskSamples = samples[samples.endIndex...]
             } else {
                 maskStart = masksFeedEndFrame
-                maskSamples = Array(maskSamples.dropFirst(overlap))
+                maskSamples = maskSamples.dropFirst(overlap)
             }
         }
         if !maskSamples.isEmpty {
@@ -2468,7 +2605,7 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Advance O(1) 1:1 time-aligned ambient noise floor bounded strictly to the 45 s PCM ring (<= 454 steps).
         let initialFloorFrame = max(ringStartFrame, authorizedStartFrame)
-        let initialRingEnd = ringStartFrame + UInt64(ring.count)
+        let initialRingEnd = ringStartFrame + UInt64(ringBuffer.count)
         let minRingStep = Int((initialFloorFrame + 1599) / 1600)
         ambientAlignedStep = max(ambientAlignedStep, masksStartStep + 2, minRingStep)
         let maxAlignedMaskStep = masksStartStep + rawMasks.count - 2
@@ -2487,7 +2624,7 @@ private final class LiveAudioState: @unchecked Sendable {
             if smMask == 0 && !gapRanges.contains(where: { $0.start < stepEndFrame && $0.end > stepStartFrame }) {
                 let rLo = Int(stepStartFrame - ringStartFrame)
                 let rHi = Int(stepEndFrame - ringStartFrame)
-                let stepRMS = computeSliceRMS(ring[rLo..<rHi])
+                let stepRMS = ringBuffer.computeRMS(rLo, rHi)
                 if stepRMS >= 0.0001 && stepRMS <= 0.0045 {
                     if ambientStepCount == 0 {
                         ambientNoiseRMS = stepRMS
@@ -2579,7 +2716,7 @@ private final class LiveAudioState: @unchecked Sendable {
         }
 
         let floorFrame = max(ringStartFrame, authorizedStartFrame)
-        let ringEnd = ringStartFrame + UInt64(ring.count)
+        let ringEnd = ringStartFrame + UInt64(ringBuffer.count)
         let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
         guard hi > lo else { return (nil, .empty, currentEpoch, audioIncomplete, false, currentAmbient) }
@@ -2625,7 +2762,7 @@ private final class LiveAudioState: @unchecked Sendable {
 
         let iLo = Int(lo - ringStartFrame)
         let iHi = Int(hi - ringStartFrame)
-        return (Array(ring[iLo..<iHi]), summary, currentEpoch, false, false, currentAmbient)
+        return (ringBuffer.readSlice(iLo, iHi), summary, currentEpoch, false, false, currentAmbient)
     }
 }
 
