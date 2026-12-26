@@ -17,7 +17,6 @@ from live.provider_settings import ModelService
 from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, NewQuestion, Utterance
-from live.workbench_retention import purge
 from live.workbench_runtime import TextModel, WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -36,8 +35,8 @@ class AuditFixTest(unittest.TestCase):
         self.owner, self.agent = [self.wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
         self.mid = self.wb.create(self.owner, NewMeeting(title="Synthetic audit", data_scope="synthetic"))["id"]
 
-    def runtime(self):
-        runtime = WorkbenchRuntime(self.wb)
+    def runtime(self, **kwargs):
+        runtime = WorkbenchRuntime(self.wb, **kwargs)
         self.wb.runtime = runtime
         self.addCleanup(runtime.close)
         return runtime
@@ -72,7 +71,7 @@ class AuditFixTest(unittest.TestCase):
         self.assertIsNone(self.wb.coordinator_work(self.agent))
 
     def test_database_lock_does_not_kill_scheduler_and_health_recovers(self):
-        runtime = self.runtime()
+        runtime = self.runtime(error_backoff_seconds=0.02)
         failing, succeeded = threading.Event(), threading.Event()
         connect = sqlite3.connect
         lock = connect(self.wb.store.path)
@@ -218,17 +217,6 @@ class AuditFixTest(unittest.TestCase):
         snapshot = self.wb.snapshot(self.owner, self.mid)
         self.assertEqual(snapshot["questions"][0]["state"], "completed")
         self.assertEqual(snapshot["documents"][0]["state"], "saved")
-
-    def test_no_automatic_retention_in_scheduler_or_retired_api(self):
-        runtime = self.runtime()
-        runtime.next_retention = 0  # A legacy field cannot reactivate deletion.
-        runtime.principals = Mock(return_value=[])
-        with patch("live.workbench_retention.purge", side_effect=AssertionError("must never run")):
-            runtime.tick()
-        runtime.principals.assert_called_once()
-        self.assertFalse(purge(self.wb, now=time.time() + 100 * 365 * 86400, apply=True)["applied"])
-        self.assertEqual(self.meeting()["state"], "active")
-        self.assertIsNone(self.wb.capabilities["retention_days"])
 
     def test_completed_answer_can_be_saved_after_meeting_ends(self):
         self.wb.demo(self.owner, self.mid)

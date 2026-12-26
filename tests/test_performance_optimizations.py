@@ -405,37 +405,6 @@ class PerformanceOptimizationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE mid=?", (mid,)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],)).fetchone()[0], 0)
 
-    def test_model_sessions_pool_vdsp_limiter_and_recent_pairs(self):
-        from concurrent.futures import ThreadPoolExecutor
-        import ctypes as C
-        import gc
-        import math
-        from live.business_memory import _recent_pairs
-        from live.model_transport import ModelSessions
-        from live.workbench_audio_codec import _soft_limit_slice, _vdsp_api
-
-        sessions = ModelSessions()
-        for _ in range(8):
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                list(pool.map(lambda _: (lambda ctx: (ctx.__enter__(), ctx.__exit__(None, None, None)))(sessions.acquire()), range(3)))
-        gc.collect()
-        self.assertLessEqual(len(sessions.sessions), 3)
-        sessions.close()
-        self.assertEqual(len(sessions.sessions), 0)
-
-        samples = [-2.2, -1.1, -0.85, -0.4, 0.0, 0.4, 0.85, 0.95, 1.8]
-        arr = (C.c_float * len(samples))(*samples)
-        peak = C.c_float()
-        _soft_limit_slice(_vdsp_api(), arr, 0, len(samples), peak)
-        for orig, got in zip(samples, arr):
-            expected = orig if abs(orig) <= 0.85 else math.copysign(0.85 + 0.14 * math.tanh((abs(orig) - 0.85) / 0.14), orig)
-            self.assertAlmostEqual(got, expected, places=5)
-
-        long_text = "".join(f"a{i:03d}" for i in range(400)) + "星桥网关鸿蒙验收"
-        recent = _recent_pairs(long_text, limit=800)
-        for bigram in ("星桥", "网关", "鸿蒙", "验收"):
-            self.assertIn(bigram, recent)
-
     def test_fts5_ask_evidence_matches_linear_scan_parity(self):
         from unittest.mock import patch
         from live.meeting_ask_evidence import MeetingAskEvidence

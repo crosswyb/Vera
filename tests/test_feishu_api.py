@@ -73,6 +73,7 @@ class FeishuMeetingIntegration(unittest.TestCase):
     def test_local_saved_research_is_delivered_during_meeting(self):
         self.configure()
         worker = self.app.extensions['feishu_worker']
+        worker.poll_interval = 0.02
         worker.start()
         self.addCleanup(worker.close)
         meeting = self.wb.create(self.owner, NewMeeting(title='合成飞书验收', data_scope='synthetic'))

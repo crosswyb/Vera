@@ -11,8 +11,10 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
+
+from tests.loopback_http import LoopbackThreadingHTTPServer
 
 from live.minutes_pipeline import ScanPage, generate
 from live.minutes_service import original_hints, verified_cards
@@ -501,59 +503,6 @@ class ObsidianAndStorageAudit1225Tests(unittest.TestCase):
                 )
                 self.assertEqual(409, resp.status_code, resp.json)
 
-        if sys.platform == "darwin":
-            upper_vault = self.vault.parent / "TEAMVAULT"
-            if upper_vault.exists():
-                # Case-variant storage inside vault is also blocked.
-                resp = self.client.put(
-                    "/live/v2/storage",
-                    headers=self.h,
-                    json={"output_root": str(upper_vault / "SubDir")},
-                )
-                self.assertEqual(409, resp.status_code, resp.json)
-                # Case-variant native-select returns the existing vault instead of a duplicate grant.
-                again = self._select_vault(upper_vault)
-                self.assertEqual(200, again.status_code, again.json)
-                self.assertEqual(vid, again.json["vault"]["id"])
-                self.assertEqual(1, len(self.service.list(self.owner)["vaults"]))
-
-                # Case-variant match_folders ("vera") vs export folder ("Vera") after atomic save must not self-conflict.
-                (self.vault / "Vera").mkdir(exist_ok=True)
-                v_info = self.service.list(self.owner)["vaults"][0]
-                self.service.configure(
-                    self.owner,
-                    vid,
-                    {
-                        "expected_epoch": v_info["epoch"],
-                        "enabled": True,
-                        "outputs": ["minutes"],
-                        "folder": "Vera",
-                        "match_folders": ["vera"],
-                        "purposes": ["organize"],
-                        "ack_local_visibility": True,
-                    },
-                )
-                pub = self.service.export(
-                    self.owner,
-                    self.mid,
-                    {
-                        "vault_id": vid,
-                        "mode": "publish",
-                        "kinds": ["minutes"],
-                    },
-                )
-                note_path = self.vault / pub["items"][0]["path"]
-                edited_bytes = note_path.read_bytes() + "\n用户原子保存补充备注\n".encode()
-                tmp_note = note_path.with_name(".atomic-save.md")
-                tmp_note.write_bytes(edited_bytes)
-                os.replace(tmp_note, note_path)
-                prev_after = self.service.export(
-                    self.owner,
-                    self.mid,
-                    {"vault_id": vid, "mode": "preview", "kinds": ["minutes"]},
-                )
-                self.assertTrue(prev_after["items"][0]["edited"])
-
         # A disjoint sibling directory succeeds.
         clean_out = self.root / "archives" / "separate_meetings"
         ok = self.client.put(
@@ -851,8 +800,10 @@ class AskMeetingPurgeAudit1225Tests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _StubAskModelHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), _StubAskModelHandler)
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 

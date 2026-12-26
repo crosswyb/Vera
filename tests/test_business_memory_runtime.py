@@ -5,11 +5,11 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from live.workbench_contracts import NewMeeting, Utterance
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.workbench_runtime import WorkbenchRuntime, learning_spans
 from live_api import create_app
 from tests.test_workbench_ask_session import CaptureModel
@@ -25,9 +25,9 @@ FUTURE = "本批最终确认二百条只是预跑数据。会末决定标志。"
 class BusinessMemoryRuntimeTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.provider = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        self.provider = LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.provider.calls, self.provider.on_call = [], self.reply
-        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+        threading.Thread(target=self.provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.provider.server_close)
         self.addCleanup(self.provider.shutdown)
         self.enterContext(patch.dict(os.environ, {

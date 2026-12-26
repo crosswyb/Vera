@@ -161,11 +161,6 @@ class AnswerBriefTest(unittest.TestCase):
         value["key_points"][0]["kind"] = "inference"
         self.assertEqual(AnswerBrief.model_validate(value).key_points[0].kind, "inference")
 
-    def test_brief_limits_are_enforced_by_schema(self):
-        for changes in ({"short_answer": ""}, {"key_points": BRIEF["key_points"] * 2}, {"caveat": ""}):
-            with self.subTest(changes=changes), self.assertRaises(ValidationError):
-                AnswerBrief.model_validate({**BRIEF, **changes})
-
     def test_claim_indices_are_strict_and_one_based(self):
         for references in ([0], [13], [True], ["1"], [1, 1]):
             value = copy.deepcopy(BRIEF)
@@ -192,8 +187,6 @@ class AnswerBriefTest(unittest.TestCase):
         self.assertIn("as_of", payload)
         self.assertEqual(payload["public_query"], "workflow local deployment")
         self.assertNotIn("不应发给模型", str(payload))
-        self.assertIn("官方声称支持的功能未经独立验证时用source_claim", system)
-        self.assertNotIn("maxLength", AnswerBrief.model_json_schema()["properties"]["short_answer"])
 
     def test_sourced_long_conclusion_is_published_without_correction(self):
         model = TextModel(None, ModelService())

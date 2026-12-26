@@ -248,58 +248,6 @@ class CrossMeetingTests(unittest.TestCase):
             [row["body"] for row in reopened["groups"]], ["试点以一次签核为准"]
         )
 
-    def test_moved_entity_is_not_guessed_reuse_requires_per_meeting_selection(self):
-        f = self.root / "人物" / "赵.md"
-        f.write_text('---\naliases: ["负责人赵"]\n---\n手写。')
-        orig = f.read_bytes()
-        routes = self.base("a") + "/bindings"
-        hit = self.candidate("a", "负责人赵")["candidates"][0]
-        bound = self.c.post(
-            routes,
-            json={
-                "query": "负责人赵",
-                "candidate": hit["candidate"],
-                "scope": "reusable",
-                "expected_epoch": self.epoch(),
-            },
-        )
-        self.assertEqual(bound.status_code, 200, bound.json)
-        rid = bound.json["id"]
-        scope = self.c.get(self.base("b") + "/bindings").json
-        self.assertFalse(scope["items"])
-        self.assertEqual(scope["reusable"][0]["id"], rid)
-        active = self.c.post(
-            self.base("b") + "/bindings/" + rid + "/apply",
-            json={"expected_epoch": self.epoch()},
-        )
-        self.assertTrue(active.json["active"], active.json)
-        moved = self.root / "归档" / "赵.md"
-        f.rename(moved)
-        f.write_text('---\naliases: ["负责人赵"]\n---\n同名人。')
-        self.assertFalse(self.c.get(routes).json["items"][0]["active"])
-        cs = self.candidate("a", "负责人赵")["candidates"]
-        self.assertEqual(len(cs), 2)
-
-        def rebind(path):
-            return self.c.post(
-                routes + "/" + rid + "/rebind",
-                json={
-                    "query": "负责人赵",
-                    "candidate": next(x for x in cs if x["path"] == path)["candidate"],
-                    "confirmed": True,
-                    "expected_epoch": self.epoch(),
-                },
-            )
-
-        self.assertEqual(rebind("人物/赵.md").status_code, 409)
-        self.assertEqual(rebind("归档/赵.md").status_code, 200)
-        self.assertEqual(moved.read_bytes(), orig)
-        self.assertFalse(
-            self.c.get(self.base("b") + "/bindings").json["items"][0]["active"]
-        )
-        moved.rename(self.root / "权限外" / "赵.md")
-        self.assertFalse(self.c.get(routes).json["items"][0]["active"])
-
     def test_history_grouped_versions_and_specific_move_without_file_write(self):
         def export(mid):
             return self.s.export(

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,17 +9,55 @@ from unittest.mock import patch
 from tools import clean_worktrees
 
 
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "Vera Contributors",
+    "GIT_AUTHOR_EMAIL": "dev@vera.invalid",
+    "GIT_COMMITTER_NAME": "Vera Contributors",
+    "GIT_COMMITTER_EMAIL": "dev@vera.invalid",
+}
+
+
 def _git(cwd: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
         check=True,
+        env=_GIT_ENV,
     )
     return result.stdout.strip()
 
 
 class CleanWorktreesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="vera-cw-template-")
+        tpl = Path(cls._template_tmp.name).resolve()
+        cls._tpl_origin = tpl / "origin.git"
+        cls._tpl_main = tpl / "main"
+        subprocess.run(
+            ["/bin/sh", "-e", "-c", """
+git init --bare -q "$1"
+git init -q -b main "$2"
+git -C "$2" config user.name "Vera Contributors"
+git -C "$2" config user.email "dev@vera.invalid"
+git -C "$2" remote add origin "$1"
+printf '.build/\\n' > "$2/.gitignore"
+printf 'base\\n' > "$2/README.md"
+git -C "$2" add .gitignore README.md
+git -C "$2" commit -q -m "initial commit"
+git -C "$2" push -q -u origin main
+""", "--", str(cls._tpl_origin), str(cls._tpl_main)],
+            check=True,
+            capture_output=True,
+            env=_GIT_ENV,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
     def _init_workspace(self, root: Path) -> tuple[Path, Path, Path]:
         origin = root / "origin.git"
         main_dir = root / "main"
@@ -26,24 +65,13 @@ class CleanWorktreesTests(unittest.TestCase):
         tmp_root = root / "tmp"
         wt_root.mkdir()
         tmp_root.mkdir()
-
-        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-        subprocess.run(["git", "init", "-b", "main", str(main_dir)], check=True, capture_output=True)
-        _git(main_dir, "config", "user.name", "Vera Contributors")
-        _git(main_dir, "config", "user.email", "dev@vera.invalid")
-        _git(main_dir, "remote", "add", "origin", str(origin))
-
-        (main_dir / ".gitignore").write_text(".build/\n", encoding="utf-8")
-        (main_dir / "README.md").write_text("base\n", encoding="utf-8")
-        _git(main_dir, "add", ".gitignore", "README.md")
-        _git(main_dir, "commit", "-m", "initial commit")
-        _git(main_dir, "push", "-u", "origin", "main")
+        shutil.copytree(self._tpl_origin, origin)
+        shutil.copytree(self._tpl_main, main_dir)
+        _git(main_dir, "remote", "set-url", "origin", str(origin))
         return main_dir, wt_root, tmp_root
 
     def _add_worktree(self, main_dir: Path, target: Path, branch: str) -> Path:
-        _git(main_dir, "worktree", "add", "-b", branch, str(target), "origin/main")
-        _git(target, "config", "user.name", "Vera Contributors")
-        _git(target, "config", "user.email", "dev@vera.invalid")
+        _git(main_dir, "worktree", "add", "-q", "-b", branch, str(target), "origin/main")
         return target
 
     def test_scans_preserve_local_only_git_history_drafts_and_unproven_tmp(self):
@@ -100,61 +128,72 @@ class CleanWorktreesTests(unittest.TestCase):
             root = Path(td).resolve()
             main_dir, wt_root, tmp_root = self._init_workspace(root)
 
-            # 1. Merged & clean worktree (with ignored .build artifacts)
-            wt_merged = self._add_worktree(main_dir, wt_root / "merged-clean", "fix/merged-clean")
-            (wt_merged / "merged.txt").write_text("ok\n", encoding="utf-8")
-            _git(wt_merged, "add", "merged.txt")
-            _git(wt_merged, "commit", "-m", "merged clean change")
-            _git(main_dir, "merge", "--ff-only", "fix/merged-clean")
-            _git(main_dir, "push", "origin", "main")
+            # Set up all 5 registered worktree states + dirty orphan repo in one batched shell step.
+            wt_merged = wt_root / "merged-clean"
+            wt_dirty = wt_root / "merged-dirty"
+            wt_untracked = wt_root / "merged-untracked"
+            wt_unmerged = wt_root / "unmerged-clean"
+            wt_rebased = wt_root / "rebased-clean"
+            orphan_dirty = wt_root / "orphan-dirty-repo"
+            tmp_with_dirty_wt = tmp_root / "vera-active-sandbox"
+            wt_in_tmp = tmp_with_dirty_wt / "tree"
+            subprocess.run(
+                ["/bin/sh", "-e", "-c", """
+main_dir="$1"; wt_root="$2"; tmp_dirty_wt="$3"
+git -C "$main_dir" worktree add -q -b fix/merged-clean "$wt_root/merged-clean" origin/main
+printf 'ok\\n' > "$wt_root/merged-clean/merged.txt"
+git -C "$wt_root/merged-clean" add merged.txt
+git -C "$wt_root/merged-clean" commit -q -m "merged clean change"
+git -C "$main_dir" merge -q --ff-only fix/merged-clean
+git -C "$main_dir" push -q origin main
+
+git -C "$main_dir" worktree add -q -b fix/merged-dirty "$wt_root/merged-dirty" origin/main
+printf 'unsaved edit\\n' > "$wt_root/merged-dirty/README.md"
+
+git -C "$main_dir" worktree add -q -b fix/merged-untracked "$wt_root/merged-untracked" origin/main
+printf 'draft\\n' > "$wt_root/merged-untracked/notes.txt"
+
+git -C "$main_dir" worktree add -q -b feat/unmerged-clean "$wt_root/unmerged-clean" origin/main
+printf 'wip\\n' > "$wt_root/unmerged-clean/wip.txt"
+git -C "$wt_root/unmerged-clean" add wip.txt
+git -C "$wt_root/unmerged-clean" commit -q -m "unmerged feature"
+
+git -C "$main_dir" worktree add -q -b fix/rebased-clean "$wt_root/rebased-clean" origin/main
+printf 'cherry\\n' > "$wt_root/rebased-clean/cherry.txt"
+git -C "$wt_root/rebased-clean" add cherry.txt
+git -C "$wt_root/rebased-clean" commit -q -m "cherry picked fix"
+cherry_sha=$(git -C "$wt_root/rebased-clean" rev-parse HEAD)
+printf 'advance\\n' > "$main_dir/main_advance.txt"
+git -C "$main_dir" add main_advance.txt
+git -C "$main_dir" commit -q -m "advance main before cherry-pick"
+git -C "$main_dir" cherry-pick "$cherry_sha" >/dev/null
+git -C "$main_dir" push -q origin main
+
+git init -q "$wt_root/orphan-dirty-repo"
+printf 'print(1)\\n' > "$wt_root/orphan-dirty-repo/draft.py"
+
+mkdir -p "$(dirname "$tmp_dirty_wt")"
+git -C "$main_dir" worktree add -q -b fix/tmp-dirty "$tmp_dirty_wt" origin/main
+printf 'dirty inside tmp\\n' > "$tmp_dirty_wt/README.md"
+""", "--", str(main_dir), str(wt_root), str(wt_in_tmp)],
+                check=True,
+                capture_output=True,
+                env=_GIT_ENV,
+            )
+
             ignored_build = wt_merged / ".build"
             ignored_build.mkdir()
             (ignored_build / "cache.bin").write_bytes(b"0" * 1024)
 
-            # 2. Merged but tracked dirty worktree
-            wt_dirty = self._add_worktree(main_dir, wt_root / "merged-dirty", "fix/merged-dirty")
-            (wt_dirty / "README.md").write_text("unsaved edit\n", encoding="utf-8")
-
-            # 3. Merged but untracked file worktree
-            wt_untracked = self._add_worktree(main_dir, wt_root / "merged-untracked", "fix/merged-untracked")
-            (wt_untracked / "notes.txt").write_text("draft\n", encoding="utf-8")
-
-            # 4. Unmerged clean worktree
-            wt_unmerged = self._add_worktree(main_dir, wt_root / "unmerged-clean", "feat/unmerged-clean")
-            (wt_unmerged / "wip.txt").write_text("wip\n", encoding="utf-8")
-            _git(wt_unmerged, "add", "wip.txt")
-            _git(wt_unmerged, "commit", "-m", "unmerged feature")
-
-            # 5. Rebased/cherry-picked clean worktree (diverged main + cherry-pick -> different SHA, same patch)
-            wt_rebased = self._add_worktree(main_dir, wt_root / "rebased-clean", "fix/rebased-clean")
-            (wt_rebased / "cherry.txt").write_text("cherry\n", encoding="utf-8")
-            _git(wt_rebased, "add", "cherry.txt")
-            _git(wt_rebased, "commit", "-m", "cherry picked fix")
-            cherry_sha = _git(wt_rebased, "rev-parse", "HEAD")
-            (main_dir / "main_advance.txt").write_text("advance\n", encoding="utf-8")
-            _git(main_dir, "add", "main_advance.txt")
-            _git(main_dir, "commit", "-m", "advance main before cherry-pick")
-            _git(main_dir, "cherry-pick", cherry_sha)
-            _git(main_dir, "push", "origin", "main")
-
-            # 6. Orphan directory under wt/ (clean) + dirty orphan git repo
+            # 6. Orphan directory under wt/ (clean)
             orphan_clean = wt_root / "orphan-qa"
             orphan_clean.mkdir()
             (orphan_clean / "log.txt").write_text("old log\n", encoding="utf-8")
-
-            orphan_dirty = wt_root / "orphan-dirty-repo"
-            subprocess.run(["git", "init", str(orphan_dirty)], check=True, capture_output=True)
-            (orphan_dirty / "draft.py").write_text("print(1)\n", encoding="utf-8")
 
             # 7. Prefix alone proves neither temporary ownership nor safe removal.
             tmp_plain = tmp_root / "vera-old-qa"
             tmp_plain.mkdir()
             (tmp_plain / "out.bin").write_bytes(b"1" * 512)
-
-            tmp_with_dirty_wt = tmp_root / "vera-active-sandbox"
-            tmp_with_dirty_wt.mkdir()
-            wt_in_tmp = self._add_worktree(main_dir, tmp_with_dirty_wt / "tree", "fix/tmp-dirty")
-            (wt_in_tmp / "README.md").write_text("dirty inside tmp\n", encoding="utf-8")
 
             # Dry-run must leave everything intact
             dry = clean_worktrees.run_cleanup(

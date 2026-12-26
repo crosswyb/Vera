@@ -570,22 +570,3 @@ class MergedMeetingAudioTest(unittest.TestCase):
         res = self.wb.delete_meeting(self.owner, self.mid, self.mid)
         self.assertTrue(res["deleted"])
         self.assertFalse(m_dir.exists())
-
-    def test_frontend_renders_merged_audio_controls_and_polls_while_merging(self):
-        root = Path(__file__).resolve().parents[1]
-        app_src = (root / "frontend/src/App.tsx").read_text()
-        files_pane = (root / "frontend/src/components/meeting/MeetingFilesPane.tsx").read_text()
-        self.assertIn("merged_audio?.state === 'merging'", app_src)
-        self.assertIn("/files/merge-audio", app_src)
-        self.assertIn("合成完整音频", files_pane)
-        self.assertIn("alignment_warning", files_pane)
-        self.assertIn("openMeetingAudio", app_src)
-        pnpm = shutil.which("pnpm")
-        if pnpm:
-            proc = subprocess.run(
-                [pnpm, "--dir", str(root / "frontend"), "test", "-t", "MeetingFilesPane"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

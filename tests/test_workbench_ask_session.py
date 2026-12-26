@@ -7,11 +7,12 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
 from live.workbench_contracts import NewMeeting, Utterance
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.workbench_runtime import WorkbenchRuntime
 from live_api import create_app
 
@@ -47,10 +48,10 @@ class AskIntegration(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        provider = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        provider = LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         self.provider = provider
         provider.calls, provider.on_call = [], None
-        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(provider.server_close)
         self.addCleanup(provider.shutdown)
         self.addCleanup(patch.stopall)
@@ -145,9 +146,9 @@ class AskIntegration(unittest.TestCase):
         self.assertEqual(len(self.provider.calls), 2)
 
     def test_selected_alternative_contacts_only_its_actual_service(self):
-        alternative = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        alternative = LoopbackThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
         alternative.calls, alternative.payloads, alternative.on_call = [], [], None
-        threading.Thread(target=alternative.serve_forever, daemon=True).start()
+        threading.Thread(target=alternative.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(alternative.server_close)
         self.addCleanup(alternative.shutdown)
         settings = self.app.extensions["workbench_settings"]

@@ -6,11 +6,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
 from live.model_budget import ModelBudget
+from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.provider_settings import ModelService
 from live.source_reader import Researcher
 from live.store import LiveError
@@ -336,9 +337,9 @@ class DetectionCapacityTest(unittest.TestCase):
                 with mutex:
                     counters["active"] -= 1
                     counters["background"] -= int(name != "live")
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Provider)
         server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as folder:
                 model = TextModel(ModelBudget(Path(folder) / "budget.sqlite3", limit="unlimited"),

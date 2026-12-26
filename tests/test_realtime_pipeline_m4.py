@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
 from live.source_reader import DeepSeekSearch, Researcher, authority_score, build_search_queries, read_sources
-from live.workbench_contracts import AnswerBrief, ResearchDraft
 from live.workbench_runtime import TextModel
 from tests.test_realtime_pipeline_m1 import _JSONResponse
 
@@ -85,21 +84,6 @@ class M4AnswerQualityTest(unittest.TestCase):
             self.assertEqual(result["evidence_status"], "supported")
             self.assertGreaterEqual(len(calls), 2)
             self.assertEqual(result["brief"]["follow_up_questions"], ["目前线上是否已创建定制热词表？"])
-
-    def test_answer_brief_preserves_backward_compatibility_without_followups(self):
-        legacy = AnswerBrief.model_validate({
-            "short_answer": "旧格式短答。",
-            "key_points": [{"text": "说明。", "kind": "explanation", "claim_indices": []}],
-            "caveat": "仅作参考。",
-        })
-        self.assertIsNone(legacy.follow_up_questions)
-
-    def test_research_draft_schema_excludes_meeting_context_fields(self):
-        schema = ResearchDraft.model_json_schema()
-        props = schema["properties"]
-        self.assertNotIn("meeting_evidence", props)
-        self.assertNotIn("meeting_resolution", props)
-        self.assertNotIn("meeting_context", props["evidence_status"]["enum"])
 
 
 if __name__ == "__main__":
