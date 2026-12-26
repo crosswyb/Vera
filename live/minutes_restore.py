@@ -450,10 +450,28 @@ class MinutesFence(SpeakerRestoreFence):
             WHEN OLD.kind IN ('wb_voice_local_profile','wb_speaker_stable_window')
             BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
         )
+        # V4 additive triggers cover sidecar speaker undo & live-segment overlay rows.
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_insert_v4 AFTER INSERT ON records
+            WHEN NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_update_v4 AFTER UPDATE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+              OR NEW.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
+        db.execute(
+            """CREATE TRIGGER IF NOT EXISTS wm_guard_ref_delete_v4 AFTER DELETE ON records
+            WHEN OLD.kind IN ('wb_voice_local_undo','wb_voice_local_live_seg')
+            BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"""
+        )
         existing_tables = {
             row[0]
             for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance')"
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('wb_local_material','wb_local_material_maintenance','wb_local_passage_meta')"
             )
         }
         if "wb_local_material" in existing_tables:
@@ -467,6 +485,12 @@ class MinutesFence(SpeakerRestoreFence):
                 "CREATE TRIGGER IF NOT EXISTS wm_guard_local_material_maint_update AFTER UPDATE ON wb_local_material_maintenance"
                 " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
             )
+        if "wb_local_passage_meta" in existing_tables:
+            for ev in ("update", "delete"):
+                db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS wm_guard_local_passage_meta_{ev} AFTER {ev} ON wb_local_passage_meta"
+                    " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
+                )
 
     def begin(self, db):
         active = getattr(self._local, "active", None)

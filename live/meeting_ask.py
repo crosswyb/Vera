@@ -52,7 +52,7 @@ def _close_session_pools(lock, pools):
         items = list(pools.values())
         pools.clear()
     for pool in items:
-        pool.close()
+        pool.retire()
 _LABEL_OPENERS = set("《「【\"'")
 _LABEL_CLOSERS = set("》」】\"'")
 
@@ -228,7 +228,7 @@ class MeetingAsk:
             hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
         )
 
-    def _pooled_sessions(self, config):
+    def _pooled_sessions(self, config, *, borrow=False):
         key = self._session_pool_key(config)
         evicted = []
         with self._model_sessions_lock:
@@ -241,18 +241,21 @@ class MeetingAsk:
                     evicted.append(old)
             else:
                 self._model_sessions.move_to_end(key)
+            if borrow:
+                pool.borrow()
         for old in evicted:
-            old.close()
+            old.retire()
         return pool
 
     def _build_temporary_model(self, budget, config):
         model = TextModel(budget, config)
         if isinstance(getattr(model, "sessions", None), ModelSessions):
             discarded = model.sessions
-            model.sessions = self._pooled_sessions(config)
+            pool = self._pooled_sessions(config, borrow=True)
+            model.sessions = pool
             discarded.close()
-            return model, False
-        return model, True
+            return model, pool.release
+        return model, model.close
 
     def close(self):
         _close_session_pools(self._model_sessions_lock, self._model_sessions)
@@ -1196,15 +1199,15 @@ class MeetingAsk:
             if runtime_model.config != turn.model_config:
                 model, close_model = self._build_temporary_model(runtime_model.budget, turn.model_config)
             else:
-                model, close_model = runtime_model, False
-        def check():
-            with self.settings.lock, self.lock, self.store.transaction() as db:
-                self._check(db, principal, session, turn)
-        # No internal card IDs, titles, support excerpts, transcripts or earlier turns leave here.
-        content = {"question": turn.question, "cards": [
-            {"id": i, "rule": card["text"], "scope": card["scope"], "effective_on": card["effective_on"]}
-            for i, card in enumerate(selection["cards"], 1)]}
+                model, close_model = runtime_model, None
         try:
+            def check():
+                with self.settings.lock, self.lock, self.store.transaction() as db:
+                    self._check(db, principal, session, turn)
+            # No internal card IDs, titles, support excerpts, transcripts or earlier turns leave here.
+            content = {"question": turn.question, "cards": [
+                {"id": i, "rule": card["text"], "scope": card["scope"], "effective_on": card["effective_on"]}
+                for i, card in enumerate(selection["cards"], 1)]}
             reply = model.ask_from_artifacts(content, request_id=turn.id, before_request=check, before_dispatch=check)
         except OutcomeUnknown:
             raise LiveError("模型请求结果未知，可以手动重新提问。", 502) from None
@@ -1213,7 +1216,9 @@ class MeetingAsk:
         except (OutputValidationError, ValueError, RuntimeError, ModelHTTPError):
             raise LiveError("模型未返回有效的成品记忆依据，请手动重新提问。", 502) from None
         finally:
-            if close_model:
+            if callable(close_model):
+                close_model()
+            elif close_model:
                 model.close()
         with self.settings.lock, self.lock, self.store.transaction() as db:
             self._check(db, principal, session, turn)
@@ -1678,99 +1683,99 @@ class MeetingAsk:
             self._check_model_config(turn)
             runtime_model = getattr(getattr(self.wb, "runtime", None), "model", None)
             if turn.model_config is None or runtime_model and runtime_model.config == turn.model_config:
-                model, close_model = self._model(), False
+                model, close_model = self._model(), None
             else:
                 budget = runtime_model.budget if runtime_model else ModelBudget(
                     limit=self.wb.capabilities.get("model_request_limit") if
                     self.wb.capabilities.get("model_request_limit") is not None else "unlimited")
                 model, close_model = self._build_temporary_model(budget, turn.model_config)
 
-        def check(*, dispatch=False):
-            with self.settings.lock, self.lock, self.store.transaction() as db:
-                if turn.model_config is None:
-                    require(self._model() is model, "文字模型配置已变更，请重新提问", 409)
-                self._check(db, principal, session, turn)
-                if dispatch:
-                    for source in [*turn.citations, *turn.dependencies]:
-                        turn.provenance[self._source_key(source)] = source
-
-        if session.durable and not turn.replay and len(turn.source_ids) > 1:
-            meeting_order = {}
-            for source in turn.citations:
-                mid = source["meeting_id"]
-                if mid not in meeting_order:
-                    meeting_order[mid] = (source.get("created_at") or 0, mid)
-            turn.citations.sort(key=lambda source: meeting_order[source["meeting_id"]])
-
-        def run():
-            with self.settings.lock, self.lock, self.store.transaction() as db:
-                self._check(db, principal, session, turn)
-                preferences = self.wb.memory_preferences.model_preferences(
-                    db, principal["project_id"], "answer", [turn.question, *(s["text"] for s in turn.citations)])
-                if not turn.replay:
-                    corrected_terms = self.wb.business_memory.ask_corrected_terms(
-                        db, principal["project_id"], turn.recipient, turn.citations)
-                    if corrected_terms:
-                        existing = preferences.setdefault("preferred_terms", [])
-                        seen_mentioned = {item["mentioned_as"] for item in existing}
-                        for term in corrected_terms:
-                            if term["mentioned_as"] not in seen_mentioned:
-                                seen_mentioned.add(term["mentioned_as"])
-                                existing.append(term)
-            utterances = [{"id": i, "quote": source["text"]}
-                          for i, source in enumerate(turn.citations, start=1)]
-            label_to_title = {}
-            label_to_mid = {}
-            if session.durable:
-                scope = "限定会议" if len(turn.source_ids) == 1 else "多场会议"
-                labels = {}
-                needs_date = bool(
-                    re.search(r"日期|哪天|什么时候|何时|几月|几号|上周|本周|下周|昨天|今天|明天", turn.question)
-                    or _meeting_date(turn.question)
-                )
-                title_counts = {}
-                if not turn.replay:
-                    for mid_title in {s["meeting_id"]: s.get("title") or "" for s in turn.citations}.values():
-                        if mid_title:
-                            title_counts[mid_title] = title_counts.get(mid_title, 0) + 1
-                for utterance, source in zip(utterances, turn.citations):
-                    if turn.replay:
-                        utterance.update(turn.replay.meeting_label(source))
-                    else:
-                        label = labels.setdefault(source["meeting_id"], f"会议{len(labels) + 1}")
-                        utterance["source_label"] = label
-                        label_to_mid[label] = source["meeting_id"]
-                        title = source.get("title") or ""
-                        if title:
-                            label_to_title[label] = (
-                                f"{title}（{source['date']}）"
-                                if title_counts.get(title, 0) > 1 and source.get("date")
-                                else title
-                            )
-                        if source["title"] and (source["title"] in turn.question or _named_meeting(turn.question, source["title"])):
-                            utterance["meeting_title"] = source["title"]
-                        if needs_date:
-                            utterance["meeting_date"] = source["date"]
-            else:
-                scope = "本场" if turn.source == session.origin else "已选往期会议"
-            if turn.replay and turn.replay.dataset.scope == "real":
-                # User-defined names are useful for local retrieval. Only the
-                # frozen archive and public writing options may leave this replay.
-                preferences.pop("preferred_terms", None)
-            content = {"question": turn.question, "scope": scope, "utterances": utterances, **preferences}
-            if turn.context:
-                content["previous_turns"] = turn.context
-            if session.durable and turn.model_topic:
-                content["topic_from_user"] = turn.model_topic
-            elif not session.durable and turn.source != session.origin and turn.topic:
-                content["topic_from_user"] = turn.topic
-            reply = model.ask_from_meeting(content, request_id=turn.id, before_request=check,
-                                           before_dispatch=lambda: check(dispatch=True),
-                                           **({"observe_dispatch": lambda size: turn.replay.observe_dispatch(
-                                               size, turn.citations, turn.replay_hints)} if turn.replay else {}))
-            return reply, label_to_title, label_to_mid
-
         try:
+            def check(*, dispatch=False):
+                with self.settings.lock, self.lock, self.store.transaction() as db:
+                    if turn.model_config is None:
+                        require(self._model() is model, "文字模型配置已变更，请重新提问", 409)
+                    self._check(db, principal, session, turn)
+                    if dispatch:
+                        for source in [*turn.citations, *turn.dependencies]:
+                            turn.provenance[self._source_key(source)] = source
+
+            if session.durable and not turn.replay and len(turn.source_ids) > 1:
+                meeting_order = {}
+                for source in turn.citations:
+                    mid = source["meeting_id"]
+                    if mid not in meeting_order:
+                        meeting_order[mid] = (source.get("created_at") or 0, mid)
+                turn.citations.sort(key=lambda source: meeting_order[source["meeting_id"]])
+
+            def run():
+                with self.settings.lock, self.lock, self.store.transaction() as db:
+                    self._check(db, principal, session, turn)
+                    preferences = self.wb.memory_preferences.model_preferences(
+                        db, principal["project_id"], "answer", [turn.question, *(s["text"] for s in turn.citations)])
+                    if not turn.replay:
+                        corrected_terms = self.wb.business_memory.ask_corrected_terms(
+                            db, principal["project_id"], turn.recipient, turn.citations)
+                        if corrected_terms:
+                            existing = preferences.setdefault("preferred_terms", [])
+                            seen_mentioned = {item["mentioned_as"] for item in existing}
+                            for term in corrected_terms:
+                                if term["mentioned_as"] not in seen_mentioned:
+                                    seen_mentioned.add(term["mentioned_as"])
+                                    existing.append(term)
+                utterances = [{"id": i, "quote": source["text"]}
+                              for i, source in enumerate(turn.citations, start=1)]
+                label_to_title = {}
+                label_to_mid = {}
+                if session.durable:
+                    scope = "限定会议" if len(turn.source_ids) == 1 else "多场会议"
+                    labels = {}
+                    needs_date = bool(
+                        re.search(r"日期|哪天|什么时候|何时|几月|几号|上周|本周|下周|昨天|今天|明天", turn.question)
+                        or _meeting_date(turn.question)
+                    )
+                    title_counts = {}
+                    if not turn.replay:
+                        for mid_title in {s["meeting_id"]: s.get("title") or "" for s in turn.citations}.values():
+                            if mid_title:
+                                title_counts[mid_title] = title_counts.get(mid_title, 0) + 1
+                    for utterance, source in zip(utterances, turn.citations):
+                        if turn.replay:
+                            utterance.update(turn.replay.meeting_label(source))
+                        else:
+                            label = labels.setdefault(source["meeting_id"], f"会议{len(labels) + 1}")
+                            utterance["source_label"] = label
+                            label_to_mid[label] = source["meeting_id"]
+                            title = source.get("title") or ""
+                            if title:
+                                label_to_title[label] = (
+                                    f"{title}（{source['date']}）"
+                                    if title_counts.get(title, 0) > 1 and source.get("date")
+                                    else title
+                                )
+                            if source["title"] and (source["title"] in turn.question or _named_meeting(turn.question, source["title"])):
+                                utterance["meeting_title"] = source["title"]
+                            if needs_date:
+                                utterance["meeting_date"] = source["date"]
+                else:
+                    scope = "本场" if turn.source == session.origin else "已选往期会议"
+                if turn.replay and turn.replay.dataset.scope == "real":
+                    # User-defined names are useful for local retrieval. Only the
+                    # frozen archive and public writing options may leave this replay.
+                    preferences.pop("preferred_terms", None)
+                content = {"question": turn.question, "scope": scope, "utterances": utterances, **preferences}
+                if turn.context:
+                    content["previous_turns"] = turn.context
+                if session.durable and turn.model_topic:
+                    content["topic_from_user"] = turn.model_topic
+                elif not session.durable and turn.source != session.origin and turn.topic:
+                    content["topic_from_user"] = turn.topic
+                reply = model.ask_from_meeting(content, request_id=turn.id, before_request=check,
+                                               before_dispatch=lambda: check(dispatch=True),
+                                               **({"observe_dispatch": lambda size: turn.replay.observe_dispatch(
+                                                   size, turn.citations, turn.replay_hints)} if turn.replay else {}))
+                return reply, label_to_title, label_to_mid
+
             reply, label_to_title, label_to_mid = run()
             if session.durable:
                 expand = turn.source and turn.source == turn.scope and turn.authorized_sources[turn.source]["mode"] == "meeting"
@@ -1794,7 +1799,9 @@ class MeetingAsk:
         except (ModelHTTPError, ValueError, RuntimeError):
             raise LiveError("文字模型未能给出有效回答。请检查模型连接和额度，再手动重试", 502) from None
         finally:
-            if close_model:
+            if callable(close_model):
+                close_model()
+            elif close_model:
                 model.close()
 
         with self.settings.lock, self.lock, self.store.transaction() as db:

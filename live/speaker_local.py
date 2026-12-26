@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -34,6 +36,18 @@ from live.contracts import Contract
 from live.recording_archive import audio_file_identity, merged_audio_fallback_track, same_persisted_identity
 from live.speaker_attribution import LOCAL_CLIENTS, _get
 from live.store import LiveError, require
+
+_LOG = logging.getLogger(__name__)
+
+
+def _is_readonly_sqlite_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    readonly_code = getattr(sqlite3, "SQLITE_READONLY", 8)
+    if code is not None and (code == readonly_code or (code & 0xFF) == readonly_code):
+        return True
+    return "readonly" in str(exc).lower()
 
 SETTINGS_KIND = "wb_voice_local_settings"
 MEETING_KIND = "wb_voice_local_meeting"
@@ -180,11 +194,19 @@ def _intervals_overlap(
     degen: list[tuple[int, int]],
     s1: int,
     e1: int,
+    raw_valid: list[tuple[int, int]] | None = None,
 ) -> bool:
     if starts:
         idx = bisect_left(ends, s1 + 1)
         if idx < len(starts) and starts[idx] < e1:
-            return True
+            if s1 <= e1:
+                return True
+            if raw_valid is not None:
+                for s2, e2 in raw_valid:
+                    if s2 >= e1:
+                        break
+                    if s1 < e2:
+                        return True
     if degen:
         for s2, e2 in degen:
             if s2 < e1 and s1 < e2:
@@ -589,6 +611,7 @@ class SpeakerLocalService:
         self._vault_health: dict[tuple[str, str], dict] = {}
         self._cache_lock = threading.Lock()
         self._cache_version = -1
+        self._cache_data_version = -1
         self._sample_cohort_cache: dict[tuple[str, str], dict] = {}
         self._ensure_indexes()
 
@@ -606,6 +629,9 @@ class SpeakerLocalService:
                         "AND name IN ('idx_spk_active_mtgs', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
                     )
                 }
+                has_cascade_trg = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_spk_meeting_del_cascade'"
+                ).fetchone() is not None
                 has_stat1 = db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
                 ).fetchone() is not None
@@ -620,7 +646,7 @@ class SpeakerLocalService:
                     if has_stat1
                     else needed
                 )
-            if needed <= existing and (not has_stat1 or needed <= analyzed):
+            if needed <= existing and has_cascade_trg and (not has_stat1 or needed <= analyzed):
                 return
             with store.transaction() as db:
                 db.execute(
@@ -644,10 +670,24 @@ class SpeakerLocalService:
                        WHERE kind='wb_voice_local_profile'
                          AND json_extract(data, '$.state') != 'forgotten'"""
                 )
+                # Pure SQL cascade delete trigger preserves sidecar cleanup even when
+                # an older N-1 binary deletes wb_voice_local_meeting directly.
+                db.execute(
+                    """CREATE TRIGGER IF NOT EXISTS trg_spk_meeting_del_cascade
+                       AFTER DELETE ON records WHEN OLD.kind='wb_voice_local_meeting'
+                       BEGIN
+                         DELETE FROM records WHERE kind='wb_voice_local_undo' AND id=OLD.id;
+                         DELETE FROM records WHERE kind='wb_voice_local_live_seg'
+                           AND id >= OLD.id || ':' AND id < OLD.id || ';';
+                       END"""
+                )
                 for idx_name in ("idx_spk_active_mtgs", "idx_spk_sample_state", "idx_spk_active_profiles"):
                     db.execute(f"ANALYZE {idx_name}")
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            if not _is_readonly_sqlite_error(exc):
+                _LOG.warning("speaker_local._ensure_indexes failed: %s", exc)
+        except Exception as exc:
+            _LOG.warning("speaker_local._ensure_indexes failed: %s", exc)
 
     def _owner_member(self, db, actor: dict) -> dict:
         member = _get(db, "member", actor["id"])
@@ -738,6 +778,8 @@ class SpeakerLocalService:
                     if mstate.get("group_suggestions"):
                         mstate["group_suggestions"] = {}
                         dirty = True
+                    if self._scrub_undo_suggestions_in(db, mstate, None):
+                        dirty = True
                     if dirty:
                         mstate["version"] = int(mstate.get("version", 0)) + 1
                         self.wb.store._put(db, MEETING_KIND, mid, mstate)
@@ -747,8 +789,13 @@ class SpeakerLocalService:
             elif not change.live_suggestions_enabled:
                 for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
                     mstate = self._ensure_schema_v3(db, mstate, persist=False)
+                    dirty = False
                     if mstate.get("group_suggestions"):
                         mstate["group_suggestions"] = {}
+                        dirty = True
+                    if self._scrub_undo_suggestions_in(db, mstate, None):
+                        dirty = True
+                    if dirty:
                         mstate["version"] = int(mstate.get("version", 0)) + 1
                         self.wb.store._put(db, MEETING_KIND, mid, mstate)
             return updated
@@ -805,6 +852,28 @@ class SpeakerLocalService:
             if dirty:
                 mstate["version"] = int(mstate.get("version", 0)) + 1
                 self.wb.store._put(db, MEETING_KIND, mid, mstate)
+        # Sweep orphan sidecar rows whose parent wb_voice_local_meeting record no longer exists.
+        db.execute(
+            """DELETE FROM records WHERE kind=?
+               AND NOT EXISTS (
+                   SELECT 1 FROM records AS m
+                   WHERE m.kind=? AND m.id=records.id
+               )""",
+            (UNDO_KIND, MEETING_KIND),
+        )
+        db.execute(
+            """DELETE FROM records WHERE kind=?
+               AND NOT EXISTS (
+                   SELECT 1 FROM records AS m
+                   WHERE m.kind=?
+                     AND m.id=coalesce(
+                         json_extract(records.data, '$.meeting_id'),
+                         CASE WHEN instr(records.id, ':') > 1
+                              THEN substr(records.id, 1, instr(records.id, ':') - 1) END
+                     )
+               )""",
+            (LIVE_SEG_KIND, MEETING_KIND),
+        )
 
     def _meeting(self, db, project_id: str, mid: str) -> dict:
         meeting = _get(db, "wb_meeting", mid)
@@ -1166,39 +1235,58 @@ class SpeakerLocalService:
         if db is not None and mstate.get("meeting_id"):
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (UNDO_KIND, mstate["meeting_id"]))
 
-    def _scrub_undo_suggestions_in(self, db, mstate: dict, groups_to_scrub: set[str]) -> None:
-        if not groups_to_scrub:
-            return
+    def _scrub_undo_suggestions_in(self, db, mstate: dict, groups_to_scrub: set[str] | None) -> bool:
+        if groups_to_scrub is not None and not groups_to_scrub:
+            return False
+        changed = False
         for snap in mstate.get("history") or ():
             suggs = snap.get("group_suggestions")
-            if isinstance(suggs, dict):
-                for g in groups_to_scrub:
-                    suggs.pop(g, None)
+            if isinstance(suggs, dict) and suggs:
+                if groups_to_scrub is None:
+                    suggs.clear()
+                    changed = True
+                else:
+                    for g in groups_to_scrub:
+                        if g in suggs:
+                            del suggs[g]
+                            changed = True
         meta = mstate.get("undo_meta")
-        if db is None or not (meta and meta.get("count")):
-            return
+        if db is None or not mstate.get("meeting_id"):
+            return changed
+        if groups_to_scrub is not None and not (meta and meta.get("count")):
+            return changed
         row = _get(db, UNDO_KIND, mstate["meeting_id"])
         if not row or row.get("project_id") != mstate.get("project_id"):
-            return
+            return changed
         entries = row.get("entries") or []
         dirty = False
         for entry in entries:
             if entry.get("format") == "delta_v1":
                 put_suggs = (entry.get("put") or {}).get("group_suggestions")
-                if isinstance(put_suggs, dict):
-                    for g in groups_to_scrub:
-                        if g in put_suggs:
-                            del put_suggs[g]
-                            dirty = True
+                if isinstance(put_suggs, dict) and put_suggs:
+                    if groups_to_scrub is None:
+                        put_suggs.clear()
+                        dirty = True
+                    else:
+                        for g in groups_to_scrub:
+                            if g in put_suggs:
+                                del put_suggs[g]
+                                dirty = True
             else:
                 suggs = entry.get("group_suggestions")
-                if isinstance(suggs, dict):
-                    for g in groups_to_scrub:
-                        if g in suggs:
-                            del suggs[g]
-                            dirty = True
+                if isinstance(suggs, dict) and suggs:
+                    if groups_to_scrub is None:
+                        suggs.clear()
+                        dirty = True
+                    else:
+                        for g in groups_to_scrub:
+                            if g in suggs:
+                                del suggs[g]
+                                dirty = True
         if dirty:
             self.wb.store._put(db, UNDO_KIND, mstate["meeting_id"], row)
+            changed = True
+        return changed
 
     def _meeting_state_in(
         self,
@@ -1484,19 +1572,28 @@ class SpeakerLocalService:
     @staticmethod
     def _build_cross_source_overlap_index(
         all_segs: list[dict],
-    ) -> dict[str, dict[object, tuple[list[int], list[int], list[tuple[int, int]]]]]:
-        raw_by_ep_src: dict[str, dict[object, list[tuple[int, int]]]] = {}
+    ) -> dict[str, dict[object, tuple[list[int], list[int], list[tuple[int, int]], list[tuple[int, int]], set[object], list[tuple[int, int, object]]]]]:
+        raw_by_ep_src: dict[str, dict[object, list[tuple[int, int, object]]]] = {}
         for seg in all_segs:
             ep = seg.get("capture_epoch")
             if not ep:
                 continue
             s = seg.get("audio_start_ms")
             e = seg.get("audio_end_ms")
-            if isinstance(s, int) and isinstance(e, int):
-                raw_by_ep_src.setdefault(ep, {}).setdefault(seg.get("source"), []).append((s, e))
-        index: dict[str, dict[object, tuple[list[int], list[int], list[tuple[int, int]]]]] = {}
+            if type(s) is int and type(e) is int:
+                raw_by_ep_src.setdefault(ep, {}).setdefault(seg.get("source"), []).append(
+                    (s, e, seg.get("segment_id"))
+                )
+        index: dict[str, dict[object, tuple[list[int], list[int], list[tuple[int, int]], list[tuple[int, int]], set[object], list[tuple[int, int, object]]]]] = {}
         for ep, src_map in raw_by_ep_src.items():
-            index[ep] = {src: _merge_sorted_intervals(ivs) for src, ivs in src_map.items()}
+            ep_entry = {}
+            for src, items in src_map.items():
+                ivs = [(s, e) for s, e, _ in items]
+                starts, ends, degen = _merge_sorted_intervals(ivs)
+                raw_valid = sorted((s, e) for s, e in ivs if s < e)
+                sids_set = {sid for _, _, sid in items}
+                ep_entry[src] = (starts, ends, degen, raw_valid, sids_set, items)
+            index[ep] = ep_entry
         return index
 
     @staticmethod
@@ -1505,15 +1602,21 @@ class SpeakerLocalService:
         e1 = seg.get("audio_end_ms")
         epoch = seg.get("capture_epoch")
         source = seg.get("source")
-        if not isinstance(s1, int) or not isinstance(e1, int) or not epoch or not source:
+        sid = seg.get("segment_id")
+        if type(s1) is not int or type(e1) is not int or not epoch or not source:
             return False
         src_map = overlap_index.get(epoch)
         if not src_map:
             return False
-        for other_src, (starts, ends, degen) in src_map.items():
+        for other_src, (starts, ends, degen, raw_valid, sids_set, items) in src_map.items():
             if other_src == source:
                 continue
-            if _intervals_overlap(starts, ends, degen, s1, e1):
+            if sid in sids_set:
+                for s2, e2, other_sid in items:
+                    if other_sid != sid and s2 < e1 and s1 < e2:
+                        return True
+                continue
+            if _intervals_overlap(starts, ends, degen, s1, e1, raw_valid):
                 return True
         return False
 
@@ -1524,7 +1627,7 @@ class SpeakerLocalService:
         epoch = seg.get("capture_epoch")
         source = seg.get("source")
         sid = seg.get("segment_id")
-        if not isinstance(s1, int) or not isinstance(e1, int) or not epoch or not source:
+        if type(s1) is not int or type(e1) is not int or not epoch or not source:
             return False
         for other in all_segs:
             if other.get("segment_id") == sid:
@@ -1533,7 +1636,7 @@ class SpeakerLocalService:
                 continue
             s2 = other.get("audio_start_ms")
             e2 = other.get("audio_end_ms")
-            if isinstance(s2, int) and isinstance(e2, int) and s2 < e1 and s1 < e2:
+            if type(s2) is int and type(e2) is int and s2 < e1 and s1 < e2:
                 return True
         return False
 
@@ -1614,9 +1717,11 @@ class SpeakerLocalService:
     ) -> dict:
         now = self.now()
         ver = getattr(self.wb.store, "write_version", None) if use_cache else None
+        data_ver = None
         if use_cache and ver is not None:
+            data_ver = db.execute("PRAGMA data_version").fetchone()[0]
             with self._cache_lock:
-                if self._cache_version == ver:
+                if self._cache_version == ver and self._cache_data_version == data_ver:
                     cached = self._sample_cohort_cache.get((project_id, owner_id))
                     if cached is not None and cached["valid_from"] < now < cached["valid_until"]:
                         return cached
@@ -1687,14 +1792,21 @@ class SpeakerLocalService:
             "valid_until": valid_until,
             "digests": {},
         }
-        if use_cache and ver is not None and not any_expired_project:
+        if use_cache and ver is not None and data_ver is not None and not any_expired_project:
             with self._cache_lock:
-                if self._cache_version != ver:
-                    self._sample_cohort_cache.clear()
-                    self._cache_version = ver
-                if len(self._sample_cohort_cache) >= 32:
-                    self._sample_cohort_cache.clear()
-                self._sample_cohort_cache[(project_id, owner_id)] = entry
+                if getattr(self.wb.store, "write_version", None) == ver and ver >= self._cache_version:
+                    if ver > self._cache_version:
+                        self._sample_cohort_cache.clear()
+                        self._cache_version = ver
+                        self._cache_data_version = data_ver
+                    elif data_ver < self._cache_data_version:
+                        return entry
+                    elif data_ver > self._cache_data_version:
+                        self._sample_cohort_cache.clear()
+                        self._cache_data_version = data_ver
+                    if len(self._sample_cohort_cache) >= 32:
+                        self._sample_cohort_cache.clear()
+                    self._sample_cohort_cache[(project_id, owner_id)] = entry
         return entry
 
     @staticmethod
@@ -1894,12 +2006,12 @@ class SpeakerLocalService:
 
         def _seg_info(sid: str) -> dict | None:
             info = raw_segs.get(sid)
-            if info is not None or live_overlays_loaded or db is None or not mid:
+            if (info is not None and info.get("analysis_gen") is not None) or live_overlays_loaded or db is None or not mid:
                 return info
             if sid not in missing_touched_cache:
                 row = _get(db, LIVE_SEG_KIND, f"{mid}:{sid}")
                 missing_touched_cache[sid] = row.get("info") if isinstance(row, dict) else None
-            return missing_touched_cache[sid]
+            return missing_touched_cache[sid] if missing_touched_cache[sid] is not None else info
 
         def _collect_from_layer(
             g_labels: dict,
@@ -2004,7 +2116,12 @@ class SpeakerLocalService:
                 if not live_overlays_loaded and db is not None and mid:
                     overlays = _load_live_seg_overlays(db, mid)
                     if overlays:
-                        all_raw_segs = {**raw_segs, **overlays}
+                        merged_segs = dict(raw_segs)
+                        for osid, oinfo in overlays.items():
+                            base_info = merged_segs.get(osid)
+                            if base_info is None or base_info.get("analysis_gen") is None:
+                                merged_segs[osid] = oinfo
+                        all_raw_segs = merged_segs
                 for sid, info in all_raw_segs.items():
                     if not isinstance(info, dict):
                         continue
@@ -3431,12 +3548,14 @@ class SpeakerLocalService:
                 mstate["analysis_job"] = {"state": "idle"}
                 self._revoke_session(mstate)
                 mstate["group_suggestions"] = {}
+                self._scrub_undo_suggestions_in(db, mstate, None)
                 for sid, sample in _active_samples_by_project(db, owner["project_id"]):
                     if (sample.get("owner_id") == owner["id"] and sample.get("meeting_id") == mid
                             and sample.get("state") == "waiting_vault"):
                         self._freeze_sample(db, sid, sample)
             elif not mstate["match_enabled"]:
                 mstate["group_suggestions"] = {}
+                self._scrub_undo_suggestions_in(db, mstate, None)
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self._save_meeting_state_in(db, mid, mstate, overlay_sids)
             return self._project_meeting_view(db, owner, meeting, settings, mstate=mstate)
@@ -4344,6 +4463,7 @@ class SpeakerLocalService:
             if not settings["enabled"] or not target_state.get("enabled"):
                 target_state["analysis_job"] = {"state": "idle"}
                 target_state["group_suggestions"] = {}
+                self._scrub_undo_suggestions_in(db, target_state, None)
                 target_state["version"] = int(target_state.get("version", 0)) + 1
                 self.wb.store._put(db, MEETING_KIND, target_mid, target_state)
                 return {"ok": False, "state": "idle"}
@@ -4847,24 +4967,21 @@ class SpeakerLocalService:
                     segs_by_id = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
                 return segs_by_id
 
+            pending_offload_sids: list[str] = []
+            pending_reconcile_scrub_groups: set[str] = set()
             if needs_full_reconcile:
                 _ensure_overlays_loaded()
-                # Offload legacy large live-only base segments into LIVE_SEG_KIND once so subsequent
-                # live utterances never rewrite a multi-MB meeting state blob.
+                # Identify legacy large live-only base segments to offload, deferring DB
+                # writes to LIVE_SEG_KIND / UNDO_KIND until all early-return checks pass.
                 base_only_live = [
                     sid for sid, info in mstate["segments"].items()
                     if sid not in overlay_sids and info.get("analysis_gen") is None
                 ]
                 if len(base_only_live) >= 64:
-                    for sid in base_only_live:
-                        self.wb.store._put(
-                            db, LIVE_SEG_KIND, f"{mid}:{sid}",
-                            {"meeting_id": mid, "segment_id": sid, "info": mstate["segments"][sid]},
-                        )
-                        overlay_sids.add(sid)
+                    pending_offload_sids = base_only_live
                 changed_groups = self._reconcile_segment_basis(mstate, _ensure_segs_by_id())
                 if changed_groups:
-                    self._scrub_undo_suggestions_in(db, mstate, changed_groups)
+                    pending_reconcile_scrub_groups = set(changed_groups)
                 mstate["last_reconciled_watermark"] = watermark
                 existing = (mstate.get("segments") or {}).get(req.segment_id)
 
@@ -4901,6 +5018,18 @@ class SpeakerLocalService:
                             return {"accepted": False}
                         clean_raw = clean_raw[2:]
                     ns_group = f"L{live_gen}_{track_prefix}_{clean_raw}"
+
+            # All early-return checks passed — now flush deferred reconcile DB writes.
+            if pending_offload_sids:
+                for sid in pending_offload_sids:
+                    if sid in mstate["segments"]:
+                        self.wb.store._put(
+                            db, LIVE_SEG_KIND, f"{mid}:{sid}",
+                            {"meeting_id": mid, "segment_id": sid, "info": mstate["segments"][sid]},
+                        )
+                        overlay_sids.add(sid)
+            if pending_reconcile_scrub_groups:
+                self._scrub_undo_suggestions_in(db, mstate, pending_reconcile_scrub_groups)
 
             def _pop_group_suggestion_everywhere(gid_to_pop: str) -> None:
                 mstate["group_suggestions"].pop(gid_to_pop, None)

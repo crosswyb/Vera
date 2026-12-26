@@ -41,6 +41,34 @@ class ModelSessions:
         self.sessions, self.busy = set(), set()
         self._thread_refs = set()
         self.retired = False
+        self._in_flight = 0
+
+    def borrow(self):
+        with self.lock:
+            self._in_flight += 1
+
+    def release(self):
+        idle = ()
+        with self.lock:
+            if self._in_flight > 0:
+                self._in_flight -= 1
+            if self.retired and self._in_flight == 0:
+                idle = self.sessions - self.busy
+                self.sessions.difference_update(idle)
+                self._thread_refs.clear()
+        for session in idle:
+            session.close()
+
+    def retire(self):
+        idle = ()
+        with self.lock:
+            self.retired = True
+            if self._in_flight == 0:
+                idle = self.sessions - self.busy
+                self.sessions.difference_update(idle)
+                self._thread_refs.clear()
+        for session in idle:
+            session.close()
 
     def _evict_dead_thread_session(self, session, ref):
         with self.lock:
@@ -54,7 +82,7 @@ class ModelSessions:
     def acquire(self):
         with self.lock:
             session = getattr(self.local, "session", None)
-            if session not in self.sessions or self.retired:
+            if session not in self.sessions or (self.retired and self._in_flight == 0):
                 session = requests.Session()
                 session.trust_env = False
                 # Adapter defaults disable implicit retries of paid POSTs.
@@ -70,20 +98,14 @@ class ModelSessions:
         finally:
             with self.lock:
                 self.busy.discard(session)
-                closing = self.retired
+                closing = self.retired and self._in_flight == 0
                 if closing:
                     self.sessions.discard(session)
             if closing:
                 session.close()
 
     def close(self):
-        with self.lock:
-            self.retired = True
-            idle = self.sessions - self.busy
-            self.sessions.difference_update(idle)
-            self._thread_refs.clear()
-        for session in idle:
-            session.close()
+        self.retire()
 
 
 def retry_after_seconds(response):

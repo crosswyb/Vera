@@ -972,6 +972,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             speaker_owned = bool(cleanup and cleanup.fence_meeting_deletion(db, mid, m["project_id"], principal["id"]))
             if local_spk := getattr(self, "speaker_local", None):
                 local_spk.delete_meeting(db, mid, m["project_id"])
+            else:
+                db.execute(
+                    "DELETE FROM records WHERE kind IN ('wb_voice_local_meeting', 'wb_voice_local_undo') "
+                    "AND id=? AND json_extract(data,'$.project_id')=?",
+                    (mid, m["project_id"]),
+                )
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_voice_local_live_seg' AND id>=? AND id<?",
+                    (mid + ":", mid + ";"),
+                )
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
