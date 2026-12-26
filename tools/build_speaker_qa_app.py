@@ -5,6 +5,7 @@ Never packages an installed app; never calls the distribution, signing or notari
 The target must already include the native QA guard, test backend adapter and rebuilt product UI.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -23,6 +24,8 @@ APP_NAME = "Vera 发言人隔离验收.app"
 ROOT_MARKER = ".vera-speaker-qa-v1"
 RECEIPT = "qa-build.json"
 GIT = "/usr/bin/git"
+QA_CACHE_REL = Path("native/.build/qa-app-scratch")
+QA_CACHE_SCHEMA = "qa-bin-cache-v1"
 
 
 def require(condition, message):
@@ -42,6 +45,84 @@ def sha(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def copy_file_cow(src, dst, mode=None):
+    """Copy one file using APFS copy-on-write when available, falling back to shutil.copyfile."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if os.path.lexists(dst_path):
+        dst_path.unlink()
+    method = "copyfile"
+    if sys.platform == "darwin":
+        clone = subprocess.run(
+            ["/bin/cp", "-c", str(src_path), str(dst_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if clone.returncode == 0:
+            method = "cow"
+        else:
+            if os.path.lexists(dst_path):
+                dst_path.unlink()
+            shutil.copyfile(src_path, dst_path)
+    else:
+        shutil.copyfile(src_path, dst_path)
+    if mode is not None:
+        dst_path.chmod(mode)
+    return method
+
+
+def copy_tree_cow(src, dst, *, dir_mode=None, file_mode=None):
+    """Copy an immutable directory tree via APFS cp -cRp, falling back to ditto or shutil.copytree."""
+    src_path = Path(src).resolve()
+    dst_path = Path(dst)
+    if os.path.lexists(dst_path):
+        if dst_path.is_dir() and not dst_path.is_symlink():
+            shutil.rmtree(dst_path)
+        else:
+            dst_path.unlink()
+    method = "copytree"
+    if sys.platform == "darwin":
+        clone = subprocess.run(
+            ["/bin/cp", "-cRp", str(src_path), str(dst_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if clone.returncode == 0:
+            method = "cow"
+        else:
+            if os.path.lexists(dst_path):
+                shutil.rmtree(dst_path, ignore_errors=True)
+            fallback = subprocess.run(
+                ["/usr/bin/ditto", str(src_path), str(dst_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if fallback.returncode == 0:
+                method = "ditto"
+            else:
+                if os.path.lexists(dst_path):
+                    shutil.rmtree(dst_path, ignore_errors=True)
+                shutil.copytree(src_path, dst_path, symlinks=True)
+    else:
+        shutil.copytree(src_path, dst_path, symlinks=True)
+    if dir_mode is not None or file_mode is not None:
+        if dir_mode is not None:
+            dst_path.chmod(dir_mode)
+        for current, dirs, files in os.walk(dst_path, followlinks=False):
+            current_path = Path(current)
+            if dir_mode is not None:
+                for directory in dirs:
+                    target = current_path / directory
+                    if not target.is_symlink():
+                        target.chmod(dir_mode)
+            if file_mode is not None:
+                for name in files:
+                    target = current_path / name
+                    if not target.is_symlink():
+                        target.chmod(file_mode)
+    return method
 
 
 def private_write(path, text):
@@ -96,7 +177,12 @@ def source_at_sha(origin, root, revision):
 
 
 def products(folder):
-    return {str(p.relative_to(folder)): sha(p) for p in sorted(folder.rglob("*")) if p.is_file()}
+    files = [p for p in sorted(folder.rglob("*")) if p.is_file()]
+    if len(files) <= 2:
+        return {str(p.relative_to(folder)): sha(p) for p in files}
+    with ThreadPoolExecutor(max_workers=min(4, len(files))) as pool:
+        digests = list(pool.map(sha, files))
+    return {str(p.relative_to(folder)): digest for p, digest in zip(files, digests)}
 
 
 def verify_frontend(src, root):
@@ -104,12 +190,154 @@ def verify_frontend(src, root):
     require(pnpm, "Existing pnpm with offline dependencies is required")
     frontend = src / "frontend"
     run(pnpm, "--dir", frontend, "install", "--offline", "--frozen-lockfile", "--ignore-scripts", "--reporter=silent")
-    run(pnpm, "--dir", frontend, "exec", "tsc", "--noEmit")
     generated = root / "checked-frontend"
-    run(pnpm, "--dir", frontend, "exec", "vite", "build", "--outDir", generated)
-    actual = products(src / "static/app")
-    require(actual and actual == products(generated), "Candidate has missing, stale or different built frontend assets")
+    # tsc --noEmit and vite build are both read-only on frontend/src and write to disjoint targets.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tsc_future = pool.submit(run, pnpm, "--dir", frontend, "exec", "tsc", "--noEmit")
+        vite_future = pool.submit(run, pnpm, "--dir", frontend, "exec", "vite", "build", "--outDir", generated)
+        tsc_future.result()
+        vite_future.result()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        actual_future = pool.submit(products, src / "static/app")
+        generated_future = pool.submit(products, generated)
+        actual = actual_future.result()
+        built = generated_future.result()
+    require(actual and actual == built, "Candidate has missing, stale or different built frontend assets")
     return actual
+
+
+def qa_cache_root(origin, *, use_cache=True, clean=False):
+    """Return a private persistent cache root under gitignored native/.build/qa-app-scratch, or None."""
+    if not use_cache or os.environ.get("VERA_NO_QA_CACHE") == "1":
+        return None
+    origin_resolved = Path(origin).resolve()
+    native_dir = origin_resolved / "native"
+    if not native_dir.is_dir():
+        return None
+    cache_root = origin_resolved / QA_CACHE_REL
+    if clean and os.path.lexists(cache_root):
+        if cache_root.is_symlink():
+            cache_root.unlink()
+        else:
+            shutil.rmtree(cache_root)
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_root.chmod(0o700)
+        entry = cache_root.lstat()
+        if entry.st_uid != os.geteuid() or not stat.S_ISDIR(entry.st_mode) or (entry.st_mode & 0o022):
+            return None
+    except OSError:
+        return None
+    return cache_root
+
+
+def native_build_fingerprint(src, defines, product_names, swift_version):
+    """Content-address the native Swift inputs, compile defines, requested products, and toolchain version."""
+    native_dir = Path(src) / "native"
+    inputs = []
+    for name in ("Package.swift", "Package.resolved"):
+        candidate = native_dir / name
+        if candidate.is_file():
+            inputs.append(candidate)
+    sources_dir = native_dir / "Sources"
+    if sources_dir.is_dir():
+        inputs.extend(sorted(p for p in sources_dir.rglob("*") if p.is_file()))
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(inputs)))) as pool:
+        digests = list(pool.map(sha, inputs))
+    hasher = hashlib.sha256()
+    hasher.update(f"{QA_CACHE_SCHEMA}\0{swift_version}\0".encode("utf-8"))
+    hasher.update(",".join(sorted(defines)).encode("utf-8") + b"\0")
+    hasher.update(",".join(sorted(product_names)).encode("utf-8") + b"\0")
+    for path, digest in zip(inputs, digests):
+        rel = path.relative_to(native_dir).as_posix()
+        hasher.update(f"{rel}\0{digest}\n".encode("utf-8"))
+    return hasher.hexdigest()[:32]
+
+
+def _load_cached_products(cache_entry, product_names):
+    """Return {name: Path} if cache_entry has verified private binaries for all product_names, else None."""
+    manifest_path = cache_entry / "manifest.json"
+    if not cache_entry.is_dir() or cache_entry.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if manifest.get("schema") != QA_CACHE_SCHEMA:
+        return None
+    expected = manifest.get("products")
+    if not isinstance(expected, dict):
+        return None
+    resolved = {}
+    for name in product_names:
+        expected_sha = expected.get(name)
+        binary = cache_entry / name
+        if not isinstance(expected_sha, str) or not binary.is_file() or binary.is_symlink():
+            return None
+        info = binary.lstat()
+        if info.st_uid != os.geteuid() or (info.st_mode & 0o022) or info.st_nlink != 1:
+            return None
+        if sha(binary) != expected_sha:
+            return None
+        resolved[name] = binary
+    return resolved
+
+
+def _store_cached_products(cache_dir, fingerprint, built_paths):
+    """Atomically store compiled binaries into the content-addressed QA binary cache."""
+    bins_root = cache_dir / "bins"
+    bins_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    final_dir = bins_root / fingerprint
+    if final_dir.exists():
+        if _load_cached_products(final_dir, list(built_paths)) is not None:
+            return
+        shutil.rmtree(final_dir, ignore_errors=True)
+    staging = bins_root / f".staging-{fingerprint}-{secrets.token_hex(6)}"
+    staging.mkdir(mode=0o700)
+    try:
+        manifest = {"schema": QA_CACHE_SCHEMA, "products": {}}
+        for name, src_bin in built_paths.items():
+            dst_bin = staging / name
+            copy_file_cow(src_bin, dst_bin, mode=0o700)
+            manifest["products"][name] = sha(dst_bin)
+        private_write(staging / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+        try:
+            staging.rename(final_dir)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def build_native_products(src, build_root, defines, worker_lab, *, cache_root=None):
+    """Build (or reuse from verified content-addressed cache) DesktopHost and optional SpeakerWorker."""
+    product_names = ["DesktopHost", "SpeakerWorker"] if worker_lab else ["DesktopHost"]
+    fingerprint = None
+    if cache_root is not None:
+        swift_version = run("/usr/bin/swift", "--version", capture=True).stdout.strip()
+        fingerprint = native_build_fingerprint(src, defines, product_names, swift_version)
+        cached = _load_cached_products(cache_root / "bins" / fingerprint, product_names)
+        if cached is not None:
+            return cached, True
+
+    if cache_root is not None:
+        profile_key = hashlib.sha256("\n".join(sorted(defines)).encode("utf-8")).hexdigest()[:16]
+        scratch = cache_root / "scratch" / profile_key
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        scratch = build_root / "swift-build"
+
+    flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release"]
+    for define in defines:
+        flags += ["-Xswiftc", f"-D{define}"]
+    for product in product_names:
+        run("/usr/bin/swift", "build", *flags, "--product", product, "--disable-automatic-resolution")
+    bin_dir = Path(run("/usr/bin/swift", "build", *flags, "--show-bin-path", capture=True).stdout.strip())
+    built = {product: bin_dir / product for product in product_names}
+    if cache_root is not None and fingerprint is not None:
+        _store_cached_products(cache_root, fingerprint, built)
+    return built, False
 
 
 # These weights are a local, optional laboratory fixture, never a distributable or production model.
@@ -134,31 +362,67 @@ PINNED_ENROLLMENT = {'Embedding.mlmodelc': {'analytics/coremldata.bin': (243, '8
                     'weights/weight.bin': (1776896, '9e83fdd3ea78064b078069e4d9141603c61c47a27fd19e7e3142ff7476f8db36')}}
 
 
-def verify_model(model,pins=PINNED_MODEL):
+def verify_model(model, pins=PINNED_MODEL):
     require(model.is_absolute() and model.resolve() == model and model.is_dir(), "Use only a fixed, local model directory")
-    top=model.lstat();require(top.st_uid==os.geteuid() and not top.st_mode & 0o022, 'Unowned or writable model directory')
-    files = {}
+    top = model.lstat()
+    require(top.st_uid == os.geteuid() and not top.st_mode & 0o022, 'Unowned or writable model directory')
+    candidates = []
     for p in model.rglob("*"):
-        rel = str(p.relative_to(model)); info = p.lstat()
+        rel = str(p.relative_to(model))
+        info = p.lstat()
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "Unowned or writable model fixture")
-        if rel in ("analytics", "weights") and stat.S_ISDIR(info.st_mode): continue
+        if rel in ("analytics", "weights") and stat.S_ISDIR(info.st_mode):
+            continue
         require(rel in pins and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected model file")
         length, expected = pins[rel]
-        require(info.st_size == length and sha(p) == expected, "Model file differs from the accepted local fixture")
+        require(info.st_size == length, "Model file differs from the accepted local fixture")
+        candidates.append((rel, p, expected))
+    require(len(candidates) == len(pins), "Missing pinned lab model files")
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
+        digests = list(pool.map(lambda item: sha(item[1]), candidates))
+    files = {}
+    for (rel, _, expected), actual in zip(candidates, digests):
+        require(actual == expected, "Model file differs from the accepted local fixture")
         files[rel] = expected
     require(set(files) == set(pins), "Missing pinned lab model files")
     return files
 
 
-def verify_enrollment(root,*,copied=False):
-    require(root.is_absolute() and root.resolve()==root and root.is_dir(), "Expected explicitly selected local Community-1 graph directory")
-    info=root.lstat(); require(info.st_uid==os.geteuid() and not info.st_mode & 0o022, "Unowned or writable graph directory")
+def verify_enrollment(root, *, copied=False):
+    require(root.is_absolute() and root.resolve() == root and root.is_dir(), "Expected explicitly selected local Community-1 graph directory")
+    info = root.lstat()
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "Unowned or writable graph directory")
     if copied:
-        require({p.name for p in root.iterdir()}==set(PINNED_ENROLLMENT), "Unexpected isolated enrollment contents")
-    return {part:verify_model(root/part,pins) for part,pins in PINNED_ENROLLMENT.items()}
+        require({p.name for p in root.iterdir()} == set(PINNED_ENROLLMENT), "Unexpected isolated enrollment contents")
+    items = list(PINNED_ENROLLMENT.items())
+    with ThreadPoolExecutor(max_workers=len(items)) as pool:
+        results = list(pool.map(lambda item: (item[0], verify_model(root / item[0], item[1])), items))
+    return dict(results)
 
 
-def build(origin, revision, python, worker_lab=False, model=None, vault_lab=False, enrollment=None, match_lab=False, live_lab=False):
+def _stage_pinned_model(model, root):
+    target = root / "tmp/pinned-speaker.mlmodelc"
+    target.mkdir(mode=0o700)
+    for rel in PINNED_MODEL:
+        dst = target / rel
+        dst.parent.mkdir(mode=0o700, exist_ok=True)
+        copy_file_cow(model / rel, dst, mode=0o600)
+    verify_model(target)
+
+
+def _stage_pinned_enrollment(enrollment, root):
+    dest = root / "tmp/pinned-enrollment"
+    dest.mkdir(mode=0o700)
+    for part, pins in PINNED_ENROLLMENT.items():
+        for name in pins:
+            leaf = dest / part / name
+            leaf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            copy_file_cow(enrollment / part / name, leaf, mode=0o600)
+    verify_enrollment(dest, copied=True)
+
+
+def build(origin, revision, python, worker_lab=False, model=None, vault_lab=False, enrollment=None,
+          match_lab=False, live_lab=False, *, clean=False, use_cache=True):
     require(sys.platform == "darwin", "macOS is required")
     require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK), "Pass an absolute local, prepared Python executable")
     require(re.fullmatch("[0-9a-f]{40}", revision), "Pass an exact commit")
@@ -166,12 +430,21 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
     require(not enrollment or vault_lab, "Selected enrollment graphs require the explicit isolated vault lab")
     require(not live_lab or match_lab, "Live lab requires the isolated match lab")
     require(not match_lab or vault_lab and enrollment is not None, "Match lab requires the dedicated QA vault and pinned local enrollment graphs")
-    if enrollment: verify_enrollment(enrollment)
-    if model: verify_model(model)
+    if enrollment and model:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_enroll = pool.submit(verify_enrollment, enrollment)
+            f_model = pool.submit(verify_model, model)
+            f_enroll.result()
+            f_model.result()
+    else:
+        if enrollment:
+            verify_enrollment(enrollment)
+        if model:
+            verify_model(model)
     os.umask(0o077)
     root = Path("/private/tmp") / ("vera-speaker-app-qa-" + secrets.token_hex(12))
     root.mkdir(mode=0o700)
-    for name in ("state","meetings","home","tmp"):
+    for name in ("state", "meetings", "home", "tmp"):
         (root / name).mkdir(mode=0o700)
     private_write(root / ROOT_MARKER, revision + "\n")
     require(check_root(root) == revision, "Private QA marker mismatch")
@@ -186,32 +459,39 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
     native_sources = "\n".join(p.read_text() for p in guards)
     require(APP_ID in native_sources and "VERA_SPEAKER_QA" in native_sources and "VeraQAWorkspace" in native_sources and ROOT_MARKER in native_sources,
             "Candidate lacks the checked-in native QA entry guard; refusing to substitute a different host")
-    assets = verify_frontend(src, build_root)
-    scratch = build_root / "swift-build"
-    flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release",
-             "-Xswiftc", "-DVERA_SPEAKER_QA"]
+    defines = ["VERA_SPEAKER_QA"]
     if vault_lab:
         require("SpeakerQAVaultCoordinator" in native_sources and "VERA_SPEAKER_VAULT_LAB" in native_sources,
                 "Candidate lacks the internal QA-only vault coordinator")
-        flags+=["-Xswiftc","-DVERA_SPEAKER_VAULT_LAB"]
+        defines.append("VERA_SPEAKER_VAULT_LAB")
     if match_lab:
         require("VERA_SPEAKER_MATCH_QA" in native_sources and "match-qa-v1" in native_sources,
                 "Candidate lacks the native QA-only match handshake")
-        flags+=["-Xswiftc","-DVERA_SPEAKER_MATCH_QA"]
+        defines.append("VERA_SPEAKER_MATCH_QA")
         if live_lab:
             require("VERA_SPEAKER_LIVE_MATCH_QA" in native_sources, "Missing live QA guard")
-            flags += ["-Xswiftc", "-DVERA_SPEAKER_LIVE_MATCH_QA"]
+            defines.append("VERA_SPEAKER_LIVE_MATCH_QA")
     if worker_lab:
         require("SpeakerQACaptureHarness" in native_sources, "Candidate needs the checked-in native capture harness")
-        flags += ["-Xswiftc", "-DVERA_SPEAKER_WORKER_LAB"]
-    run("/usr/bin/swift", "build", *flags, "--product", "DesktopHost", "--disable-automatic-resolution")
-    if worker_lab: run("/usr/bin/swift", "build", *flags, "--product", "SpeakerWorker", "--disable-automatic-resolution")
-    bin_dir = Path(run("/usr/bin/swift", "build", *flags, "--show-bin-path", capture=True).stdout.strip())
+        defines.append("VERA_SPEAKER_WORKER_LAB")
+
+    cache_root = qa_cache_root(origin, use_cache=use_cache, clean=clean)
+    # Frontend verification and native compilation touch completely disjoint directories.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        frontend_future = pool.submit(verify_frontend, src, build_root)
+        native_future = pool.submit(
+            build_native_products, src, build_root, defines, worker_lab, cache_root=cache_root
+        )
+        assets = frontend_future.result()
+        built_products, _ = native_future.result()
+
     app = root / APP_NAME
-    macos = app / "Contents/MacOS"; resources = app / "Contents/Resources"
-    macos.mkdir(parents=True); (resources / "backend").mkdir(parents=True)
+    macos = app / "Contents/MacOS"
+    resources = app / "Contents/Resources"
+    macos.mkdir(parents=True)
+    (resources / "backend").mkdir(parents=True)
     host = macos / "DesktopHost"
-    shutil.copyfile(bin_dir / "DesktopHost", host); host.chmod(0o700)
+    copy_file_cow(built_products["DesktopHost"], host, mode=0o700)
     info = plistlib.loads((src / "native/DesktopInfo.plist").read_bytes())
     for k in ("NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription", "CFBundleIconFile"):
         info.pop(k, None)
@@ -220,77 +500,82 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     # No helper capable of recording audio or launching an external model is included.
     adapter = resources / "backend/zsjh-workbench-backend"
-    adapter.write_text("#!/bin/sh\nexec "+shlex.quote(str(python))+" -IB "+shlex.quote(str(fixture))+' "$@"\n')
+    adapter.write_text("#!/bin/sh\nexec " + shlex.quote(str(python)) + " -IB " + shlex.quote(str(fixture)) + ' "$@"\n')
     adapter.chmod(0o700)
     worker_sha = None
     if worker_lab:
-        worker = resources / "qa-tools/SpeakerWorker"; worker.parent.mkdir()
-        shutil.copyfile(bin_dir / "SpeakerWorker", worker); worker.chmod(0o700)
+        worker = resources / "qa-tools/SpeakerWorker"
+        worker.parent.mkdir()
+        copy_file_cow(built_products["SpeakerWorker"], worker, mode=0o700)
         run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID + ".worker", worker)
         run("/usr/bin/codesign", "--verify", "--strict", worker)
         worker_sha = sha(worker)
-    if model:
-        target = root / "tmp/pinned-speaker.mlmodelc"; target.mkdir(mode=0o700)
-        for rel in PINNED_MODEL:
-            dst=target / rel; dst.parent.mkdir(mode=0o700, exist_ok=True)
-            shutil.copyfile(model / rel,dst); dst.chmod(0o600)
-        verify_model(target)
-    if enrollment:
-        dest=root/"tmp/pinned-enrollment";dest.mkdir(mode=0o700)
-        for part,pins in PINNED_ENROLLMENT.items():
-            for name in pins:
-                leaf=dest/part/name;leaf.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-                shutil.copyfile(enrollment/part/name,leaf);leaf.chmod(0o600)
-        verify_enrollment(dest,copied=True)
+    if model and enrollment:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_model = pool.submit(_stage_pinned_model, model, root)
+            f_enroll = pool.submit(_stage_pinned_enrollment, enrollment, root)
+            f_model.result()
+            f_enroll.result()
+    else:
+        if model:
+            _stage_pinned_model(model, root)
+        if enrollment:
+            _stage_pinned_enrollment(enrollment, root)
     run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID, app)
     signing = verify_signing(app)
     scope = ["--state-dir", root / "state", "--env-file", root / "state/workbench.env", "--output-root", root / "meetings"]
     for command in ("init", "fixture"):
-        run(adapter, command, *(["--live-fixture" if live_lab else "--match-fixture"] if match_lab and command=="fixture" else []), *scope, env=clean_env(root))
+        run(adapter, command, *(["--live-fixture" if live_lab else "--match-fixture"] if match_lab and command == "fixture" else []), *scope, env=clean_env(root))
     fixture_info = json.loads((root / "fixture-receipt.json").read_text())
     require(fixture_info.get("revision") == revision, "Fixture receipt does not match the candidate")
-    verify_cases(fixture_info,match_lab,live_lab)
-    private_write(root / RECEIPT, json.dumps({"revision":revision, "app":APP_NAME, "bundle_id":APP_ID, "build":0,
-        "host_sha256":sha(host), "adapter_sha256":sha(adapter), "fixture_sha256":sha(fixture),
-        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "vault_lab":bool(vault_lab),"match_lab":bool(match_lab), "live_lab":bool(live_lab), "pinned_enrollment":bool(enrollment), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
-        indent=2, ensure_ascii=False)+"\n")
+    verify_cases(fixture_info, match_lab, live_lab)
+    private_write(root / RECEIPT, json.dumps({"revision": revision, "app": APP_NAME, "bundle_id": APP_ID, "build": 0,
+        "host_sha256": sha(host), "adapter_sha256": sha(adapter), "fixture_sha256": sha(fixture),
+        "ui_assets": assets, "signing": signing, "swift_compile_flag": "VERA_SPEAKER_QA", "worker_lab": worker_lab, "worker_sha256": worker_sha, "pinned_local_model": bool(model), "vault_lab": bool(vault_lab), "match_lab": bool(match_lab), "live_lab": bool(live_lab), "pinned_enrollment": bool(enrollment), "qa_only": "Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
+        indent=2, ensure_ascii=False) + "\n")
     return root
 
 
-def verify_cases(fixture,match_lab,live_lab=False):
-    expected={"review","archived","match_query"} if match_lab else {"review","archived"}
+def verify_cases(fixture, match_lab, live_lab=False):
+    expected = {"review", "archived", "match_query"} if match_lab else {"review", "archived"}
     if live_lab:
         require(match_lab, "Missing match lab")
         expected.add("match_live")
-    cases=fixture.get("cases") or {}
-    require(isinstance(cases,dict) and set(cases)==expected and
-            all(isinstance(v,str) and re.fullmatch("[A-Za-z0-9._:-]{1,160}",v) for v in cases.values()) and
-            len(set(cases.values()))==len(expected),"Invalid or undeclared synthetic QA cases")
+    cases = fixture.get("cases") or {}
+    require(isinstance(cases, dict) and set(cases) == expected and
+            all(isinstance(v, str) and re.fullmatch("[A-Za-z0-9._:-]{1,160}", v) for v in cases.values()) and
+            len(set(cases.values())) == len(expected), "Invalid or undeclared synthetic QA cases")
     if match_lab:
-        detail=fixture.get("match_query") or {}
-        require(isinstance(detail,dict) and "same" in detail and "other" in detail and detail["same"]!=detail["other"],
+        detail = fixture.get("match_query") or {}
+        require(isinstance(detail, dict) and "same" in detail and "other" in detail and detail["same"] != detail["other"],
                 "Missing distinct synthetic archive reference cases")
 
 
 def verify_signing(app):
-    run("/usr/bin/codesign","--verify","--deep","--strict",app)
-    status=run("/usr/bin/codesign","-d","--verbose=4",app,capture=True).stdout
-    require("Identifier="+APP_ID+"\n" in status and ("Signature=adhoc" in status or "flags=0x2(adhoc)" in status),
+    run("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+    status = run("/usr/bin/codesign", "-d", "--verbose=4", app, capture=True).stdout
+    require("Identifier=" + APP_ID + "\n" in status and ("Signature=adhoc" in status or "flags=0x2(adhoc)" in status),
             "Expected only the independent ad-hoc QA signing identity")
-    return run("/usr/bin/codesign","-d","-r-",app,capture=True).stdout.split("designated =>")[-1].strip()
+    return run("/usr/bin/codesign", "-d", "-r-", app, capture=True).stdout.split("designated =>")[-1].strip()
 
 
 if __name__ == "__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source",type=Path,required=True)
-    parser.add_argument("--commit",required=True)
-    parser.add_argument("--python",type=Path,required=True,help="Absolute path to a local venv with the Vera backend requirements")
-    parser.add_argument("--worker-lab",action="store_true",help="Add only a QA-compiled synthetic capture menu and lab worker")
-    parser.add_argument("--pinned-local-model",type=Path,help="Optional existing fixed lab fixture; never downloaded or put inside the app")
-    parser.add_argument("--vault-lab",action="store_true",help="Compile the isolated real native selected-sample vault handoff. No release credential or real meeting.")
-    parser.add_argument("--pinned-local-enrollment",type=Path,help="Optional existing approved Community-1 graph parent; no download. Copied only under the private QA data root.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--python", type=Path, required=True, help="Absolute path to a local venv with the Vera backend requirements")
+    parser.add_argument("--worker-lab", action="store_true", help="Add only a QA-compiled synthetic capture menu and lab worker")
+    parser.add_argument("--pinned-local-model", type=Path, help="Optional existing fixed lab fixture; never downloaded or put inside the app")
+    parser.add_argument("--vault-lab", action="store_true", help="Compile the isolated real native selected-sample vault handoff. No release credential or real meeting.")
+    parser.add_argument("--pinned-local-enrollment", type=Path, help="Optional existing approved Community-1 graph parent; no download. Copied only under the private QA data root.")
     parser.add_argument("--live-lab", action="store_true", help="Add an isolated digital live input meeting; requires --match-lab.")
-    parser.add_argument("--match-lab",action="store_true",help="Dedicated isolated post-meeting comparison only; requires vault-lab, pinned local graphs, a separate third synthetic meeting and the native handshake.")
-    args=parser.parse_args()
-    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model,args.vault_lab,args.pinned_local_enrollment,args.match_lab,args.live_lab))
-    except (ValueError,OSError,subprocess.CalledProcessError) as e: sys.exit(str(e))
+    parser.add_argument("--match-lab", action="store_true", help="Dedicated isolated post-meeting comparison only; requires vault-lab, pinned local graphs, a separate third synthetic meeting and the native handshake.")
+    parser.add_argument("--clean", action="store_true", help="Clear the reusable QA Swift build cache under native/.build/qa-app-scratch before building.")
+    parser.add_argument("--no-cache", action="store_true", help="Disable the reusable QA Swift build cache (equivalent to VERA_NO_QA_CACHE=1).")
+    args = parser.parse_args()
+    try:
+        print(build(args.source, args.commit, args.python, args.worker_lab, args.pinned_local_model,
+                    args.vault_lab, args.pinned_local_enrollment, args.match_lab, args.live_lab,
+                    clean=args.clean, use_cache=not args.no_cache))
+    except (ValueError, OSError, subprocess.CalledProcessError) as e:
+        sys.exit(str(e))
