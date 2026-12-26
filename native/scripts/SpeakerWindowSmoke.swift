@@ -144,6 +144,24 @@ private extension LiveAudioState {
                      "Cross-boundary rawMasks+peekedTail values incorrect: \(spanRes.summary.windowMasks)")
         spanState.signalStop()
         print("live window cross-boundary rawMasks+peekedTail direct slice PASS")
+
+        // 6. First packet arrived at 10s. A missing prefix cannot be filled by later
+        // masks. Keep the exact 80% boundary usable with only two smoothing steps of lookahead.
+        var peekBudget = 0
+        let lateState = LiveAudioState(lseend: nil, authorizedStartFrame: 0, testPeekMasks: { steps in
+            peekBudget = steps
+            return Array(repeating: UInt16(2), count: min(steps, 9))
+        })
+        lateState.ingest(startFrame: 160_000, samples: [Float](repeating: 0.08, count: 29 * 1_600))
+        lateState.residual16k.removeAll(keepingCapacity: true)
+        lateState.rawMasks = Array(repeating: 1, count: 20) // remaining 9 steps are buffered
+        let missingPrefix = lateState.extractWindowWithStatus(startMS: 9_000, endMS: 12_000)
+        precondition(missingPrefix.samples == nil && !missingPrefix.audioIncomplete && !missingPrefix.masksIncomplete,
+                     "An irrecoverable leading gap must not be retried as a pending mask tail")
+        let boundary = lateState.extractWindowWithStatus(startMS: 9_400, endMS: 12_400)
+        precondition(boundary.samples?.count == 38_400 && !boundary.masksIncomplete && peekBudget == 6,
+                     "80% coverage must succeed with just four missing steps plus two smoothing steps")
+        lateState.signalStop()
     }
 
     func verifyRealModelShortWindowsAndResidualCap() {

@@ -3302,8 +3302,14 @@ private final class LiveAudioState: @unchecked Sendable {
             if buffered > 0 {
                 let savedEpoch = currentEpoch
                 let savedWorkerGen = maskWorkerGeneration
-                let neededPeek = max(1, (absHi + 2) - savedRawEndStep)
-                let stepsToPeek = min(buffered, min(12, neededPeek))
+                // With a missing prefix, even the entire right tail may leave coverage
+                // below 80%. Keep the original bounded peek in that case so unrequested
+                // smoothing context cannot be mistaken for pending, retryable masks.
+                let maxCovered = max(0, absHi - max(absLo, effectiveMasksStartStep))
+                let peekLimit = min(buffered, 12)
+                let stepsToPeek = Double(maxCovered) / Double(neededSteps) < 0.80
+                    ? peekLimit
+                    : min(peekLimit, max(1, absHi + 2 - savedRawEndStep))
                 holdingCond = false
                 cond.unlock()
 
