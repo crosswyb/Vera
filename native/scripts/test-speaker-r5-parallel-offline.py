@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Exercise 50WH R5 parallel offline SpeakerLocalCoordinator orchestration:
 1. VECLIB_MAXIMUM_THREADS=1 + OMP_NUM_THREADS=1 worker environment contract
-2. 2-track, 4-track, and 6-track parallel runOfflineAnalysis (bounded concurrency <= 4),
+2. 2-track and 6-track parallel runOfflineAnalysis (bounded concurrency <= 4),
    inverted completion timing proving 100% byte-exact index-ordered group IDs & output parity
 3. Mid-flight track failure -> immediate sibling SpeakerWorker termination (0 orphans) + error preserved
 4. Mid-flight disable/revocation -> ALL concurrent SpeakerWorkers terminated (0 orphans) + no failed overwrite
-5. Optional real CoreML 2-track & 4-track end-to-end benchmark when local SpeakerModels-v1 + SpeakerWorker exist.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -326,20 +325,46 @@ def run_case(folder: Path, name: str, tracks, extra_env=None, wait_complete=True
                     pass
 
 
+def dual_track_timing(root, state):
+    # The two delays add up to less than the wall-time limit. Check the worker
+    # lifetimes directly so even a fast serial execution cannot pass.
+    events = [json.loads(line) for line in (root / "worker_events.jsonl").read_text().splitlines() if line.strip()]
+    by_key = {(ev["audio"], ev["event"]): ev for ev in events}
+    expected = {(name, action) for name in ("mic.caf", "sys.caf") for action in ("start", "end")}
+    assert len(events) == 4 and by_key.keys() == expected, f"Incomplete or duplicate worker events: {events}"
+
+    def interval(name):
+        start, end = by_key[name, "start"], by_key[name, "end"]
+        assert start["pid"] == end["pid"] and start["ts"] < end["ts"], f"Invalid worker interval: {name}"
+        return start["ts"], end["ts"]
+
+    mic_start, mic_end = interval("mic.caf")
+    sys_start, sys_end = interval("sys.caf")
+    assert by_key["mic.caf", "start"]["pid"] != by_key["sys.caf", "start"]["pid"], "Expected two workers"
+    overlap = min(mic_end, sys_end) - max(mic_start, sys_start)
+    first = min(mic_start, sys_start) - state["claim_ts"]
+    finish = state["complete_ts"] - max(mic_end, sys_end)
+    timing = (f"first start={first*1000:.1f}ms, overlap={overlap*1000:.1f}ms, "
+              f"last end to complete={finish*1000:.1f}ms")
+    assert first >= 0 and finish >= 0, f"Worker interval outside the claimed job: {timing}"
+    assert overlap > 0, f"Dual-track workers did not overlap: {timing}"
+    assert sys_end < mic_end, f"Expected the second track to finish first: {timing}"
+    return timing
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="vera-r5-coord-") as tmp:
         folder = Path(tmp)
         compile_harness(folder)
 
-        # 1. 2-track parallel with inverted delays (track 1 finishes 300ms BEFORE track 0):
-        #    Must finish in ~0.45s (parallel < 0.70s vs serial >= 0.75s) AND produce 100% deterministic index-ordered groups g1..g4!
+        # 1. Inverted completion must still produce input-ordered groups g1..g4.
         tracks_2 = [
             {"audio_path": "mic.caf", "source": "microphone", "epoch": "e1",
              "segments": [{"segment_id": "m1", "start_ms": 0, "end_ms": 3200}, {"segment_id": "m2", "start_ms": 3200, "end_ms": 6400}]},
             {"audio_path": "sys.caf", "source": "system", "epoch": "e1",
              "segments": [{"segment_id": "s1", "start_ms": 0, "end_ms": 3200}, {"segment_id": "s2", "start_ms": 3200, "end_ms": 6400}]},
         ]
-        _, st2 = run_case(folder, "parallel_2_inverted", tracks_2, extra_env={
+        root2, st2 = run_case(folder, "parallel_2_inverted", tracks_2, extra_env={
             "TRACK_DELAYS_JSON": json.dumps({"mic.caf": 0.40, "sys.caf": 0.05}),
         })
         assert st2["complete"]["ok"] is True, st2["complete"]
@@ -351,8 +376,9 @@ def main():
             ("s1", "system", "g3"),
             ("s2", "system", "g4"),
         ], f"Inverted-completion track folding order broken: {segs2}"
-        assert wall2 < 0.75, f"2-track parallel took {wall2:.2f}s (expected < 0.75s)"
-        print(f"1. Dual-track inverted-delay parallel PASS (wall={wall2*1000:.0f}ms, byte-exact g1..g4 index order)", flush=True)
+        timing = dual_track_timing(root2, st2)
+        assert wall2 < 0.75, f"2-track parallel took {wall2:.2f}s (expected < 0.75s): {timing}"
+        print(f"1. Dual-track inverted-delay parallel PASS (wall={wall2*1000:.0f}ms, {timing}, byte-exact g1..g4 index order)", flush=True)
 
         # 2. 6-track bounded concurrency (<= 4 simultaneous workers!) + deterministic index order g1..g12
         tracks_6 = [

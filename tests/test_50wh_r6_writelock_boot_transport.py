@@ -144,33 +144,47 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
 
         # (a) 500ms slow DashScope HTTPS POST does NOT block concurrent SQLite writers
         in_http = threading.Event()
-        release_http = threading.Event()
-        writer_wait_ms = []
+
+        def finish_during_http(worker, operation):
+            # A worker's own TimeoutError must not be mistaken for a wait timeout.
+            try:
+                worker.exception(timeout=5.0)
+            except TimeoutError:
+                self.fail(f"{operation} did not finish within 5s during speech HTTP")
+            worker.result()
 
         def slow_sync(self_sync, base_url, api_key, model, terms):
             in_http.set()
-            release_http.wait(timeout=5.0)
+            finish_during_http(writer, "Concurrent writer")
+            # A separate reader must see the committed probe before HTTP returns.
+            with wb.store.read_transaction() as db:
+                self.assertEqual(wb.store._get(db, "wb_r6_probe", "concurrent"), {"ok": True})
             time.sleep(0.5)
             return "vocab-r6-ok"
 
         def concurrent_writer():
-            self.assertTrue(in_http.wait(timeout=3.0))
+            self.assertTrue(in_http.wait(timeout=3.0), "Writer never observed speech HTTP start")
             t0 = time.perf_counter()
             with wb.store.transaction() as db:
+                acquired = time.perf_counter()
                 wb.store._put(db, "wb_r6_probe", "concurrent", {"ok": True})
-            writer_wait_ms.append((time.perf_counter() - t0) * 1000.0)
-            release_http.set()
+                written = time.perf_counter()
+            return t0, acquired, written, time.perf_counter()
 
-        with patch.object(DashScopeVocabularySync, "sync", slow_sync):
-            wt = threading.Thread(target=concurrent_writer)
-            wt.start()
-            res = wb.speech_session(
-                agent, mid, SpeechSessionRequest(task_id="ep-slow", kind="live", sources=["system"]),
-                renew=False,
-            )
-            wt.join(timeout=5.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(concurrent_writer)
+            with patch.object(DashScopeVocabularySync, "sync", slow_sync):
+                res = wb.speech_session(
+                    agent, mid, SpeechSessionRequest(task_id="ep-slow", kind="live", sources=["system"]),
+                    renew=False,
+                )
         self.assertEqual(res.get("vocabulary_id"), "vocab-r6-ok")
-        self.assertLess(writer_wait_ms[0], 100.0, f"Concurrent writer stalled {writer_wait_ms[0]:.1f}ms during HTTP")
+        t0, acquired, written, committed = writer.result()
+        self.assertLess(
+            (committed - t0) * 1000.0, 100.0,
+            f"Speech HTTP concurrent write: checkout/lock {(acquired - t0) * 1000:.1f}ms, "
+            f"put {(written - acquired) * 1000:.1f}ms, commit/release {(committed - written) * 1000:.1f}ms",
+        )
 
         # (b) Lazy init lock + clean shutdown close
         sync_obj = wb._vocab_sync
@@ -192,49 +206,44 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 s_mid = self._start_dashscope_meeting(wb, owner, client, agent_headers, epoch=f"ep-{scenario}")
                 entered = threading.Event()
-                proceed = threading.Event()
 
                 def mutate_midflight():
-                    self.assertTrue(entered.wait(timeout=3.0))
-                    try:
-                        if scenario == "ended":
-                            with wb.store.transaction() as db:
-                                m = wb.store._get(db, "wb_meeting", s_mid)
-                                m["state"] = "ended"
-                                wb._save(db, m)
-                        elif scenario == "revoked":
-                            wb.speech_authorize(owner, s_mid, SpeechAuthorization(revoke=True))
-                        elif scenario == "settings_changed":
-                            cur = wb.provider_settings.current
-                            wb.provider_settings.commit(cur.model_copy(update={"revision": cur.revision + 1}))
-                        elif scenario == "already_claimed":
-                            with wb.store.transaction() as db:
-                                m = wb.store._get(db, "wb_meeting", s_mid)
-                                m["capture_epochs"][f"ep-{scenario}"]["lease_until"] = time.time() + 30
-                                wb._save(db, m)
-                    finally:
-                        proceed.set()
+                    self.assertTrue(entered.wait(timeout=3.0), f"{scenario}: speech HTTP never started")
+                    if scenario == "ended":
+                        with wb.store.transaction() as db:
+                            m = wb.store._get(db, "wb_meeting", s_mid)
+                            m["state"] = "ended"
+                            wb._save(db, m)
+                    elif scenario == "revoked":
+                        wb.speech_authorize(owner, s_mid, SpeechAuthorization(revoke=True))
+                    elif scenario == "settings_changed":
+                        cur = wb.provider_settings.current
+                        wb.provider_settings.commit(cur.model_copy(update={"revision": cur.revision + 1}))
+                    elif scenario == "already_claimed":
+                        with wb.store.transaction() as db:
+                            m = wb.store._get(db, "wb_meeting", s_mid)
+                            m["capture_epochs"][f"ep-{scenario}"]["lease_until"] = time.time() + 30
+                            wb._save(db, m)
 
                 def hooked_sync(_self_sync, *_args):
                     entered.set()
+                    finish_during_http(mutation, scenario)
                     if scenario == "http_error":
                         raise RuntimeError("synthetic DashScope timeout")
-                    proceed.wait(timeout=5.0)
                     return "vocab-late"
 
-                with patch.object(DashScopeVocabularySync, "sync", hooked_sync):
-                    mut_t = threading.Thread(target=mutate_midflight)
-                    mut_t.start()
+                with ThreadPoolExecutor(max_workers=1) as pool, patch.object(DashScopeVocabularySync, "sync", hooked_sync):
+                    mutation = pool.submit(mutate_midflight)
                     req = SpeechSessionRequest(task_id=f"ep-{scenario}", kind="live", sources=["system"])
                     if scenario == "http_error":
                         with self.assertRaisesRegex(RuntimeError, "synthetic DashScope timeout"):
                             wb.speech_session(agent, s_mid, req, renew=False)
-                        proceed.set()
                     else:
                         with self.assertRaises(LiveError) as caught:
                             wb.speech_session(agent, s_mid, req, renew=False)
                         self.assertEqual(caught.exception.status, 409)
-                    mut_t.join(timeout=5.0)
+                # A worker failure cannot satisfy an expected speech_session exception.
+                mutation.result()
 
                 # Verify DB state remains clean (no lease written except when already_claimed simulated it)
                 with wb.store.read_transaction() as db:

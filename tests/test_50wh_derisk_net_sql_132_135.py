@@ -464,6 +464,8 @@ class DeriskNetSql132135Tests(unittest.TestCase):
         return mid, vid, grant_state, shares, budget, make_ticket
 
     def test_b1_obsidian_share_revoke_during_connect_and_zero_budget_on_connect_fail(self):
+        from concurrent.futures import ThreadPoolExecutor
+
         mid, vid, grant_state, shares, budget, make_ticket = self._setup_obsidian_share(
             "http://127.0.0.1:19999/v1"
         )
@@ -530,6 +532,30 @@ class DeriskNetSql132135Tests(unittest.TestCase):
         in_connect = threading.Event()
         release_connect = threading.Event()
 
+        def pause(entered, release, stage):
+            entered.set()
+            self.assertTrue(release.wait(timeout=3.0), f"Lock probe did not finish during {stage}")
+
+        def check_committed(kind):
+            with self.store.read_transaction() as db:
+                self.assertEqual(self.store._get(db, kind, "k"), {"ok": True}, kind)
+
+        def send_during(connection, check, *releases):
+            body = {"ticket": make_ticket(), "consent": True}
+            with (
+                patch("live.obsidian_share.http.client.HTTPConnection", connection),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                sending = pool.submit(shares.send, self.owner, mid, vid, body)
+                try:
+                    check()
+                finally:
+                    # Always unblock and join the sender before restoring the global HTTP class.
+                    for release in releases:
+                        release.set()
+                    reply = sending.result(timeout=3.0)
+            self.assertEqual(reply["text"], "预建连锁隔离成功")
+
         class _OkResp:
             status = 200
 
@@ -552,8 +578,7 @@ class DeriskNetSql132135Tests(unittest.TestCase):
                 pass
 
             def connect(self):
-                in_connect.set()
-                release_connect.wait(timeout=3.0)
+                pause(in_connect, release_connect, "connect")
 
             def request(self, *args, **kwargs):
                 request_calls.append(args)
@@ -564,28 +589,26 @@ class DeriskNetSql132135Tests(unittest.TestCase):
             def close(self):
                 pass
 
-        t3 = make_ticket()
-        out = {}
+        def check_connect():
+            self.assertTrue(in_connect.wait(timeout=3.0))
+            t0 = time.perf_counter()
+            with self.store.transaction() as db:
+                acquired = time.perf_counter()
+                self.store._put(db, "wb_probe_preconnect", "k", {"ok": True})
+                written = time.perf_counter()
+            committed = time.perf_counter()
+            with self.wb.provider_settings.lock:
+                pass
+            done = time.perf_counter()
+            self.assertLess(
+                (done - t0) * 1000, 100.0,
+                f"Pre-connect: checkout/lock {(acquired - t0) * 1000:.1f}ms, "
+                f"put {(written - acquired) * 1000:.1f}ms, commit/release {(committed - written) * 1000:.1f}ms, "
+                f"settings {(done - committed) * 1000:.1f}ms",
+            )
+            check_committed("wb_probe_preconnect")
 
-        def _worker():
-            with patch("live.obsidian_share.http.client.HTTPConnection", _SlowConnectConn):
-                out["res"] = shares.send(self.owner, mid, vid, {"ticket": t3, "consent": True})
-
-        th = threading.Thread(target=_worker, daemon=True)
-        th.start()
-        self.assertTrue(in_connect.wait(timeout=3.0))
-
-        t0 = time.perf_counter()
-        with self.store.transaction() as db:
-            self.store._put(db, "wb_probe_preconnect", "k", {"ok": True})
-        with self.wb.provider_settings.lock:
-            pass
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        self.assertLess(elapsed_ms, 100.0, f"Slow pre-connect blocked locks ({elapsed_ms:.1f}ms)")
-
-        release_connect.set()
-        th.join(timeout=3.0)
-        self.assertEqual(out["res"]["text"], "预建连锁隔离成功")
+        send_during(_SlowConnectConn, check_connect, release_connect)
         self.assertEqual(_budget_used(), 1)
 
         # Case 4: Strict pre-send gate holds SQLite write lock during conn.request()
@@ -594,7 +617,6 @@ class DeriskNetSql132135Tests(unittest.TestCase):
         release_write = threading.Event()
         in_response = threading.Event()
         release_response = threading.Event()
-        concurrent_write_done_during_request = []
 
         class _GateProofConn:
             sock = None
@@ -606,55 +628,44 @@ class DeriskNetSql132135Tests(unittest.TestCase):
                 pass
 
             def request(self, *args, **kwargs):
-                in_write.set()
-                release_write.wait(timeout=3.0)
+                pause(in_write, release_write, "request")
 
             def getresponse(self):
-                in_response.set()
-                release_response.wait(timeout=3.0)
+                pause(in_response, release_response, "getresponse")
                 return _OkResp()
 
             def close(self):
                 pass
 
-        t4 = make_ticket()
-        out4 = {}
+        def check_request_and_response():
+            self.assertTrue(in_write.wait(timeout=3.0))
+            settings = self.wb.provider_settings.lock
+            if settings.acquire(blocking=False):
+                settings.release()
+                self.fail("Request must hold the settings lock")
+            probe_conn = sqlite3.connect(self.db_path, timeout=0.05, isolation_level=None)
+            try:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    probe_conn.execute("BEGIN IMMEDIATE")
+            finally:
+                probe_conn.close()
 
-        def _worker4():
-            with patch("live.obsidian_share.http.client.HTTPConnection", _GateProofConn):
-                out4["res"] = shares.send(self.owner, mid, vid, {"ticket": t4, "consent": True})
+            release_write.set()
+            self.assertTrue(in_response.wait(timeout=3.0))
+            with self.store.transaction() as db:
+                self.store._put(db, "wb_probe_postwrite", "k", {"ok": True})
+            with settings:
+                pass
+            check_committed("wb_probe_postwrite")
 
-        th4 = threading.Thread(target=_worker4, daemon=True)
-        th4.start()
-        self.assertTrue(in_write.wait(timeout=3.0))
-
-        # Attempt a concurrent SQLite BEGIN IMMEDIATE with tiny timeout while conn.request() runs -> MUST block!
-        probe_conn = sqlite3.connect(self.db_path, timeout=0.05, isolation_level=None)
-        try:
-            with self.assertRaises(sqlite3.OperationalError):
-                probe_conn.execute("BEGIN IMMEDIATE")
-            concurrent_write_done_during_request.append(False)
-        finally:
-            probe_conn.close()
-        self.assertEqual(concurrent_write_done_during_request, [False])
-
-        # Release conn.request() -> enters conn.getresponse() -> BOTH locks must now be FREE!
-        release_write.set()
-        self.assertTrue(in_response.wait(timeout=3.0))
-        with self.store.transaction() as db:
-            self.store._put(db, "wb_probe_postwrite", "k", {"ok": True})
-        with self.wb.provider_settings.lock:
-            pass
-        release_response.set()
-        th4.join(timeout=3.0)
-        self.assertEqual(out4["res"]["text"], "预建连锁隔离成功")
+        send_during(_GateProofConn, check_request_and_response, release_write, release_response)
 
         # Case 5: weakref.finalize automatically closes Shares._sessions on GC
         sessions_ref = shares._sessions
         with sessions_ref.acquire():
             pass
         self.assertFalse(sessions_ref.retired)
-        del make_ticket, _worker, _worker4, th, th4, shares
+        del make_ticket, send_during, shares
         gc.collect()
         self.assertTrue(sessions_ref.retired, "weakref.finalize must retire/close _sessions on GC")
 
