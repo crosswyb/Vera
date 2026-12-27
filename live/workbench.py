@@ -19,6 +19,7 @@ import unicodedata
 from urllib.parse import urlencode
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
+from itertools import count
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -261,6 +262,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
         self._ephemeral_levels = {}
+        self._level_order = count(1)
+        self._published_level_order = {}
         self._ephemeral_interims = {}
         self._interim_seq = {}
         self._ended_interim_tails = {}
@@ -463,9 +466,60 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _bump_ephemeral(self, mid):
         self._ephemeral_seq[mid] = self._ephemeral_seq.get(mid, 0) + 1
 
-    def _set_ephemeral_level(self, mid, updated_at, level):
+    def _set_ephemeral_level(self, mid, updated_at, level, *, order=None, version=None, accepts=True):
+        """Publish a validated sample (or clear) in request order, never callback order."""
+        if order is None:
+            order = next(self._level_order)
+        for attempt in range(4):
+            with self._ephemeral_lock:
+                if version is None or version == self.store.write_version:
+                    # A newer reader may still have seen the pre-commit running state.
+                    if not accepts:
+                        self._ephemeral_levels.pop(mid, None)
+                        self._published_level_order.pop(mid, None)
+                        return
+                    if order <= self._published_level_order.get(mid, 0):
+                        return
+                    self._published_level_order[mid] = order
+                    if level is None:
+                        self._ephemeral_levels.pop(mid, None)
+                    else:
+                        self._ephemeral_levels[mid] = (updated_at, level)
+                    return
+            if attempt == 3:
+                break
+            # A commit intervened after validation. Recheck the capture outside the
+            # lock, including when the batch itself persisted a new capture status.
+            try:
+                with self.store.read_transaction() as db:
+                    version = self.store.write_version
+                    row = db.execute(
+                        "SELECT json_extract(data,'$.state','$.capture') "
+                        "FROM records WHERE kind='wb_meeting' AND id=?", (mid,),
+                    ).fetchone()
+                state, capture = json.loads(row[0]) if row else (None, None)
+                accepts = self._capture_accepts_level({"state": state, "capture": capture})
+                if accepts and level is not None and updated_at < capture.get("updated_at", 0):
+                    return
+            except (sqlite3.Error, LiveError, ValueError, TypeError):
+                # A transient meter update must never turn a committed event into a failed receipt.
+                break
+        # A committed clear may still evict an older sample. Never create a
+        # meeting key or overwrite a newer publication without a valid snapshot.
+        if level is None:
+            with self._ephemeral_lock:
+                if 0 < self._published_level_order.get(mid, 0) < order:
+                    self._ephemeral_levels.pop(mid, None)
+                    if accepts:
+                        self._published_level_order[mid] = order
+                    else:
+                        self._published_level_order.pop(mid, None)
+
+    def _retire_level_if_unchanged(self, mid, order):
         with self._ephemeral_lock:
-            self._ephemeral_levels[mid] = (updated_at, level)
+            if self._published_level_order.get(mid) == order:
+                self._ephemeral_levels.pop(mid, None)
+                self._published_level_order.pop(mid, None)
 
     @contextmanager
     def _interim_aware_transaction(self):
@@ -482,10 +536,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._question_seg_unchanged_local.active = False
             self._interim_write_local.home_unchanged = False
             self._tx_delta_local.scope = None
-
-    def _clear_ephemeral_level(self, mid):
-        with self._ephemeral_lock:
-            self._ephemeral_levels.pop(mid, None)
 
     def _clear_ephemeral_interim(self, mid, sid):
         with self._ephemeral_lock:
@@ -507,6 +557,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def _retire_ephemeral_interims_on_end(self, mid, ended_at):
         with self._ephemeral_lock:
+            self._ephemeral_levels.pop(mid, None)
+            self._published_level_order.pop(mid, None)
             live = self._ephemeral_interims.pop(mid, None)
             if live:
                 self._ended_interim_tails[mid] = (ended_at + LIVE_TRANSCRIPT_TAIL_SECONDS + 5.0, live)
@@ -529,6 +581,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         qset = set(qids)
         with self._ephemeral_lock:
             self._ephemeral_levels.pop(mid, None)
+            self._published_level_order.pop(mid, None)
             self._ephemeral_interims.pop(mid, None)
             self._interim_seq.pop(mid, None)
             self._ended_interim_tails.pop(mid, None)
@@ -586,11 +639,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _save(self, db, m, *, flush_ephemeral_level=True):
         lvl = None
         if flush_ephemeral_level:
+            mid = m["id"]
             with self._ephemeral_lock:
-                lvl = self._ephemeral_levels.get(m["id"])
-                if lvl is not None and not self._capture_accepts_level(m):
-                    self._ephemeral_levels.pop(m["id"], None)
-                    lvl = None
+                if self._capture_accepts_level(m):
+                    lvl = self._ephemeral_levels.get(mid)
+                elif (order := self._published_level_order.get(mid)) is not None:
+                    self.store.notify_after_commit(db, lambda: self._retire_level_if_unchanged(mid, order))
         if lvl and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"].update(updated_at=lvl[0], level=lvl[1])
         m.pop("audio_archive_pending", None)
@@ -3021,12 +3075,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         notify_scopes = set()
         notify_all = False
         for eff in effects_list:
-            op = eff.get("ephemeral_level")
-            if op is not None:
-                if op[0] == "set":
-                    self._set_ephemeral_level(mid, time.time(), op[1])
-                elif op[0] == "clear":
-                    self._clear_ephemeral_level(mid)
+            if update := eff.get("level_update"):
+                self._set_ephemeral_level(mid, **update)
             if eff.get("refresh_index"):
                 refresh_index = True
             if eff.get("archive_meeting"):
@@ -3041,9 +3091,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if notify_all or notify_scopes:
             self._notify_work(*(() if notify_all else sorted(notify_scopes)))
 
-    def _finish_audio_write(self, db, m, effects_list, home_sig_before, pending_interims):
+    def _finish_audio_write(self, db, m, effects_list, home_sig_before, pending_interims, *, level_order):
         if not effects_list:
             return
+        # Only the last operation in the committed prefix is observable. Stamp
+        # it before releasing the writer, including when a later item failed.
+        for eff in reversed(effects_list):
+            if op := eff.get("ephemeral_level"):
+                eff["level_update"] = dict(
+                    updated_at=time.time(), level=op[1], order=level_order,
+                    version=self.store.write_version, accepts=self._capture_accepts_level(m),
+                )
+                break
         pure_finals = home_sig_before is not None and all(e.get("pure_live_final") for e in effects_list)
         if any(e["meeting_dirty"] for e in effects_list):
             clear_level = any(e["ephemeral_level"] == ("clear", None) for e in effects_list)
@@ -3557,11 +3616,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def audio(self, principal, mid, value, manual=False, event_id=""):
         require(value.meeting_id == mid, "音频会议 ID 不匹配", 400)
+        level_order = next(self._level_order)
         data = value.model_dump(exclude_none=True)
 
         if value.type == "audio.level" and not manual:
             needs_durable_write = False
+            updated_at = time.time()
             with self.store.read_transaction() as db:
+                version = self.store.write_version
                 m = self._meeting(db, principal, mid, True)
                 self.store._acl(db, principal, m["project_id"], {"agent"})
                 if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
@@ -3591,7 +3653,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(m["state"] == "active", "会议已经结束" if m["state"] == "ended" else "会议数据已到期，不再接收内容", 409)
             if not needs_durable_write:
                 lvl = value.level if value.level is not None else min(value.rms or 0, 1)
-                self._set_ephemeral_level(mid, time.time(), lvl)
+                self._set_ephemeral_level(mid, updated_at, lvl, order=level_order, version=version,
+                                          accepts=self._capture_accepts_level(m))
                 return {"type": value.type, "accepted": True}
 
         if value.type == "transcript.interim" and not manual:
@@ -3749,7 +3812,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             event, eff = self._audio_item_in_tx(
                 db, principal, mid, value, m=m, pending_interims={}, manual=manual, event_id=event_id,
             )
-            self._finish_audio_write(db, m, [eff], home_sig_before, eff.get("interims", {}))
+            self._finish_audio_write(db, m, [eff], home_sig_before, eff.get("interims", {}), level_order=level_order)
         self._apply_audio_post_commit_effects(mid, [eff])
         return event
 
@@ -3769,6 +3832,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         error_body = None
         last_seq = None
 
+        # A later fast single sample can finish while this batch is still in the writer.
+        level_order = next(self._level_order)
         with self._interim_aware_transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
@@ -3809,7 +3874,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     last_seq = compact["seq"]
                 committed_effects.append(eff)
                 pending_interims.update(eff.get("interims", {}))
-            self._finish_audio_write(db, m, committed_effects, home_sig_before, pending_interims)
+            self._finish_audio_write(db, m, committed_effects, home_sig_before, pending_interims, level_order=level_order)
 
         if committed_effects:
             self._apply_audio_post_commit_effects(mid, committed_effects)
@@ -4173,7 +4238,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["generation"] += 1
                 m["coordinator_state"] = "idle"
                 m.pop("coordinator_retry", None)
-                self._clear_ephemeral_level(mid)
                 ended_at = time.time()
                 m.update(state="ended", ended_at=ended_at, capture={"status": "stopped"})
                 self.store.notify_after_commit(db, lambda: self._retire_ephemeral_interims_on_end(mid, ended_at))
@@ -5192,6 +5256,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.publish(did)
         with self._ephemeral_lock:
             self._ephemeral_levels.clear()
+            self._published_level_order.clear()
             self._ephemeral_interims.clear()
             self._interim_seq.clear()
             self._ended_interim_tails.clear()
