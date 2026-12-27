@@ -314,5 +314,20 @@ final class NativePerfR7TapVaultOutboxTests: XCTestCase {
             cancelEmitted.append(mid)
         }
         XCTAssertEqual(cancelEmitted, [0, 15_000])
+
+        // A final speech result can arrive before the analyzer itself finishes.
+        // Failure or cancellation at that point must not have published 100%.
+        for processed in [60_000, 60_050] {
+            let next = t0.advanced(by: .seconds(3))
+            XCTAssertNil(cancelThrottle.shouldEmitIntermediate(processedMS: processed, now: next))
+            XCTAssertEqual(cancelThrottle.lastEmittedMS, 15_000)
+            var window = ImportProgressThrottle(totalMS: 60_000, initialMS: 30_000)
+            XCTAssertNil(window.shouldEmitIntermediate(processedMS: processed, now: next))
+            XCTAssertEqual(window.lastEmittedMS, 30_000)
+            XCTAssertEqual(window.emitTerminalIfNeeded(now: next), 60_000)
+            XCTAssertNil(window.emitTerminalIfNeeded(now: next))
+        }
+        XCTAssertEqual(cancelThrottle.emitTerminalIfNeeded(now: t0.advanced(by: .seconds(4))), 60_000)
+        XCTAssertNil(cancelThrottle.emitTerminalIfNeeded(now: t0.advanced(by: .seconds(5))))
     }
 }

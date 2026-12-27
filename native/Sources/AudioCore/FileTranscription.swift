@@ -281,17 +281,15 @@ internal struct ImportProgressThrottle: Sendable {
     }
 
     mutating func shouldEmitIntermediate(processedMS: Int, now: ContinuousClock.Instant = .now) -> Int? {
-        let clamped = max(lastEmittedMS, min(totalMS, processedMS))
+        // Only the caller that observed successful analyzer and result completion
+        // can publish the final timestamp, even for a one-result local window.
+        guard processedMS < totalMS else { return nil }
+        let clamped = max(lastEmittedMS, processedMS)
         if !emittedInitial {
             emittedInitial = true
             lastEmittedMS = clamped
             lastEmittedAt = now
             return clamped
-        }
-        if clamped >= totalMS && lastEmittedMS < totalMS {
-            lastEmittedMS = totalMS
-            lastEmittedAt = now
-            return totalMS
         }
         guard clamped > lastEmittedMS else { return nil }
         if let lastAt = lastEmittedAt, lastAt.duration(to: now) < minInterval {
@@ -539,10 +537,7 @@ public final class FileTranscription {
                 }
             }
             if self.cancelled || Task.isCancelled { throw CancellationError() }
-            if let finalEmit = progressThrottle.emitTerminalIfNeeded(finalMS: progressTargetMS, now: .now) {
-                var progress = event("import.progress"); progress.audioEndMS = finalEmit
-                try await sink?(progress)
-            }
+            return progressThrottle
         }
         do {
             // Unfolding pulls only when the analyzer asks for another buffer.
@@ -554,12 +549,18 @@ public final class FileTranscription {
             if let end = try await engine.analyzeSequence(input) {
                 try await engine.finalizeAndFinish(through: end)
             } else { try await engine.finalizeAndFinishThroughEndOfInput() }
-            try await results.value
+            var progressThrottle = try await results.value
             try Task.checkCancellation()
             guard !cancelled else { throw CancellationError() }
+            if let finalEmit = progressThrottle.emitTerminalIfNeeded(finalMS: progressTargetMS, now: .now) {
+                var progress = event("import.progress"); progress.audioEndMS = finalEmit
+                try await sink?(progress)
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
+            }
         } catch {
-            await engine.cancelAndFinishNow()
             results.cancel()
+            await engine.cancelAndFinishNow()
             _ = try? await results.value
             throw error
         }
