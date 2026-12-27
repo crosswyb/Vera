@@ -14,10 +14,11 @@ final class NativePerfR7TapVaultOutboxTests: XCTestCase {
             sampleCapacity: 4_096, // small power-of-2 ring to force heavy wrap-around!
             packetCapacity: 64,
             autoStartConsumer: false,
-            onBuffer: { buf, hostTime in
+            onBuffer: { buf, timing in
+                XCTAssertEqual(timing.callbackHostTime, UInt64(delivered.count + 1))
                 let n = Int(buf.frameLength)
                 let ptr = buf.floatChannelData![0]
-                delivered.append((Array(UnsafeBufferPointer(start: ptr, count: n)), hostTime))
+                delivered.append((Array(UnsafeBufferPointer(start: ptr, count: n)), timing.firstSampleHostTime))
             },
             onFailure: { msg in
                 XCTFail("Unexpected tap ring failure: \(msg)")
@@ -46,7 +47,8 @@ final class NativePerfR7TapVaultOutboxTests: XCTestCase {
             let ht: UInt64 = hasHT ? (100_000_000_000 &+ UInt64(pkt) &* 10_666_667) : 0
             let ok = left.withUnsafeBufferPointer { lp in
                 right.withUnsafeBufferPointer { rp in
-                    ring.pushFromRT(left: lp.baseAddress!, right: rp.baseAddress!, channelCount: 2, frames: n, hasHostTime: hasHT, hostTime: ht)
+                    ring.pushFromRT(left: lp.baseAddress!, right: rp.baseAddress!, channelCount: 2, frames: n,
+                                    hasHostTime: hasHT, hostTime: ht, callbackHostTime: UInt64(pkt + 1))
                 }
             }
             XCTAssertTrue(ok, "pushFromRT failed unexpectedly at pkt \(pkt)")
@@ -96,6 +98,47 @@ final class NativePerfR7TapVaultOutboxTests: XCTestCase {
             monoRing.drainAvailable()
         }
         XCTAssertEqual(monoDelivered, monoSrc)
+    }
+
+    func testDelayedTapCannotAuthorizeOldOrImpossibleDeviceAudio() throws {
+        var now: UInt64 = 1_000_000_000
+        let relay = ConsentGatedSpeakerRelay(clock: { now })
+        defer { relay.close() }
+        let sid = "ls_1_0123456789ab"
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320))
+        pcm.frameLength = 320
+        pcm.floatChannelData![0].initialize(repeating: 0.125, count: 320)
+        relay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+        now = 1_020_000_000
+        let old = relay.capturePacket(pcm, bufferStartNs: 1_000_000_000, usesDeviceClock: true)
+        XCTAssertEqual(old.sessionID, sid)
+        XCTAssertEqual(old.callbackNs, now)
+        relay.revoke(sessionID: sid)
+        now = 1_030_000_000
+        relay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+        now = 1_200_000_000
+        relay.enqueue(old, startFrameSourceRate: 0)
+        // Delayed delivery must not legitimize a missing device timestamp, a
+        // pre-grant packet, a not-yet-captured suffix or an invalid callback.
+        let invalid: [(UInt64?, UInt64)] = [
+            (nil, 1_100_000_000), (0, 1_100_000_000), (1_000_000_000, 1_020_000_000),
+            (1_110_000_000, 1_100_000_000), (1_090_000_000, 1_100_000_000),
+            (1_040_000_000, 0), (1_040_000_000, now + 1),
+        ]
+        for (start, callback) in invalid {
+            let packet = relay.capturePacket(pcm, bufferStartNs: start, usesDeviceClock: true, callbackNs: callback)
+            XCTAssertNil(packet.sessionID)
+            XCTAssertEqual(packet.callbackNs, callback > 0 && callback <= now ? callback : now)
+            relay.enqueue(packet, startFrameSourceRate: 0)
+        }
+        XCTAssertEqual(relay.syncBufferedSummaryForTesting().sampleCount, 0)
+        // A valid 20 ms buffer straddling reauthorization keeps the last 10 ms.
+        let split = relay.capturePacket(pcm, bufferStartNs: 1_020_000_000, usesDeviceClock: true, callbackNs: 1_040_000_000)
+        relay.enqueue(split, startFrameSourceRate: 0)
+        let summary = relay.syncBufferedSummaryForTesting()
+        XCTAssertEqual(summary.sampleCount, 160)
+        XCTAssertEqual(summary.minStartFrame, 160)
     }
 
     func testSystemAudioTapRingZeroBufferAliasingUnder100xWrapAround() throws {

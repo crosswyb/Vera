@@ -9,24 +9,41 @@ protocol CapturedAudioSource: AnyObject {
     /// may pause callbacks during silence; synthetic test fixtures drive frame
     /// delivery explicitly without wall-clock padding.
     var alignsToWallClock: Bool { get }
+    /// Published audio not yet handed off to the capture stream.
+    var hasPendingAudio: Bool { get }
     func start() throws
     func stop()
 }
 
 extension CapturedAudioSource {
     var alignsToWallClock: Bool { false }
+    var hasPendingAudio: Bool { false }
+}
+
+/// Only the device can supply the first sample time used for consent. A buffered
+/// source also preserves the original callback clock for recording alignment.
+struct AudioCaptureTiming {
+    let firstSampleHostTime: UInt64?
+    var callbackHostTime: UInt64?
+
+    var firstSampleNs: UInt64? { firstSampleHostTime.map(AudioConvertHostTimeToNanos) }
+    var callbackNs: UInt64? { callbackHostTime.map(AudioConvertHostTimeToNanos) }
 }
 
 /// Keep the original callback for untimed digital fixtures and standalone probes.
 /// Hardware input must carry the first sample's host time, not the consumer's clock.
 protocol TimestampedAudioSource: CapturedAudioSource {
-    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)? { get set }
+    var onTimedAudio: ((AVAudioPCMBuffer, AudioCaptureTiming) -> Void)? { get set }
 }
 
 extension TimestampedAudioSource {
     func deliver(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?) {
+        deliver(buffer, timing: .init(firstSampleHostTime: hostTime))
+    }
+
+    func deliver(_ buffer: AVAudioPCMBuffer, timing: AudioCaptureTiming) {
         if let onTimedAudio {
-            onTimedAudio(buffer, hostTime.map(AudioConvertHostTimeToNanos))
+            onTimedAudio(buffer, timing)
         } else {
             onAudio?(buffer)
         }
@@ -36,7 +53,7 @@ extension TimestampedAudioSource {
 /// Minimal default-input source. No device selection, voiceprints, or echo suppression.
 final class MicrophoneSource: TimestampedAudioSource {
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
-    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, AudioCaptureTiming) -> Void)?
     var onRateChange: (() -> Void)?
     var onFailure: ((String) -> Void)?
     var alignsToWallClock: Bool { true }

@@ -374,8 +374,9 @@ private final class CaptureStream {
         }
         let timedSource = source as? any TimestampedAudioSource
         let usesDeviceClock = timedSource != nil || source.alignsToWallClock
-        let receive: (AVAudioPCMBuffer, UInt64?) -> Void = { [liveSpeakerRelay] buffer, startNs in
-            let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: startNs, usesDeviceClock: usesDeviceClock)
+        let receive: (AVAudioPCMBuffer, AudioCaptureTiming) -> Void = { [liveSpeakerRelay] buffer, timing in
+            let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: timing.firstSampleNs,
+                                                        usesDeviceClock: usesDeviceClock, callbackNs: timing.callbackNs)
             if case .dropped = continuation.yield(packet) {
                 fail("capture_overflow", AudioCoreError.inputOverflow.localizedDescription)
             }
@@ -383,7 +384,7 @@ private final class CaptureStream {
         if let timedSource {
             timedSource.onTimedAudio = receive
         } else {
-            source.onAudio = { receive($0, nil) }
+            source.onAudio = { receive($0, .init(firstSampleHostTime: nil)) }
         }
         source.onFailure = { fail("capture_failed", $0) }
         source.onRateChange = { fail("device_changed", "Audio device changed; restart capture to create a new epoch.") }
@@ -660,15 +661,18 @@ private final class CaptureStream {
     }
 
     private func startSilenceWatchdog() {
-        guard silenceWatchdog == nil else { return }
+        guard silenceWatchdog == nil, !stopped else { return }
         silenceWatchdog = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 guard let self, !Task.isCancelled, !self.stopped, !self.failed else { return }
-                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat,
-                      !self.liveSpeakerRelay.hasQueuedInput(after: self.consumedInputFrames) else { continue }
                 let tickNs = DispatchTime.now().uptimeNanoseconds
                 guard tickNs > self.lastRealAudioNs, tickNs - self.lastRealAudioNs >= 250_000_000 else { continue }
+                // Check in handoff order. The tap publishes completion only
+                // after the relay has counted the packet in its input cursor.
+                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat,
+                      !self.source.hasPendingAudio,
+                      !self.liveSpeakerRelay.hasQueuedInput(after: self.consumedInputFrames) else { continue }
                 self.gapFillActive = true
                 let marginNs: UInt64 = 100_000_000
                 let targetNs = tickNs > self.epochStartNs + marginNs ? tickNs - self.epochStartNs - marginNs : 0

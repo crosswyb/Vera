@@ -2274,7 +2274,7 @@ private func verifySpeakerPreparation() async throws {
 
 private final class FixtureTimedSpeakerInput: TimestampedAudioSource {
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
-    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, AudioCaptureTiming) -> Void)?
     var onRateChange: (() -> Void)?
     var onFailure: ((String) -> Void)?
     func start() throws {}

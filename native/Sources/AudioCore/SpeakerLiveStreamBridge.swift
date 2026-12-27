@@ -388,10 +388,15 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         lock.withLock { inputFrames > consumedInputFrames }
     }
 
-    func capturePacket(_ buffer: AVAudioPCMBuffer, bufferStartNs: UInt64?, usesDeviceClock: Bool) -> CapturePacket {
+    func capturePacket(_ buffer: AVAudioPCMBuffer, bufferStartNs: UInt64?, usesDeviceClock: Bool,
+                       callbackNs: UInt64? = nil) -> CapturePacket {
         lock.withLock {
             let now = clock()
-            let validStart = bufferStartNs.flatMap { $0 > 0 && $0 <= now ? $0 : nil }
+            let captured = callbackNs ?? now
+            let validClock = captured > 0 && captured <= now
+            // Queueing cannot make a future device timestamp or unfinished
+            // buffer valid. Only the recording clock may fall back to delivery.
+            let validStart = bufferStartNs.flatMap { validClock && $0 > 0 && $0 <= captured ? $0 : nil }
             latestSequence += 1
             let start = inputFrames
             inputFrames += UInt64(buffer.frameLength)
@@ -399,11 +404,12 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
             // A callback timestamp cannot prove when a device captured its input.
             // Untimed digital sources are driven by explicit frame position instead.
             let eligible = !usesDeviceClock || validStart.map { startNs in
+                if let grant, captured < grant.authorizedNs { return false }
                 // The last sample must already exist at callback time.
-                Double(now - startNs) * buffer.format.sampleRate >= (Double(buffer.frameLength) - 1) * 1_000_000_000
+                return Double(captured - startNs) * buffer.format.sampleRate >= (Double(buffer.frameLength) - 1) * 1_000_000_000
             } == true
             return CapturePacket(buffer: buffer, sequence: latestSequence, inputStartFrame: start,
-                                 callbackNs: now, bufferStartNs: validStart,
+                                 callbackNs: validClock ? captured : now, bufferStartNs: validStart,
                                  sessionID: eligible ? grant?.sessionID : nil, armGeneration: armGeneration)
         }
     }
