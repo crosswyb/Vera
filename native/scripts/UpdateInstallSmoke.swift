@@ -191,13 +191,29 @@ struct UpdateInstallSmoke {
         let app = try VeraUpdatePackage.extractArchive(directory.appendingPathComponent("distribution.zip"), to: payload)
         let contents = try String(contentsOf: app.appendingPathComponent("Contents/Resources/中文 文件.txt"), encoding: .utf8)
         try require(contents == "合成应用内容", "Unicode archive paths were not preserved")
+        let program = app.appendingPathComponent("Contents/MacOS/Fixture")
+        try require(manager.isExecutableFile(atPath: program.path), "Executable permissions were lost")
+        try require(try Data(contentsOf: program) == Data(contentsOf: directory.appendingPathComponent("fixture-payload.bin")),
+                    "Deflated fixture changed across output chunks")
         try require(try manager.contentsOfDirectory(atPath: payload.path) == ["真实交互.app"],
                     "Distribution extras were extracted alongside the app")
-        try expectFailure {
-            _ = try VeraUpdatePackage.extractArchive(directory.appendingPathComponent("unsafe.zip"), to: payload)
+        for name in ["unsafe", "too-many", "large-file", "large-total", "size-mismatch"] {
+            let destination = directory.appendingPathComponent(name, isDirectory: true)
+            try manager.createDirectory(at: destination, withIntermediateDirectories: false)
+            try expectFailure {
+                _ = try VeraUpdatePackage.extractArchive(directory.appendingPathComponent(name + ".zip"), to: destination)
+            }
+            if name == "size-mismatch" {
+                let file = destination.appendingPathComponent("真实交互.app/Contents/0.txt")
+                try require(try Data(contentsOf: file).isEmpty, "A chunk exceeding the declared size reached disk")
+            } else {
+                try require(try manager.contentsOfDirectory(atPath: destination.path).isEmpty,
+                            "Archive preflight left files for \(name)")
+            }
         }
         try require(!manager.fileExists(atPath: directory.appendingPathComponent("escape.txt").path), "Archive traversal escaped the payload")
         print("PASS: Unicode distribution ZIP, selective app extraction and path traversal rejection")
+        print("PASS: entry, file, total and actual byte limits, deflate and executable permissions")
     }
 
     static func main() async throws {
