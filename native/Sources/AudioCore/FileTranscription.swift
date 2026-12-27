@@ -147,9 +147,59 @@ struct LocalQuietValleyChunker {
 /// Validate file input without opening a capture device or sending audio.
 public struct AudioFileInfo: Sendable {
     public static let extensions = ["wav", "m4a", "mp3", "aiff", "aif", "caf", "flac"]
+    private static let fastPCMExtensions: Set<String> = ["caf", "wav", "aif", "aiff"]
     public let name: String
     public let durationMS: Int
     public let bytes: Int64
+
+    /// Fast metadata & readability probe strictly for uncompressed Linear PCM containers
+    /// (`.caf`, `.wav`, `.aif`, `.aiff`). Compressed formats and any error return `nil`
+    /// so `inspect(_:)` falls back seamlessly to `AVURLAsset` + `FileAudioDecoder`.
+    internal static func inspectFastPCMIfEligible(_ url: URL, fileSize: Int64) throws -> AudioFileInfo? {
+        guard fastPCMExtensions.contains(url.pathExtension.lowercased()) else {
+            return nil
+        }
+        try Task.checkCancellation()
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            return nil
+        }
+        guard file.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM else {
+            return nil
+        }
+        let frames = file.length
+        let sampleRate = file.fileFormat.sampleRate
+        guard frames > 0, sampleRate.isFinite, sampleRate > 0 else {
+            return nil
+        }
+        let duration = Double(frames) / sampleRate
+        guard duration.isFinite, duration > 0 else {
+            return nil
+        }
+        guard duration <= 6 * 3600 else {
+            throw AudioCoreError.invalidConfig("音频超过六小时，请拆分后导入。")
+        }
+        let probeCount = AVAudioFrameCount(min(frames, 64))
+        guard let probe = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: probeCount) else {
+            return nil
+        }
+        do {
+            try file.read(into: probe, frameCount: probeCount)
+        } catch {
+            return nil
+        }
+        guard probe.frameLength > 0 else {
+            return nil
+        }
+        try Task.checkCancellation()
+        return AudioFileInfo(
+            name: url.lastPathComponent,
+            durationMS: max(1, Int((duration * 1000).rounded())),
+            bytes: fileSize
+        )
+    }
 
     public static func inspect(_ url: URL) async throws -> AudioFileInfo {
         guard url.isFileURL, extensions.contains(url.pathExtension.lowercased()) else {
@@ -158,6 +208,9 @@ public struct AudioFileInfo: Sendable {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 2_000_000_000 else {
             throw AudioCoreError.invalidConfig("请选择不超过 2 GB 的有效音频文件。")
+        }
+        if let fast = try inspectFastPCMIfEligible(url, fileSize: Int64(size)) {
+            return fast
         }
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let duration: Double
@@ -263,7 +316,8 @@ public final class FileTranscription {
     public func run(url: URL, meetingID: String, epoch: String,
                     speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil,
                     startMS: Int = 0, revision: Int = 1, initialSequence: Int = 0,
-                    localWindowMS: Range<Int>? = nil) async throws {
+                    localWindowMS: Range<Int>? = nil,
+                    deferShutdownIfIdle: Bool = true) async throws {
         guard !running else { throw AudioCoreError.alreadyRunning }
         running = true
         let activity = ProcessInfo.processInfo.beginActivity(options: localWindowMS == nil ? .userInitiatedAllowingIdleSystemSleep : .background,
@@ -283,7 +337,8 @@ public final class FileTranscription {
         if let speech, speech.provider == "qwen_local" {
             try await runQwenLocal(url: url, info: info, meetingID: meetingID, epoch: epoch,
                                    config: speech, startMS: startMS, revision: revision,
-                                   initialSequence: initialSequence, localWindowMS: localWindowMS)
+                                   initialSequence: initialSequence, localWindowMS: localWindowMS,
+                                   deferShutdownIfIdle: deferShutdownIfIdle)
             return
         }
         if let speech, speech.provider != "apple_local" {
@@ -624,7 +679,8 @@ public final class FileTranscription {
 
     private func runQwenLocal(url: URL, info: AudioFileInfo, meetingID: String, epoch: String,
                               config: SpeechSessionConfig, startMS: Int, revision: Int,
-                              initialSequence: Int, localWindowMS: Range<Int>?) async throws {
+                              initialSequence: Int, localWindowMS: Range<Int>?,
+                              deferShutdownIfIdle: Bool = true) async throws {
         let installed: Bool
         if let override = qwenInstalledOverride {
             installed = override
@@ -648,7 +704,9 @@ public final class FileTranscription {
 
         let client = qwenClient
         defer {
-            Task { await client.shutdownIfIdle() }
+            if deferShutdownIfIdle {
+                Task { await client.shutdownIfIdle() }
+            }
         }
 
         if let window = localWindowMS {
@@ -825,6 +883,47 @@ public final class FileTranscription {
         guard !cancelled else { throw CancellationError() }
         if publishedMS < info.durationMS {
             try await publishProgress(info.durationMS)
+        }
+    }
+
+    /// Outcome of one claimed relisten burst iteration.
+    public enum RelistenBurstStepOutcome: Equatable, Sendable {
+        /// No claimable job or interrupted before finishing; exit burst immediately.
+        case stop
+        /// Claimed job completed cleanly; proceed to the next claim up to `maxJobs`.
+        case completed
+        /// Claimed job failed (crash/OOM/timeout/snapshot error) and already reported its finish;
+        /// stop the burst immediately so a broken worker does not burn remaining queue entries.
+        case failedAfterFinish
+    }
+
+    /// Drives a bounded relisten burst with shared warm Qwen worker lifecycle cleanup.
+    /// Stops immediately on `.stop`, `.failedAfterFinish`, cancellation, or `canContinue() == false`,
+    /// and invokes `shutdownIfIdle()` whenever any iteration marked `usedQwen = true`.
+    @MainActor
+    public static func runRelistenBurst(
+        maxJobs: Int = 16,
+        canContinue: @MainActor () -> Bool,
+        shutdownIfIdle: @escaping @Sendable () async -> Void,
+        runNextJob: @MainActor (_ markUsedQwen: @MainActor () -> Void) async -> RelistenBurstStepOutcome
+    ) async {
+        var usedQwenInBurst = false
+        defer {
+            if usedQwenInBurst {
+                Task { await shutdownIfIdle() }
+            }
+        }
+        burst: for _ in 0..<max(0, maxJobs) {
+            guard canContinue(), !Task.isCancelled else { break burst }
+            let outcome = await runNextJob {
+                usedQwenInBurst = true
+            }
+            switch outcome {
+            case .completed:
+                await Task.yield()
+            case .failedAfterFinish, .stop:
+                break burst
+            }
         }
     }
 

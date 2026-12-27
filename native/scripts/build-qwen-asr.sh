@@ -137,6 +137,46 @@ for rel in units:
         present_units.append((rel, src))
 if not bundle:
     raise RuntimeError("No MLX Metal kernels found to package.")
+
+# Emit an optional static [kernelName: unitName] symbol index under a reserved key
+# (preserving flat [String: String] JSON compatibility for all existing readers).
+sys_include_re = re.compile(r'^\s*#\s*include\s*<[^>]+>\s*$', re.M)
+host_name_re = re.compile(r'host_name\s*\(\s*((?:"[^"]*"\s*)+)\)')
+str_lit_re = re.compile(r'"([^"]*)"')
+kernel_fn_re = re.compile(r'(?:\[\[\s*kernel\s*\]\]|\bkernel\b)\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
+
+def extract_unit_symbols(item):
+    rel, expanded_src = item
+    stripped = sys_include_re.sub("", expanded_src)
+    try:
+        proc = subprocess.run(
+            ["clang", "-E", "-P", "-x", "c++", "-Wno-everything", "-"],
+            input=stripped,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except Exception:
+        return rel, []
+    text_out = proc.stdout if proc.returncode == 0 and proc.stdout else stripped
+    found = set()
+    for match in host_name_re.finditer(text_out):
+        sym = "".join(str_lit_re.findall(match.group(1)))
+        if sym:
+            found.add(sym)
+    for match in kernel_fn_re.finditer(text_out):
+        found.add(match.group(1))
+    return rel, sorted(found)
+
+symbol_index = {}
+index_workers = min(6, max(2, os.cpu_count() or 2))
+with concurrent.futures.ThreadPoolExecutor(max_workers=index_workers) as pool:
+    for rel, syms in pool.map(extract_unit_symbols, sorted(bundle.items())):
+        for sym in syms:
+            symbol_index.setdefault(sym, rel)
+if symbol_index:
+    bundle["__symbol_index__"] = json.dumps(symbol_index, sort_keys=True, separators=(",", ":"))
+
 out_path.write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
 
 if has_metal_toolchain:
