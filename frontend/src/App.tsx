@@ -21,7 +21,7 @@ import {
   selectCurrentQuestions,
   validAnchorRef,
 } from './components/meeting/questionPresentation'
-import { MeetingView } from './components/meeting/MeetingView'
+import { MeetingView, type MinutesRunRequest } from './components/meeting/MeetingView'
 
 const MaterialsView = lazy(() =>
   import('./components/views/MaterialsView').then((m) => ({ default: m.MaterialsView })),
@@ -3622,20 +3622,25 @@ export function App() {
         notify(err instanceof Error ? err.message : '重试归档保存失败')
       }
     },
-    regenerateSummary: async (regenerate: boolean) => {
+    regenerateSummary: async (regenerate: boolean, minutes?: MinutesRunRequest) => {
       if (!activeMeetingId || activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting') return
+      if (minutes && (minutes.meetingId !== activeMeetingId || !activeSnapshot?.capabilities?.minutes_v2)) return
+      const stillHere = () => activeMeetingIdRef.current === activeMeetingId && routeRef.current === 'meeting'
       try {
-        await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/summary`, {
+        const base = `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}`
+        await api(base + (minutes ? '/minutes/runs' : '/summary'), {
           method: 'POST',
-          body: { regenerate },
+          body: minutes ? { confirm_resend: minutes.confirmResend } : { regenerate },
         })
-        notify('已触发纪要生成')
+        if (!stillHere()) return
+        // V2 shows live progress. A separate toast would outlive a quick stop.
+        if (!minutes) notify('已触发纪要生成')
         summaryReqSeqRef.current += 1
         summaryInFlightRef.current = null
         setSummaryError(null)
         await loadSnapshot(activeMeetingId, false)
       } catch (err) {
-        notify(err instanceof Error ? err.message : '触发纪要生成失败')
+        if (stillHere()) notify(err instanceof Error ? err.message : '触发纪要生成失败')
       }
     },
     mergeAudio: async () => {
@@ -3752,8 +3757,8 @@ export function App() {
       transcriptReading: (action: 'open' | 'retry' | 'retry_original', expectedName?: string) =>
         latestActionsRef.current.transcriptReading(action, expectedName),
       retryArchive: () => latestActionsRef.current.retryArchive(),
-      regenerateSummary: (regenerate: boolean) =>
-        latestActionsRef.current.regenerateSummary(regenerate),
+      regenerateSummary: (regenerate: boolean, minutes?: MinutesRunRequest) =>
+        latestActionsRef.current.regenerateSummary(regenerate, minutes),
       mergeAudio: () => latestActionsRef.current.mergeAudio(),
       openRecording: (fileId: string) => latestActionsRef.current.openRecording(fileId),
       retranscribeRecording: (fileId: string) => latestActionsRef.current.retranscribeRecording(fileId),

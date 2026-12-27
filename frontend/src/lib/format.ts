@@ -618,6 +618,7 @@ export function summaryStateLabel(state?: string): string {
     idle: '随会议进展整理，支持逐段修订',
     pending: '等待生成会议纪要…',
     permission_revoked: '纪要生成已停止',
+    cancelled: '已停止整理纪要',
     outcome_unknown: '生成结果未知',
     local_only: '仅保留本地记录',
   }
@@ -644,7 +645,7 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
     summaryFailureReason(meeting.summary),
   ].join('')
   const existing = state === 'completed' || state === 'ready' || state === 'done' || meeting.summary?.has_result
-  const stopped = state === 'permission_revoked' || hasStoppedSummary(meeting.summary)
+  const stopped = state === 'permission_revoked' || state === 'cancelled' || hasStoppedSummary(meeting.summary)
   const pending = ['queued', 'pending', 'running', 'generating', 'updating'].includes(state ?? '')
   const grant = meeting.permissions
   const recipient = capabilities?.model_consent?.recipient_id
@@ -673,6 +674,14 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
   if (incomplete) return { label: '原稿待核对', message: failure, action: null, confirmationKey: null } as const
   const canGenerate = !pending && meeting.state === 'ended'
   const summary = meeting.summary
+  if (summary?.error === 'minutes_cancelled') {
+    return {
+      label: existing ? '已停止，保留原纪要' : '已停止整理纪要',
+      message: '',
+      action: null,
+      confirmationKey: null,
+    } as const
+  }
   // Remount the shared action if the specific attempt, visible draft, or
   // authorized target changes. A confirmation belongs only to this snapshot.
   const confirmationKey = canGenerate && !stopped && hasUnknownSummary(summary, state)

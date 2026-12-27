@@ -974,7 +974,11 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             old = self.store._get(db, "wb_business_memory_job", key)
             old["review_diagnostics"].pop("collection")
             self.store._put(db, "wb_business_memory_job", key, old)
-        self.assertEqual(self.learning_api(mid), {"state": "unknown"})
+        preview = self.learning_api(mid)
+        self.assertEqual(preview["state"], "unknown")
+        self.assertTrue(preview["restart_required"])
+        self.assertFalse(preview["uses_archive"])
+        self.assertEqual(self.learning_api(mid), preview)
         self.assertTrue(can_relearn())
         self.assertIsNone(self.tick())
         self.model_reply = self.default_reply
@@ -982,6 +986,44 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.drain()
         self.assertFalse(can_relearn())
         self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+
+    def test_completed_job_without_a_review_receipt_can_restart_only_once(self):
+        mid = self.meeting([OPENING])
+        self.model_reply = lambda _: {"entries": []}
+        self.drain()
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            old = self.store._get(db, "wb_business_memory_job", key)
+            old.pop("review_completed")
+            self.store._put(db, "wb_business_memory_job", key, old)
+        preview = self.learning_api(mid)
+        self.assertEqual(preview["state"], "unknown")
+        self.assertIsNone(self.tick())
+        self.model_reply = self.default_reply
+        token = preview["retry_token"]
+        self.learning_api(mid, token, role="member", status=403)
+        self.assertEqual(self.learning_api(mid, token)["state"], "queued")
+        self.learning_api(mid, token, status=409)
+        self.drain()
+        self.assertEqual(self.learning_api(mid)["state"], "done")
+        self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+
+    def test_missing_learning_receipt_requires_current_source_and_explicit_confirmation(self):
+        mid = self.meeting([OPENING])
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_business_memory_job' AND id=?", (key,))
+        preview = self.learning_api(mid)
+        self.assertEqual(preview["state"], "unknown")
+        self.assertIsNone(self.tick())
+        self.assertFalse(self.model.calls)
+        with self.store.transaction() as db:
+            source = self.store._get(db, "wb_business_memory_source", key)
+            source["excluded"] = True
+            self.store._put(db, "wb_business_memory_source", key, source)
+        self.learning_api(mid, preview["retry_token"], status=409)
+        self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+        self.assertIsNone(self.tick())
 
     def test_unstarted_older_trial_job_requires_explicit_relearning(self):
         mid = self.meeting([OPENING])
@@ -991,8 +1033,10 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             old.pop("review_pipeline")
             old.update(processed=1, cursor=old["last_seq"], candidates=[{"draft": "legacy draft"}])
             self.store._put(db, "wb_business_memory_job", key, old)
+        self.assertNotIn("retry_token", self.learning_api(mid))
         self.assertIsNone(self.tick())
         self.assertEqual(self.model.calls, [])
+        self.assertTrue(self.learning_api(mid)["restart_required"])
         self.memory.backfill(self.owner, self.recipient, [mid])
         self.assertEqual(self.tick()["phase"], "direct_extract")
         self.drain()
@@ -1035,6 +1079,31 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             self.wb._save(db, meeting)
         self.assertEqual(self.tick()["phase"], "direct_extract")
         self.assertEqual(self.model.calls[-1]["summary_hints"], [])
+
+    def test_unverified_relearning_binds_current_archive_before_replacing_the_job(self):
+        mid = self.meeting([OPENING])
+        key = self.owner["project_id"] + ":" + mid
+        archive = {"version": "first", "summary_hints": [], "manual_revisions": [], "verification_hints": []}
+        with patch.object(self.wb, "memory_learning_sources", return_value=archive):
+            self.memory.backfill(self.owner, self.recipient, [mid], allow_archive_sources=True)
+            self.model_reply = lambda _: {"entries": []}
+            self.drain()
+            with self.store.transaction() as db:
+                job = self.store._get(db, "wb_business_memory_job", key)
+                job["review_diagnostics"].pop("collection")
+                self.store._put(db, "wb_business_memory_job", key, job)
+            preview = self.learning_api(mid)
+            self.assertTrue(preview["uses_archive"])
+            archive["version"] = "second"
+            with self.store.transaction() as db:
+                self.memory.refresh_learning_sources(db, self.store._get(db, "wb_meeting", mid))
+            self.learning_api(mid, preview["retry_token"], status=409)
+            self.assertIsNone(self.tick())
+            current = self.learning_api(mid)
+            self.assertEqual("queued", self.learning_api(mid, current["retry_token"])["state"])
+            with self.store.read_transaction() as db:
+                for kind in ("wb_business_memory_source", "wb_business_memory_job"):
+                    self.assertEqual("second", self.store._get(db, kind, key)["archive_version"])
 
     def test_late_allowed_archive_restarts_definitive_reply_once(self):
         mid = self.meeting([OPENING])

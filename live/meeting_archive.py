@@ -243,6 +243,7 @@ def render_summary(meeting, segments, result=None, status="local_only", *, overv
     else:
         statuses = {"pending": "AI 总结正在等待生成。",
                     "running": "AI 总结正在生成。",
+                    "cancelled": "已停止本次纪要生成。已发出的请求仍可能计费。",
                     "failed": "AI 总结生成失败，可在应用中重试。",
                     "outcome_unknown": "本次生成结果未确认，已停止继续尝试。如手动重新生成，会再次请求模型，可能重复计费。",
                     "local_only": "本场未启用 AI 总结。",
@@ -302,7 +303,7 @@ def _current_summary(meeting, segments):
 
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _BACKEND_REV_RE = re.compile(r"[0-9a-f]{40}(?:-dirty)?")
-_SUMMARY_REQUEST_PHASES = {"extract", "review", "overview"}
+_SUMMARY_REQUEST_PHASES = {"extract", "review", "audit", "threads", "overview"}
 MAX_SUMMARY_TERM_CORRECTIONS = 12
 _TRANSCRIPT_BASIS_CACHE_MAXSIZE = 64
 
@@ -1066,7 +1067,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 # The transcript receipt is over actual bytes. A user-edited
                 # file need not still be UTF-8 and must not prevent a new copy.
                 return hashlib.sha256(path.read_bytes()).hexdigest()
-            return digest(path.read_text(encoding="utf-8"))
+            try:
+                return digest(path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError:
+                # An externally edited status file must not roll back a stop.
+                # Treat it as different and leave the original untouched.
+                return None
 
         current = m["base_files"].get(kind)
         if current and current.get("hash") == wanted and current.get("path"):
@@ -1519,6 +1525,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                             continue
                 summary.update(state="running", lease_id=uid("summary"))
                 attempt = summary.setdefault("attempt", {})
+                attempt["started_at"] = time.time()
                 attempt["sources"] = sorted({s["source"] for s in segments if s.get("source") in SOURCE_LABELS})
                 self._summary_event(db, m, "started")
                 rules, presentation = self.memory_preferences.summary_settings(db, m["project_id"])
@@ -1663,7 +1670,27 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         if result is not None:
             self._notify_work("learning")
 
-    def retry_summary(self, principal, mid, *, regenerate=False, v2=False):
+    def cancel_minutes(self, principal, mid, generation):
+        from live.minutes_service import active_minutes, select_meeting
+
+        with self.store.transaction() as db:
+            m = select_meeting(self, db, principal, mid, True)
+            summary = m.get("summary") or {}
+            require(active_minutes(self, m) and generation == summary.get("generation"),
+                    "本次整理已结束或已变更，请刷新后查看。", 409)
+            uncertain = summary.get("attempt", {}).get("dispatch") == "unknown"
+            state = "outcome_unknown" if uncertain else "cancelled"
+            # Retire the lease in the same transaction used by dispatch,
+            # checkpoint and publish. A late result can only settle its fee.
+            self._end_attempt(db, m, state, "minutes_cancelled")
+            if not (summary.get("has_result") or summary.get("result")):
+                self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status=state),
+                                   "03-会议纪要-状态")
+            self._save(db, m)
+        self.publish_index(mid)
+        return state
+
+    def retry_summary(self, principal, mid, *, regenerate=False, v2=False, confirm_resend=False):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
@@ -1679,6 +1706,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             segments = final_segments(self, db, m)
             require(bool(segments), "没有可总结的转录内容", 409)
             old = m.get("summary", {})
+            require(v2 or old.get("error") != "minutes_cancelled",
+                    "本轮已停止，请在「会议重点与工作」中核对后继续生成。", 409)
+            if v2 and old.get("state") == "outcome_unknown":
+                require(confirm_resend, "上一次结果未知，再次发送可能重复计费。请确认。", 409)
             fingerprint = transcript_fingerprint(segments)
             if old.get("result") or old.get("has_result"):
                 require(old.get("result"), "无法确认完整纪要，请手动核对", 409)

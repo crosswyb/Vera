@@ -1924,9 +1924,40 @@ class BusinessMemory:
         job = self._read(db, _JOB, key)
         if source and source.get("reopen_id"):
             return self._reopened_learning(db, meeting, config, source, job, recipient, model)
+
+        def unverified():
+            if not source_allowed or not source.get("grant_id"):
+                return {"state": "unauthorized"}
+            result = {"state": "unknown"}
+            if config.get("learning_paused"):
+                return {**result, "paused": True}
+            # A legacy receipt is not permission to replace active work, or
+            # to carry a different meeting's or recipient's job forward.
+            if job and (job.get("meeting_id") != mid or job.get("recipient_id") != recipient["recipient_id"]
+                        or job.get("status") not in {"done", "cancelled", "failed"}
+                        or self._at_collection_limit(job)):
+                return result
+            refs = self._quality_snapshot(db, meeting, config, source=source)
+            target = self._learning_target(recipient, model)
+            if not refs["total"] or not target:
+                return result
+            uses_archive = bool(source.get("allow_archive_sources"))
+            if uses_archive:
+                # Completed jobs retain their published archive version.
+                # A new confirmation must describe what will be sent now.
+                refs["archive_version"] = self._archive_sources(db, meeting)["version"]
+            previous = job or {}
+            return {**result, **target, "restart_required": True, "uses_archive": uses_archive,
+                    "retry_token": _token(json.dumps([
+                        "unverified", project, mid, source["grant_id"], recipient["recipient_id"],
+                        config["epoch"], self._permission(meeting), target, uses_archive, refs,
+                        previous.get("created_at"), previous.get("status"), previous.get("retry_generation"),
+                        previous.get("learning_revision"), previous.get("review_pipeline"), previous.get("error"),
+                    ], sort_keys=True))}
+
         if (not job or job.get("learning_revision") != QUALITY_REVISION
                 or job.get("review_pipeline") != REVIEW_PIPELINE or job.get("meeting_id") != mid):
-            return {"state": "unknown" if source_allowed else "unauthorized"}
+            return unverified()
         if job.get("recipient_id") != recipient["recipient_id"]:
             return {"state": "unauthorized"}
         status = job.get("status")
@@ -1949,7 +1980,7 @@ class BusinessMemory:
             current = self._current_job(db, project, config, job)
             published = job.get("review_completed")
             if published is None or self._unclassified_empty_run(job):
-                return {"state": "unknown"}
+                return unverified()
             if not current:
                 return {**result, "state": "historical", "published": published}
             if published:
@@ -1993,6 +2024,8 @@ class BusinessMemory:
             return result
         if status == "paused":
             return {**result, "state": "paused"}
+        if status == "cancelled":
+            return unverified()
         if not self._current_job(db, project, config, job):
             return {"state": "unknown"}
         if status == "running" and job.get("dispatched"):
@@ -2023,11 +2056,19 @@ class BusinessMemory:
             meeting = self._meeting(db, project, mid)
             config = self._config(db, project)
             key = _entry_key(project, mid)
-            reopened = bool((self._read(db, _SOURCE, key) or {}).get("reopen_id"))
+            source = self._read(db, _SOURCE, key) or {}
+            reopened = bool(source.get("reopen_id"))
             if current.get("requires_source_authorization"):
                 self._authorize_source(db, key, meeting, config, allow_archive_sources=False)
+            elif current["state"] == "unknown" and current["uses_archive"]:
+                archive = self._archive_sources(db, meeting)
+                source.update(archive_version=archive["version"],
+                              archive_revisions_version=self._revisions_version(archive))
+                self.store._put(db, _SOURCE, key, source)
+                self._remember_source_receipt(db, key, meeting, source)
             self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
-                           explicit=True, scoped_retry=True, reopen_confirmed=reopened)
+                           explicit=True, scoped_retry=True, reopen_confirmed=reopened,
+                           unverified_confirmed=current["state"] == "unknown")
             result = self._meeting_learning(db, project, mid)
             require(result["state"] in {"queued", "waiting_live"}, "学习未能重新排队", 409)
         if hasattr(self.wb, "_notify_work"):
@@ -2536,7 +2577,7 @@ class BusinessMemory:
                 "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
     def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False,
-                  recipient_backfill=False, reopen_confirmed=False, history_backfill=False,
+                  recipient_backfill=False, reopen_confirmed=False, unverified_confirmed=False, history_backfill=False,
                   prefetched_source=_UNSET, prefetched_job=_UNSET):
         is_backfill = bool(history_backfill or recipient_backfill)
         meeting_ended_at = float(meeting.get("ended_at") or meeting.get("created_at") or 0)
@@ -2570,7 +2611,9 @@ class BusinessMemory:
                 and same_grant and (old["status"] != "done" or same)):
             return
         if same and current_revision and old["status"] in {"queued", "running", "done"}:
-            if (old["status"] == "running" or not outdated_trial
+            if unverified_confirmed and old["status"] != "done":
+                return
+            if (old["status"] == "running" or not (outdated_trial or unverified_confirmed)
                     or old["status"] == "done" and not explicit):
                 return
         if same and current_revision and self._at_collection_limit(old):
@@ -2593,7 +2636,7 @@ class BusinessMemory:
                        scoped_retry=True, epoch=config["epoch"])
             self.store._put(db, _JOB, key, old)
             return
-        if scoped_retry and not (reopen_confirmed or
+        if scoped_retry and not (reopen_confirmed or unverified_confirmed or
                                  same_recipient and current_revision and self._requires_scoped_retry(old)):
             return
         if (revision == QUALITY_REVISION and old and old.get("learning_revision") == QUALITY_REVISION

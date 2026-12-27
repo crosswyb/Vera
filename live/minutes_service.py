@@ -481,6 +481,13 @@ def select_meeting(wb, db, principal, mid, owner=False):
     return m
 
 
+def active_minutes(wb, m):
+    summary = m.get("summary") or {}
+    return (wb.capabilities.get("minutes_v2") and m.get("state") == "ended"
+            and summary.get("state") in {"pending", "running"}
+            and (summary.get("minutes_v2_requested") or summary.get("attempt", {}).get("trigger") == "automatic"))
+
+
 def head(db, m):
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_head'"
@@ -1562,6 +1569,7 @@ def _projection_base(m):
             in (
                 "minutes_incomplete_slice",
                 "minutes_cost_paused",
+                "minutes_scan_limit",
                 "minutes_call_limit_insufficient",
                 "minutes_handshake_not_sent",
             )
@@ -1592,7 +1600,7 @@ def _finalize_projection_from_facts(
         basis_stale=basis_stale,
         basis_digest=cur_digest[:16],
     )
-    if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed"}:
+    if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed", "cancelled"}:
         result["state"] = "stale"
 
     for fact in fs:
@@ -2333,6 +2341,18 @@ def register_minutes(app, wb):
                 )
                 offset = int(parts[1])
             size = 50
+            if principal["role"] == "owner" and active_minutes(wb, m):
+                summary = m["summary"]
+                attempt = summary.get("attempt", {})
+                obj["progress"] = {
+                    "generation": summary["generation"],
+                    "phase": attempt.get("request_phase"),
+                    "requests": attempt.get("request_no", 0),
+                    "started_at": attempt.get("started_at"),
+                    "correcting": bool(attempt.get("is_correction")),
+                }
+            if m.get("summary", {}).get("error") == "minutes_cancelled":
+                obj["stopped"] = True
             response = jsonify(
                 **obj,
                 section=s,
@@ -2436,15 +2456,19 @@ def register_minutes(app, wb):
             400,
         )
         with wb.store.read_transaction(fenced=True) as db:
-            m = select_meeting(wb, db, g.member, mid, True)
-            if m.get("summary", {}).get("state") == "outcome_unknown":
-                require(
-                    body.get("confirm_resend") is True,
-                    "上一次结果未知，再次发送可能重复计费。请确认。",
-                    409,
-                )
-        wb.retry_summary(g.member, mid, regenerate=True, v2=True)
+            select_meeting(wb, db, g.member, mid, True)
+        wb.retry_summary(g.member, mid, regenerate=True, v2=True, confirm_resend=body.get("confirm_resend", False))
         return jsonify(state="pending"), 202
+
+    @app.post("/live/v2/meetings/<mid>/minutes/runs/cancel")
+    def minutes_cancel(mid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True)
+        require(isinstance(body, dict) and set(body) == {"generation"}
+                and type(body["generation"]) is int and body["generation"] > 0,
+                "请指定当前整理轮次。", 400)
+        return jsonify(state=wb.cancel_minutes(g.member, mid, body["generation"]))
 
     @app.post("/live/v2/meetings/<mid>/minutes/events")
     def minutes_edit(mid):

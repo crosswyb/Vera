@@ -47,25 +47,33 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
   const [agreed, setAgreed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [refreshNote, setRefreshNote] = useState('')
 
-  const request = useCallback(async (token?: string) => {
+  const request = useCallback(async (token?: string, previous?: Receipt | null) => {
     if (pending.current) return
     const controller = new AbortController()
     pending.current = controller
+    setRefreshNote(previous !== undefined ? '正在刷新…' : '')
     setBusy(true)
     setConfirm(false)
     setAgreed(false)
     try {
       const data = await api<Receipt>(token ? path + '/retry' : path, {
         signal: controller.signal,
+        fresh: true,
         ...(token ? { method: 'POST', body: { retry_token: token, confirm_resend: true } } : {}),
       })
       if (controller.signal.aborted) return
       if (!data || !Object.hasOwn(labels, data.state)) throw new Error()
       setReceipt(data)
+      if (previous !== undefined) {
+        setRefreshNote(JSON.stringify(previous) === JSON.stringify(data)
+          ? '已刷新，状态未变' : '学习状态已更新')
+      }
       setError('')
     } catch (reason) {
       if (!controller.signal.aborted) {
+        setRefreshNote('')
         setReceipt(null)
         if (reason instanceof ApiError && [403, 404, 409].includes(reason.status)) {
           setError('学习状态、依据或授权已变化，请刷新后确认。')
@@ -88,6 +96,12 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
       pending.current = null
     }
   }, [request])
+
+  useEffect(() => {
+    if (busy || !refreshNote) return
+    const timer = window.setTimeout(() => setRefreshNote(''), 2500)
+    return () => window.clearTimeout(timer)
+  }, [busy, refreshNote])
 
   useEffect(() => {
     if (busy || !receipt || !['waiting_live', 'queued', 'preparing', 'running'].includes(receipt.state)) return
@@ -115,6 +129,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
         {receipt?.previous_recipient_outcome && (receipt.previous_recipient_outcome === 'outcome_unknown'
           ? '（旧接收方结果未确认）' : '（旧接收方学习失败）')}
         {receipt?.paused && '，请先在设置中恢复学习队列'}
+        {receipt?.state === 'unknown' && !retry && !receipt.paused && '，请在记忆设置中核对本场授权和定稿转写'}
         {receipt?.authorization_changed && '，之前确认的重试已停止，请重新核对授权'}
         {receipt?.source_changed && (restart
           ? '，学习依据已变化，可核对当前范围后重新学习'
@@ -125,6 +140,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
       {retry && receipt && confirm ? (
         <>
           <span className="w-full text-[var(--text)] break-all">
+            {receipt.state === 'unknown' && '无法核实上次学习结果，重新发送可能重复计费。'}
             {receipt.state === 'outcome_unknown' && '上次结果未确认。'}
             {restart && (receipt.state === 'needs_source_authorization'
               ? '仅按本次核对的范围学习，不恢复以前的资料授权。'
@@ -144,8 +160,11 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
         </>
       ) : (
         <>
-          {retry && <button type="button" className={button} disabled={busy} onClick={() => setConfirm(true)}>{restart ? '核对当前学习范围' : '重试本场学习'}</button>}
-          <button type="button" className="text-[var(--accent-ink)] text-xs" disabled={busy} onClick={() => void request()}>刷新学习状态</button>
+          {retry && <button type="button" className={button} disabled={busy} onClick={() => setConfirm(true)}>
+            {receipt?.state === 'unknown' ? '重新学习' : restart ? '核对当前学习范围' : '重试本场学习'}
+          </button>}
+          <button type="button" className="h-7 px-1 text-[var(--accent-ink)] text-xs cursor-pointer hover:underline disabled:opacity-50" disabled={busy} onClick={() => void request(undefined, receipt)}>刷新学习状态</button>
+          {refreshNote && <span role="status" className="text-[var(--muted)]">{refreshNote}</span>}
         </>
       )}
     </div>

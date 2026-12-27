@@ -771,6 +771,32 @@ describe('meeting model consent', () => {
     expect(screen.queryByText('重试生成纪要')).toBeNull()
   })
 
+  it.each(['summary', 'files'] as const)('新版纪要从 %s 重新生成时使用当前会议的新版入口', async (meetingTab) => {
+    vi.useFakeTimers()
+    try {
+      const snapshot: MeetingSnapshot = {
+        meeting: { id: 'example', title: '合成会议', state: 'ended', data_scope: 'synthetic',
+          summary: { state: 'completed', generation: 1, minutes_v2_revision: 1 },
+          permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+        capabilities: { model_consent: a, model_enabled: true, minutes_v2: true },
+        segments: [], questions: [], documents: [],
+      }
+      const props = buildMeetingViewProps(snapshot, null, { meetingTab })
+      const view = render(<MeetingView {...props} />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新生成' })) })
+      expect(props.onRegenerateSummary).toHaveBeenCalledWith(true, { meetingId: 'example', confirmResend: false })
+      const uncertain = { ...snapshot, meeting: { ...snapshot.meeting,
+        summary: { state: 'outcome_unknown', generation: 2, minutes_v2_revision: 1 } } }
+      view.rerender(<MeetingView {...props} snapshot={uncertain} />)
+      fireEvent.click(screen.getByRole('button', { name: '重新生成' }))
+      expect(props.onRegenerateSummary).toHaveBeenCalledOnce()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仍要重新生成' })) })
+      expect(props.onRegenerateSummary).toHaveBeenLastCalledWith(true, { meetingId: 'example', confirmResend: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['summary', 'files'] as const)('distinguishes retained content, stale basis and failed save on %s', (meetingTab) => {
     const snapshot: MeetingSnapshot = {
       meeting: { id: 'sample', title: '合成测试', state: 'ended', data_scope: 'synthetic',
@@ -956,6 +982,36 @@ describe('meeting model consent', () => {
     expect(await screen.findByText(/已完成，本轮未关联记忆/)).toBeVisible()
     expect(screen.queryByText('重试本场学习')).toBeNull()
     expect(api).toHaveBeenCalledTimes(2)
+  })
+
+  it('刷新无结果时有反馈，重新学习须核对当前接口并勾选同意', async () => {
+    vi.useFakeTimers()
+    try {
+      const preview = { state: 'unknown', restart_required: true, retry_token: 'a'.repeat(64),
+        recipient_name: '合成服务', recipient_interface: 'https://example.invalid', uses_archive: false }
+      const api = vi.fn().mockResolvedValueOnce(preview).mockResolvedValueOnce(preview)
+        .mockResolvedValueOnce({ state: 'queued' })
+      const props = buildMeetingViewProps({
+        meeting: { id: 'example', title: '示例', state: 'ended', data_scope: 'real' },
+        capabilities: { memory_learning_quality_trial: true }, segments: [], questions: [], documents: [],
+      }, null, { localApi: api })
+      await act(async () => { render(<MeetingView {...props} />) })
+      await act(async () => { fireEvent.click(screen.getByText('刷新学习状态')) })
+      expect(screen.getByText(/已刷新，状态未变/)).toBeVisible()
+      expect(api.mock.calls[1][1]).toMatchObject({ fresh: true })
+      fireEvent.click(screen.getByRole('button', { name: '重新学习' }))
+      expect(screen.getByText(/example.invalid.*已授权的转写/)).toBeVisible()
+      const submit = screen.getByRole('button', { name: '确认重新学习' })
+      expect(submit).toBeDisabled()
+      expect(api).toHaveBeenCalledTimes(2)
+      fireEvent.click(screen.getByRole('checkbox', { name: /我同意向上述接口/ }))
+      await act(async () => { fireEvent.click(submit) })
+      expect(api.mock.calls[2]).toEqual(['/live/v2/meetings/example/memory-learning/retry',
+        expect.objectContaining({ method: 'POST', body: { retry_token: preview.retry_token, confirm_resend: true } })])
+      expect(screen.getByText(/已排队/)).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not repeat an unconfirmed learning submission and refreshes the current grant first', async () => {

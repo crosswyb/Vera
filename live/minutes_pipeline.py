@@ -33,6 +33,9 @@ from live.store import LiveError
 from live.workbench_contracts import Contract
 
 DEFAULT_MINUTES_MAX_WORKERS = 6
+# Two splits allow a quarter-page recovery. The shared scan allowance
+# also bounds corrections, continuations and single-span field recovery.
+MAX_SCAN_SPLIT_DEPTH = 2
 MAX_MINUTES_WORKERS = 16
 MINUTES_MAX_WORKERS_ENV = "VERA_MINUTES_MAX_WORKERS"
 DEFAULT_RATE_LIMIT_MAX_RETRIES = 2
@@ -669,6 +672,33 @@ def _interval_insert(starts, ends, c, d):
         ends.insert(lo, d)
 
 
+_QUOTE_PUNCTUATION = str.maketrans("，：；！？", ",:;!?")
+_QUOTE_SPACE = re.compile(r"(?<=[，,：:；;！!？?])[ \t　]+|[ \t　]+(?=[，,：:；;！!？?])")
+
+
+def _restore_quote(text, needle):
+    """Only repair a unique typography variant. Never strip words, numbers or sentence breaks."""
+    if len(needle) > 2 * len(text) or not re.search(r"[\u4e00-\u9fff]", needle):
+        return None
+
+    def fold(value):
+        return _QUOTE_SPACE.sub("", value).translate(_QUOTE_PUNCTUATION)
+
+    source, query = fold(text), fold(needle)
+    start = source.find(query)
+    if start < 0 or source.find(query, start + 1) >= 0:
+        return None
+    # Map the match back to the original character positions before any
+    # role checks, checkpointing or presentation to the independent audit.
+    positions = list(range(len(text)))
+    for match in reversed(list(_QUOTE_SPACE.finditer(text))):
+        del positions[match.start():match.end()]
+    exact = text[positions[start]:positions[start + len(query) - 1] + 1]
+    if re.search(r"\d[ \t　]*[,，:：][ \t　]*\d", exact):
+        return None
+    return exact
+
+
 def bind(quote, catalogue, allowed):
     item = catalogue.get(quote.span)
     if not item or quote.span not in allowed:
@@ -676,6 +706,11 @@ def bind(quote, catalogue, allowed):
     text = item["text"]
     needle = quote.quote
     pos = text.find(needle)
+    if pos < 0 and quote.occurrence in (None, 1):
+        restored = _restore_quote(text, needle)
+        if restored is not None:
+            quote.quote = needle = restored
+            pos = text.index(needle)
     if pos < 0:
         raise _SliceIssue("quote", "quote_mismatch")
     if quote.occurrence is not None and quote.occurrence > 1:
@@ -1280,7 +1315,7 @@ def threads(
             return page.edges
 
         edges = call(
-            "review",
+            "threads",
             THREAD_AUDIT,
             {
                 "new": {
@@ -1427,6 +1462,9 @@ def generate(structured, work, *, max_workers=None, per_request=False):
     if not catalogue:
         raise ValueError("没有可核验原话")
     pages = list(batches(catalogue))
+    # Two full passes, plus one additional request per scheduled page
+    # on average. Short inputs still get a full single-span repair path.
+    scan_limit = max(24, 4 * len(pages))
     workers = resolve_max_workers(
         max_workers if max_workers is not None else work.get("max_workers")
     )
@@ -1491,6 +1529,12 @@ def generate(structured, work, *, max_workers=None, per_request=False):
                 # An input-size estimate only. Transport receipts account for tokens and cost.
                 req_bytes = len(args[0].encode()) + len(json.dumps(prompt, ensure_ascii=False).encode())
                 with stats_lock:
+                    if label in {"extract", "review"} and requests >= scan_limit:
+                        raise LiveError(
+                            f"两遍扫描已达到本轮 {scan_limit} 次请求上限，已停止拆片和重试。"
+                            "已保留完成的片段，请核对模型输出和用量后再继续。",
+                            409, code="minutes_scan_limit",
+                        )
                     requests += 1
                     stages[label] += 1
                     input_bytes += req_bytes
@@ -1502,7 +1546,9 @@ def generate(structured, work, *, max_workers=None, per_request=False):
 
         if _is_cancelled():
             raise _StageCancelled()
-        options["usage_stage"] = "summary_" + label
+        # Keep the existing accounting categories while reporting each
+        # distinct operation to the meeting owner.
+        options["usage_stage"] = "summary_extract" if label == "extract" else "summary_review"
         if per_request:
             # TextModel may issue a separate correction. Retry only the rejected
             # prompt, never a previously completed and potentially paid request.
@@ -1541,7 +1587,7 @@ def generate(structured, work, *, max_workers=None, per_request=False):
             raise IncompleteSlice(phase, [span], group_ix=group_ix, cause=exc) from None
         return selected.claims
 
-    def scan(ids, phase, group_ix=None):
+    def scan(ids, phase, group_ix=None, *, depth=0):
         if _is_cancelled():
             raise _StageCancelled()
         # Split children and field windows retain independent, resumable checkpoints.
@@ -1600,8 +1646,10 @@ def generate(structured, work, *, max_workers=None, per_request=False):
                 if keys is not None:
                     claims = select_excerpts(data, group_ix)
                 elif len(ids) > 1:
+                    if depth >= MAX_SCAN_SPLIT_DEPTH:
+                        raise IncompleteSlice(phase, ids, cause=exc) from None
                     cut = len(ids) // 2
-                    claims = scan(ids[:cut], phase) + scan(ids[cut:], phase)
+                    claims = scan(ids[:cut], phase, depth=depth + 1) + scan(ids[cut:], phase, depth=depth + 1)
                 else:
                     windows = [scan(ids, phase, index) for index in range(len(FIELD_WINDOWS))]
                     claims = _join_field_windows(windows, catalogue, ids[0])
@@ -1661,7 +1709,7 @@ def generate(structured, work, *, max_workers=None, per_request=False):
 
         try:
             verdicts = call(
-                "review",
+                "audit",
                 AUDIT,
                 {
                     "candidates": [

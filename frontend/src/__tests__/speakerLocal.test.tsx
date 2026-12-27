@@ -605,18 +605,18 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       />,
     )
 
-    // Default collapsed: 声音 1..8 shown, 声音 9 hidden behind "更多 +22 个声音"
+    // Default collapsed: voices beyond the first eight need the fixed toggle.
     expect(screen.getByText('声音 1')).toBeVisible()
     expect(screen.getByText('声音 8')).toBeVisible()
     expect(screen.queryByText('声音 9')).toBeNull()
-    const moreBtn = screen.getByRole('button', { name: /更多 \+22 个声音/ })
+    const moreBtn = screen.getByRole('button', { name: '展开全部（30）' })
     expect(moreBtn).toBeVisible()
+    expect(screen.getByTestId('speaker-filter-chips')).not.toContainElement(moreBtn)
 
     // Expand into bounded scrollable container
     fireEvent.click(moreBtn)
     expect(screen.getByText('声音 30')).toBeVisible()
-    expect(screen.getByTestId('speaker-filter-chips').className).toContain('max-h-[112px]')
-    expect(screen.getByTestId('speaker-filter-chips').className).toContain('overflow-y-auto')
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'true')
 
     // Selecting group 1 displays contextual action strip for direct rename & enroll + paginated older hint
     rerender(

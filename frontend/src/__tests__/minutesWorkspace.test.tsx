@@ -7,6 +7,81 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 const ready = {enabled:true,complete:true,revision:2,run:'r2',section:'focus',total:1,
   state:'complete',coverage:{},next_cursor:null,items:[{id:'f1',kind:'decision',text:'仅限甲区，三例均须现场通过。',fields:{},roles:{},status:'decided',source_refs:[{segment_id:'s12',revision:2,quote:'只限甲区',start_ms:6000}]}]}
 describe('会议事实阅读', () => {
+  it('页头启动新一轮后重新读取进度，保留上一版正文', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValueOnce(ready).mockResolvedValueOnce({
+        ...ready, state: 'running', progress: { generation: 2, requests: 3, phase: 'extract' },
+      })
+      const workspace = (generation: number) => <MinutesWorkspace api={api as unknown as LocalApi}
+        meetingId="m" generation={generation} native={false} onLocate={vi.fn()} />
+      const view = render(workspace(1))
+      await act(async () => {})
+      expect(screen.getByText(ready.items[0].text)).toBeVisible()
+      await act(async () => { view.rerender(workspace(2)) })
+      expect(screen.getByText(/1\/4 提取发言.*3 次请求/)).toBeVisible()
+      expect(screen.getByRole('button', { name: '停止整理' })).toBeEnabled()
+      expect(screen.getByText(ready.items[0].text)).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['completed', 'failed'])('纪要轮询到达 %s 时主动同步页头且不再轮询', async (state) => {
+    vi.useFakeTimers()
+    try {
+      const refresh = vi.fn()
+      const api = vi.fn()
+        .mockResolvedValueOnce({ ...ready, state: 'running', progress: { generation: 3, requests: 1 } })
+        .mockResolvedValueOnce({ ...ready, state: 'running', progress: { generation: 3, requests: 2 } })
+        .mockResolvedValueOnce({ ...ready, state })
+      await act(async () => {
+        render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={vi.fn()} onGenerationChanged={refresh} />)
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(refresh).not.toHaveBeenCalled()
+      expect(screen.getByText(/2 次请求/)).toBeVisible()
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(refresh).toHaveBeenCalledOnce()
+      expect(screen.queryByRole('button', { name: '停止整理' })).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+      expect(api).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('显示本轮进度，停止只针对当前轮次，保留旧版并停止轮询', async () => {
+    vi.useFakeTimers()
+    try {
+      let stopped = false
+      const progress = { generation: 5, requests: 17, phase: 'audit', started_at: Date.now() / 1000 - 90 }
+      const refresh = vi.fn()
+      const api = vi.fn(async (path: string) => {
+        if (path.endsWith('/cancel')) {
+          stopped = true
+          return { state: 'cancelled' }
+        }
+        return stopped ? { ...ready, state: 'cancelled', stopped } : { ...ready, state: 'running', progress }
+      })
+      await act(async () => {
+        render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={vi.fn()} onGenerationChanged={refresh} />)
+      })
+      expect(screen.getByText(/3\/4.*逐项核对.*17 次请求.*1 分 30 秒/)).toBeVisible()
+      const stop = screen.getByRole('button', { name: '停止整理' })
+      await act(async () => { fireEvent.click(stop); fireEvent.click(stop) })
+      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs/cancel', { method: 'POST', body: { generation: 5 } })
+      expect(screen.getByText(/已停止整理/)).toBeVisible()
+      expect(refresh).toHaveBeenCalledOnce()
+      expect(screen.getByText(ready.items[0].text)).toBeVisible()
+      expect(screen.queryByRole('button', { name: '停止整理' })).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+      expect(api).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows an evidenced highlight independently of a vault; opens the original, not autoplay',async () => {
     const api=vi.fn(async()=>ready) as unknown as LocalApi
     const locate=vi.fn()

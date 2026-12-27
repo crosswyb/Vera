@@ -8,6 +8,7 @@ import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { findScrollableAncestor } from '../../lib/scrollAncestor'
 import { ApiError } from '../../lib/api'
+import { meetingDurationText } from '../../lib/format'
 import { postNative } from '../../lib/nativeBridge'
 import type { Vault, VaultIndex } from '../../lib/vaultTypes'
 import type { LocalApi } from './LocalMeetingMaterials'
@@ -197,11 +198,26 @@ export interface MinuteItem {
   roles?: Record<string, unknown>
 }
 
+const progressLabels = {
+  extract: '1/4 提取发言',
+  review: '2/4 复读查漏',
+  audit: '3/4 逐项核对',
+  threads: '4/4 核对变更与撤回',
+}
+
 interface Page {
+  progress?: {
+    generation: number
+    phase?: keyof typeof progressLabels | null
+    requests: number
+    started_at?: number | null
+    correcting?: boolean
+  }
+  stopped?: boolean
   basis_stale?: boolean
   basis_digest?: string
   generation_issue?: {
-    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient'
+    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient' | 'minutes_scan_limit'
     message?: string
     phase?: string
     first_span?: number
@@ -344,6 +360,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onLocate,
   native,
   forceReadOnly = false,
+  onGenerationChanged,
+  generation,
   onOpenObsidianSettings,
   consumeBootPrefetch,
 }: {
@@ -352,6 +370,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   meetingId: string
   onLocate: (id: string, revision?: number) => void
   native: boolean
+  onGenerationChanged?: () => void
+  generation?: number
   onOpenObsidianSettings?: () => void
   consumeBootPrefetch?: (path: string) => Promise<unknown> | null
 }) {
@@ -502,7 +522,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (!settled) ctrl.abort()
       ++seq.current
     }
-  }, [api, path, reload, forceReadOnly])
+  }, [api, path, reload, forceReadOnly, generation])
 
   // Hydrate connected vault and exported artifact revision on mount & vera-vaults-changed
   const canUseObsidian = Boolean(
@@ -636,6 +656,21 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     viewportHeightOverride: jsdomFallbackViewport,
   })
 
+  const readOnly = forceReadOnly || page?.read_only === true
+  const pageState = page?.state ?? ''
+  const submitting = ['running', 'building', 'queued', 'pending'].includes(pageState)
+  // The page and the meeting header poll independently. Refresh the header
+  // once when a run starts or settles, including a terminal poll response.
+  const lastRun = useRef<{ meetingId: string; submitting: boolean } | null>(null)
+  useEffect(() => {
+    if (!pageState || readOnly) return
+    const previous = lastRun.current
+    lastRun.current = { meetingId, submitting }
+    if (previous?.meetingId === meetingId && previous.submitting !== submitting) {
+      onGenerationChanged?.()
+    }
+  }, [meetingId, pageState, readOnly, submitting, onGenerationChanged])
+
   if (page?.enabled === false) return null
   if (!page && !error) {
     return (
@@ -694,10 +729,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }, false)
   }
 
-  const readOnly = forceReadOnly || page?.read_only === true
-  const pageState = page?.state ?? ''
   const basisStale = Boolean(page?.basis_stale || pageState === 'stale')
-  const submitting = ['running', 'building', 'queued', 'pending'].includes(pageState)
+  const progress = submitting && !readOnly ? page?.progress : undefined
+  const stopped = page?.stopped || pageState === 'cancelled'
   const issue = page?.generation_issue?.code ? page.generation_issue : undefined
   const priorFailed = (page?.complete === true || items.length > 0) && ['failed', 'partial'].includes(pageState)
   const paused = issue?.code === 'minutes_cost_paused'
@@ -707,6 +741,36 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       : ''
   const hasUnknown =
     pageState === 'waiting_response' || pageState === 'unknown' || pageState === 'outcome_unknown'
+
+  async function stopGeneration() {
+    if (!progress || dispatch.current || busy) return
+    dispatch.current = true
+    clearPollTimer()
+    const thisView = ++seq.current
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api<{ state: string }>(base + '/minutes/runs/cancel', {
+        method: 'POST', body: { generation: progress.generation },
+      })
+      if (!['cancelled', 'outcome_unknown'].includes(result?.state)) throw Error('未能确认停止结果。')
+      if (active.current && thisView === seq.current) {
+        setPage((prev) => prev && { ...prev, state: result.state, stopped: true, progress: undefined })
+      }
+    } catch (e) {
+      if (active.current && thisView === seq.current) {
+        preserveErrorNextReloadRef.current = true
+        setError(errorMessage(e) + ' 请核对当前整理状态。')
+      }
+    } finally {
+      dispatch.current = false
+      if (active.current && thisView === seq.current) {
+        forceFreshNextRef.current = true
+        setReload((n) => n + 1)
+        setBusy(false)
+      }
+    }
+  }
 
   async function generate() {
     if (dispatch.current || busy || checking || readOnly || submitting) return
@@ -724,7 +788,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       }
       if (active.current && thisView === seq.current) {
         clearPollTimer()
-        setPage((prev) => (prev ? { ...prev, state: r.state, generation_issue: undefined } : prev))
+        setPage((prev) => (prev ? { ...prev, state: r.state, stopped: false, progress: undefined, generation_issue: undefined } : prev))
         forceFreshNextRef.current = true
         setReload((n) => n + 1)
       }
@@ -971,7 +1035,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       ? syncedArtifact
       : null
 
-  const statusText = hasUnknown
+  const statusText = stopped
+    ? (page?.complete ? '已停止整理，展示上一版' : '已停止整理')
+    : hasUnknown
     ? '本次送达未确认'
     : issue || priorFailed
       ? paused
@@ -990,7 +1056,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const statusTone =
     hasUnknown || issue || priorFailed || basisStale
       ? 'bg-[var(--warning-bg)] text-[var(--warning)] border-[var(--warning-line)]'
-      : page?.complete && !submitting
+      : page?.complete && !submitting && !stopped
         ? 'bg-[var(--success-bg)] text-[var(--success)] border-[var(--success-line)]'
         : 'bg-[var(--panel)] text-[var(--muted)] border-[var(--line)]'
 
@@ -1065,6 +1131,23 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           </div>
         )}
       </div>
+
+      {progress && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-[var(--line)] text-[12.5px]">
+          <div className="min-w-0">
+            <p className="text-[var(--text)] tabular-nums">
+              {progress.phase && Object.hasOwn(progressLabels, progress.phase)
+                ? progressLabels[progress.phase] : pageState === 'pending' ? '已排队' : '正在准备'}
+              {progress.correcting && ' · 纠错中'}
+              {' · '}{progress.requests} 次请求
+              {progress.started_at != null && ' · 已用 ' + meetingDurationText(Date.now() / 1000 - progress.started_at, true)}
+            </p>
+            <p className="text-[var(--muted)]">停止后保留已完成的片段，已发出的请求仍可能计费。</p>
+          </div>
+          <button type="button" className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
+            disabled={busy} onClick={() => void stopGeneration()}>停止整理</button>
+        </div>
+      )}
 
       {/* Inline Hand-Edit Conflict Confirmation Bar (CB-5) */}
       {pendingConflict &&
@@ -1175,13 +1258,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         <>
           {/* Alerts & generation controls */}
           {(readOnly ||
+            stopped ||
             page.transcript_gaps ||
             (page.complete &&
               page.file_state &&
               !['saved', 'written', 'ready'].includes(page.file_state)) ||
             issue ||
             priorFailed ||
-            !page.complete ||
+            (!page.complete && !progress) ||
             hasUnknown ||
             basisStale) && (
             <div className="px-5 py-3.5 border-b border-[var(--line)] bg-[var(--panel)]/55 space-y-2 text-[13px]">
@@ -1202,7 +1286,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                     纪要可在本机查看，但 03 纪要文件尚未确认保存。
                   </p>
                 )}
-              {(issue || priorFailed || !page.complete || hasUnknown || basisStale) && (
+              {(issue || priorFailed || !page.complete || hasUnknown || basisStale || stopped) && (
                 <div className="space-y-2">
                   {issue && (
                     <p role="status" className="text-[var(--body-ink)]">
@@ -1224,7 +1308,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                       {page.complete || items.length > 0 ? ' 下面仍是上次完整版本。' : ''}
                     </p>
                   ) : (
-                    !issue && (
+                    !issue && !stopped && !progress && (
                       <p className="text-[var(--body-ink)]">
                         {priorFailed
                           ? '这一轮没有生成新纪要，下面保留上次完整版本。'
@@ -1236,7 +1320,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                       </p>
                     )
                   )}
-                  {!readOnly && (
+                  {!readOnly && !progress && (
                     <button
                       type="button"
                       className="mac-btn-primary !h-[30px] !px-3 text-[12.5px]"
@@ -1245,7 +1329,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                     >
                       {hasUnknown
                         ? '确认可能重复计费，重新生成'
-                        : issue || priorFailed
+                        : issue || priorFailed || stopped
                           ? '核对后继续生成'
                           : '生成新版纪要'}
                     </button>

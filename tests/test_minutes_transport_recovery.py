@@ -48,6 +48,7 @@ class MinutesTransportTests(TestCase):
             "WORKBENCH_CAPABILITIES": {"model_enabled": True, "minutes_v2": True},
         })
         self.wb = wb = app.extensions["workbench"]
+        self.client = app.test_client()
         self.addCleanup(wb.store.close)
         self.owner, _, _, self.agent = [
             wb.store.authenticate(m["token"]) for m in wb.store.seed(fixture=True)["members"]
@@ -97,6 +98,49 @@ class MinutesTransportTests(TestCase):
                 "SELECT count(*) FROM wb_minutes_page WHERE mid=?", (self.mid,)).fetchone()[0]
         self.attempt = self.summary["attempt"]
         self.assertNotIn("private-fixture", json.dumps([self.usage, self.summary]))
+
+    def test_stop_during_transport_settles_the_received_usage_without_sending_again(self):
+        self.launch()
+        stopped = []
+        def send(index, data):
+            result = self.client.post(
+                f"/live/v2/meetings/{self.mid}/minutes/runs/cancel",
+                headers={"Authorization": "Bearer fixture-owner-0"},
+                json={"generation": self.work["meeting"]["summary"]["generation"]},
+            )
+            stopped.append(result.status_code)
+            return response()
+        self.exercise(send)
+        self.assertEqual([200], stopped)
+        self.assertEqual({"metered": 1}, self.charges)
+        self.assertEqual("outcome_unknown", self.summary["state"])
+        self.assertEqual(0, self.pages)
+        self.assertEqual(409, self.client.post(
+            f"/live/v2/meetings/{self.mid}/summary", headers={"Authorization": "Bearer fixture-owner-0"},
+            json={"regenerate": True},
+        ).status_code)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_stop_after_headers_before_lost_body_still_requires_resend_confirmation(self):
+        self.launch()
+        url = f"/live/v2/meetings/{self.mid}/minutes/runs"
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        generation = self.work["meeting"]["summary"]["generation"]
+        states = []
+
+        def read(*args):
+            states.append(self.client.post(url + "/cancel", headers=headers, json={"generation": generation}).json)
+            raise requests.ReadTimeout()
+
+        def send(index, data):
+            res = response()
+            res.iter_content = read
+            return res
+
+        self.exercise(send)
+        self.assertEqual([{"state": "outcome_unknown"}], states)
+        self.assertEqual({"held": 1}, self.charges)
+        self.assertEqual(409, self.client.post(url, headers=headers, json={}).status_code)
 
     def test_only_the_correction_reconnects_after_a_received_invalid_answer(self):
         self.launch()

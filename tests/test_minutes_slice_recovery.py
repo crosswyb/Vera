@@ -55,6 +55,65 @@ def audit(candidate, *, state="assigned", evidence=None):
 
 
 class MinutesSliceRecoveryTests(TestCase):
+    def test_unique_typography_is_restored_before_checkpoint_and_review(self):
+        self.work["segments"][0]["text"] = "前言。由王甲负责，  周五交样片。"
+        sent = []
+
+        def reply(system, data, **kwargs):
+            sent.append(data)
+            if "candidates" in data:
+                candidate, = data["candidates"]
+                self.assertEqual(candidate["refs"][0]["quote"], "由王甲负责，  周五交样片")
+                return audit(candidate)
+            return page(assignment({"span": 1, "quote": "由王甲负责,周五交样片"}))
+
+        result = self.run_model(reply)
+        self.assertEqual(3, len(sent))
+        ref = result["facts"][0]["source_refs"][0]
+        self.assertEqual("由王甲负责，  周五交样片", ref["quote"])
+        self.assertEqual(ref["quote"], self.work["segments"][0]["text"][ref["start"]:ref["end"]])
+
+    def test_format_repair_never_guesses_ambiguous_or_changed_evidence(self):
+        from live.minutes_pipeline import Quote, bind, catalog
+        self.work["segments"][0]["text"] = "甲，周五。甲， 周五。金额为1 000元。乙，不提交。"
+        source = catalog(self.work["segments"])
+        for value in ("甲,周五", "金额为1000元", "乙,提交", "乙。不提交"):
+            with self.subTest(value=value), self.assertRaises(OutputValidationError):
+                bind(Quote(span=1, quote=value), source, {1})
+        with self.assertRaises(OutputValidationError):
+            bind(Quote(span=1, quote="乙,不提交", occurrence=2), source, {1})
+
+    def test_parallel_continuations_share_a_single_scan_ceiling(self):
+        self.work["segments"] = [
+            {"id": f"s{i}", "revision": 1, "text": "合成。" * 300} for i in range(12)
+        ]
+        self.work["max_workers"] = 6
+        calls = []
+        def reply(system, data, **kwargs):
+            calls.append(data["pass"])
+            return page(coverage=[], more=True, continuation=data["continuation"] + "a")
+
+        with self.assertRaises(LiveError) as caught:
+            self.run_model(reply)
+        self.assertEqual("minutes_scan_limit", caught.exception.details["code"])
+        self.assertEqual(["extract"] * 24, calls)
+
+    def test_persistent_multi_span_rejections_stop_before_single_sentence_fanout(self):
+        self.work["segments"] = [
+            {"id": f"s{i}", "revision": 1, "text": "合成记录，待复核。" * 4}
+            for i in range(507)
+        ]
+        calls = []
+
+        def reply(system, data, **kwargs):
+            ids = [s["span"] for s in data["segments"]]
+            calls.append(len(ids))
+            return page(coverage=ids if len(ids) <= 3 else [])
+
+        with self.assertRaises(IncompleteSlice):
+            self.run_model(reply)
+        self.assertLessEqual(len(calls), 16)
+
     def setUp(self):
         self.work = {
             "meeting": {"id": "synthetic", "title": "合成试验"},

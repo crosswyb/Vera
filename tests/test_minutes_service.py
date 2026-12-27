@@ -113,6 +113,50 @@ class MinutesServiceTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
         return resp.json
 
+    def test_stop_leaves_non_utf8_status_file_intact(self):
+        work = self.wb.summary_work(self.agent)
+        meeting = work["meeting"]
+        original = self.wb.writer_for(meeting).path(meeting["base_files"]["summary"]["path"])
+        original.write_bytes(b"\xff\xfe")
+        response = self.client.post(self.base + "/minutes/runs/cancel", headers=self.h,
+                                    json={"generation": meeting["summary"]["generation"]})
+        self.assertEqual({"state": "cancelled"}, response.json)
+        self.assertEqual(b"\xff\xfe", original.read_bytes())
+        with self.assertRaises(LiveError):
+            self.wb.check_summary_work(self.agent, work, dispatch="unknown")
+
+    def test_stop_only_own_current_minutes_run_and_keep_previous_edition(self):
+        self.build()
+        previous = self.get("/minutes?section=actions")
+        path = self.base + "/minutes/runs"
+        self.assertEqual(202, self.client.post(path, headers=self.h, json={}).status_code)
+        generation = self.get("/minutes")["progress"]["generation"]
+        work = self.wb.summary_work(self.agent)
+        self.wb.check_summary_work(self.agent, work, dispatch="unknown", request_phase="audit")
+        live = self.get("/minutes")["progress"]
+        self.assertEqual((generation, "audit", 1), (live["generation"], live["phase"], live["requests"]))
+        self.assertNotIn("progress", self.client.get(self.base + "/minutes", headers=self.mh).json)
+        stop = path + "/cancel"
+        body = {"generation": generation}
+        self.assertEqual(403, self.client.post(stop, headers=self.mh, json=body).status_code)
+        self.assertEqual(400, self.client.post(stop, headers=self.h, json={"generation": True}).status_code)
+        self.assertEqual(200, self.client.post(stop, headers=self.h, json=body).status_code)
+        after = self.get("/minutes?section=actions")
+        self.assertNotIn("progress", after)
+        self.assertEqual(after["state"], "outcome_unknown")
+        self.assertEqual(previous["items"], after["items"])
+        with self.assertRaises(LiveError):
+            self.wb.check_summary_work(self.agent, work, dispatch="unknown")
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, work, {"minutes_v2": True, "facts": []})
+        self.assertEqual(409, self.client.post(path, headers=self.h, json={}).status_code)
+        self.assertEqual(202, self.client.post(path, headers=self.h, json={"confirm_resend": True}).status_code)
+        self.assertEqual(409, self.client.post(stop, headers=self.h, json=body).status_code)
+        body["generation"] = self.get("/minutes")["progress"]["generation"]
+        self.assertEqual(200, self.client.post(stop, headers=self.h, json=body).status_code)
+        self.assertEqual("cancelled", self.get("/minutes")["state"])
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
     def test_incomplete_group_preserves_last_draft_and_publishes_only_bounded_diagnostics(self):
         self.build()
         old = self.get("/minutes?section=actions")

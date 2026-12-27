@@ -229,6 +229,11 @@ function resolveInterruptedCaptureSaveState(
   return 'no_audio'
 }
 
+export interface MinutesRunRequest {
+  meetingId: string
+  confirmResend: boolean
+}
+
 export interface MeetingViewProps {
   speakerProfilesAvailable?: boolean
   speakerLocalAvailable?: boolean
@@ -352,7 +357,7 @@ export interface MeetingViewProps {
   onTranscriptReading?: ReadingAction
   readingEvidenceReady?: boolean
   onRetryArchive: () => Promise<void>
-  onRegenerateSummary: (regenerate: boolean) => Promise<void>
+  onRegenerateSummary: (regenerate: boolean, minutes?: MinutesRunRequest) => Promise<void>
   onMergeAudio: () => Promise<void>
   onOpenRecording: (fileId: string) => void
   onRetranscribeRecording: (fileId: string) => void
@@ -1089,6 +1094,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     danger: 'bg-[var(--danger-bg)] text-[var(--danger)] border-[var(--danger-line)]',
   }
   const summary = summaryPresentation(meeting, snapshot.capabilities)
+  // Both the file card and the header use the same confirmation dialog.
+  // Keep an existing legacy draft on its own path until a V2 run is requested.
+  const useMinutes = snapshot.capabilities?.minutes_v2 &&
+    (meeting.summary?.minutes_v2_revision || meeting.summary?.minutes_v2_requested || !meeting.summary?.has_result)
+  const regenerateSummary = useMinutes
+    ? (regenerate: boolean) => props.onRegenerateSummary(regenerate, {
+        meetingId: meeting.id, confirmResend: summary.confirmationKey !== null,
+      })
+    : props.onRegenerateSummary
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
 
@@ -2149,7 +2163,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                             confirmUncertain={summary.confirmationKey !== null}
                             onOpenSettings={props.onOpenSettings}
                             onOpenPermissions={props.onOpenPermissionsDialog}
-                            onGenerate={props.onRegenerateSummary}
+                            onGenerate={regenerateSummary}
                           />
                         )}
                       </div>
@@ -2180,6 +2194,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                       {(snapshot.capabilities?.minutes_v2 || (meeting.summary?.minutes_v2_revision??0)>0) && isEnded && isOwner && props.localApi && !props.snapshotFailed && (
                         <MinutesWorkspace
                           forceReadOnly={!snapshot.capabilities?.minutes_v2}
+                          onGenerationChanged={props.onRetrySnapshot}
+                          generation={meeting.summary?.generation}
                           key={meeting.id + ':' + props.authGeneration}
                           api={props.localApi}
                           meetingId={meeting.id}
@@ -2313,7 +2329,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               onTranscriptReading={props.onTranscriptReading}
               readingEvidenceReady={props.readingEvidenceReady}
               onRetryArchive={props.onRetryArchive}
-              onRegenerateSummary={props.onRegenerateSummary}
+              onRegenerateSummary={regenerateSummary}
               onMergeAudio={props.onMergeAudio}
               onOpenRecording={props.onOpenRecording}
               onRetranscribeRecording={props.onRetranscribeRecording}

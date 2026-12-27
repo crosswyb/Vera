@@ -57,6 +57,42 @@ function fixture() {
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
 
 describe('发言人操作范围', () => {
+  it('本机模型就绪时立即测量首次挂载的标签栏', () => {
+    const { bar } = fixture()
+    const width = vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(600)
+    try {
+      const { rerender } = render(<SpeakerLocalBar {...bar} modelsInstalled={false} />)
+      expect(screen.queryByTestId('speaker-filter-chips')).toBeNull()
+      rerender(<SpeakerLocalBar {...bar} modelsInstalled />)
+      expect(screen.getByRole('button', { name: '展开全部（2）' })).toBeVisible()
+    } finally {
+      width.mockRestore()
+    }
+  })
+
+  it('窄栏只有六个声音时也能在滚动区外展开，换行后仍可收起', () => {
+    const { bar, group, view } = fixture()
+    view.groups = Array.from({ length: 6 }, (_, i) => ({
+      ...group, group_id: `g${i + 1}`, group_number: i + 1, label_display: `声音 ${i + 1}`,
+    }))
+    render(<SpeakerLocalBar {...bar} />)
+    const chips = screen.getByTestId('speaker-filter-chips')
+    let width = 260
+    Object.defineProperties(chips, {
+      clientWidth: { get: () => width },
+      scrollWidth: { get: () => Math.max(width, 520) },
+    })
+    fireEvent(window, new Event('resize'))
+    const expand = screen.getByRole('button', { name: /展开全部.*6/ })
+    expect(chips).not.toContainElement(expand)
+    fireEvent.click(expand)
+    width = 700
+    fireEvent(window, new Event('resize'))
+    expect(screen.getByRole('button', { name: '收起' })).toHaveAttribute('aria-expanded', 'true')
+    click('收起')
+    expect(screen.queryByRole('button', { name: /展开全部/ })).toBeNull()
+  })
+
   it.each([
     ['segment', '确认历史标注甲', 'confirm_legacy_segment'],
     ['group', '忽略历史标注乙', 'clear_legacy_segment'],

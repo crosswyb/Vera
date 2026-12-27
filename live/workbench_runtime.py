@@ -884,7 +884,9 @@ class TextModel:
                                 session.post(endpoint, headers=headers, json=payload, **transport))
                     with response:
                         response_received = True
-                        if on_response:
+                        # A metered stream remains in flight until its body
+                        # arrives. Headers alone cannot resolve a cancellation.
+                        if on_response and not cost_ticket:
                             on_response()
                         if response.status_code != 200:
                             error = model_http_error(response)
@@ -899,6 +901,8 @@ class TextModel:
                             self.budget.record(reservation, {**usage_meta, "http_status": response.status_code, "diagnostic": error.diagnostic})
                             if cost_ticket and _is_transient_rate_limit(error):
                                 meter.unused(cost_ticket)
+                            if cost_ticket and on_response:
+                                on_response()
                             raise error
                         streaming = "text/event-stream" in getattr(response, "headers", {}).get("Content-Type", "").lower()
                         wire_limit = STREAM_WIRE_LIMIT if streaming else 1_000_000
@@ -916,12 +920,19 @@ class TextModel:
                                                               routing=routing, memory_phase=memory_phase, audit=audit)
                                 self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                                 raise OutcomeUnknown(diagnostic=diagnostic)
-                        result = read_completion(
-                            response,
-                            check,
-                            None if routing else progress,
-                            timeout_seconds=timeout,
-                        )
+                        try:
+                            result = read_completion(
+                                response,
+                                check,
+                                None if routing else progress,
+                                timeout_seconds=timeout,
+                            )
+                        except ValueError:
+                            # A fully received malformed response remains
+                            # eligible for the existing bounded correction.
+                            if cost_ticket and on_response:
+                                on_response()
+                            raise
                 except CompletionLimit as exc:
                     diagnostic = request_details("response_too_large", timeout=timeout,
                         elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
@@ -953,6 +964,8 @@ class TextModel:
                         raise _HandshakeInterrupted(diagnostic=diagnostic) from None
                     raise OutcomeUnknown(diagnostic=diagnostic) from None
             if not isinstance(result, dict):
+                if cost_ticket and on_response:
+                    on_response()
                 raise ValueError("model response contract rejected")
             usage = result.get("usage") or {}
             usage = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -960,7 +973,10 @@ class TextModel:
             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
                                           routing=routing, memory_phase=memory_phase, audit=audit)
             self.budget.record(reservation, {**usage, **usage_meta})
-            if cost_ticket: meter.settle(cost_ticket,usage)
+            if cost_ticket:
+                meter.settle(cost_ticket, usage)
+                if on_response:
+                    on_response()
             try:
                 choice = result["choices"][0]
                 answer = choice["message"]["content"]
@@ -2963,9 +2979,9 @@ class WorkbenchRuntime:
             code = "outcome_unknown" if isinstance(exc, RequestOutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = (minutes_slice_details(exc) if isinstance(exc, IncompleteSlice)
                        else describe_failure(exc, "summarizing"))
-            if isinstance(exc, LiveError) and exc.details.get("code") == "minutes_cost_paused":
+            if isinstance(exc, LiveError) and exc.details.get("code") in {"minutes_cost_paused", "minutes_scan_limit"}:
                 code = "budget_exhausted"
-                details.update(code="minutes_cost_paused",message=str(exc))
+                details.update(code=exc.details["code"], message=str(exc))
             if isinstance(exc, LiveError) and exc.details.get("code") == "summary_reference_changed":
                 code = "context_changed"
                 details.update(code="summary_reference_changed", message=str(exc))

@@ -259,18 +259,22 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     }
   }, [view?.enabled])
 
-  const groupCountForFade = view?.groups?.length ?? 0
   useEffect(() => {
     updateChipsFade()
     const el = chipsScrollRef.current
     const ro = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateChipsFade) : null
-    if (el && ro) ro.observe(el)
+    if (el && ro) {
+      ro.observe(el)
+      // A rename or a new count can widen a chip without resizing the strip.
+      if (!showAllGroups) for (const chip of el.children) ro.observe(chip)
+    }
     window.addEventListener('resize', updateChipsFade)
     return () => {
       ro?.disconnect()
       window.removeEventListener('resize', updateChipsFade)
     }
-  }, [updateChipsFade, showAllGroups, groupCountForFade, selectedFilter, view?.can_undo, isListening, liveFollowMode])
+  }, [updateChipsFade, showAllGroups, sortedGroups, hasOverlap, selectedFilter, modelsInstalled,
+    view?.feature_enabled, view?.enabled, view?.can_undo, isListening, liveFollowMode])
 
   const hasFloatingPopover =
     opsMenuOpen || exportPromptOpen || Boolean(history) || inlinePanel === 'enroll'
@@ -331,7 +335,9 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     sortedGroups.some((g) => g.confirmed || (g.confirmed_count ?? 0) > 0) ||
     totalConfirmedCount > 0
 
-  const hiddenGroupCount = Math.max(0, sortedGroups.length - DEFAULT_VISIBLE_GROUPS)
+  const showGroupToggle = sortedGroups.length > 0 && (
+    showAllGroups || sortedGroups.length > visibleGroups.length || chipsFade.left || chipsFade.right
+  )
 
   const run = async (
     kind: 'toggle' | 'analyze' | 'undo' | 'export' | 'confirm' | 'rename',
@@ -538,7 +544,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
                   }
                   className={`flex items-center gap-1.5 min-w-0 flex-1 ${
                     showAllGroups
-                      ? 'flex-wrap max-h-[112px] overflow-y-auto vera-scroll pr-1'
+                      ? 'flex-wrap max-h-[154px] overflow-y-auto vera-scroll pr-1'
                       : 'flex-nowrap overflow-x-auto overflow-y-hidden vera-no-scrollbar'
                   }`}
                   role="group"
@@ -691,26 +697,6 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
                       </span>
                     )
                   })}
-                  {hiddenGroupCount > 0 && (
-                    <button
-                      type="button"
-                      id="speaker-local-toggle-more-btn"
-                      onClick={() => setShowAllGroups((cur) => !cur)}
-                      className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap h-[26px] rounded-full border border-[var(--line)] bg-[var(--raised)] px-2.5 text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition cursor-pointer"
-                    >
-                      {showAllGroups ? (
-                        <>
-                          <ChevronUp className="w-3 h-3" strokeWidth={1.8} />
-                          <span>收起</span>
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown className="w-3 h-3" strokeWidth={1.8} />
-                          <span>更多 +{hiddenGroupCount} 个声音</span>
-                        </>
-                      )}
-                    </button>
-                  )}
                   {hasOverlap && (
                     <button
                       type="button"
@@ -730,6 +716,18 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
 
             {/* Right: Quiet secondary controls — ZERO solid blue primary button in live bar */}
             <div className="flex items-center gap-1.5 shrink-0">
+              {showGroupToggle && (
+                <button
+                  type="button"
+                  id="speaker-local-toggle-more-btn"
+                  aria-expanded={showAllGroups}
+                  onClick={() => setShowAllGroups((cur) => !cur)}
+                  className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap h-[26px] rounded-full border border-[var(--line)] bg-[var(--raised)] px-2.5 text-[11.5px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition cursor-pointer"
+                >
+                  {showAllGroups ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  <span>{showAllGroups ? '收起' : `展开全部（${sortedGroups.length}）`}</span>
+                </button>
+              )}
               {isAnalyzing && (
                 <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)] pr-1">
                   <Loader2 className="w-3 h-3 animate-spin" />
