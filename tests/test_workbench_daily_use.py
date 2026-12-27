@@ -10,7 +10,10 @@ from unittest.mock import patch
 from live.model_budget import ModelBudget
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import AudioEvent, Decisions, EditQuestion, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
+from live.workbench_contracts import (
+    AudioEvent, Decisions, EditQuestion, MeetingPermissions, NewMeeting, NewQuestion,
+    QuestionAction, TranscriptCorrection, Utterance,
+)
 from live.workbench_runtime import WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -132,6 +135,64 @@ class DailyUseTest(unittest.TestCase):
         self.assertIsNone(self.wb.coordinator_work(self.agent))
         self.wb.control(self.owner, self.mid, "retry_coordinator")
         self.assertEqual(len(self.wb.coordinator_work(self.agent)["segments"]), 2)
+
+    def test_typed_discussion_is_manual_in_live_history_search_and_source(self):
+        cursor = self.wb.snapshot_delta(self.owner, self.mid)["delta_cursor"]
+        note = Utterance(segment_id="typed", event_id="typed-add", text="补充清单 A-2")
+        ack = self.wb.utterance(self.owner, self.mid, note)
+        retry = self.wb.utterance(self.owner, self.mid, note)
+        self.assertEqual(retry["id"], ack["id"])
+        with self.assertRaisesRegex(LiveError, "相同事件 ID"):
+            self.wb.utterance(self.owner, self.mid, note.model_copy(update={"text": "更改内容"}))
+
+        delta = self.wb.snapshot_delta(self.owner, self.mid, cursor=cursor)
+        self.assertTrue(delta["delta"])
+        saved, = self.wb.snapshot(self.owner, self.mid)["segments"]
+        sid = saved["segment_id"]
+        history, = self.wb.earlier_segments(self.owner, self.mid, saved["event_seq"] + 1)["segments"]
+        result, = self.wb.search_meeting(self.owner, self.mid, "补充清单")["segments"]
+        detail = self.wb.transcript_source(self.owner, self.mid, sid)
+        for channel, row in (("ack", ack["payload"]), ("retry", retry["payload"]),
+                             ("delta", delta["segments_append"][0]), ("snapshot", saved),
+                             ("history", history), ("search", result), ("source", detail)):
+            with self.subTest(channel=channel):
+                self.assertEqual(row.get("source"), "manual")
+                self.assertEqual(row.get("text"), note.text)
+        self.assertEqual(detail.get("received_at"), saved["received_at"])
+        self.assertIsNone(detail["recording_id"])
+        self.assertIn("手动补充", detail["audio_unavailable_reason"])
+
+        self.wb.control(self.owner, self.mid, "end")
+        corrected = self.wb.correct_transcript(
+            self.owner, self.mid, sid, TranscriptCorrection(expected_revision=1, text="补充清单 B-3"))
+        self.assertEqual(corrected["source"], "manual")
+        self.assertEqual(corrected["revision"], 2)
+        self.assertEqual(self.wb.search_meeting(self.owner, self.mid, "A-2")["segments"], [])
+        hit, = self.wb.search_meeting(self.owner, self.mid, "B-3")["segments"]
+        self.assertEqual(hit["source"], "manual")
+        # Historical evidence and idempotency checks use the original audio envelope.
+        with self.wb.store.read_transaction() as db:
+            stored = self.wb.store._get(db, "wb_segment", self.mid + ":" + sid)
+            sources = db.execute(
+                "SELECT json_extract(data, '$.payload.source') FROM events "
+                "WHERE meeting=? AND json_extract(data, '$.type')='transcript.final' ORDER BY seq",
+                (self.mid,)).fetchall()
+        self.assertEqual(stored["source"], "microphone")
+        self.assertEqual([row[0] for row in sources], ["microphone", "microphone"])
+
+    def test_audio_with_zero_duration_or_manual_epoch_keeps_its_source(self):
+        for index, (epoch, source, end) in enumerate((
+            ("live", "system", 0), ("manual", "microphone", 1500), ("manual", "microphone", 0),
+        ), 1):
+            self.wb.audio(self.agent, self.mid, AudioEvent(
+                meeting_id=self.mid, capture_epoch=epoch, stream_id="voice", seq=index,
+                type="transcript.final", source=source, occurred_at="2026-12-01T12:00:00Z",
+                audio_start_ms=0, audio_end_ms=end, segment_id=str(index), revision=1,
+                text=f"合成音频发言 {index}"))
+        for page in (self.wb.snapshot(self.owner, self.mid),
+                     self.wb.search_meeting(self.owner, self.mid, "合成音频")):
+            self.assertCountEqual([s["source"] for s in page["segments"]],
+                                  ["system", "microphone", "microphone"])
 
     def test_retraction_only_update_advances_without_a_model_call(self):
         self.wb.utterance(self.owner, self.mid, Utterance(text="普通讨论", segment_id="s"))

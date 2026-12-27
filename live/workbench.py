@@ -1541,7 +1541,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         segment_total = segment_offset + len(rows)
                     else:
                         segment_total = db.execute("SELECT COUNT(*) " + segment_filter, seg_params).fetchone()[0]
-            segments = [json.loads(row[0]) for row in rows[:20]]
+            segments = [self._public_utterance(json.loads(row[0])) for row in rows[:20]]
             question_meta_filter = """FROM wb_question_meta AS qm
                 WHERE qm.meeting_id=? AND qm.state!='superseded'
                 AND instr(lower(qm.title),lower(?))>0"""
@@ -2159,9 +2159,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return payload
 
     @staticmethod
-    def _public_utterance(segment):
+    def _utterance_payload(segment):
         return {key: value for key, value in segment.items()
                 if not key.startswith("relisten_") and key != "interim_payload"}
+
+    @staticmethod
+    def _is_typed_utterance(segment):
+        # /utterances reuses the audio envelope. Only that path removes the
+        # required occurrence clock; an epoch name alone isn't proof of origin.
+        return (segment.get("capture_epoch") == "manual" and segment.get("source") == "microphone"
+                and segment.get("audio_start_ms") == segment.get("audio_end_ms") == 0
+                and "occurred_at" not in segment)
+
+    @classmethod
+    def _public_utterance(cls, segment):
+        # Keep stored events unchanged for retries and revision-bound evidence.
+        payload = cls._utterance_payload(segment)
+        if cls._is_typed_utterance(segment):
+            payload["source"] = "manual"
+        return payload
 
     def _snapshot_failure_diagnostics(self, db, mid, questions):
         legacy = [q for q in questions if q["state"] in {"failed", "outcome_unknown"}
@@ -2635,7 +2651,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             source["title"] = meeting["title"]
             source["can_correct"] = principal["role"] == "owner" and meeting["state"] == "ended"
             start, end = source["audio_start_ms"], source["audio_end_ms"]
-            if isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
+            if self._is_typed_utterance(segment):
+                source.update(source="manual", received_at=segment.get("received_at"),
+                              recording_id=None, audio_unavailable_reason="手动补充的文字没有对应录音。")
+            elif isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
                 source.update(source=segment.get("source"), capture_epoch=segment.get("capture_epoch"))
                 try:
                     source.update(transcript_playback(meeting, segment, self.writer_for(meeting)))
@@ -2686,7 +2705,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.store._put(db, "wb_segment", meeting["id"] + ":" + segment["id"], segment)
         semantic = segment["type"] == "transcript.final" and not segment["transcript_disputed"]
         self.store._append(db, meeting, uid("repair"), segment["type"], actor,
-                           self._public_utterance(segment), semantic)
+                           self._utterance_payload(segment), semantic)
         return segment
 
     _QUESTION_SEG_INDEX_MAXSIZE = 32
@@ -3034,7 +3053,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                            seq=1, type="transcript.final", source="microphone", occurred_at=str(now),
                            segment_id=value.segment_id or uid("segment"), revision=value.revision,
                            audio_start_ms=0, audio_end_ms=0, text=value.text)
-        return self.audio(principal, mid, event, manual=True, event_id=value.event_id)
+        ack = self.audio(principal, mid, event, manual=True, event_id=value.event_id)
+        if "payload" in ack:
+            return {**ack, "payload": self._public_utterance(ack["payload"])}
+        return ack
 
     MAX_AUDIO_BATCH_EVENTS = 128
 
