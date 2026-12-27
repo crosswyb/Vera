@@ -964,10 +964,16 @@ def _main():
         feishu_worker.start()
     if args.desktop:
         credentials = json.loads(credentials_path.read_text())
-        owner = next(m for m in credentials["members"] if m["role"] == "owner")
-        agent = next(m for m in credentials["members"] if m["role"] == "agent")
-        ready = {"type": "ready", "port": server.server_port, "owner_token": owner["token"], "agent_token": agent["token"],
-                 "speech_token": speech_token}
+        # The OS may reuse the port after exit. Only boot-local aliases go to
+        # WebKit and the native client, and the store still checks revocation.
+        aliases = {}
+        ready = {"type": "ready", "port": server.server_port, "speech_token": speech_token}
+        for role in ("owner", "agent"):
+            member = next(m for m in credentials["members"] if m["role"] == role)
+            token = secrets.token_urlsafe(32)
+            aliases[token] = member["token"]
+            ready[role + "_token"] = token
+        app.extensions["desktop_credentials"] = aliases
         if speaker_local_token:
             ready["speaker_local_token"] = speaker_local_token
             ready["speaker_local_wake"] = True

@@ -507,7 +507,12 @@ def create_app(database=None, config=None):
             require(request.remote_addr in {"127.0.0.1", "::1"}, "本机资料仅允许在本机访问", 403)
         if request.path.startswith(("/live/", "/internal/live/")):
             token = request.headers.get("Authorization", "")
-            g.member = store.authenticate(token[7:] if token.startswith("Bearer ") else "")
+            bearer = token[7:] if token.startswith("Bearer ") else ""
+            desktop = app.extensions.get("desktop_credentials")
+            if desktop is not None:
+                # No fallback to a persistent bearer on a desktop listener.
+                bearer = desktop.get(bearer, "")
+            g.member = store.authenticate(bearer)
             if request.path.startswith("/internal/"):
                 require(g.member["role"] == "agent", "只允许内部 worker")
 
