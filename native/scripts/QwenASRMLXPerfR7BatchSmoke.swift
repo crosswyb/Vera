@@ -344,6 +344,33 @@ struct QwenASRMLXPerfR7BatchSmoke {
                 }
             }
 
+            // Cross a KV allocation boundary with different amounts of left padding.
+            // The cached query and every logit must agree with unpadded decodes.
+            let lens = [41, 223, 255, 511]
+            let pads = lens.map { 511 - $0 }
+            let rows = lens.map { n -> [SimpleKVCache] in
+                let c = (0..<cfg.textConfig.numHiddenLayers).map { _ in SimpleKVCache() }
+                let ids = MLXArray((0..<n).map { Int32(($0 * 31 + n) % 239) }).expandedDimensions(axis: 0)
+                _ = model.model(inputIds: ids, cache: c)
+                eval(c.flatMap(\.state))
+                return c
+            }
+            let joined = (0..<cfg.textConfig.numHiddenLayers).map { i in
+                SimpleKVCache.pack(rows.map { $0[i] }, to: 511)
+            }
+            for step in 0..<4 {
+                let next = MLXArray((0..<4).map { Int32(11 * $0 + step) }).reshaped(4, 1)
+                let reference = rows.enumerated().map { i, c in
+                    model.forward(inputIds: next[i..<(i + 1), 0...], cache: c)
+                }
+                let offsets = MLXArray(pads.map { Int32(511 + step - $0) })
+                let h = model.model(inputIds: next, cache: joined, ropeOffsets: offsets)
+                let output = QwenDecodeProjection.tied(model.model.embedTokens, h)
+                let delta = maxAbsDiff(MLX.concatenated(reference, axis: 0), output)
+                try require(delta == 0, "Unpadded decode mismatch at step \(step): \(delta)")
+            }
+            print("[Uneven cached prompts] KV growth and four unpadded decode steps PASS")
+
             // Test transcribeBatch empty chunk preservation & single-chunk tail
             let shortA = (0..<16_000).map { Float(0.05) * sin(Float($0) * 0.05) }
             let shortB = (0..<24_000).map { Float(0.05) * cos(Float($0) * 0.04) }

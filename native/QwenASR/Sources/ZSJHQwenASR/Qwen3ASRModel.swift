@@ -168,6 +168,7 @@ final class SimpleKVCache {
     private var keys: MLXArray?
     private var values: MLXArray?
     private(set) var offset: Int = 0
+    private(set) var leftPadding: [Int]?
     private let step: Int = 256
 
     var state: [MLXArray] {
@@ -191,6 +192,7 @@ final class SimpleKVCache {
             }, axis: 0)
         }
         let merged = SimpleKVCache()
+        merged.leftPadding = lanes.map { length - $0.offset }
         _ = merged.updateAndFetch(keys: combine(0), values: combine(1))
         return merged
     }
@@ -1046,6 +1048,20 @@ final class Qwen3ASRTextAttention: Module {
             k = rope(k)
         }
 
+        if L == 1, let pads = cache?.leftPadding {
+            // A masked zero shifts the softmax reduction blocks. Slice off the
+            // prefix before attention so every row has its original key count.
+            let rows = pads.enumerated().map { b, pad in
+                MLXFast.scaledDotProductAttention(
+                    queries: q[b..<(b + 1), 0..., 0..., 0...],
+                    keys: k[b..<(b + 1), 0..., pad..., 0...],
+                    values: v[b..<(b + 1), 0..., pad..., 0...],
+                    scale: scale, mask: .none
+                )
+            }
+            let output = MLX.concatenated(rows, axis: 0).transposed(0, 2, 1, 3).reshaped(B, L, -1)
+            return QwenDecodeProjection.linear(oProj, output)
+        }
         let out = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask)
             .transposed(0, 2, 1, 3)
             .reshaped(B, L, -1)
@@ -1660,7 +1676,7 @@ final class Qwen3ASRModel: Module {
         let basePadArr: MLXArray? = hasPadding ? MLXArray(padLens.map { Int32($0) }) : nil
         let initialKeyLen = cache.first?.offset ?? 0
         let maxKeyCapacity = initialKeyLen + maxTokens + clampedSync + 2
-        let fullDecodeMask: MLXArray? = hasPadding
+        let fullDecodeMask: MLXArray? = hasPadding && cache.first?.leftPadding == nil
             ? Self.makeLeftPadDecodeBoolMask(
                 padLens: padLens,
                 numHeads: config.textConfig.numAttentionHeads,
