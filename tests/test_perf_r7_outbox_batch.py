@@ -601,6 +601,141 @@ class AudioEventsBatchTest(unittest.TestCase):
         self.assertEqual((status, result["accepted_count"]), (200, 2))
         notify.assert_called_once_with("audio")
 
+    def _level_event(self, seq, level, status=None):
+        event = dict(meeting_id=self.mid, capture_epoch=self.epoch, stream_id=f"system-{self.epoch}",
+                     seq=seq, type="audio.level", source="system", occurred_at=self.now, level=level)
+        if status is not None:
+            event.update(type="audio.status", state=status)
+        return event
+
+    def _accept_levels(self, *events):
+        result, status = self.wb.audio_batch(self.agent, self.mid, {"events": list(events)})
+        self.assertEqual((status, result["accepted_count"]), (200, len(events)))
+
+    def _single_level(self, event):
+        self.wb.audio(self.agent, self.mid, AudioEvent.model_validate(event))
+
+    def test_delayed_levels_cannot_revive_stopped_ended_or_deleted_meetings(self):
+        for path in ("single", "batch"):
+            for transition in ("stopped", "ended", "deleted"):
+                with self.subTest(path=path, transition=transition):
+                    self.mid = self.wb.create(self.owner, NewMeeting(title="合成延迟音量"))["id"]
+                    self._single_level(self._level_event(1, 0.1, "running"))
+                    delayed = []
+                    method = "_set_ephemeral_level" if path == "single" else "_apply_audio_post_commit_effects"
+                    original = getattr(self.wb, method)
+                    with patch.object(self.wb, method, side_effect=lambda *a, **kw: delayed.append((a, kw))):
+                        send = self._single_level if path == "single" else self._accept_levels
+                        send(self._level_event(2, 0.2))
+                    self.assertEqual(len(delayed), 1)
+                    if transition == "stopped":
+                        self._single_level(self._level_event(3, 0, "stopped"))
+                    else:
+                        self.wb.control(self.owner, self.mid, "end")
+                        if transition == "deleted":
+                            self.wb.delete_meeting(self.owner, self.mid, self.mid)
+                    for args, kwargs in delayed:
+                        original(*args, **kwargs)
+                    self.assertNotIn(self.mid, self.wb._ephemeral_levels)
+                    self.assertNotIn(self.mid, self.wb._published_level_order)
+
+    def test_delayed_level_or_clear_cannot_overwrite_a_newer_sample(self):
+        self._single_level(self._level_event(1, 0.1, "running"))
+        for seq, path in enumerate(("batch", "single", "clear"), 1):
+            with self.subTest(path=path):
+                delayed = []
+                method = "_set_ephemeral_level" if path == "single" else "_apply_audio_post_commit_effects"
+                original = getattr(self.wb, method)
+                with patch.object(self.wb, method, side_effect=lambda *a, **kw: delayed.append((a, kw))):
+                    send = self._single_level if path == "single" else self._accept_levels
+                    send(self._level_event(2 * seq, 0.2, "running" if path == "clear" else None))
+                self.assertEqual(len(delayed), 1)
+                latest = self._level_event(2 * seq + 1, 0.9)
+                if path == "single":
+                    self._accept_levels(latest)
+                else:
+                    self._single_level(latest)
+                for args, kwargs in delayed:
+                    original(*args, **kwargs)
+                self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["capture"]["level"], 0.9)
+
+    def test_batch_level_order_uses_only_the_committed_prefix(self):
+        event = self._level_event
+        self._accept_levels(event(1, 0.1, "running"), event(2, 0.2))
+        self.assertEqual(self.wb._ephemeral_levels[self.mid][1], 0.2)
+        self._accept_levels(event(3, 0.3), event(4, 0.4, "running"))
+        self.assertNotIn(self.mid, self.wb._ephemeral_levels)
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["capture"]["level"], 0.4)
+        result, status = self.wb.audio_batch(self.agent, self.mid, {
+            "events": [event(5, 0.5), {"bad": "event"}, event(7, 0.7, "running")]})
+        self.assertEqual((status, result["accepted_count"], result["failed_index"]), (200, 1, 1))
+        self.assertEqual(self.wb._ephemeral_levels[self.mid][1], 0.5)
+        self._accept_levels(event(8, 0, "stopped"), event(9, 0.9))
+        self.assertNotIn(self.mid, self.wb._ephemeral_levels)
+
+    def test_new_fast_sample_survives_an_older_batch_still_in_the_writer(self):
+        self._single_level(self._level_event(1, 0.1, "running"))
+        finish = self.wb._finish_audio_write
+        samples = iter((3, 5))
+
+        def newer_sample_before_finish(*args, **kwargs):
+            self._single_level(self._level_event(next(samples), 0.9))
+            return finish(*args, **kwargs)
+
+        with patch.object(self.wb, "_finish_audio_write", side_effect=newer_sample_before_finish):
+            self._accept_levels(self._level_event(2, 0.2))
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["capture"]["level"], 0.9)
+
+        # A reader can still see "running" while a terminal status is uncommitted.
+        with patch.object(self.wb, "_finish_audio_write", side_effect=newer_sample_before_finish):
+            self._accept_levels(self._level_event(4, 0, "failed"))
+        self.assertNotIn(self.mid, self.wb._ephemeral_levels)
+        self.assertNotIn(self.mid, self.wb._published_level_order)
+
+    def test_rolled_back_end_preserves_the_last_live_level(self):
+        self.mid = self.wb.create(self.owner, NewMeeting(title="合成结束回滚"))["id"]
+        self._accept_levels(self._level_event(1, 0.1, "running"), self._level_event(2, 0.7))
+        save = self.wb._save
+
+        def fail_after_save(*args, **kwargs):
+            save(*args, **kwargs)
+            raise sqlite3.OperationalError("synthetic rollback")
+
+        with patch.object(self.wb, "_save", side_effect=fail_after_save), self.assertRaises(sqlite3.OperationalError):
+            self.wb.control(self.owner, self.mid, "end")
+        current = self.wb.snapshot(self.owner, self.mid)["meeting"]
+        self.assertEqual((current["state"], current["capture"]["level"]), ("active", 0.7))
+
+    def test_delayed_level_rechecks_unrelated_commits_and_same_time_clears(self):
+        self._single_level(self._level_event(1, 0.1, "running"))
+        delayed = []
+        apply = self.wb._apply_audio_post_commit_effects
+        with patch.object(self.wb, "_apply_audio_post_commit_effects", side_effect=lambda *a: delayed.append(a)):
+            self._accept_levels(self._level_event(2, 0.2))
+        self.wb.create(self.owner, NewMeeting(title="合成无关写入"))
+        apply(*delayed.pop())
+        self.assertEqual(self.wb._ephemeral_levels[self.mid][1], 0.2)
+
+        with patch("live.workbench.time.time", return_value=9_999_999_999.0):
+            with patch.object(self.wb, "_apply_audio_post_commit_effects", side_effect=lambda *a: delayed.append(a)):
+                self._accept_levels(self._level_event(3, 0.3))
+            self._single_level(self._level_event(4, 0.4, "running"))
+            apply(*delayed.pop())
+        self.assertNotIn(self.mid, self.wb._ephemeral_levels)
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["capture"]["level"], 0.4)
+
+    def test_committed_clear_survives_a_transient_meter_read_error(self):
+        self.wb._set_ephemeral_level(self.mid, 9_999_999_999.0, 0.91)
+        publish = self.wb._set_ephemeral_level
+
+        def read_failure(*args, **kwargs):
+            with patch.object(self.store, "read_transaction", side_effect=sqlite3.OperationalError("synthetic busy")):
+                publish(*args, **kwargs)
+
+        with patch.object(self.wb, "_set_ephemeral_level", side_effect=read_failure):
+            self._accept_levels(self._level_event(1, 0.1, "running"))
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["capture"]["level"], 0.1)
+
     def test_clear_ephemeral_level_does_not_leak_stale_level_into_saved_capture(self):
         # Seed a high ephemeral level with a future timestamp so lvl[0] >= m["capture"]["updated_at"] would overwrite if merged.
         self.wb._set_ephemeral_level(self.mid, 9_999_999_999.0, 0.91)
