@@ -64,6 +64,19 @@ struct NativePerfR7QwenBatchSmoke {
             except Exception:
                 return 1000
 
+        def transcript(dur, original):
+            if mode != "turns":
+                return original
+            # The extra checks omit punctuation. Only the original has the
+            # exact wording and punctuation that can be delivered.
+            return {
+                27050: "本周，整理库存清单。今晚核对订单。明天上午安排验收！下午提交记录。",
+                14950: "下周一再开例会。最后确认收货。",
+                6500: "本周整理库存清单",
+                7000: "明天上午安排验收",
+                7450: "下周一再开例会",
+            }.get(dur, "")
+
         def param_tag(req):
             hw = ",".join(req.get("hotwords") or [])
             lang = req.get("language") or ""
@@ -112,7 +125,7 @@ struct NativePerfR7QwenBatchSmoke {
                     out = {
                         "id": req_id,
                         "ok": True,
-                        "text": f"single:{os.path.basename(path)}:{dur}{tag}",
+                        "text": transcript(dur, f"single:{os.path.basename(path)}:{dur}{tag}"),
                         "language": req.get("language") or "Chinese",
                         "elapsed_ms": 1,
                         "audio_ms": dur,
@@ -141,7 +154,7 @@ struct NativePerfR7QwenBatchSmoke {
                         p = item.get("audio_path") or ""
                         dur = wav_ms(p)
                         total_ms += dur
-                        results.append({"text": f"batch[{idx}]:{os.path.basename(p)}:{dur}{tag}", "language": req.get("language") or "Chinese", "audio_ms": dur})
+                        results.append({"text": transcript(dur, f"batch[{idx}]:{os.path.basename(p)}:{dur}{tag}"), "language": req.get("language") or "Chinese", "audio_ms": dur})
                     out = {"id": req_id, "ok": True, "results": results, "elapsed_ms": 2, "audio_ms": total_ms, "peak_memory_mb": 160}
             else:
                 out = {"id": req_id, "ok": False, "error_code": "unknown_op", "error": "Unsupported op"}
@@ -191,11 +204,48 @@ struct NativePerfR7QwenBatchSmoke {
                 }
             }
             chunks += chunker.finish()
-            try require(chunks.map(\.count) == [7_900, 8_000, 8_000, 8_000, 8_000, 8_603],
-                        "Long pause boundaries or final tail lost: \(chunks.map(\.count))")
+            try require(chunks.map(\.count) == [27_580, 20_923],
+                        "Long pauses changed the primary model input: \(chunks.map(\.count))")
             try require(chunks.flatMap { $0 } == pcm && chunker.sentFrames == pcm.count,
                         "Pause splitting dropped, duplicated or reordered samples")
         }
+        guard let all = QwenTurnPlan(samples: pcm, rate: rate) else {
+            try require(false, "Lost independent long pause detection")
+            return
+        }
+        try require(all.frames.map(\.count) == [7_900, 8_000, 8_000, 8_000, 8_000, 8_603],
+                    "Changed the pause midpoints or lost the final tail")
+        let clip = [Int16](repeating: 1_000, count: 4 * rate)
+        let silence = [Int16](repeating: 0, count: rate)
+        let pair = clip + silence
+        guard let three = QwenTurnPlan(samples: pair + pair + clip, rate: rate),
+              let five = QwenTurnPlan(samples: pair + pair + pair + pair + clip, rate: rate) else {
+            try require(false, "Missing pause plan")
+            return
+        }
+        let phrase = "第二轮确认数量"
+        let original = "先检查。第二轮，确认数量！ 再归档。"
+        let parts = three.split(original, heard: [phrase])
+        try require(parts == ["先检查。", "第二轮，确认数量！ ", "再归档。"] && parts?.joined() == original,
+                    "Original punctuation and spacing must survive alignment")
+        for (text, witness) in [
+            ("先检查。第二轮确认数量。第二轮确认数量。", phrase),
+            ("先检查。第二轮确认数量。再归档。", "第二轮核对数量"),
+            ("先检查。第二轮确认数量后再归档。", phrase),
+            ("先检查。好的。再归档。", "好的"),
+            ("先检查。数量12.50千克。再归档。", "数量1250千克"),
+            ("先检查。时间12：50确认。再归档。", "时间1250确认"),
+            ("先检查。金额1，200元。再归档。", "金额1200元"),
+            ("先检查。编号123. 456789。再归档。", "456789"),
+            ("先检查。编号123.456789。再归档。", "456789"),
+        ] {
+            try require(three.split(text, heard: [witness]) == nil, "Ambiguous phrase moved a boundary")
+        }
+        try require(five.split("先检查。第二轮确认数量。再归档。第四轮确认价格。再检查。",
+                               heard: ["第四轮确认价格", phrase]) == nil, "Out-of-order anchors accepted")
+        let short = [Int16](repeating: 1_000, count: rate)
+        try require(QwenTurnPlan(samples: pair + short + silence + clip, rate: rate) == nil,
+                    "Do not infer a boundary across a brief reply")
     }
 
     static func main() async throws {
@@ -258,14 +308,14 @@ struct NativePerfR7QwenBatchSmoke {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
-        var tempPaths: [URL] = []
-        try await QwenTempWAV.withTempWAVs((0..<4).map { [Int16](repeating: Int16($0 + 50), count: 800) }) { urls in
-            tempPaths = urls
+        let slices = (0..<4).map { [Int16](repeating: Int16($0 + 50), count: 800) }
+        let tempPaths = try await QwenTempWAV.withTempWAVs(slices) { @Sendable urls in
             try require(urls.count == 4, "withTempWAVs count mismatch")
             for u in urls {
-                let perm = ((try fm.attributesOfItem(atPath: u.path))[.posixPermissions] as? NSNumber)?.intValue ?? 0
+                let perm = ((try FileManager.default.attributesOfItem(atPath: u.path))[.posixPermissions] as? NSNumber)?.intValue ?? 0
                 try require((perm & 0o777) == 0o600, "withTempWAVs mode not 0600")
             }
+            return urls
         }
         try require(tempPaths.allSatisfy { !fm.fileExists(atPath: $0.path) }, "withTempWAVs leaked files")
 
@@ -347,19 +397,75 @@ struct NativePerfR7QwenBatchSmoke {
         let gap = [Int16](repeating: 0, count: SpeechPCM.rate)
         let turnsPCM = Array(repeating: turn + gap, count: 6).flatMap { $0 }
         try SpeechPCM.wav(turnsPCM).write(to: turnsURL)
+        let workerTurns = root.appendingPathComponent("mock-turns.py")
+        try writeMockWorker(at: workerTurns, mode: "turns")
+        let boundaries = [0, 6_500, 13_500, 20_500, 27_050, 34_500, 42_000]
+        let originalRows = ["本周，整理库存清单。", "今晚核对订单。", "明天上午安排验收！", "下午提交记录。",
+                            "下周一再开例会。", "最后确认收货。"]
         for batch in [1, 4] {
-            let client = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root)
+            let client = QwenASRClient(binaryOverride: workerTurns, modelDirectoryOverride: root)
             let file = FileTranscription(qwenClient: client, qwenInstalledOverride: true, qwenBatchSizeOverride: batch)
             var events: [AudioEvent] = []
             file.onEvent = { events.append($0) }
             try await file.run(url: turnsURL, meetingID: "r7-smoke", epoch: "turns", speech: speechCfg)
             await client.shutdown()
             let finals = events.filter { $0.type == "transcript.final" }
-            let boundaries = [0, 6_500, 13_500, 20_500, 27_500, 34_500, 42_000]
-            try require(finals.count == 6 && finals.compactMap(\.audioStartMS) == Array(boundaries.dropLast()) &&
+            try require(finals.compactMap(\.text) == originalRows &&
+                        finals.compactMap(\.audioStartMS) == Array(boundaries.dropLast()) &&
                         finals.compactMap(\.audioEndMS) == Array(boundaries.dropFirst()) &&
-                        events.last?.type == "import.progress" && events.last?.audioEndMS == boundaries.last,
-                        "Pause timestamps or final progress mismatched at batch \(batch)")
+                        finals.compactMap(\.segmentID) == boundaries.dropLast().map { "chunk-\($0)-0" },
+                        "Turn text or timing changed at batch \(batch): \(finals.compactMap(\.audioEndMS))")
+            let checkpoints = events.filter { $0.type == "import.progress" }.compactMap(\.audioEndMS)
+            try require(checkpoints == [27_050, 42_000] && events.last?.type == "import.progress",
+                        "Only checkpoint completely delivered original windows")
+        }
+
+        // A failed optional check leaves the original rows. Cancellation and
+        // memory pressure must still stop the job before committing any events.
+        let originals = [originalRows.prefix(4).joined(), originalRows.suffix(2).joined()]
+        for error in [QwenASRError.timedOut, .cancelled, .memoryPressureDegraded] {
+            let client = QwenASRClient(binaryOverride: workerTurns, modelDirectoryOverride: root)
+            var counts: [Int] = []
+            let file = FileTranscription(qwenClient: client, qwenInstalledOverride: true, qwenBatchSizeOverride: 4,
+                                         qwenBatchOverride: { requests, _ in
+                counts.append(requests.count)
+                if counts.count > 1 { throw error }
+                return originals.map {
+                    QwenTranscribeResponse(text: $0, language: nil, elapsedMS: 1, audioMS: 0, peakMemoryMB: 0)
+                }
+            })
+            var events: [AudioEvent] = []
+            file.onEvent = { events.append($0) }
+            do {
+                try await file.run(url: turnsURL, meetingID: "r7-smoke", epoch: "check-error", speech: speechCfg)
+                try require(error == .timedOut && events.compactMap(\.text) == originals &&
+                            events.last?.audioEndMS == 42_000, "Failed alignment altered the original rows")
+            } catch let caught as QwenASRError {
+                try require(caught == error && error != .timedOut && events.isEmpty, "Ignored stop or lost primary rows")
+            }
+            await client.shutdown()
+            try require(counts == [2, 3], "Replayed inference after optional alignment failure")
+        }
+
+        struct DeliveryFailure: Error {}
+        for fail in [false, true] {
+            let client = QwenASRClient(binaryOverride: workerTurns, modelDirectoryOverride: root)
+            let file = FileTranscription(qwenClient: client, qwenInstalledOverride: true, qwenBatchSizeOverride: 4)
+            var received: [String] = []
+            file.onEvent = { [weak file] event in
+                received.append(event.text ?? event.type)
+                if received.count == 2 {
+                    if fail { throw DeliveryFailure() }
+                    await file?.cancel()
+                }
+            }
+            do {
+                try await file.run(url: turnsURL, meetingID: "r7-smoke", epoch: "stop", speech: speechCfg)
+                try require(false, "Ignored interrupted split-row delivery")
+            } catch is DeliveryFailure where fail {
+            } catch is CancellationError where !fail {}
+            await client.shutdown()
+            try require(received == Array(originalRows.prefix(2)), "Replayed rows or checkpointed an unfinished window")
         }
 
         // Silent chunks still need their own ordered checkpoints. Compare the full

@@ -874,19 +874,45 @@ private func selectAndTaperDominantSteps(
     return out
 }
 
+// LS-EEND can reuse a slot after a pause. Before treating a row as one
+// speaker, find stretches containing at least 1.5 s of voiced audio each,
+// separated by at least 1 s below the same 10 ms RMS gate as compaction.
+func separatedSpeechRanges(frameRMS: [Double], threshold: Double, samples: Int) -> [Range<Int>] {
+    let frameSize = 160
+    let minimumSpeech = 24_000
+    let minimumPause = 16_000
+    guard samples >= 2 * minimumSpeech + minimumPause else { return [] }
+    var spans: [Range<Int>] = []
+    var start = 0
+    var end = 0
+    var voiced = 0
+    for i in frameRMS.indices where frameRMS[i] >= threshold {
+        let lower = i * frameSize
+        if lower - end >= minimumPause {
+            if voiced >= minimumSpeech { spans.append(start..<end) }
+            voiced = 0
+        }
+        if voiced == 0 { start = lower }
+        end = min(samples, lower + frameSize)
+        voiced += end - lower
+    }
+    if voiced >= minimumSpeech { spans.append(start..<end) }
+    return spans.count > 1 ? spans : []
+}
+
 func compactDominantSpeech(
     samples16k: ArraySlice<Float>,
     summary: MaskWindowSummary,
     ambientNoiseRMS: Double?,
     firstStepOffsetSamples: Int = 0
-) -> (samples: [Float], voicedMS: Int, enrollEligible: Bool, rejectedMultiSpeaker: Bool) {
+) -> (samples: [Float], voicedMS: Int, enrollEligible: Bool, rejectedMultiSpeaker: Bool, separated: [Range<Int>]) {
     if (summary.singleSpeakerSteps >= 12 && summary.dominantSlotShare < 0.60) ||
        (summary.singleSpeakerSteps >= 6 && summary.dominantSlotSteps < 12 && summary.dominantSlotShare < 0.60) {
-        return ([], 0, false, true)
+        return ([], 0, false, true, [])
     }
     let (lockedSpeechRMS, rawVoicedMS, frameRMS, isFlatEnvelope) = computeLockedSpeechThreshold(samples16k, ambientNoiseRMS: ambientNoiseRMS)
     if summary.activeSteps == 0 && isFlatEnvelope {
-        return ([], 0, false, false)
+        return ([], 0, false, false, [])
     }
     var out = selectAndTaperDominantSteps(
         samples16k: samples16k,
@@ -945,7 +971,10 @@ func compactDominantSpeech(
         }
     }
 
-    return (out, compactedVoiced, enrollEligible, false)
+    let ranges = separatedSpeechRanges(
+        frameRMS: frameRMS, threshold: lockedSpeechRMS, samples: samples16k.count
+    )
+    return (out, compactedVoiced, enrollEligible, false, ranges)
 }
 
 private func normalizeVector(_ v: [Float]) -> [Float]? {
@@ -966,6 +995,23 @@ private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Double {
     var dot: Float = 0
     vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(a.count))
     return Double(dot)
+}
+
+// A high similarity with a middle voice does not imply that the first and
+// last voices match. Compare every pair in the row, embedding each span once.
+private func separatedVoicesConflict(
+    _ ranges: [Range<Int>], embedding: (Range<Int>) throws -> [Float]
+) rethrows -> Bool {
+    guard ranges.count > 1 else { return false }
+    var prior: [[Float]] = []
+    for range in ranges {
+        let vector = try embedding(range)
+        if prior.contains(where: { cosineSimilarity($0, vector) < OfflineSpeakerClusterer.defaultThreshold }) {
+            return true
+        }
+        prior.append(vector)
+    }
+    return false
 }
 
 private final class Community1Embedder {
@@ -1053,6 +1099,14 @@ private final class Community1Embedder {
     deinit {
         cleanupFBank()
         cleanupEmb()
+    }
+
+    // These vectors never enter a cluster or profile.
+    func differentSpeakers(in samples: ArraySlice<Float>, ranges: [Range<Int>]) throws -> Bool {
+        try separatedVoicesConflict(ranges) { range in
+            let lower = samples.startIndex + range.lowerBound
+            return try extract(samples16k: samples[lower..<(lower + range.count)])
+        }
     }
 
     func extract(samples16k: ArraySlice<Float>) throws -> [Float] {
@@ -2340,6 +2394,8 @@ private final class OnlineCosineClusterer {
 ///   clusters (with margin check) and prunes ambiguous/mixed-speaker singletons to `unresolved`
 ///   instead of exploding into dozens of 1-utterance noise groups.
 private final class OfflineSpeakerClusterer {
+    static let defaultThreshold = 0.42
+
     struct InputItem {
         let origIndex: Int
         let embedding: [Float]
@@ -2354,7 +2410,7 @@ private final class OfflineSpeakerClusterer {
     private let maxDistinctSingletonGuests: Int
 
     init(
-        threshold: Double = 0.42,
+        threshold: Double = OfflineSpeakerClusterer.defaultThreshold,
         absorbThreshold: Double = 0.48,
         absorbMargin: Double = 0.04,
         distinctGuestMaxSim: Double = 0.30,
@@ -3366,7 +3422,7 @@ private func handleAnalyzeFile(_ data: Data) throws {
                 samples16k: slice, summary: summary, ambientNoiseRMS: ambient,
                 firstStepOffsetSamples: (seg.start_ms % 100) * 16
             )
-            if compacted.rejectedMultiSpeaker {
+            if try compacted.rejectedMultiSpeaker || embedder.differentSpeakers(in: slice, ranges: compacted.separated) {
                 working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
             } else if compacted.samples.count >= 24_000 && compacted.voicedMS >= 1_500 {
                 if embedder.usesAnalyticalFBank {
@@ -3394,7 +3450,7 @@ private func handleAnalyzeFile(_ data: Data) throws {
     }
     try flushFBankBatch()
 
-    let clusterer = OfflineSpeakerClusterer(threshold: req.cluster_threshold ?? 0.42)
+    let clusterer = OfflineSpeakerClusterer(threshold: req.cluster_threshold ?? OfflineSpeakerClusterer.defaultThreshold)
     let assignedByOrigIndex = clusterer.cluster(clusterInputs)
 
     // Causally evaluate recency-matched LS-EEND slot fallback in time order (sortedIndices),
@@ -3714,6 +3770,9 @@ private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?) 
         embedder = try Community1Embedder(modelDir: modelDir)
     }
     let embedStart = DispatchTime.now().uptimeNanoseconds
+    if try embedder.differentSpeakers(in: cutSamples, ranges: compacted.separated) {
+        throw WorkerEngineError.invalidRequest("multi_speaker_segment")
+    }
     let vec = try embedder.extract(samples16k: compacted.samples[...])
     let embedElapsedNS = DispatchTime.now().uptimeNanoseconds - embedStart
 
@@ -4789,7 +4848,8 @@ private func handleLiveSession(_ firstLine: Data) throws {
             } else if let samples, !samples.isEmpty {
                 let slice = samples[samples.startIndex..<samples.endIndex]
                 let compacted = compactDominantSpeech(samples16k: slice, summary: summary, ambientNoiseRMS: ambientNoise)
-                if compacted.rejectedMultiSpeaker || summary.hasSecondaryTurn {
+                if compacted.rejectedMultiSpeaker || summary.hasSecondaryTurn ||
+                    (try? embedder.differentSpeakers(in: slice, ranges: compacted.separated)) != false {
                     if let slot = dominantSlot {
                         lastSlotGroup[slot] = nil
                     }

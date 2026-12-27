@@ -673,6 +673,35 @@ assert mixed_result["quality"] == "unresolved" and not mixed_result.get("group")
 assert mixed_result["enroll_eligible"] is False and not mixed_result.get("embedding")
 print("Real CoreML mixed A-B-A transcript: no automatic group or enrollment PASS")
 
+# Reusing one slot across a long pause is only a reason to compare voices.
+# Two different utterances from the same voice must still be attributable.
+def read_pcm(name):
+    with wave.open(os.path.join(tmp, name), "rb") as source:
+        return source.readframes(source.getnframes())
+
+for tail, same in [("s1b.wav", True), ("s2a.wav", False)]:
+    pcm = read_pcm("s1a.wav") + bytes(38_400) + read_pcm(tail)
+    path = os.path.join(tmp, "continued-" + tail)
+    with wave.open(path, "wb") as dest:
+        dest.setparams((1, 2, 16_000, 0, "NONE", "NONE"))
+        dest.writeframes(pcm)
+    row = {"segment_id": "continued", "start_ms": 0, "end_ms": len(pcm) // 32}
+    req = dict(mixed_req, audio_path=path, segments=[row])
+    proc = subprocess.run([worker, "--production-mode"], input=json.dumps(req).encode(),
+                          capture_output=True, check=True)
+    result, = json.loads(proc.stdout)["segments"]
+    assert bool(result.get("group")) == same and result["enroll_eligible"] == same
+    assert not result.get("embedding")
+    cut = dict(mode="embed_cut", model_dir=req["model_dir"], audio_path=path,
+               start_ms=0, end_ms=row["end_ms"])
+    direct = subprocess.run([worker, "--production-mode"], input=json.dumps(cut).encode(), capture_output=True)
+    response = json.loads(direct.stdout)
+    if same:
+        assert direct.returncode == 0 and response["ok"]
+    else:
+        assert direct.returncode == 69 and response.get("error") == "multi_speaker_segment"
+print("Real CoreML same and different voices across a 1.2s pause PASS")
+
 s1_seg, s2_seg = analyze_req["segments"][0], analyze_req["segments"][1]
 mix_start = (s1_seg["start_ms"] + s1_seg["end_ms"]) // 2
 mix_end = (s2_seg["start_ms"] + s2_seg["end_ms"]) // 2

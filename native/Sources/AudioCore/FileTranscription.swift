@@ -80,8 +80,114 @@ enum QwenTempWAV {
     }
 }
 
+/// Identify pauses inside an existing Qwen window without changing the model's
+/// input or the committed transcript. Pauses alone cannot locate written words.
+struct QwenTurnPlan {
+    private static let stops = "。？！；.!?;"
+    let frames: [Range<Int>]
+    // Each interior interval verifies both surrounding boundaries. When either
+    // parity would work, re-listen to the shorter half of the audio.
+    private let checkIndices: [Int]
+    var checks: [Range<Int>] { checkIndices.map { frames[$0] } }
+
+    func canSplit(_ text: String) -> Bool {
+        // Do not run extra inference when there cannot be enough sentence ends.
+        text.unicodeScalars.count <= 4500 && text.filter(Self.stops.contains).count >= frames.count - 1
+    }
+
+    init?(samples: [Int16], rate: Int = SpeechPCM.rate) {
+        // Each side needs 1.5 s of signal and 3 s of audio. The 3 s floor
+        // keeps a six-hour import below the 8,000-row analysis limit.
+        guard rate > 0, rate <= samples.count / 6 else { return nil }
+        let minimum = 3 * rate
+        var ranges: [Range<Int>] = []
+        var start = 0
+        var signal = 0
+        var quiet = 0
+        for i in samples.indices {
+            if abs(Int(samples[i])) < LocalQuietValleyChunker.silenceThreshold {
+                quiet += 1
+                continue
+            }
+            if quiet >= rate && signal > 0 {
+                let cut = i - (quiet + 1) / 2
+                guard signal >= minimum / 2, cut - start >= minimum else { return nil }
+                ranges.append(start..<cut)
+                start = cut
+                signal = 0
+            }
+            signal += 1
+            quiet = 0
+        }
+        guard !ranges.isEmpty, signal >= minimum / 2, samples.count - start >= minimum else { return nil }
+        ranges.append(start..<samples.count)
+        frames = ranges
+        let odds = Array(stride(from: 1, to: ranges.count, by: 2))
+        let evens = Array(stride(from: 0, to: ranges.count, by: 2))
+        let oddLength = odds.reduce(0) { $0 + ranges[$1].count }
+        checkIndices = odds.count == evens.count && 2 * oddLength > samples.count ? evens : odds
+    }
+
+    // Only an unambiguous, whole phrase can anchor a cut. The second pass
+    // never contributes text, even when it sounds more plausible.
+    func split(_ text: String, heard: [String]) -> [String]? {
+        guard heard.count == checkIndices.count else { return nil }
+        func positions(in value: String) -> [String.Index] {
+            let visible = value.indices.filter { !value[$0].isWhitespace }
+            var kept: [String.Index] = []
+            for (n, i) in visible.enumerated() {
+                let c = value[i]
+                // Never treat times, decimals and thousands as the same sequence
+                // of digits without their separators, including spaced full-width forms.
+                if !Self.stops.contains(c) && !"，,、：:".contains(c) {
+                    kept.append(i)
+                } else if ".,:，：".contains(c), n > 0, n + 1 < visible.count,
+                          value[visible[n - 1]].isNumber, value[visible[n + 1]].isNumber {
+                    kept.append(i)
+                }
+            }
+            return kept
+        }
+        let offsets = positions(in: text)
+        let source = String(offsets.map { text[$0] })
+        guard source.count == offsets.count else { return nil }
+        var parts: [String] = []
+        var lower = text.startIndex
+        func append(before n: Int) -> Bool {
+            guard n > 0, n < offsets.count else { return false }
+            let end = offsets[n]
+            let previous = offsets[n - 1]
+            let gap = text[text.index(after: previous)..<end]
+            guard end > lower, gap != ".", gap.contains(where: Self.stops.contains) else { return false }
+            parts.append(String(text[lower..<end]))
+            lower = end
+            return true
+        }
+
+        for (i, phrase) in zip(checkIndices, heard) {
+            let anchor = String(positions(in: phrase).map { phrase[$0] })
+            guard anchor.filter({ $0.isLetter || $0.isNumber }).count >= 6,
+                  let match = source.range(of: anchor, options: .literal),
+                  match == source.range(of: anchor, options: [.literal, .backwards]) else { return nil }
+            if i == 0 {
+                guard match.lowerBound == source.startIndex else { return nil }
+            } else {
+                guard append(before: source.distance(from: source.startIndex, to: match.lowerBound)) else { return nil }
+            }
+            if i == frames.count - 1 {
+                guard match.upperBound == source.endIndex else { return nil }
+            } else {
+                guard append(before: source.distance(from: source.startIndex, to: match.upperBound)) else { return nil }
+            }
+        }
+        parts.append(String(text[lower...]))
+        guard parts.count == frames.count,
+              parts.allSatisfy({ $0.filter { $0.isLetter || $0.isNumber }.count >= 3 }) else { return nil }
+        return parts
+    }
+}
+
 struct LocalQuietValleyChunker {
-    private let rate: Int
     static let silenceThreshold = 24
     let minFrames: Int
     let maxFrames: Int
@@ -91,7 +197,6 @@ struct LocalQuietValleyChunker {
     private(set) var sentFrames = 0
 
     init(rate: Int = SpeechPCM.rate, minSeconds: Int = 22, maxSeconds: Int = 30) {
-        self.rate = rate
         self.minFrames = max(rate * 4, minSeconds * rate)
         self.maxFrames = max(self.minFrames + rate * 2, maxSeconds * rate)
         self.windowFrames = max(160, rate / 10)
@@ -103,43 +208,6 @@ struct LocalQuietValleyChunker {
         buffer.append(contentsOf: samples)
     }
 
-    // Prefer a real pause over assigning several turns to a single transcript row.
-    // Bound lookahead so decoder buffer sizes cannot move the cut. The 3s floor
-    // keeps even a six-hour file below the 8,000-segment analysis limit.
-    private func longPauseCut() -> Int? {
-        let limit = min(buffer.count, maxFrames + tailMergeFrames)
-        let minimumChunk = 3 * rate
-        guard limit >= 2 * minimumChunk else { return nil }
-        let minimumSignal = rate * 3 / 2
-        var signalFrames = 0
-        var quietFrames = 0
-        var candidate: Int?
-        for i in 0..<limit {
-            if abs(Int(buffer[i])) < Self.silenceThreshold {
-                quietFrames += 1
-                continue
-            }
-            if candidate == nil, quietFrames >= rate, signalFrames >= minimumSignal {
-                let midpoint = i - (quietFrames + 1) / 2
-                if midpoint >= minimumChunk && midpoint <= limit - minimumChunk {
-                    candidate = midpoint
-                    signalFrames = 0
-                }
-            }
-            quietFrames = 0
-            signalFrames += 1
-            if let candidate, signalFrames >= minimumSignal { return candidate }
-        }
-        return nil
-    }
-
-    private mutating func takeChunk(_ count: Int) -> [Int16] {
-        let chunk = Array(buffer.prefix(count))
-        buffer.removeFirst(count)
-        sentFrames += count
-        return chunk
-    }
-
     mutating func popChunkIfReady(expectedTotalFrames: Int? = nil) -> [Int16]? {
         guard buffer.count > maxFrames + tailMergeFrames else { return nil }
         if let expectedTotalFrames {
@@ -148,7 +216,6 @@ struct LocalQuietValleyChunker {
                 return nil
             }
         }
-        if let cut = longPauseCut() { return takeChunk(cut) }
         let searchStart = minFrames
         let searchLimit = max(searchStart, min(buffer.count, maxFrames) - windowFrames)
         let cut: Int
@@ -175,7 +242,10 @@ struct LocalQuietValleyChunker {
             }
             cut = min(buffer.count, bestStart + windowFrames / 2)
         }
-        return takeChunk(cut)
+        let chunk = Array(buffer[0..<cut])
+        buffer.removeFirst(cut)
+        sentFrames += chunk.count
+        return chunk
     }
 
     mutating func finish() -> [[Int16]] {
@@ -186,9 +256,6 @@ struct LocalQuietValleyChunker {
             } else {
                 break
             }
-        }
-        while let cut = longPauseCut() {
-            chunks.append(takeChunk(cut))
         }
         if !buffer.isEmpty {
             let tail = buffer
@@ -940,6 +1007,7 @@ public final class FileTranscription {
         )
 
         struct PendingQwenChunk {
+            let startFrame: Int
             let samples: [Int16]
             let startMS: Int
             let endMS: Int
@@ -957,25 +1025,73 @@ public final class FileTranscription {
             publishedMS = offset
         }
 
-        func emitChunkOutput(_ item: PendingQwenChunk, rawText: String) async throws {
+        typealias Turn = (text: String, start: Int, end: Int)
+
+        func alignedTurns(_ batch: [PendingQwenChunk], texts: [String]) async throws -> [[Turn]] {
+            var rows = zip(batch, texts).map { item, raw in
+                [(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), start: item.startMS, end: item.endMS)]
+            }
+            var plans: [(index: Int, plan: QwenTurnPlan, range: Range<Int>)] = []
+            var slices: [[Int16]] = []
+            for (i, item) in batch.enumerated() where !item.isSilent {
+                guard let plan = QwenTurnPlan(samples: item.samples), plan.canSplit(rows[i][0].text) else { continue }
+                let lo = slices.count
+                slices += plan.checks.map { Array(item.samples[$0]) }
+                plans.append((i, plan, lo..<slices.count))
+            }
+            guard !plans.isEmpty else { return rows }
+
+            // Use the same bounded client as the primary pass. Failure to locate
+            // a sentence can leave a whole row, never replace or discard its text.
+            let heard: [String]
+            do {
+                heard = try await QwenTempWAV.withTempWAVs(slices) { urls in
+                    let requests = urls.map {
+                        QwenTranscribeRequest(audioURL: $0, hotwords: config.hotwords,
+                                              priority: .fileChunk, timeoutSeconds: 90.0)
+                    }
+                    let responses = try await self.transcribeBatchWithQwen(requests, batchSize: batchSize)
+                    return responses.map(\.text)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as QwenASRError where !error.permitsSingleFallback {
+                throw error
+            } catch {
+                return rows
+            }
+            guard heard.count == slices.count else { return rows }
+            for (i, plan, range) in plans {
+                guard let parts = plan.split(rows[i][0].text, heard: Array(heard[range])) else { continue }
+                let item = batch[i]
+                let starts = plan.frames.map { Self.milliseconds(item.startFrame + $0.lowerBound) }
+                guard let last = starts.last, last < item.endMS else { continue }
+                let ends = Array(starts.dropFirst()) + [item.endMS]
+                rows[i] = parts.indices.map { (parts[$0], starts[$0], ends[$0]) }
+            }
+            return rows
+        }
+
+        func emitChunkOutput(_ item: PendingQwenChunk, turns: [Turn]) async throws {
             try Task.checkCancellation()
             guard !cancelled else { throw CancellationError() }
             startedQwenWork = true
-            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                for index in stride(from: 0, to: trimmed.unicodeScalars.count, by: 4500) {
+            for (text, start, end) in turns {
+                for index in stride(from: 0, to: text.unicodeScalars.count, by: 4500) {
                     try Task.checkCancellation()
                     guard !cancelled else { throw CancellationError() }
-                    let part = trimmed.unicodeScalars.dropFirst(index).prefix(4500)
+                    let part = text.unicodeScalars.dropFirst(index).prefix(4500)
                     var result = event("transcript.final")
-                    result.segmentID = "chunk-\(item.startMS)-\(index / 4500)"
+                    result.segmentID = "chunk-\(start)-\(index / 4500)"
                     result.revision = max(1, revision)
                     result.text = String(String.UnicodeScalarView(part))
-                    result.audioStartMS = item.startMS
-                    result.audioEndMS = max(item.startMS, item.endMS)
+                    result.audioStartMS = start
+                    result.audioEndMS = max(start, end)
                     try await onEvent?(result)
                 }
             }
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
             if item.endMS < info.durationMS {
                 try await publishProgress(item.endMS)
             }
@@ -1048,9 +1164,10 @@ public final class FileTranscription {
                 }
             }
 
+            let rows = try await alignedTurns(batch, texts: texts)
             // Emit transcripts and progress checkpoints in strict chunk index order.
             for (i, item) in batch.enumerated() {
-                try await emitChunkOutput(item, rawText: texts[i])
+                try await emitChunkOutput(item, turns: rows[i])
             }
         }
 
@@ -1064,10 +1181,11 @@ public final class FileTranscription {
             let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
             let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
             let isSilent = samples.allSatisfy { abs(Int($0)) < LocalQuietValleyChunker.silenceThreshold }
-            let item = PendingQwenChunk(samples: samples, startMS: start, endMS: end, isSilent: isSilent)
+            let item = PendingQwenChunk(startFrame: absoluteEndFrame - samples.count, samples: samples,
+                                        startMS: start, endMS: end, isSilent: isSilent)
 
             if isSilent && pendingBatch.isEmpty {
-                try await emitChunkOutput(item, rawText: "")
+                try await emitChunkOutput(item, turns: [])
                 return
             }
             pendingBatch.append(item)

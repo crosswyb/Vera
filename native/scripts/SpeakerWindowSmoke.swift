@@ -480,6 +480,33 @@ private struct SpeakerWindowSmoke {
                          "A 300ms pause inside a 1.7s reply must not make the other voice disappear")
         }
 
+        // A continuous mask slot does not prove voice identity across long pauses.
+        let strongFrames = [Double](repeating: 0.02, count: 150)
+        let quietFrames = [Double](repeating: 0.001, count: 100)
+        let separated = strongFrames + quietFrames + strongFrames
+        precondition(separatedSpeechRanges(frameRMS: separated, threshold: 0.01, samples: 64_000)
+            == [0..<24_000, 40_000..<64_000])
+        let tooClose = strongFrames + quietFrames.dropLast() + strongFrames + [0.02]
+        precondition(separatedSpeechRanges(frameRMS: Array(tooClose), threshold: 0.01, samples: 64_000).isEmpty)
+        let tooBrief = [0.0] + separated
+        precondition(separatedSpeechRanges(frameRMS: tooBrief, threshold: 0.01, samples: 64_159).isEmpty,
+                     "A partial final frame must not grant 1.5 s of speech")
+
+        let a: [Float] = [1, 0]
+        let b: [Float] = [0.8, 0.6]
+        let c: [Float] = [0, 1]
+        let spans = [0..<1, 1..<2, 2..<3]
+        for voices in [[a, b, c], [a, c, b], [c, b, a]] {
+            let conflict = separatedVoicesConflict(spans) { voices[$0.lowerBound] }
+            precondition(conflict, "Voice conflicts cannot depend on the order of three turns")
+        }
+        var extractions = 0
+        let consistent = separatedVoicesConflict(spans) { _ in
+            extractions += 1
+            return a
+        }
+        precondition(!consistent && extractions == 3, "Check each span once and keep the same speaker")
+
         // Non-contiguous 20-step dominant speech (10 steps + gap + 10 steps) must preserve exact 32,000 samples (2.0s)!
         let masksGap = Array(repeating: UInt16(1), count: 10) + Array(repeating: UInt16(0), count: 5) + Array(repeating: UInt16(1), count: 10)
         let sumGap = summarizeMaskWindow(smoothedMasks: masksGap, loStep: 0, hiStep: 25)
