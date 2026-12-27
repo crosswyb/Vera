@@ -28,6 +28,33 @@ actor SpeakerTemplateStore {
     private static let legacyVaultKeychainFile = "vera-speaker-vault.keychain-db"
     private static let legacyIsolatedUnlockFile = ".isolated-vault-pass"
 
+    // macOS can update directory xattrs during a read, changing only ctime.
+    // Compare the directory identity, access mode and contents separately
+    // from the required backup marker. Keep ctime for all regular files.
+    private struct DirectoryStatStamp: Equatable {
+        let identity: SpeakerFileIdentity
+        let owner: uid_t
+        let group: gid_t
+        let mode: mode_t
+        let flags: UInt32
+        let links: nlink_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        init(_ st: stat) {
+            identity = SpeakerFileIdentity(st)
+            owner = st.st_uid
+            group = st.st_gid
+            mode = st.st_mode
+            flags = st.st_flags
+            links = st.st_nlink
+            size = st.st_size
+            mtimeSec = st.st_mtimespec.tv_sec
+            mtimeNsec = st.st_mtimespec.tv_nsec
+        }
+    }
+
     private struct FileStatStamp: Equatable {
         let dev: Int32
         let ino: UInt64
@@ -56,8 +83,8 @@ actor SpeakerTemplateStore {
     }
 
     private struct TemplateCacheSnapshot: Equatable {
-        let rootStamp: FileStatStamp
-        let leafStamp: FileStatStamp
+        let rootStamp: DirectoryStatStamp
+        let leafStamp: DirectoryStatStamp
         let domainReceiptStamp: FileStatStamp
         let isolatedKeyName: String?
         let isolatedKeyStamp: FileStatStamp?
@@ -531,8 +558,8 @@ actor SpeakerTemplateStore {
             ))
         }
         return TemplateCacheSnapshot(
-            rootStamp: FileStatStamp(rootSt),
-            leafStamp: FileStatStamp(leafSt),
+            rootStamp: DirectoryStatStamp(rootSt),
+            leafStamp: DirectoryStatStamp(leafSt),
             domainReceiptStamp: FileStatStamp(domSt),
             isolatedKeyName: isoName,
             isolatedKeyStamp: isoStamp,
@@ -546,7 +573,7 @@ actor SpeakerTemplateStore {
               rootSt.st_uid == geteuid(),
               (rootSt.st_mode & S_IFMT) == S_IFDIR,
               (rootSt.st_mode & 0o077) == 0,
-              FileStatStamp(rootSt) == cached.snapshot.rootStamp else {
+              DirectoryStatStamp(rootSt) == cached.snapshot.rootStamp else {
             return false
         }
         let leafURL = vaultRoot.appendingPathComponent(cached.leafName, isDirectory: true)
@@ -557,7 +584,8 @@ actor SpeakerTemplateStore {
 
         var leafSt = stat()
         guard fstat(leafFD, &leafSt) == 0,
-              FileStatStamp(leafSt) == cached.snapshot.leafStamp else {
+              DirectoryStatStamp(leafSt) == cached.snapshot.leafStamp,
+              (try? SpeakerVault.assertExcludedFromBackup(leafFD)) != nil else {
             return false
         }
         var domSt = stat()
