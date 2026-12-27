@@ -1351,10 +1351,13 @@ class W02SchedulerAndFeishuTests(unittest.TestCase):
         q_held = self._put_question(
             real_mid, origin="coordinator", request_kind="explicit", initial_request_kind="explicit",
             defer_research=False, state="queued", public_query="RFC 9110 held", source_refs=rref,
+            title="核对公开缓存规则",
         )
         q_prio = self._put_question(
             real_mid, origin="coordinator", request_kind="inferred", initial_request_kind="inferred",
             defer_research=True, state="queued", public_query="RFC 9110 caching", source_refs=rref,
+            # A random hex ID in a visible title can look like a phone number.
+            title="核对公开缓存校验语义",
         )
         with self.wb.store.transaction() as db:
             for qid in (q_held["id"], q_prio["id"]):
