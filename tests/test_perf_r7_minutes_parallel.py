@@ -1295,6 +1295,11 @@ class R7MinutesParallelTests(unittest.TestCase):
         enforcement without overspending, immediate cancellation of pending pages,
         and preservation of already-completed page checkpoints.
         """
+        for dispatched in (True, False):
+            with self.subTest(dispatched=dispatched):
+                self._check_parallel_budget_pause(dispatched)
+
+    def _check_parallel_budget_pause(self, dispatched):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             root = Path(tmp)
             app = create_app(
@@ -1316,6 +1321,35 @@ class R7MinutesParallelTests(unittest.TestCase):
 
             http_received = {"count": 0}
             h_lock = threading.Lock()
+            received = threading.Event()
+            cancelled = threading.Event()
+            reserved = threading.Event()
+            timed_out = threading.Event()
+            original_reserve = fee.Meter.reserve
+            original_wake = _RateLimitGate.wake_all
+
+            def wait_for(event):
+                if not event.wait(timeout=5):
+                    timed_out.set()
+
+            def reserve(meter, config, payload):
+                # Synchronize only after the real budget transaction releases its
+                # lock. A hold is not proof that HTTP handoff has occurred.
+                try:
+                    ticket = original_reserve(meter, config, payload)
+                except fee.BudgetPause:
+                    if dispatched:
+                        wait_for(received)
+                    raise
+                reserved.set()
+                if not dispatched:
+                    wait_for(cancelled)
+                return ticket
+
+            def wake(gate):
+                # The pipeline sets its actual cancellation flag before waking waiters.
+                original_wake(gate)
+                cancelled.set()
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *_):
@@ -1327,7 +1361,8 @@ class R7MinutesParallelTests(unittest.TestCase):
                     prompt = json.loads(body["messages"][1]["content"])
                     with h_lock:
                         http_received["count"] += 1
-                    time.sleep(0.03)
+                    received.set()
+                    wait_for(cancelled)
                     spans = [s["span"] for s in prompt["segments"]]
                     payload = {"coverage": spans, "claims": []}
                     raw = json.dumps(
@@ -1415,21 +1450,34 @@ class R7MinutesParallelTests(unittest.TestCase):
             resources.callback(model.close)
             runtime = WorkbenchRuntime(wb, model=model)
             resources.callback(runtime.close)
-            runtime._summarize(agent, {**work, "max_workers": 4}, model)
+            with patch.object(fee.Meter, "reserve", reserve), patch.object(_RateLimitGate, "wake_all", wake):
+                runtime._summarize(agent, {**work, "max_workers": 4}, model)
+
+            self.assertFalse(timed_out.is_set(), "Did not reach the expected budget pause interleaving")
+            self.assertTrue(reserved.is_set() and cancelled.is_set())
+            self.assertEqual(received.is_set(), dispatched)
 
             summary = wb.snapshot(owner, mid)["meeting"]["summary"]
             self.assertEqual(summary["state"], "failed")
             self.assertEqual(summary["error"], "budget_exhausted")
             self.assertEqual(summary["error_details"]["code"], "minutes_cost_paused")
             # Must NEVER overspend across all 8 extract + 8 review = 16 pages
-            self.assertGreaterEqual(http_received["count"], 1)
-            self.assertLessEqual(http_received["count"], 3)
+            sent = http_received["count"]
+            if dispatched:
+                self.assertGreaterEqual(sent, 1)
+                self.assertLessEqual(sent, 3)
+            else:
+                self.assertEqual(sent, 0)
             # Completed pages before BudgetPause remain checkpointed in wb_minutes_page
             with wb.store.read_transaction(fenced=True) as db:
                 saved_pages = db.execute(
                     "SELECT COUNT(*) FROM wb_minutes_page WHERE mid=?", (mid,)
                 ).fetchone()[0]
-            self.assertGreaterEqual(saved_pages, 1)
+                charges = fee.totals(db, work["meeting"]["project_id"], mid)
+            self.assertEqual(saved_pages, sent)
+            # 500 input + 100 output tokens at 10 CNY per million. All unsent
+            # holds must be released and every received page billed exactly once.
+            self.assertEqual(charges, (sent * fee.money("0.006"), 0, 0, sent))
 
     def test_v2_loopback_http_transient_429_releases_meter_hold_and_permanent_429_does_not_retry(self):
         """Regression test for P1 #1:

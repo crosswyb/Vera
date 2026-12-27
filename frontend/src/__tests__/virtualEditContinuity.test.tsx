@@ -80,14 +80,23 @@ function exportsFixture() {
   }))
 }
 
+// A reloaded virtual row may mount before its external-store subscription
+// flushes. Click once, then observe the editor belonging to that exact row.
+async function openUriEditor(path: RegExp = /会议\/测试0\.md · 第 1 版/) {
+  const row = within(await screen.findByText(path))
+  fireEvent.click(row.getByText('核对此页的 Obsidian 库标识'))
+  const field = await row.findByLabelText('此文件的 URI')
+  expect(field).toBeVisible()
+  return field
+}
+
 it('keeps URI confirmation only for the same file path and revision', async () => {
   const items = exportsFixture()
   const api = vi.fn(async (path: string) => path === '/live/v2/vaults' ? { vaults: [vault] } : { items: [...items] })
   render(<VaultMeetingTools api={api as never} meetingId="m" />)
   const load = await screen.findByText('查看本场同步记录')
   fireEvent.click(load)
-  fireEvent.click((await screen.findAllByText('核对此页的 Obsidian 库标识'))[0])
-  const field = screen.getAllByLabelText(/此文件的 URI/)[0]
+  const field = await openUriEditor()
   fireEvent.change(field, { target: { value: 'obsidian://open?vault=test' } })
   fireEvent.click(screen.getByLabelText(/已核对是同一库/))
   const back = scrollAway(field)
@@ -96,12 +105,14 @@ it('keeps URI confirmation only for the same file path and revision', async () =
   expect(screen.getByLabelText(/已核对是同一库/)).toBeChecked()
   items[0] = { ...items[0], path: '会议/新位置.md' }
   fireEvent.click(load)
-  await screen.findByText(/新位置.md · 第 1 版/)
+  const moved = /会议\/新位置\.md · 第 1 版/
+  await screen.findByText(moved)
   expect(screen.queryByText('核对并绑定库 ID')).toBeNull()
-  fireEvent.click(screen.getAllByText('核对此页的 Obsidian 库标识')[0])
-  expect(screen.getByLabelText('此文件的 URI')).toHaveValue('')
+  const newField = await openUriEditor(moved)
+  expect(newField).toHaveValue('')
   expect(screen.getByLabelText(/已核对是同一库/)).not.toBeChecked()
-  fireEvent.change(screen.getByLabelText('此文件的 URI'), { target: { value: 'obsidian://open?vault=new' } })
+  expect(screen.getByText('核对并绑定库 ID')).toBeDisabled()
+  fireEvent.change(newField, { target: { value: 'obsidian://open?vault=new' } })
   items[0] = { ...items[0], rev: 2 }
   fireEvent.click(load)
   await screen.findByText(/新位置.md · 第 2 版/)
@@ -158,8 +169,7 @@ it('prevents a second URI binding during a pending request and preserves failure
   })
   render(<VaultMeetingTools api={api as never} meetingId="m" />)
   fireEvent.click(await screen.findByText('查看本场同步记录'))
-  fireEvent.click((await screen.findAllByText('核对此页的 Obsidian 库标识'))[0])
-  fireEvent.change(screen.getByLabelText('此文件的 URI'), { target: { value: 'obsidian://open?vault=test' } })
+  fireEvent.change(await openUriEditor(), { target: { value: 'obsidian://open?vault=test' } })
   fireEvent.click(screen.getByLabelText(/已核对是同一库/))
   const bind = screen.getByText('核对并绑定库 ID')
   fireEvent.click(bind)
@@ -187,16 +197,14 @@ it('discards a previous meeting and its late history response even when both reu
   const view = render(<VaultMeetingTools api={api as never} meetingId="first" />)
   const load = await screen.findByText('查看本场同步记录')
   fireEvent.click(load)
-  fireEvent.click((await screen.findAllByText('核对此页的 Obsidian 库标识'))[0])
-  fireEvent.change(screen.getByLabelText('此文件的 URI'), { target: { value: 'first' } })
+  fireEvent.change(await openUriEditor(), { target: { value: 'first' } })
   fireEvent.click(screen.getByLabelText(/已核对是同一库/))
   refresh = true
   fireEvent.click(load)
   view.rerender(<VaultMeetingTools api={api as never} meetingId="second" />)
   expect(screen.queryByLabelText('此文件的 URI')).toBeNull()
   fireEvent.click(await screen.findByText('查看本场同步记录'))
-  fireEvent.click((await screen.findAllByText('核对此页的 Obsidian 库标识'))[0])
-  const field = screen.getByLabelText('此文件的 URI')
+  const field = await openUriEditor()
   expect(field).toHaveValue('')
   expect(screen.getByLabelText(/已核对是同一库/)).not.toBeChecked()
   fireEvent.change(field, { target: { value: 'second' } })
