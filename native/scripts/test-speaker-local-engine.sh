@@ -662,6 +662,17 @@ assert by_id["stat-noise"]["quality"] == "unresolved" and by_id["stat-noise"]["v
 
 # Verify 2-speaker mixed window in meeting.wav fails embed_cut with multi_speaker_segment (exit 69).
 analyze_req = json.load(open(os.path.join(tmp, "analyze_req.json")))
+# Re-analyzing a legacy row spanning A-B-A must not give the entire text to A.
+mixed_row = {"segment_id": "legacy-turns", "start_ms": analyze_req["segments"][0]["start_ms"],
+             "end_ms": analyze_req["segments"][-1]["end_ms"]}
+mixed_req = dict(analyze_req, segments=[mixed_row], omit_segment_embeddings=True)
+mixed_run = subprocess.run([worker, "--production-mode"], input=json.dumps(mixed_req).encode(),
+                           capture_output=True, check=True)
+mixed_result, = json.loads(mixed_run.stdout)["segments"]
+assert mixed_result["quality"] == "unresolved" and not mixed_result.get("group")
+assert mixed_result["enroll_eligible"] is False and not mixed_result.get("embedding")
+print("Real CoreML mixed A-B-A transcript: no automatic group or enrollment PASS")
+
 s1_seg, s2_seg = analyze_req["segments"][0], analyze_req["segments"][1]
 mix_start = (s1_seg["start_ms"] + s1_seg["end_ms"]) // 2
 mix_end = (s2_seg["start_ms"] + s2_seg["end_ms"]) // 2

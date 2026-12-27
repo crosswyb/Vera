@@ -634,9 +634,10 @@ struct MaskWindowSummary {
 
     // A majority voice can be extracted from an alternating conversation, but
     // assigning the whole transcript to that voice would misattribute replies.
-    // Use the same 1.5s minimum as clustering, in smoothed 100ms solo steps.
+    // Use the same 10 smoothed 100ms solo steps required as evidence for
+    // enrollment. A reply can be too short to embed but still disprove a single speaker.
     var hasSecondaryTurn: Bool {
-        let minimumSteps = 15
+        let minimumSteps = 10
         guard singleSpeakerSteps - dominantSlotSteps >= minimumSteps, let dominantSlot else { return false }
         var previous: UInt16 = 0
         var soloSteps = 0
@@ -2964,21 +2965,39 @@ private func checkedPass1Masks(
     return ProductionLSEEND.medianSmooth(rawMasks).prefix(steps)
 }
 
-/// Runs Pass-1 LS-EEND strictly across sparse islands using a single reused AVAudioFile + AVAudioConverter
-/// with 100ms source-rate AAC preroll and strict seek/length verification. Returns `nil` to signal seamless
-/// fallback to full-file streaming whenever dense, unseekable, or seek/PTS accuracy cannot be guaranteed.
+// Context boundaries must not depend on whether a file can be randomly accessed.
+// The continuous decoder still reads and analyzes every sample, including gaps.
+private struct SparseTrackPlan {
+    let islands: [Pass1Island]
+    let totalSteps: Int
+    let fileEnd16k: Int64
+
+    init?(file: AVAudioFile, segments: [AnalyzeFileRequest.SegmentInput]) {
+        let rate = file.processingFormat.sampleRate
+        guard rate > 0, file.length > 0,
+              let durationMS = Int(exactly: (Double(file.length) * 1000.0 / rate).rounded(.up)),
+              let frames = Int64(exactly: (Double(file.length) * 16_000.0 / rate).rounded(.down)),
+              durationMS > 0, frames > 0 else { return nil }
+        let bounds = segments.map { (startMS: $0.start_ms, endMS: $0.end_ms) }
+        guard let islands = planPass1Islands(segments: bounds, totalDurationMS: durationMS) else { return nil }
+        self.islands = islands
+        self.totalSteps = (durationMS - 1) / 100 + 1
+        self.fileEnd16k = frames
+    }
+}
+
+/// Seek only on supported formats. Fall back to full decoding if a seek or length cannot be verified.
 private func runPass1SparseIslands(
-    audioURL: URL,
-    segments: [AnalyzeFileRequest.SegmentInput],
+    file: AVAudioFile,
+    plan: SparseTrackPlan,
     lseend: ProductionLSEEND
-) throws -> (smoothed: [UInt16], stepRMS: [Float], islands: [Pass1Island])? {
-    if ProcessInfo.processInfo.environment["VERA_PASS1_FORCE_FULL_STREAM"] == "1" {
+) throws -> (smoothed: [UInt16], stepRMS: [Float])? {
+    let environment = ProcessInfo.processInfo.environment
+    if environment["VERA_PASS1_FORCE_FULL_STREAM"] == "1" || environment["VERA_PASS1_SIMULATE_SEEK_FAIL"] == "1" {
         return nil
     }
-    let file = try AVAudioFile(forReading: audioURL)
     let srcFmt = file.processingFormat
     let totalFrames = file.length
-    guard totalFrames > 0, srcFmt.sampleRate > 0 else { return nil }
     let formatID = file.fileFormat.settings[AVFormatIDKey] as? UInt32
     let safeFormats: Set<UInt32> = [
         kAudioFormatLinearPCM,
@@ -2987,22 +3006,10 @@ private func runPass1SparseIslands(
         kAudioFormatFLAC,
     ]
     guard let formatID, safeFormats.contains(formatID) else { return nil }
-
-    guard let totalDurationMS = Int(exactly: (Double(totalFrames) * 1000.0 / srcFmt.sampleRate).rounded(.up)),
-          let fileEnd16k = Int64(exactly: (Double(totalFrames) * 16_000.0 / srcFmt.sampleRate).rounded(.down)),
-          totalDurationMS > 0, fileEnd16k > 0 else { return nil }
-    let totalSteps = (totalDurationMS - 1) / 100 + 1
-    let segBounds = segments.map { (startMS: $0.start_ms, endMS: $0.end_ms) }
-    guard let islands = planPass1Islands(segments: segBounds, totalDurationMS: totalDurationMS) else {
-        return nil
-    }
-    if islands.isEmpty {
-        return ([], [], [])
-    }
-
-    if ProcessInfo.processInfo.environment["VERA_PASS1_SIMULATE_SEEK_FAIL"] == "1" {
-        return nil
-    }
+    let islands = plan.islands
+    if islands.isEmpty { return ([], []) }
+    let totalSteps = plan.totalSteps
+    let fileEnd16k = plan.fileEnd16k
 
     guard let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
           let converter = AVAudioConverter(from: srcFmt, to: dstFmt) else {
@@ -3138,7 +3145,7 @@ private func runPass1SparseIslands(
                 globalRMS[island.startStep + k] = rmsSteps[k]
             }
         }
-        return (globalSmoothed, globalRMS, islands)
+        return (globalSmoothed, globalRMS)
     } catch is Pass1IslandSeekError {
         return nil
     }
@@ -3151,7 +3158,10 @@ private func pass1AmbientByStep(smoothed: [UInt16], stepRMS: [Float], islands: [
     for island in islands ?? [Pass1Island(startStep: 0, endStep: count)] {
         var running = 0.0
         var quietSteps = 0
-        for step in island.startStep..<island.endStep {
+        // The final partial step may have a mask without a complete RMS block.
+        let end = min(island.endStep, count)
+        guard island.startStep < end else { continue }
+        for step in island.startStep..<end {
             if quietSteps >= 5 { ambient[step] = running }
             let rms = Double(stepRMS[step])
             if smoothed[step] == 0 && rms >= 0.0001 && rms <= 0.0045 {
@@ -3159,7 +3169,7 @@ private func pass1AmbientByStep(smoothed: [UInt16], stepRMS: [Float], islands: [
                 quietSteps += 1
             }
         }
-        if island.endStep == count && quietSteps >= 5 { ambient[count] = running }
+        if end == count && quietSteps >= 5 { ambient[count] = running }
     }
     return ambient
 }
@@ -3179,9 +3189,11 @@ private func handleAnalyzeFile(_ data: Data) throws {
     let (smoothed, stepRMS, pass1MS, pass1Islands, mappedPCM): ([UInt16], [Float], Int, [Pass1Island]?, AnonymousMappedPCM16k?) = try autoreleasepool {
         let p1Start = DispatchTime.now().uptimeNanoseconds
         let lseend = try ProductionLSEEND(modelDir: modelDir, executionMode: .offlineBatch)
-        if let sparse = try runPass1SparseIslands(audioURL: audioURL, segments: req.segments, lseend: lseend) {
+        let file = try AVAudioFile(forReading: audioURL)
+        let plan = SparseTrackPlan(file: file, segments: req.segments)
+        if let plan, let sparse = try runPass1SparseIslands(file: file, plan: plan, lseend: lseend) {
             let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-            return (sparse.smoothed, sparse.stepRMS, elapsed, sparse.islands, nil)
+            return (sparse.smoothed, sparse.stepRMS, elapsed, plan.islands, nil)
         }
         try lseend.reset()
         let pcmWriter = disableMmapCache ? nil : AnonymousPCM16kWriter()
@@ -3195,6 +3207,22 @@ private func handleAnalyzeFile(_ data: Data) throws {
         var chunk8k: [Float] = []
         chunk8k.reserveCapacity(pass1BatchSamples8k + 36_000)
 
+        // Split model input at exact frame offsets. Keep the PCM cache and
+        // RMS clock continuous, even if one decoder buffer spans several cuts.
+        var boundaries = (plan?.islands ?? []).flatMap { [$0.startStep, $0.endStep] }.drop(while: { $0 == 0 })
+        var decodedFrames = 0
+        var completedMasks: [UInt16] = []
+        func flushInterval() throws -> [UInt16] {
+            if !chunk8k.isEmpty {
+                rawMasks.append(contentsOf: try lseend.push(chunk8k))
+                chunk8k.removeAll(keepingCapacity: true)
+            }
+            rawMasks.append(contentsOf: try lseend.finish())
+            let masks = ProductionLSEEND.medianSmooth(rawMasks)
+            rawMasks.removeAll(keepingCapacity: true)
+            return masks
+        }
+
         try streamDecodeMono16k(audioURL, chunkSeconds: 4.0) { buf in
             guard !buf.isEmpty, let base = buf.baseAddress else { return }
             pcmWriter?.append(buf)
@@ -3203,24 +3231,41 @@ private func handleAnalyzeFile(_ data: Data) throws {
                 stepEnergyAcc: &stepEnergyAcc, stepSampleCount: &stepSampleCount,
                 into: &rmsSteps
             )
+            var offset = 0
+            while let step = boundaries.first, step <= (decodedFrames + buf.count) / 1_600 {
+                let end = step * 1_600 - decodedFrames
+                decimateChunk16kTo8k(
+                    src: base.advanced(by: offset), count: end - offset,
+                    carryOddSample: &carryOddSample, into: &chunk8k, append: true
+                )
+                // Smooth the model's right context, then discard synthetic padding.
+                let interval = try flushInterval()
+                let count = step - completedMasks.count
+                guard carryOddSample == nil, interval.count >= count else { throw WorkerEngineError.audioLoadFailed }
+                completedMasks.append(contentsOf: interval.prefix(count))
+                try lseend.reset()
+                boundaries.removeFirst()
+                offset = end
+            }
             decimateChunk16kTo8k(
-                src: base, count: buf.count,
+                src: base.advanced(by: offset), count: buf.count - offset,
                 carryOddSample: &carryOddSample, into: &chunk8k, append: true
             )
+            decodedFrames += buf.count
             if chunk8k.count >= pass1BatchSamples8k {
                 rawMasks.append(contentsOf: try lseend.push(chunk8k))
                 chunk8k.removeAll(keepingCapacity: true)
             }
         }
-        if !chunk8k.isEmpty {
-            rawMasks.append(contentsOf: try lseend.push(chunk8k))
-            chunk8k.removeAll(keepingCapacity: true)
+        if completedMasks.isEmpty {
+            completedMasks = try flushInterval()
+        } else if decodedFrames > completedMasks.count * 1_600 {
+            let realSteps = (decodedFrames + 1_599) / 1_600 - completedMasks.count
+            completedMasks.append(contentsOf: try flushInterval().prefix(realSteps))
         }
-        rawMasks.append(contentsOf: try lseend.finish())
-        let sm = ProductionLSEEND.medianSmooth(rawMasks)
         let mapped = pcmWriter?.finalizeForReading(simulateMapFailure: simulateMmapFail)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-        return (sm, rmsSteps, elapsed, nil, mapped)
+        return (completedMasks, rmsSteps, elapsed, plan?.islands, mapped)
     }
     defer { mappedPCM?.close() }
     malloc_zone_pressure_relief(nil, 0)

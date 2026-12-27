@@ -458,10 +458,14 @@ private struct SpeakerWindowSmoke {
         let exchange = [UInt16](repeating: 1, count: 60) + [UInt16](repeating: 2, count: 15)
             + [UInt16](repeating: 1, count: 60)
         precondition(summarizeMaskWindow(smoothedMasks: exchange, loStep: 0, hiStep: exchange.count).hasSecondaryTurn)
+        let briefTurn = [UInt16](repeating: 1, count: 80) + [UInt16](repeating: 2, count: 12)
+        precondition(summarizeMaskWindow(smoothedMasks: briefTurn, loStep: 0, hiStep: briefTurn.count).hasSecondaryTurn,
+                     "A 1.2s second voice is too short to cluster but cannot be assigned to the majority")
         // No secondary turn if other slots only flicker, overlap, or alternate too briefly.
-        var flicker = exchange
+        var flicker = [UInt16](repeating: 1, count: 60) + [UInt16](repeating: 2, count: 10)
+            + [UInt16](repeating: 1, count: 60)
         for separator: UInt16 in [0, 1, 3, 4] {
-            flicker[67] = separator
+            flicker[65] = separator
             flicker[90] = 2
             precondition(!summarizeMaskWindow(smoothedMasks: flicker, loStep: 0, hiStep: flicker.count).hasSecondaryTurn)
         }
@@ -746,6 +750,11 @@ private struct SpeakerWindowSmoke {
                      "a skipped gap must not transfer old room noise to a fresh island")
         precondition(abs((sparse[29] ?? 0) - Double(rms[24])) < 1e-10,
                      "only prior quiet frames in this island establish the new floor")
+
+        // A fallback with a partial last step must not address a non-existent RMS block.
+        let partial = pass1AmbientByStep(smoothed: masks, stepRMS: Array(rms.prefix(29)),
+                                         islands: [Pass1Island(startStep: 24, endStep: 30)])
+        precondition(partial.count == 30 && partial[28] == nil && partial[29] != nil)
 
         // [75, 1600) starts partway through a global 100 ms step. The last 400 ms are overlapping speech.
         let timeline = [UInt16](repeating: 1, count: 12) + [UInt16](repeating: 3, count: 4)
