@@ -869,6 +869,12 @@ def register_workbench(app, store):
         require(caps.get("audio_enabled"), "本机采音接入尚未启用", 409)
         return jsonify(wb.audio(g.member, mid, body(AudioEvent)))
 
+    @app.post("/internal/live/v2/meetings/<mid>/audio-events/batch")
+    def workbench_audio_batch(mid):
+        require(caps.get("audio_enabled"), "本机采音接入尚未启用", 409)
+        payload, status = wb.audio_batch(g.member, mid, request.get_json(silent=True))
+        return jsonify(payload), status
+
     @app.post("/internal/live/v2/meetings/<mid>/audio-import")
     def workbench_import(mid):
         require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)

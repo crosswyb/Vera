@@ -62,3 +62,19 @@ vera_build_cached_bin "RecordingSmoke" 1 "" "" \
 vera_build_cached_bin "VaultNavigationSmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/VaultNavigationSmoke.swift"
 "$VERA_CACHED_BIN"
+
+vera_ensure_speaker_vault_obj "$task_native_dir"
+vera_ensure_speaker_matcher_obj "$task_native_dir" ""
+vera_ensure_obj "SpeakerLocalCoordinator" 1 "" \
+  "$task_native_dir/Sources/DesktopHost/SpeakerLocalCoordinator.swift" \
+  "$task_native_dir/Sources/DesktopHost/SpeakerVault.swift" \
+  "$task_native_dir/Sources/DesktopHost/SpeakerMatcher.swift"
+r7_coord_obj="$VERA_LAST_OBJ"
+
+vera_build_cached_bin "NativePerfR7TapVaultOutboxSmoke" 1 "" "" \
+  --objs "$VERA_SPEAKER_VAULT_OBJ" "$VERA_SPEAKER_MATCHER_OBJ" "$r7_coord_obj" \
+  --compile "$task_native_dir/scripts/NativePerfR7TapVaultOutboxSmoke.swift" \
+  --peers "$task_native_dir/Sources/DesktopHost/SpeakerVault.swift" \
+          "$task_native_dir/Sources/DesktopHost/SpeakerMatcher.swift" \
+          "$task_native_dir/Sources/DesktopHost/SpeakerLocalCoordinator.swift"
+"$VERA_CACHED_BIN"

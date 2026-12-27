@@ -498,6 +498,8 @@ def create_app(database=None, config=None):
                     request.max_content_length = 10 * 1024 * 1024
                 elif request.endpoint == "personal_note_edit":
                     request.max_content_length = 1536 * 1024
+                elif request.endpoint == "workbench_audio_batch":
+                    request.max_content_length = 1024 * 1024
                 require(request.is_json, "修改请求必须使用 JSON", 415, **rejected)
         if request.endpoint in {"workbench_attach_reference", "workbench_list_references",
                                 "workbench_search_references", "workbench_locate_reference",

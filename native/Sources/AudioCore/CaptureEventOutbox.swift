@@ -199,6 +199,200 @@ public enum CaptureEventOutbox {
         type == "transcript.interim" || type == "audio.level"
     }
 
+    public static let defaultMaxBatchEvents = 64
+    public static let defaultMaxBatchBytes = 512 * 1024
+
+    public struct QueuedRecord: Sendable {
+        public let url: URL
+        public let meetingID: String
+        public let data: Data
+
+        public init(url: URL, meetingID: String, data: Data) {
+            self.url = url
+            self.meetingID = meetingID
+            self.data = data
+        }
+    }
+
+    public struct PlannedBatch: Sendable {
+        public let meetingID: String
+        public let records: [QueuedRecord]
+    }
+
+    public struct BatchItemResult: Sendable, Equatable {
+        public let canonicalSegmentID: String?
+        public let currentRevision: Int?
+        public let acousticRevision: Int?
+        public let audioStartMS: Int?
+        public let audioEndMS: Int?
+        public let needsAcousticClassification: Bool
+        public let seq: Int?
+    }
+
+    public struct BatchResponse: Sendable, Equatable {
+        public let acceptedCount: Int
+        public let failedIndex: Int?
+        public let errorStatus: Int?
+        public let items: [BatchItemResult]
+        public let lastSeq: Int?
+    }
+
+    /// Groups consecutive outbox records belonging to the same meeting up to `maxEvents` and `maxBytes`
+    /// while preserving strict FIFO order across all records and meeting transitions.
+    public static func planBatches(
+        _ records: [QueuedRecord],
+        maxEvents: Int = defaultMaxBatchEvents,
+        maxBytes: Int = defaultMaxBatchBytes
+    ) -> [PlannedBatch] {
+        guard !records.isEmpty else { return [] }
+        let limitEvents = max(1, maxEvents)
+        let limitBytes = max(1024, maxBytes)
+        var batches: [PlannedBatch] = []
+        var currentMeeting = records[0].meetingID
+        var currentRecords: [QueuedRecord] = []
+        var currentBytes = 13 // Empty JSON envelope, before the first event.
+
+        for record in records {
+            let addedBytes = record.data.count + (currentRecords.isEmpty ? 0 : 1)
+            let sameMeeting = record.meetingID == currentMeeting
+            let fitsCount = currentRecords.count < limitEvents
+            let fitsBytes = currentRecords.isEmpty || (currentBytes + addedBytes <= limitBytes)
+            if !currentRecords.isEmpty && (!sameMeeting || !fitsCount || !fitsBytes) {
+                batches.append(PlannedBatch(meetingID: currentMeeting, records: currentRecords))
+                currentMeeting = record.meetingID
+                currentRecords = []
+                currentBytes = 13
+            }
+            if currentRecords.isEmpty {
+                currentMeeting = record.meetingID
+                currentBytes = 13 + record.data.count
+            } else {
+                currentBytes += 1 + record.data.count
+            }
+            currentRecords.append(record)
+        }
+        if !currentRecords.isEmpty {
+            batches.append(PlannedBatch(meetingID: currentMeeting, records: currentRecords))
+        }
+        return batches
+    }
+
+    /// Validates that each raw JSON blob looks like a JSON object and joins them into
+    /// `{"events":[...]}` without redundant decode/re-encode overhead.
+    public static func encodeBatchBody(_ payloads: [Data]) -> Data? {
+        guard !payloads.isEmpty else { return nil }
+        var totalBytes = 12 // `{"events":[` (11) + `]}` (2) - 1
+        for payload in payloads {
+            guard let first = payload.first(where: { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }),
+                  let last = payload.last(where: { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }),
+                  first == 0x7B, last == 0x7D else {
+                return nil
+            }
+            totalBytes += payload.count + 1
+        }
+        var out = Data(capacity: totalBytes)
+        out.append(contentsOf: #"{"events":["#.utf8)
+        for (idx, payload) in payloads.enumerated() {
+            if idx > 0 { out.append(0x2C) } // ','
+            out.append(payload)
+        }
+        out.append(contentsOf: "]}".utf8)
+        return out
+    }
+
+    /// Returns true when a batch HTTP 400 error body carries an item-level `failed_index`
+    /// (meaning the batch JSON envelope parsed cleanly and item 0 failed schema/domain validation).
+    /// Envelope-level 400 responses (missing `failed_index`, e.g. from a corrupt JSON record
+    /// poisoning the joined batch array) return false so the caller can fall back to single-record
+    /// drain for that batch without latching endpoint incompatibility.
+    public static func hasItemLevelBatchFailure(_ data: Data?) -> Bool {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return root["failed_index"] is Int
+    }
+
+    private struct BatchReceipt: Decodable {
+        let accepted_count: Int
+        let failed_index: Int?
+        let error_status: Int?
+        let last_seq: Int?
+        let results: [Item]
+
+        struct Item: Decodable {
+            let meeting_id: String?
+            let source_event_id: String?
+            let type: String?
+            let accepted: Bool?
+            let seq: Int?
+            let canonical_segment_id: String?
+            let current_revision: Int?
+            let acoustic_revision: Int?
+            let audio_start_ms: Int?
+            let audio_end_ms: Int?
+            let needs_acoustic_classification: Bool?
+        }
+    }
+
+    /// Validate the complete accepted prefix before deleting any outbox record.
+    public static func parseBatchResponse(
+        _ data: Data, expectedMaxCount: Int, records: [QueuedRecord]? = nil
+    ) -> BatchResponse? {
+        let decoder = JSONDecoder()
+        guard let receipt = try? decoder.decode(BatchReceipt.self, from: data),
+              receipt.accepted_count >= 0, receipt.accepted_count <= expectedMaxCount,
+              receipt.results.count == receipt.accepted_count,
+              records == nil || records?.count == expectedMaxCount else { return nil }
+        if receipt.accepted_count < expectedMaxCount {
+            guard receipt.failed_index == receipt.accepted_count,
+                  let status = receipt.error_status, (400...599).contains(status) else { return nil }
+        } else if receipt.failed_index != nil || receipt.error_status != nil {
+            return nil
+        }
+
+        var items: [BatchItemResult] = []
+        items.reserveCapacity(receipt.accepted_count)
+        for (index, row) in receipt.results.enumerated() {
+            guard row.accepted != false,
+                  (row.seq ?? 0) > 0 || (row.accepted == true && row.type?.isEmpty == false) else { return nil }
+            if let records {
+                let queued = records[index]
+                guard let event = try? decoder.decode(AudioEvent.self, from: queued.data),
+                      queued.meetingID == event.meetingID, row.meeting_id == event.meetingID,
+                      row.type == event.type,
+                      row.source_event_id == "audio:\(event.captureEpoch):\(event.streamID):\(event.seq)" else { return nil }
+                if let canonicalID = row.canonical_segment_id {
+                    guard let sid = event.segmentID,
+                          canonicalID == "\(event.captureEpoch):\(event.streamID):\(sid)" else { return nil }
+                }
+            }
+            if row.needs_acoustic_classification == true {
+                guard row.canonical_segment_id?.isEmpty == false,
+                      (row.current_revision ?? 0) > 0, (row.acoustic_revision ?? 0) > 0,
+                      let start = row.audio_start_ms, let end = row.audio_end_ms,
+                      start >= 0, end > start else { return nil }
+            }
+            items.append(BatchItemResult(
+                canonicalSegmentID: row.canonical_segment_id,
+                currentRevision: row.current_revision,
+                acousticRevision: row.acoustic_revision,
+                audioStartMS: row.audio_start_ms,
+                audioEndMS: row.audio_end_ms,
+                needsAcousticClassification: row.needs_acoustic_classification == true,
+                seq: row.seq
+            ))
+        }
+        if let last = receipt.last_seq, items.last(where: { $0.seq != nil })?.seq != last { return nil }
+        return BatchResponse(
+            acceptedCount: receipt.accepted_count,
+            failedIndex: receipt.failed_index,
+            errorStatus: receipt.error_status,
+            items: items,
+            lastSeq: receipt.last_seq
+        )
+    }
+
     public final class Writer: @unchecked Sendable {
         private let directory: URL
         private let manifest: Manifest
