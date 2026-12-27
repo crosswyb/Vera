@@ -835,7 +835,7 @@ final class SpeakerVault {
 
     private static let backupExcludeXattr = "com.apple.metadata:com_apple_backup_excludeItem"
 
-    private static func assertExcludedFromBackup(_ directory: Int32) throws {
+    static func assertExcludedFromBackup(_ directory: Int32) throws {
         // Validate the Time Machine marker on the locked inode. A cached URL
         // property, inherited exclusion or unrelated plist must not grant access.
         let value: Any? = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 256) { stackBuf -> Any? in

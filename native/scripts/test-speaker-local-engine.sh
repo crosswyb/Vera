@@ -218,6 +218,7 @@ foreign_migrator_bin="$VERA_CACHED_BIN"
 # 1c. SpeakerTemplateStore missing-.domain rollback & key-preservation probe (real production coordinator)
 cat "$root/Sources/DesktopHost/SpeakerLocalCoordinator.swift" > "$tmp/TemplateStoreProbe.swift"
 cat >> "$tmp/TemplateStoreProbe.swift" <<'EOF'
+import Synchronization
 
 @main
 struct TemplateStoreRollbackProbe {
@@ -357,6 +358,105 @@ struct TemplateStoreRollbackProbe {
         precondition(bypassedHeal.complete && bypassedHeal.status == .ready && bypassedHeal.templates[prof]?.count == 1,
                      "bypassBackoff:true must re-verify live state immediately and clear backoff!")
 
+        // Reproduce an OS metadata refresh between decryption and the final
+        // snapshot check. The second unlock check runs inside that window.
+        let checks = Mutex(0)
+        let refreshStore = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: false, keychainUnlockCheck: {
+            let check = checks.withLock { count in
+                count += 1
+                return count
+            }
+            if check == 2 {
+                var before = stat(), after = stat()
+                var byte: UInt8 = 1
+                precondition(lstat(leafURL.path, &before) == 0)
+                precondition(setxattr(leafURL.path, "com.vera.fixture.refresh", &byte, 1, 0, XATTR_NOFOLLOW) == 0)
+                precondition(lstat(leafURL.path, &after) == 0)
+                precondition(SpeakerFileIdentity(before) == SpeakerFileIdentity(after) && before.st_size == after.st_size)
+                precondition(before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+                             before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+                precondition(before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec ||
+                             before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec)
+            }
+            return true
+        })
+        func inspect(_ bypass: Bool = false) async -> VaultTemplateInspection {
+            await refreshStore.inspectActiveTemplates(projectID: proj, ownerID: owner,
+                                                      activeSamples: [sampleA], bypassBackoff: bypass)
+        }
+        let refreshed = await inspect()
+        precondition(checks.withLock { $0 } == 2 && refreshed.complete && refreshed.templates[prof] == [vec],
+                     "directory metadata refresh must not reject a valid decrypted template")
+        let warm = await inspect()
+        let hits = await refreshStore.templateCacheHits
+        precondition(warm.complete && hits == 1, "valid templates must still use the TTL cache")
+
+        // Neither directory permissions nor the backup exclusion may be
+        // inferred from a prior successful read, even inside the cache TTL.
+        precondition(chmod(leafURL.path, 0o701) == 0)
+        let unsafe = await inspect()
+        precondition(!unsafe.complete && unsafe.templates.isEmpty)
+        precondition(chmod(leafURL.path, 0o700) == 0)
+        let safe = await inspect(true)
+        precondition(safe.complete && safe.templates[prof] == [vec])
+        let marker = "com.apple.metadata:com_apple_backup_excludeItem"
+        precondition(removexattr(leafURL.path, marker, XATTR_NOFOLLOW) == 0)
+        let unprotected = await inspect()
+        precondition(!unprotected.complete && unprotected.templates.isEmpty)
+        let exclusion = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
+        let restored = exclusion.withUnsafeBytes { setxattr(leafURL.path, marker, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW) }
+        precondition(restored == 0)
+        let protected = await inspect(true)
+        precondition(protected.complete && protected.templates[prof] == [vec])
+
+        // An identical copy under the original name has the wrong inode.
+        let files = try FileManager.default.contentsOfDirectory(at: leafURL, includingPropertiesForKeys: nil)
+        let ciphertext = files.first { $0.pathExtension == "vsc" }!
+        let original = baseDir.appendingPathComponent("original.vsc")
+        try FileManager.default.moveItem(at: ciphertext, to: original)
+        try FileManager.default.copyItem(at: original, to: ciphertext)
+        let replaced = await inspect()
+        precondition(!replaced.complete && replaced.templates.isEmpty)
+        try FileManager.default.removeItem(at: ciphertext)
+        try FileManager.default.moveItem(at: original, to: ciphertext)
+        let recovered = await inspect(true)
+        precondition(recovered.complete && recovered.templates[prof] == [vec])
+
+        // In-place corruption with the original length and mtime still
+        // invalidates a hot entry via the regular file's change timestamp.
+        var before = stat(), after = stat()
+        precondition(lstat(ciphertext.path, &before) == 0)
+        let bytes = try Data(contentsOf: ciphertext)
+        var damaged = bytes
+        damaged[0] ^= 1
+        try damaged.write(to: ciphertext)
+        let times = [before.st_atimespec, before.st_mtimespec]
+        precondition(utimensat(AT_FDCWD, ciphertext.path, times, AT_SYMLINK_NOFOLLOW) == 0)
+        precondition(lstat(ciphertext.path, &after) == 0)
+        precondition(SpeakerFileIdentity(before) == SpeakerFileIdentity(after) && before.st_size == after.st_size &&
+                     before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+                     before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+        let corrupt = await inspect()
+        precondition(!corrupt.complete && corrupt.templates.isEmpty)
+        try bytes.write(to: ciphertext)
+        let repaired = await inspect(true)
+        precondition(repaired.complete && repaired.templates[prof] == [vec])
+
+        let erased = try await refreshStore.eraseEmbedding(projectID: proj, ownerID: owner, profileID: prof,
+                                                           sampleID: sample, version: 1, modelGeneration: gen)
+        let revoked = await inspect()
+        precondition(erased == "removed" && !revoked.complete && revoked.templates.isEmpty)
+        var newVector = [Float](repeating: 0, count: 256)
+        newVector[0] = 1
+        try await refreshStore.storeEmbedding(newVector, projectID: proj, ownerID: owner, profileID: prof,
+                                              sampleID: sample, version: 2, modelGeneration: gen)
+        var replacement = sampleA
+        replacement["physical_version"] = 2
+        let next = await refreshStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [replacement])
+        precondition(next.complete && next.templates[prof] == [newVector])
+        precondition(SpeakerMatcher.matchLocalEmbedding(queries: [newVector], templatesByProfile: next.templates)?.profileID == prof)
+        precondition(SpeakerMatcher.matchLocalEmbedding(queries: [vec], templatesByProfile: next.templates) == nil)
+        print("Template metadata refresh, permissions, backup marker, replacement, revocation and re-enrollment PASS")
         print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + interrupted-create resume + cohort backoff & bypassBackoff heal PASS")
     }
 }
