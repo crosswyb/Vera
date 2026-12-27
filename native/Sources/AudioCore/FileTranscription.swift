@@ -298,7 +298,7 @@ public final class FileTranscription {
             if let overrideFn {
                 return try await overrideFn(requests, batchSize)
             }
-            return try await client.transcribeBatchOnce(requests, batchSize: batchSize)
+            return try await client.transcribeBatch(requests, batchSize: batchSize)
         }
         qwenBatchTask = task
         defer {
@@ -852,6 +852,9 @@ public final class FileTranscription {
                     } catch {
                         try Task.checkCancellation()
                         guard !cancelled else { throw CancellationError() }
+                        // The client owns production fallback, including malformed batch responses.
+                        // Retrying its final error would replay an already attempted single.
+                        guard qwenBatchOverride != nil else { throw error }
                         lastQwenBatchFallbackCount += 1
                         for (pos, idx) in speechIndices.enumerated() {
                             try Task.checkCancellation()
@@ -944,7 +947,7 @@ public final class FileTranscription {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if startedQwenWork || cancelled || Task.isCancelled {
+                if startedQwenWork || cancelled || Task.isCancelled || error is QwenASRError {
                     throw error
                 }
                 pendingBatch.removeAll(keepingCapacity: true)

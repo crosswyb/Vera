@@ -6,11 +6,13 @@ struct WorkerBatchItemRequest: Decodable {
     let audioPath: String
     let startMS: Int?
     let endMS: Int?
+    let language: String?
 
     enum CodingKeys: String, CodingKey {
         case audioPath = "audio_path"
         case startMS = "start_ms"
         case endMS = "end_ms"
+        case language
     }
 }
 
@@ -31,7 +33,9 @@ struct WorkerRequest: Decodable {
     var resolvedChunkDuration: Float { max(10, min(chunkDuration ?? 30, 35)) }
     var resolvedMaxTokens: Int { max(32, min(maxTokens ?? 1024, 4096)) }
     var resolvedHotwords: [String] { Array((hotwords ?? []).prefix(40)) }
-    var resolvedLanguage: String? {
+    var resolvedLanguage: String? { Self.resolveLanguage(language) }
+
+    static func resolveLanguage(_ language: String?) -> String? {
         guard let value = language?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty, value.lowercased() != "auto" else { return nil }
         return value
@@ -94,6 +98,8 @@ final class QwenASRWorker {
     /// Minimum RMS + peak gate to avoid LLM hallucination on pure digital silence.
     private static let silenceRMSFloor: Float = 0.00035
     private static let silencePeakFloor: Float = 0.0025
+    /// Hard cap on IPC batch item count so oversized requests cannot load unbounded audio into RAM.
+    private static let maxBatchItems = Qwen3ASRModel.maxOfflineBatchSize
 
     private static func isSilent(_ slice: LoadedAudioSlice) -> Bool {
         slice.samples.isEmpty || (slice.rms < silenceRMSFloor && slice.peak < silencePeakFloor)
@@ -162,7 +168,7 @@ final class QwenASRWorker {
                             id: request.id,
                             ok: true,
                             text: "",
-                            language: request.resolvedLanguage ?? "Chinese",
+                            language: request.language ?? "Chinese",
                             elapsedMS: Self.elapsedMS(since: started),
                             audioMS: slice.durationMS,
                             peakMemoryMB: Self.peakMemoryMB()
@@ -206,6 +212,13 @@ final class QwenASRWorker {
             guard let items = request.items, !items.isEmpty else {
                 return (Self.fail(id: request.id, code: "missing_items", message: "items is required."), false)
             }
+            guard items.count <= Self.maxBatchItems else {
+                return (Self.fail(
+                    id: request.id,
+                    code: "batch_too_large",
+                    message: "Batch item count \(items.count) exceeds maximum allowed \(Self.maxBatchItems)."
+                ), false)
+            }
             do {
                 defer { Memory.clearCache() }
                 let model = try ensureLoaded(modelDir: rawDir)
@@ -234,14 +247,19 @@ final class QwenASRWorker {
                             endMS: item.endMS
                         )
                         totalAudioMS += slice.durationMS
+                        let rawLanguage = item.language ?? request.language
+                        let itemLanguage = WorkerRequest.resolveLanguage(rawLanguage)
                         if Self.isSilent(slice) {
+                            // The single-item API echoes the original spelling on silence.
                             outputs[idx] = WorkerBatchItemResponse(
-                                text: "", language: language ?? "Chinese", audioMS: slice.durationMS
+                                text: "", language: rawLanguage ?? "Chinese", audioMS: slice.durationMS
                             )
-                        } else if Float(slice.samples.count) / Float(model.sampleRate) > chunkSec {
-                            // Release long recordings before decoding the next file.
+                        } else if Float(slice.samples.count) / Float(model.sampleRate) > chunkSec ||
+                            (itemLanguage != language && model.normalizeLanguageName(itemLanguage) != model.normalizeLanguageName(language)) {
+                            // Release long recordings promptly and preserve case-sensitive
+                            // unknown language names that cannot share a forced prompt.
                             let output = model.transcribe(
-                                samples: slice.samples, hotwords: hotwords, language: language,
+                                samples: slice.samples, hotwords: hotwords, language: itemLanguage,
                                 chunkDuration: chunkSec, maxTokensPerChunk: maxTokens
                             )
                             outputs[idx] = WorkerBatchItemResponse(

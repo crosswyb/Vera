@@ -81,3 +81,59 @@ clang++ \
   -o "$task_work/QwenASRMLXPerfR7BatchSmoke"
 
 ZSJH_MLX_SHADERS_JSON="$task_shaders_json" "$task_work/QwenASRMLXPerfR7BatchSmoke"
+
+# Verify ZSJHQwenASR/main.swift compiles and rejects >maxOfflineBatchSize items with batch_too_large before loading audio/model.
+swiftc \
+  -target arm64-apple-macosx26.0 \
+  -O -whole-module-optimization \
+  -swift-version 5 \
+  -DSWIFT_PACKAGE -DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE \
+  -I "$task_rel/Modules" \
+  -Xcc -fmodule-map-file="$task_mlx_build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap" \
+  -Xcc -I"$task_mlx_build/checkouts/swift-numerics/Sources/_NumericsShims/include" \
+  -Xcc -fmodule-map-file="$task_mlx_build/checkouts/mlx-swift/Source/Cmlx/include/module.modulemap" \
+  -Xcc -I"$task_mlx_build/checkouts/mlx-swift/Source/Cmlx/include" \
+  -sdk "$task_sdk" \
+  -module-name ZSJHQwenASR \
+  -c \
+  "$task_qwen_src/AudioLoader.swift" \
+  "$task_qwen_src/MelSpectrogram.swift" \
+  "$task_qwen_src/MetalDefaultLibrary.swift" \
+  "$task_qwen_src/Qwen3ASRModel.swift" \
+  "$task_qwen_src/QwenBPETokenizer.swift" \
+  "$task_qwen_src/main.swift" \
+  -o "$task_work/worker.o"
+
+clang++ \
+  -target arm64-apple-macosx26.0 \
+  -isysroot "$task_sdk" \
+  "$task_work/worker.o" \
+  @"$task_work/mlx_objs.txt" \
+  -L"$task_swift_lib" \
+  -Wl,-rpath,/usr/lib/swift \
+  -framework AVFoundation -framework CoreMedia -framework Metal -framework Accelerate -framework Foundation \
+  -o "$task_work/ZSJHQwenASR"
+
+/usr/bin/python3 - "$task_work/ZSJHQwenASR" "$task_shaders_json" <<'PY'
+import json, os, subprocess, sys
+
+worker_bin, shaders_json = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["ZSJH_MLX_SHADERS_JSON"] = shaders_json
+payload = (
+    json.dumps({
+        "id": "oversize-1",
+        "op": "transcribe_batch",
+        "model_dir": "/nonexistent-model-dir",
+        "items": [{"audio_path": f"/nonexistent-{i}.wav"} for i in range(5)],
+    }) + "\n" +
+    json.dumps({"id": "sd-1", "op": "shutdown"}) + "\n"
+)
+proc = subprocess.run([worker_bin], input=payload, text=True, capture_output=True, env=env, timeout=15)
+assert proc.returncode == 0, f"Worker exited {proc.returncode}: {proc.stderr}"
+lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+assert len(lines) >= 2, f"Unexpected worker output: {proc.stdout}"
+assert lines[0]["id"] == "oversize-1" and lines[0]["ok"] is False and lines[0]["error_code"] == "batch_too_large", f"Expected batch_too_large, got {lines[0]}"
+assert lines[1]["id"] == "sd-1" and lines[1]["ok"] is True, f"Shutdown failed: {lines[1]}"
+print("[IPC Worker Gate] items.count=5 rejected with batch_too_large before model/audio load: PASS")
+PY

@@ -91,11 +91,15 @@ public struct QwenTranscribeRequest: Sendable {
         self.timeoutSeconds = timeoutSeconds
     }
 
-    /// Only path and time range are item-level fields in the batch protocol.
-    /// Reference text is applied to each response locally.
+    private var batchLanguage: String? {
+        language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Inference options must agree. Each row keeps its original language
+    /// spelling for silence, and reference text is applied locally.
     fileprivate func canShareBatch(with other: Self) -> Bool {
         priority != .liveRefinement && priority == other.priority &&
-            language == other.language && hotwords.prefix(40) == other.hotwords.prefix(40) &&
+            batchLanguage == other.batchLanguage && hotwords.prefix(40) == other.hotwords.prefix(40) &&
             chunkDuration == other.chunkDuration && maxTokens == other.maxTokens &&
             timeoutSeconds == other.timeoutSeconds
     }
@@ -121,6 +125,7 @@ private struct QwenIPCBatchItem: Encodable {
     let audio_path: String
     let start_ms: Int?
     let end_ms: Int?
+    let language: String?
 }
 
 private struct QwenIPCRequest: Encodable {
@@ -209,6 +214,7 @@ public actor QwenASRClient {
         let stdinHandle: FileHandle
         let stdoutHandle: FileHandle
         var warmedModelPath: String?
+        var supportsBatch = true
         var readCarryover = Data()
 
         init(process: Process, stdinHandle: FileHandle, stdoutHandle: FileHandle) {
@@ -398,7 +404,7 @@ public actor QwenASRClient {
                   requests[start].canShareBatch(with: requests[end]) {
                 end += 1
             }
-            if end - start > 1 {
+            if end - start > 1 && activeProcess?.supportsBatch != false {
                 do {
                     let group = try await transcribeBatchOnce(
                         Array(requests[start..<end]), batchSize: effectiveBatchSize, modelDirectory: modelDirectory
@@ -421,7 +427,7 @@ public actor QwenASRClient {
         return results
     }
 
-    /// A single IPC attempt. File imports own their fallback and checkpoint logic.
+    /// A single IPC attempt. Parity checks must never silently switch to singles.
     func transcribeBatchOnce(
         _ requests: [QwenTranscribeRequest],
         batchSize: Int,
@@ -545,7 +551,7 @@ public actor QwenASRClient {
         for job in pending {
             job.fail(with: QwenASRError.cancelled)
         }
-        if activeJobID != nil {
+        if activeJobID != nil, activeJobFailure == nil {
             activeJobFailure = .cancelled
         }
         guard let active = activeProcess else { return }
@@ -599,7 +605,7 @@ public actor QwenASRClient {
             job.fail(with: QwenASRError.cancelled)
             return
         }
-        if activeJobID == id {
+        if activeJobID == id, activeJobFailure == nil {
             activeJobFailure = .cancelled
             if keepAliveLeases.isEmpty && queue.isEmpty {
                 forceKillProcess()
@@ -677,12 +683,13 @@ public actor QwenASRClient {
                     QwenIPCBatchItem(
                         audio_path: $0.audioURL.path,
                         start_ms: $0.startMS,
-                        end_ms: $0.endMS
+                        end_ms: $0.endMS,
+                        language: $0.language == first.language ? nil : $0.language
                     )
                 }
                 let batchTimeout = max(
                     first.timeoutSeconds,
-                    requests.reduce(0.0) { max($0, $1.timeoutSeconds) } * Double(min(requests.count, 4))
+                    requests.reduce(0.0) { max($0, $1.timeoutSeconds) } * Double(requests.count)
                 )
                 let ipcReq = QwenIPCRequest(
                     id: job.id.uuidString,
@@ -697,6 +704,10 @@ public actor QwenASRClient {
                 )
                 let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: batchTimeout)
                 if let activeJobFailure { throw activeJobFailure }
+                if !resp.ok && resp.error_code == "unknown_op" {
+                    // Cache the legacy worker's limitation only for this process.
+                    activeProcess?.supportsBatch = false
+                }
                 guard resp.ok, let rawResults = resp.results, rawResults.count == requests.count else {
                     throw QwenASRError.workerError(
                         code: resp.error_code ?? "transcribe_batch_failed",

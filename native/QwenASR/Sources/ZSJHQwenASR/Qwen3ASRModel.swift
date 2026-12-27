@@ -1333,7 +1333,7 @@ final class Qwen3ASRModel: Module {
 
         // Single-item, B=1, or non-default repetitionPenalty stay on exact B=1 single-chunk path.
         if effectiveBatch <= 1 || nonEmptyItems.count == 1 || repetitionPenalty != 1.0 {
-            for item in nonEmptyItems {
+            for (pos, item) in nonEmptyItems.enumerated() {
                 results[item.index] = generateSingleChunk(
                     audio: MLXArray(item.samples),
                     maxTokens: maxTokensPerChunk,
@@ -1341,7 +1341,7 @@ final class Qwen3ASRModel: Module {
                     forcedLanguage: forcedLanguage,
                     repetitionPenalty: repetitionPenalty
                 )
-                if nonEmptyItems.count > 1 {
+                if pos + 1 < nonEmptyItems.count {
                     Memory.clearCache()
                 }
             }
@@ -1520,7 +1520,6 @@ final class Qwen3ASRModel: Module {
             padLens: padLens,
             maxTokens: maxTokens,
             eosSet: tokenizer.eosTokenIDs,
-            dtype: embedsDType,
             syncEvery: syncEvery
         )
     }
@@ -1531,7 +1530,6 @@ final class Qwen3ASRModel: Module {
         padLens: [Int],
         maxTokens: Int,
         eosSet: Set<Int>,
-        dtype: DType,
         syncEvery: Int = 4
     ) -> [[Int]] {
         let batchSize = padLens.count
@@ -1639,12 +1637,8 @@ final class Qwen3ASRModel: Module {
                 lastCacheClearStep = totalSteps
             }
 
-            if let nextPrefetched {
-                curTokensArr = nextPrefetched
-            } else {
-                curTokensArr = stepForward(curTokensArr)
-                asyncEval(curTokensArr)
-            }
+            guard let nextPrefetched else { break }
+            curTokensArr = nextPrefetched
         }
 
         return generatedPerRow
@@ -1920,7 +1914,7 @@ final class Qwen3ASRModel: Module {
         return MLX.concatenated(parts, axis: 0).reshaped(batchSize, seqLen, hiddenDim)
     }
 
-    private func normalizeLanguageName(_ language: String?) -> String? {
+    func normalizeLanguageName(_ language: String?) -> String? {
         guard let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty, raw.lowercased() != "auto" else {
             return nil
