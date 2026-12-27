@@ -151,8 +151,7 @@ class KeenableOfficialContractTests(TestCase):
         ), patch.object(self.search, "fetch_pages", side_effect=fake_fetch_pages):
             result = engine.run(
                 {"data_scope": "real", "state": "active"},
-                {"title": "Compare docs across id, ref, and source parameters", "public_query": "doc ref source",
-                 "public_query_origin": "owner"},
+                {"title": "Compare docs across id, ref, and source parameters", "public_query": "doc ref source"},
                 lambda _stage: None,
                 search_dispatch=lambda: None,
             )

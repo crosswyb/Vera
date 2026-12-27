@@ -550,7 +550,6 @@ export interface QuestionRecord {
   trigger_quote?: string
   source_refs?: TranscriptReference[]
   public_query?: string
-  public_query_origin?: 'owner' | 'model' | ''
   web_search_requested?: boolean
   created_at?: number
   updated_at?: number

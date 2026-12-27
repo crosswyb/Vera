@@ -12,7 +12,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from probe_research_progress import ANSWER, QUOTE, confirm_fixture_queries, probe_permissions
+from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def _synthetic_minutes(content):
@@ -51,7 +51,6 @@ def probe(backend):
     boundaries = {texts[0]: "导入首段合成问题", texts[-1]: "导入末段合成问题",
                   "实时合成：请查证这个当前提出的问题。": "实时合成问题",
                   "会后合成：请查证工作流的定义并给出来源。": "会后新增合成问题"}
-    expected = {title: "synthetic source evidence" for title in boundaries.values()}
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -132,8 +131,6 @@ def probe(backend):
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
                         snapshot = request(f"/live/v2/meetings/{mid}/snapshot")
-                        if confirm_fixture_queries(request, endpoint, mid, snapshot, expected):
-                            continue
                         if predicate(snapshot):
                             return snapshot
                         if errors:

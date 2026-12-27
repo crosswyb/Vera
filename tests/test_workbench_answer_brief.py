@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from live.artifact_writer import render_document
 from live.output_validation import OutputValidationError
 from live.provider_settings import ModelService
-from live.source_reader import PublicQueryRequired, Researcher, read_sources, validate_result
+from live.source_reader import Researcher, read_sources, validate_result
 from live.workbench_contracts import AnswerBrief, NewMeeting, NewQuestion, ResearchDraft, SourceRef, Utterance
 from live.workbench_runtime import TextModel
 from tests.workbench_search_fixture import create_app
@@ -51,8 +51,7 @@ class AnswerBriefTest(unittest.TestCase):
                 model = ReplyModel()
                 result = Researcher(search, model).run(
                     {'data_scope': 'real', 'state': 'active'},
-                    {'title': '步骤怎么组织？', 'public_query': '实施步骤', 'public_query_origin': 'owner',
-                     'evidence_need': 'public'}, stage)
+                    {'title': '步骤怎么组织？', 'public_query': '实施步骤', 'evidence_need': 'public'}, stage)
                 self.assertEqual('verified_brief' in model.progress_at_full_answer, valid)
                 self.assertEqual(result['answer'], ANSWER['answer'])
                 search.search.assert_called_once()
@@ -80,8 +79,7 @@ class AnswerBriefTest(unittest.TestCase):
                 search = Mock()
                 search.search.return_value = []
                 engine = Researcher(search, None, choose_search=Mock(side_effect=AssertionError('unexpected direct route')))
-                result = engine.run({'data_scope': 'real'}, {'title': title, 'public_query': '允许外发的检索词',
-                                                             'public_query_origin': 'owner'}, lambda _: None)
+                result = engine.run({'data_scope': 'real'}, {'title': title, 'public_query': '允许外发的检索词'}, lambda _: None)
                 search.search.assert_called_once_with('允许外发的检索词')
                 self.assertEqual(result['evidence_status'], 'insufficient')
 
@@ -92,11 +90,8 @@ class AnswerBriefTest(unittest.TestCase):
         q = {'title': '行情', 'evidence_need': 'public', 'public_query': '内存 2025年 价格走势',
              'public_query_origin': 'model', 'discussion_context': [{'is_basis': True, 'text': '今年涨了吗？'}]}
         engine = Researcher(search, None)
-        stage = Mock()
-        with self.assertRaises(PublicQueryRequired):
-            engine.run({'data_scope': 'real', 'permissions': {'auto_search': True}}, q, stage)
-        stage.progress.assert_called_once_with("generated_public_query", {"query": "内存 价格走势"})
-        search.search.assert_not_called()
+        engine.run({'data_scope': 'real', 'permissions': {'auto_search': True}}, q, lambda _: None)
+        search.search.assert_called_once_with('内存 价格走势')
         engine.run({'data_scope': 'real'}, {**q, 'public_query_origin': 'owner'}, lambda _: None)
         self.assertEqual(search.search.call_args.args[0], '内存 2025年 价格走势')
 

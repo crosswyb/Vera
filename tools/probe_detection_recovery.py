@@ -16,7 +16,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from probe_research_progress import ANSWER, QUOTE, confirm_fixture_queries, probe_permissions
+from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def probe(backend, output, hold_file=None):
@@ -26,7 +26,6 @@ def probe(backend, output, hold_file=None):
     next_text = '请查证后续的合成问题C？'
     malformed_text = '请查证合成问题D？请查证合成问题E？'
     after_malformed = '请查证坏引用之后的合成问题F？'
-    expected = {'合成问题' + letter: 'synthetic ' + letter for letter in 'ABCDEF'}
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -137,8 +136,6 @@ def probe(backend, output, hold_file=None):
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
                         snapshot = request(f'/live/v2/meetings/{mid}/snapshot')
-                        if confirm_fixture_queries(request, endpoint, mid, snapshot, expected):
-                            continue
                         if predicate(snapshot):
                             return snapshot
                         if snapshot['meeting']['coordinator_state'] in {'failed', 'outcome_unknown'}:

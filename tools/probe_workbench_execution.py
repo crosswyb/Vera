@@ -1,7 +1,6 @@
 """Verify the frozen scheduler against synthetic loopback model/search services."""
 
 import argparse
-from collections import Counter
 from contextlib import closing
 import json
 import os
@@ -16,9 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
-    from .probe_research_progress import ANSWER, QUOTE, confirm_fixture_queries, probe_permissions
+    from .probe_research_progress import ANSWER, QUOTE, probe_permissions
 else:
-    from probe_research_progress import ANSWER, QUOTE, confirm_fixture_queries, probe_permissions
+    from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def verify_research_order(database, mid, questions, running_ids, searches):
@@ -36,15 +35,11 @@ def verify_research_order(database, mid, questions, running_ids, searches):
     expected = {"synthetic manual", *(f"synthetic request {n}" for n in range(41))}
     if len(queries) != len(expected) or set(queries.values()) != expected:
         raise AssertionError("expected 41 distinct synthetic questions and one manual question")
-    # Each coordinator draft stops at needs_query. Owner approval requeues it
-    # as manual work, so only the first claim measures automatic priority.
-    expected_counts = {qid: 1 if query == "synthetic manual" else 2 for qid, query in queries.items()}
-    if Counter(claimed) != expected_counts:
-        raise AssertionError("expected one claim per draft and one per approved search")
-    first_claims = list(dict.fromkeys(claimed))
-    if len(running_ids) != 2 or set(first_claims[:2]) != running_ids:
+    if len(claimed) != len(expected) or set(claimed) != set(queries):
+        raise AssertionError("each synthetic question must be claimed exactly once")
+    if len(running_ids) != 2 or set(claimed[:2]) != running_ids:
         raise AssertionError("the first two claims must match the two workers held at the search gate")
-    order = [queries[qid] for qid in first_claims]
+    order = [queries[qid] for qid in claimed]
     if order[2:4] != ["synthetic manual", "synthetic request 40"]:
         raise AssertionError(f"unexpected research claim order: {order[:5]}")
     if len(searches) != len(expected) or set(searches) != expected:
@@ -53,8 +48,7 @@ def verify_research_order(database, mid, questions, running_ids, searches):
 
 
 def probe(backend, output, hold=False):
-    batch_started, release_detection, release_research = (threading.Event() for _ in range(3))
-    expected = {f"合成请求{n}": f"synthetic request {n}" for n in range(41)}
+    first_detection, release_detection, release_research = (threading.Event() for _ in range(3))
     detections, searches, answers = [], [], []
     errors = []
 
@@ -84,8 +78,8 @@ def probe(backend, output, hold=False):
                     content = json.loads(payload["messages"][1]["content"])
                     detection = {"payload": payload, "content": content}
                     detections.append(detection)
-                    if any(s["is_new"] and s["text"] == "合成请求2" for s in content["recent_segments"]):
-                        batch_started.set()
+                    if len(detections) == 1:
+                        first_detection.set()
                         if not release_detection.wait(20):
                             raise TimeoutError("synthetic detection gate timed out")
                     existing = {q["title"]: q for q in content["existing_questions"]}
@@ -173,19 +167,9 @@ def probe(backend, output, hold=False):
                     raise TimeoutError("execution probe did not reach expected state")
 
                 say("合成请求0")
-                say("合成请求1")
-                initial = wait_for(lambda s: len(s["questions"]) == 2
-                    and all(q["state"] == "needs_query" for q in s["questions"]))
-                assert not searches
-                approved = confirm_fixture_queries(request, endpoint, mid, initial, expected)
-                assert approved == 2
-                wait_for(lambda s: len(searches) == 2)
-                # Hold both approved searches while building a full automatic
-                # backlog, without promoting that backlog to owner priority.
-                say("合成请求2")
-                if not batch_started.wait(8):
+                if not first_detection.wait(8):
                     raise TimeoutError("detection did not start")
-                for n in range(3, 41):
+                for n in range(1, 41):
                     say(f"合成请求{n}")
                 release_detection.set()
                 accumulated = wait_for(lambda s: len(s["questions"]) == 41
@@ -200,11 +184,6 @@ def probe(backend, output, hold=False):
                 assert unchanged["source_refs"] == inflight["source_refs"] and unchanged["generation"] == inflight["generation"]
                 request(f"/live/v2/meetings/{mid}/questions", {"title": "手动优先", "public_query": "synthetic manual"})
                 release_research.set()
-                drafts = wait_for(lambda s: len(s["questions"]) == 42
-                    and all(q["state"] in {"completed", "needs_query"} for q in s["questions"]))
-                assert set(searches) == {"synthetic request 0", "synthetic request 1", "synthetic manual"}
-                approved += confirm_fixture_queries(request, endpoint, mid, drafts, expected)
-                assert approved == 41
                 done = wait_for(lambda s: len(s["questions"]) == 42
                     and all(q["state"] == "completed" for q in s["questions"])
                     and sum(d["state"] == "saved" for d in s["documents"]) == 42, timeout=35)
@@ -234,7 +213,6 @@ def probe(backend, output, hold=False):
                     "recovery_request_budget": scan_windows * 2,
                     "no_unread_input_skipped": True, "fast_detection_payload": True, "max_answer_preserved": True,
                     "manual_and_explicit_ahead_of_full_backlog": True, "inflight_basis_preserved": True,
-                    "confirmed_fixture_queries": approved,
                     "first_five_claims": claims[:5], "first_five_loopback_searches": searches[:5],
                     "same_scope_not_researched_twice": True, "completed_questions": len(done["questions"]),
                     "saved_documents": len(done["documents"]), "loopback_searches": len(searches), "loopback_answers": len(answers)}

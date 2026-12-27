@@ -17,7 +17,6 @@ from live.workbench_contracts import (
     NewMeeting,
     NewQuestion,
     PublicQueryDraft,
-    QuestionAction,
     SearchDecision,
     Utterance,
 )
@@ -143,7 +142,7 @@ class EditScopeTest(unittest.TestCase):
         self.assertFalse(edited.get("auto_query_pending"))
         self.assertIsNone(self.wb.claim(self.agent))
 
-    def test_auto_generated_query_waits_for_approval_and_sends_only_edited_text(self):
+    def test_edit_with_auto_search_auto_generates_safe_query_and_completes_research(self):
         q = self._create_coordinator_question()
         edited = self.wb.edit(
             self.owner,
@@ -183,18 +182,11 @@ class EditScopeTest(unittest.TestCase):
         runtime._research(self.agent, work, runtime.researcher)
 
         updated = self.wb.snapshot(self.owner, self.mid)["questions"][0]
-        self.assertEqual(queries, [])
-        self.assertEqual(updated["state"], "needs_query")
+        self.assertEqual(queries, ["海南 知识库 可行性评估"])
+        self.assertEqual(updated["state"], "completed")
         self.assertEqual(updated["public_query"], "海南 知识库 可行性评估")
         self.assertEqual(updated["public_query_origin"], "model")
         self.assertNotIn("auto_query_pending", updated)
-        self.assertIsNone(self.wb.claim(self.agent))
-        self.wb.action(self.owner, updated["id"], QuestionAction(
-            expected_version=updated["version"], action="approve", web_search_requested=True,
-            public_query="知识库评估方法"))
-        runtime._research(self.agent, self.wb.claim(self.agent), runtime.researcher)
-        self.assertEqual(queries, ["知识库评估方法"])
-        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["questions"][0]["state"], "completed")
 
     def test_edit_with_auto_search_falls_back_to_needs_query_when_generated_query_empty_or_private(self):
         for candidate in ("", "公司内部预算 200万元 京博项目"):

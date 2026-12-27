@@ -952,7 +952,7 @@ function QuestionDialogInner({
       } else {
         setTitle(editingQuestion?.title ?? prefill ?? '')
         setPublicQuery(editingQuestion?.public_query ?? '')
-        setForceWeb(editingQuestion?.public_query_origin !== 'model' && Boolean(editingQuestion?.web_search_requested))
+        setForceWeb(Boolean(editingQuestion?.web_search_requested))
         setApplyTermsToSummary(hasActiveSummaryTermCorrection(editingQuestion))
       }
       setError('')
@@ -1165,9 +1165,7 @@ function QuestionDialogInner({
                   : auditPromoteContext
                     ? '确认转为查证'
                     : editingQuestion
-                      ? editingQuestion.public_query_origin === 'model' && publicQuery.trim()
-                        ? '保存并允许发送检索词'
-                        : '保存修改'
+                      ? '保存修改'
                       : '开始查证'}
               </button>
             </div>

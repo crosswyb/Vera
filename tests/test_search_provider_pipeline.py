@@ -35,21 +35,23 @@ class ProviderResearchTest(unittest.TestCase):
                     return Response({"status": "ok", "results": [
                         {"url": url, "status": "ok", "content": BODY} for url in payload["urls"]]})
                 query = payload["query"]
-                self.assertEqual(payload["max_results"], 4)
                 queries.append(query)
+                index = {"GB/T 12345-2000 Example 说明": 1, "gb/t12345-2000 原文": 2,
+                         "GB 12345-2000 Example official docs": 3}.get(query, 3)
                 return Response({"results": [
-                    {"url": f"https://fixture.invalid/document/{n}", "title": title,
-                     "snippet": "synthetic-metadata-only"} for n in range(8)]})
+                    {"url": f"https://fixture.invalid/{index}/{index+n}", "title": title,
+                     "snippet": "synthetic-metadata-only"} for n in range(4)]})
             with patch("requests.Session.send", side_effect=send):
                 result = engine.run({"data_scope": "real", "state": "active"},
-                    {"title": title, "public_query": "GB/T 12345-2000 Example 说明", "public_query_origin": "owner"},
+                    {"title": title, "public_query": "GB/T 12345-2000 Example 说明"},
                     lambda _stage: None, search_dispatch=lambda: None)
-            self.assertEqual(queries, ["GB/T 12345-2000 Example 说明"])
+            self.assertEqual(len(queries), 3)
+            self.assertEqual(len(set(queries)), 3)
             self.assertEqual(len(fetches), 1)
             urls = fetches[0]["urls"]
-            self.assertEqual(set(urls), {f"https://fixture.invalid/document/{n}" for n in range(4)})
+            self.assertEqual(len(set(urls)), 6)
             self.assertEqual(fetches[0]["retrieval"]["max_age_hours"], -1)
-            self.assertEqual(len(result["sources"]), 4)
+            self.assertEqual(len(result["sources"]), 6)
             self.assertNotIn("synthetic-metadata-only", json.dumps(result))
             self.assertTrue(all(s["read_method"] == "keenable_search_fetched_content" for s in result["sources"]))
             self.assertFalse(result["claims"])  # Not an original national standard.

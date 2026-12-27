@@ -1865,25 +1865,6 @@ describe('P2-2 regression: FeishuSettingsTab distinguishes confirmation states a
 })
 
 describe('V4 replay audit UI fixes: opt-in term correction & related discussion questions', () => {
-  it('labels consent for an edited model suggestion and allows clearing it', () => {
-    vi.useFakeTimers()
-    try {
-      const onSubmit = vi.fn().mockResolvedValue(undefined)
-      const editing: QuestionRecord = {
-        id: 'q-draft', meeting_id: 'm-synth', version: 1, title: '合成问题', state: 'needs_query',
-        public_query: '合成检索建议', public_query_origin: 'model',
-      }
-      render(<QuestionDialog open onOpenChange={vi.fn()} prefill="" editingQuestion={editing} onSubmit={onSubmit} />)
-      const field = screen.getByDisplayValue('合成检索建议')
-      expect(screen.getByRole('button', { name: '保存并允许发送检索词' })).toBeEnabled()
-      fireEvent.change(field, { target: { value: '' } })
-      fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
-      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ publicQuery: '', forceWeb: false }))
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   it('shows opt-in summary term checkbox only after title changes from original_title and submits explicit choice', async () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined)
     const editing: QuestionRecord = {

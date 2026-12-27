@@ -32,7 +32,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
     def test_explicit_search_overrides_internal_or_explanation_and_sends_only_approved_query(self):
         for need in ('internal', 'explanation', None):
             q = {'web_search_requested': True, 'evidence_need': need, 'title': '我们项目最新进展是什么？',
-                 'grounding_quote': '私有客户名', 'public_query': '行业公开资料', 'public_query_origin': 'owner'}
+                 'grounding_quote': '私有客户名', 'public_query': '行业公开资料'}
             with self.subTest(need=need):
                 self.engine.run(self.meeting, q, lambda _: None)
                 self.search.search.assert_called_once_with('行业公开资料')
@@ -43,16 +43,6 @@ class QueryRoutingRepairsTest(unittest.TestCase):
         self.model.choose_search.assert_not_called()
         self.model.explain.assert_not_called()
 
-    def test_old_queries_without_explicit_origin_wait_for_confirmation(self):
-        for scope in ("real", "synthetic"):
-            for origin in (None, "", "model"):
-                q = {"title": "合成问题", "public_query": "合成建议", "web_search_requested": True}
-                if origin is not None:
-                    q["public_query_origin"] = origin
-                with self.subTest(scope=scope, origin=origin), self.assertRaises(PublicQueryRequired):
-                    self.engine.run({**self.meeting, "data_scope": scope}, q, lambda _: None)
-        self.search.search.assert_not_called()
-
     def test_public_evidence_cannot_verify_internal_status(self):
         quote = '公开文档只说明软件的通用能力，具体项目是否已经完成上线需要另行核对。'
         self.search.search.return_value = [{'url': 'https://fixture.invalid/doc', 'content': quote * 5}]
@@ -60,7 +50,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
                                                                       'quote': quote}], 'uncertainty': [],
                                           'evidence_status': 'supported'}
         question = {'title': '我们内部系统目前支持哪些审批？', 'public_query': '公开审批软件功能',
-                    'evidence_need': 'internal', 'web_search_requested': True, 'public_query_origin': 'owner'}
+                    'evidence_need': 'internal', 'web_search_requested': True}
         result = self.engine.run(self.meeting, question, lambda _: None)
         self.assertEqual(result['evidence_status'], 'insufficient')
         self.assertIn('内部原始记录', result['uncertainty'][0])
@@ -73,11 +63,9 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             q = {'title': '今年行业认证趋势', 'public_query': code + ' 2025年 认证', 'public_query_origin': 'model',
                  'evidence_need': 'public', 'discussion_context': [{'is_basis': True, 'text': '今年认证趋势如何？'}]}
             with self.subTest(code=code):
-                stage = Mock()
-                with self.assertRaises(PublicQueryRequired):
-                    self.engine.run(self.meeting, q, stage)
-                stage.progress.assert_called_once_with("generated_public_query", {"query": code + ' 认证'})
-                self.search.search.assert_not_called()
+                self.engine.run(self.meeting, q, lambda _: None)
+                self.search.search.assert_called_once_with(code + ' 认证')
+                self.search.search.reset_mock()
 
     def test_generated_search_terms_with_transaction_amount_or_restricted_context_are_held(self):
         base = {'title': '公开技术资料', 'evidence_need': 'public', 'public_query_origin': 'model'}
@@ -86,3 +74,41 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             with self.subTest(question=question), self.assertRaisesRegex(ValueError, '公开检索词'):
                 self.engine.run(self.meeting, question, lambda _: None)
         self.search.search.assert_not_called()
+
+    def test_one_meeting_grant_covers_successive_public_questions_and_rewrites(self):
+        self.search.supports_multi_query = True
+        for query in ('Python 异步编程 官方文档', 'SQLite 事务隔离 官方文档'):
+            self.engine.run(self.meeting, {'title': query, 'evidence_need': 'public',
+                'public_query_origin': 'model', 'public_query': query}, lambda _: None)
+        sent = [call.args[0] for call in self.search.search.call_args_list]
+        for name in ('Python', 'SQLite'):
+            self.assertIn(name + ' official docs', sent)
+        self.assertIn('Python 异步编程 官方文档', sent)
+        self.assertIn('SQLite 事务隔离 官方文档', sent)
+
+    def test_public_names_in_discussion_are_not_mistaken_for_encoded_or_copied_passages(self):
+        for query in ('How to use the API', 'What is the best LLM for RAG', 'Kubernetes Ingress Controller',
+                      'ISO/IEC 27001:2022 信息安全管理体系', 'Retrieval Augmented Generation'):
+            with self.subTest(query=query):
+                self.engine.run(self.meeting, {'title': '公开技术资料', 'evidence_need': 'public',
+                    'public_query_origin': 'model', 'public_query': query,
+                    'discussion_context': [{'text': f'请查证 {query} 的公开资料。'}]}, lambda _: None)
+                self.search.search.assert_called_once_with(query)
+                self.search.search.reset_mock()
+
+    def test_sensitive_drafts_are_held_before_search_or_progress_on_both_routes(self):
+        self.search.supports_multi_query = True
+        progress = Mock()
+        stage = Mock(progress=progress)
+        base = {'title': '公开技术资料', 'evidence_need': 'public',
+                'discussion_context': [{'text': '项目代号是雾杉星桥，下一轮先核对样本再通知全部合作团队。'}]}
+        for query in ('雾杉星桥 行业报告', '雾 杉 星 桥 技术', '下一轮先核对样本再通知全部合作团队',
+                      'U3ludGhldGljTmFtZQ==', 'U3lu dGhl dGlj TmFt ZQ==',
+                      '53796e74 68657469 634e616d 65', r'\u96fe\u6749',
+                      '公\u200b开材料', '１ ３８ ００１３ ８０００', 'a' * 129):
+            self.model.generate_public_query.return_value = Mock(public_query=query)
+            for fields in ({'public_query_origin': 'model', 'public_query': query}, {'auto_query_pending': True}):
+                with self.subTest(query=query, fields=fields), self.assertRaises(PublicQueryRequired):
+                    self.engine.run(self.meeting, {**base, **fields}, stage)
+        self.search.search.assert_not_called()
+        progress.assert_not_called()

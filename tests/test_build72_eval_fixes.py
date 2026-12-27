@@ -20,7 +20,6 @@ from live.workbench_contracts import (
     MeetingPermissions,
     NewMeeting,
     NewQuestion,
-    QuestionAction,
     RecordingStart,
     Utterance,
 )
@@ -493,10 +492,6 @@ class Build72EvalFixesTest(unittest.TestCase):
                 }
             ),
         )
-        question, = self.wb.snapshot(self.owner, mid)["questions"]
-        self.wb.action(self.owner, question["id"], QuestionAction(
-            expected_version=question["version"], action="approve",
-            public_query="数据治理 指标官方口径 定义与管理 方法"))
         work = self.wb.claim(self.agent)
         quote = "指标统一口径需明确业务归口部门、计算逻辑、更新周期与版本变更审批流程。"
         items = [
