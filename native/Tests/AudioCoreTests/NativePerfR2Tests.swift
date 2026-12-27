@@ -8,6 +8,7 @@ private final class SyntheticLoopbackHTTPServer: @unchecked Sendable {
     struct ResponsePlan: Sendable {
         var data: Data
         var statusCode: Int = 200
+        var redirect: String?
         var supportRange: Bool = true
         var force200IgnoringRange: Bool = false
         var chunkSize: Int = 32_768
@@ -158,6 +159,11 @@ private final class SyntheticLoopbackHTTPServer: @unchecked Sendable {
         lock.unlock()
 
         let plan = handler(path, rangeHeader, idx)
+        if let redirect = plan.redirect {
+            let hdr = "HTTP/1.1 302 Found\r\nLocation: \(redirect)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = writeAll(clientFD, Data(hdr.utf8))
+            return
+        }
         if plan.statusCode != 200 && plan.statusCode != 206 {
             let hdr = "HTTP/1.1 \(plan.statusCode) Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             _ = writeAll(clientFD, Data(hdr.utf8))
@@ -286,6 +292,62 @@ final class NativePerfR2Tests: XCTestCase {
             offset = end
         }
         XCTAssertEqual(actual, expected)
+    }
+
+    func testModelRedirectsRequireApprovedHTTPSHostsAndValidateFinalURL() throws {
+        let origin = URL(string: "https://hf-mirror.com/sample")!
+        for target in [
+            "https://huggingface.co/sample",
+            "https://cdn-lfs-cn-1.modelscope.cn/file",
+            "https://us.gcp.cdn.hf.co/file?part=1",
+            "https://cas-bridge.xethub.hf.co:443/file",
+        ] {
+            XCTAssertTrue(ModelDownloadDelegate.allowsRedirect(to: URL(string: target)), target)
+        }
+        var withUser = try XCTUnwrap(URLComponents(url: origin, resolvingAgainstBaseURL: false))
+        withUser.user = "fixture"
+        XCTAssertFalse(ModelDownloadDelegate.allowsRedirect(to: try XCTUnwrap(withUser.url)))
+        for target in [
+            "https://127.0.0.1/file", "https://[::1]/file", "https://192.168.1.1/file",
+            "http://huggingface.co/file", "https://huggingface.co:8080/file",
+            "https://huggingface.co.example.invalid/file",
+        ] {
+            let url = try XCTUnwrap(URL(string: target))
+            XCTAssertFalse(ModelDownloadDelegate.allowsRedirect(to: url), target)
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            XCTAssertFalse(ModelDownloadDelegate.allowsResponse(response, requested: origin), target)
+        }
+    }
+
+    func testModelProbesAndDownloadsRejectUnapprovedRedirectsBeforeFollowing() async throws {
+        guard QwenModelManager.isAppleSilicon else { throw XCTSkip("Requires Apple Silicon") }
+        let store = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: store) }
+        let payload = Data("synthetic".utf8)
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let spec = QwenModelFileSpec(name: "sample.bin", bytes: Int64(payload.count), sha256: digest)
+        let destination = try SyntheticLoopbackHTTPServer { _, _, _ in .init(data: payload) }
+        defer { destination.stop() }
+        let redirect = try SyntheticLoopbackHTTPServer { _, _, _ in
+            .init(data: Data(), redirect: destination.baseURLString + "/sample.bin")
+        }
+        defer { redirect.stop() }
+        let unavailable = try SyntheticLoopbackHTTPServer { _, _, _ in .init(data: Data(), statusCode: 503) }
+        defer { unavailable.stop() }
+
+        // Two sources exercise the range probe before the full file transfer.
+        let manager = QwenModelManager(storageDirectory: store, files: [spec], sources: [
+            QwenDownloadSource(id: "a", label: "A", baseURL: redirect.baseURLString),
+            QwenDownloadSource(id: "b", label: "B", baseURL: unavailable.baseURLString),
+        ], cacheRootsOverride: [])
+        do {
+            _ = try await manager.downloadAndInstall(minimumFreeBytes: 0)
+            XCTFail("A redirect to an unapproved host must not install even matching bytes")
+        } catch QwenModelError.networkFailure {}
+        XCTAssertTrue(redirect.snapshotRanges().contains("bytes=0-0"))
+        XCTAssertTrue(redirect.snapshotRanges().contains(nil))
+        XCTAssertTrue(destination.snapshotRanges().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.appendingPathComponent(spec.name).path))
     }
 
     func testQwenModelManagerChunkedResumeDisconnectCancelAndErrorGates() async throws {

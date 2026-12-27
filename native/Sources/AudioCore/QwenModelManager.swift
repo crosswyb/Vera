@@ -848,7 +848,7 @@ public actor QwenModelManager {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 2.5
         config.timeoutIntervalForResource = 2.5
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config, delegate: ModelDownloadDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         return await withTaskGroup(of: (Int, Double).self) { group in
@@ -865,7 +865,9 @@ public actor QwenModelManager {
                     let t0 = ContinuousClock.now
                     do {
                         let (_, resp) = try await session.data(for: req)
-                        if let http = resp as? HTTPURLResponse, (200...206).contains(http.statusCode) {
+                        if let http = resp as? HTTPURLResponse,
+                           ModelDownloadDelegate.allowsResponse(http, requested: url),
+                           (200...206).contains(http.statusCode) {
                             if let spec = probeSpec,
                                let remoteTotal = parseExpectedTotalBytes(statusCode: http.statusCode, headers: http.allHeaderFields),
                                remoteTotal != spec.bytes {
