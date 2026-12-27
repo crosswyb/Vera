@@ -561,13 +561,20 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
         (mdir1 / "artifact.txt").write_text("synthetic", encoding="utf-8")
 
         in_rmtree = threading.Event()
-        release_rmtree = threading.Event()
-        writer_wait_ms = []
         orig_rmtree = shutil.rmtree
+        trigger_sql = "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_wb_seg_meta_del_v5'"
 
         def slow_rmtree(path, *args, **kwargs):
             in_rmtree.set()
-            release_rmtree.wait(timeout=5.0)
+            try:
+                writer.result(timeout=5.0)
+            except TimeoutError:
+                self.fail("Concurrent writer could not finish while rmtree was in progress")
+            # An independent reader must see both commits before the purge can repair the trigger.
+            with store.read_transaction() as db:
+                self.assertEqual(store._get(db, "wb_meeting", m1["id"])["state"], "deleting")
+                self.assertEqual(store._get(db, "wb_r6_probe", "del_ping"), {"ok": True})
+                self.assertIsNone(db.execute(trigger_sql).fetchone())
             time.sleep(0.3)
             return orig_rmtree(path, *args, **kwargs)
 
@@ -575,24 +582,31 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
             self.assertTrue(in_rmtree.wait(timeout=3.0))
             t0 = time.perf_counter()
             with store.transaction() as db:
+                acquired = time.perf_counter()
                 store._put(db, "wb_r6_probe", "del_ping", {"ok": True})
-                # Simulate a downgrade after path validation, before the purge.
+                written = time.perf_counter()
+            committed = time.perf_counter()
+            # The 100ms budget includes checkout, lock acquisition, write and commit.
+            # Inject schema drift in a separate transaction in the same file-cleanup window.
+            with store.transaction() as db:
                 db.execute("DROP TRIGGER trg_wb_seg_meta_del_v5")
-            writer_wait_ms.append((time.perf_counter() - t0) * 1000.0)
-            release_rmtree.set()
+            return t0, acquired, written, committed
 
-        with patch("live.workbench.shutil.rmtree", side_effect=slow_rmtree):
-            wt = threading.Thread(target=concurrent_writer)
-            wt.start()
-            res = wb.delete_meeting(owner, m1["id"], m1["id"])
-            wt.join(timeout=5.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(concurrent_writer)
+            with patch("live.workbench.shutil.rmtree", side_effect=slow_rmtree) as remove:
+                res = wb.delete_meeting(owner, m1["id"], m1["id"])
+        remove.assert_called_once_with(mdir1)
         self.assertTrue(res["deleted"])
-        self.assertLess(writer_wait_ms[0], 100.0)
+        t0, acquired, written, committed = writer.result()
+        self.assertLess(
+            (committed - t0) * 1000.0, 100.0,
+            f"rmtree concurrent write: checkout/lock {(acquired - t0) * 1000:.1f}ms, "
+            f"put {(written - acquired) * 1000:.1f}ms, commit/release {(committed - written) * 1000:.1f}ms",
+        )
         self.assertFalse(mdir1.exists())
         with store.read_transaction() as db:
-            definition = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_wb_seg_meta_del_v5'"
-            ).fetchone()
+            definition = db.execute(trigger_sql).fetchone()
             self.assertIsNotNone(definition)
             self.assertEqual(definition[0], store.WB_META_DELETE_TRIGGERS["trg_wb_seg_meta_del_v5"])
 
