@@ -168,7 +168,38 @@ struct NativePerfR7QwenBatchSmoke {
         return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").filter { !$0.isEmpty }.count
     }
 
+    private static func verifyLongPauses() throws {
+        // Six turns separated by 1.2s of near silence. Preserve leading/trailing
+        // silence and the short pause inside each turn without creating extra rows.
+        let rate = 1_000
+        var pcm = [Int16](repeating: 0, count: 500)
+        for i in 0..<6 {
+            let level = Int16(i.isMultiple(of: 2) ? 4_000 : -5_000)
+            pcm += [Int16](repeating: level, count: 3_000)
+            pcm += [Int16](repeating: 0, count: 480)
+            pcm += [Int16](repeating: level, count: 3_320)
+            pcm += [Int16](repeating: 12, count: 1_200)
+        }
+        pcm.append(contentsOf: [0, 0, 0])
+        for strideSize in [137, 4_096, pcm.count] {
+            var chunker = LocalQuietValleyChunker(rate: rate)
+            var chunks: [[Int16]] = []
+            for start in stride(from: 0, to: pcm.count, by: strideSize) {
+                chunker.append(Array(pcm[start..<min(pcm.count, start + strideSize)]))
+                while let chunk = chunker.popChunkIfReady(expectedTotalFrames: pcm.count) {
+                    chunks.append(chunk)
+                }
+            }
+            chunks += chunker.finish()
+            try require(chunks.map(\.count) == [7_900, 8_000, 8_000, 8_000, 8_000, 8_603],
+                        "Long pause boundaries or final tail lost: \(chunks.map(\.count))")
+            try require(chunks.flatMap { $0 } == pcm && chunker.sentFrames == pcm.count,
+                        "Pause splitting dropped, duplicated or reordered samples")
+        }
+    }
+
     static func main() async throws {
+        try verifyLongPauses()
         // 1. VERA_QWEN_BATCH_SIZE parsing & clamping (1..4, garbage -> default 4)
         let envCases: [([String: String], Int)] = [
             ([:], 4),
@@ -309,6 +340,27 @@ struct NativePerfR7QwenBatchSmoke {
         try require(hugeFinals.count == 16 && ftHuge.lastQwenBatchCallCount == 4 && ftHuge.lastQwenBatchFallbackCount == 0,
                     "16-chunk batching mismatch: finals=\(hugeFinals.count) batches=\(ftHuge.lastQwenBatchCallCount)")
         try require(hugeEvents.last?.audioEndMS == 400_000, "16-chunk final progress mismatch")
+
+        // Validate actual decoder timestamps, including pauses within the final batch.
+        let turnsURL = root.appendingPathComponent("turns.wav")
+        let turn = [Int16](repeating: 3_000, count: 6 * SpeechPCM.rate)
+        let gap = [Int16](repeating: 0, count: SpeechPCM.rate)
+        let turnsPCM = Array(repeating: turn + gap, count: 6).flatMap { $0 }
+        try SpeechPCM.wav(turnsPCM).write(to: turnsURL)
+        for batch in [1, 4] {
+            let client = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root)
+            let file = FileTranscription(qwenClient: client, qwenInstalledOverride: true, qwenBatchSizeOverride: batch)
+            var events: [AudioEvent] = []
+            file.onEvent = { events.append($0) }
+            try await file.run(url: turnsURL, meetingID: "r7-smoke", epoch: "turns", speech: speechCfg)
+            await client.shutdown()
+            let finals = events.filter { $0.type == "transcript.final" }
+            let boundaries = [0, 6_500, 13_500, 20_500, 27_500, 34_500, 42_000]
+            try require(finals.count == 6 && finals.compactMap(\.audioStartMS) == Array(boundaries.dropLast()) &&
+                        finals.compactMap(\.audioEndMS) == Array(boundaries.dropFirst()) &&
+                        events.last?.type == "import.progress" && events.last?.audioEndMS == boundaries.last,
+                        "Pause timestamps or final progress mismatched at batch \(batch)")
+        }
 
         // Silent chunks still need their own ordered checkpoints. Compare the full
         // resumed event stream and the fractional final second against B=1.

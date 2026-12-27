@@ -446,6 +446,36 @@ private struct SpeakerWindowSmoke {
         precondition(!comp32.rejectedMultiSpeaker && comp32.samples.count == 240 * 1600 && comp32.enrollEligible == false,
                      "32s [8s A + 24s B] must compact 24s exact samples for B matching while blocking enroll_eligible due to 10s prefix mismatch!")
 
+        // Even a small share can contain a second, sustained turn. Keep extracting the
+        // dominant audio but do not enroll or label the entire transcript as that voice.
+        let lateTurn = [UInt16](repeating: 1, count: 270) + [UInt16](repeating: 2, count: 50)
+        let late = summarizeMaskWindow(smoothedMasks: lateTurn, loStep: 0, hiStep: lateTurn.count)
+        let lateClip = compactDominantSpeech(samples16k: longHandoff[...], summary: late, ambientNoiseRMS: 0.0005)
+        precondition(lateClip.samples.count == 270 * 1600 && !lateClip.enrollEligible,
+                     "A later speaker outside the 10s prefix must prevent enrollment of the mixed segment")
+
+        precondition(sum32.hasSecondaryTurn && late.hasSecondaryTurn)
+        let exchange = [UInt16](repeating: 1, count: 60) + [UInt16](repeating: 2, count: 15)
+            + [UInt16](repeating: 1, count: 60)
+        precondition(summarizeMaskWindow(smoothedMasks: exchange, loStep: 0, hiStep: exchange.count).hasSecondaryTurn)
+        // No secondary turn if other slots only flicker, overlap, or alternate too briefly.
+        var flicker = exchange
+        for separator: UInt16 in [0, 1, 3, 4] {
+            flicker[67] = separator
+            flicker[90] = 2
+            precondition(!summarizeMaskWindow(smoothedMasks: flicker, loStep: 0, hiStep: flicker.count).hasSecondaryTurn)
+        }
+
+        // A pause within a reply is not another handoff. Never credit silence
+        // or bridge across an actual voice change, overlap, or a long gap.
+        for separator: [UInt16] in [[0, 0, 0], [1], [3], [4], [0, 0, 0, 0, 0, 0]] {
+            let masks = [UInt16](repeating: 1, count: 80) + [UInt16](repeating: 2, count: 8)
+                + separator + [UInt16](repeating: 2, count: 9)
+            let reply = summarizeMaskWindow(smoothedMasks: masks, loStep: 0, hiStep: masks.count)
+            precondition(reply.hasSecondaryTurn == (separator.count == 3),
+                         "A 300ms pause inside a 1.7s reply must not make the other voice disappear")
+        }
+
         // Non-contiguous 20-step dominant speech (10 steps + gap + 10 steps) must preserve exact 32,000 samples (2.0s)!
         let masksGap = Array(repeating: UInt16(1), count: 10) + Array(repeating: UInt16(0), count: 5) + Array(repeating: UInt16(1), count: 10)
         let sumGap = summarizeMaskWindow(smoothedMasks: masksGap, loStep: 0, hiStep: 25)

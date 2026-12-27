@@ -632,6 +632,33 @@ struct MaskWindowSummary {
     let dominantSlotShare: Double
     let windowMasks: [UInt16]
 
+    // A majority voice can be extracted from an alternating conversation, but
+    // assigning the whole transcript to that voice would misattribute replies.
+    // Use the same 1.5s minimum as clustering, in smoothed 100ms solo steps.
+    var hasSecondaryTurn: Bool {
+        let minimumSteps = 15
+        guard singleSpeakerSteps - dominantSlotSteps >= minimumSteps, let dominantSlot else { return false }
+        var previous: UInt16 = 0
+        var soloSteps = 0
+        var quietSteps = 0
+        for mask in windowMasks {
+            // Bridge at most 500ms of silence within a reply, without counting it as speech.
+            if mask == 0 {
+                quietSteps += 1
+                continue
+            }
+            if mask.nonzeroBitCount == 1 && mask.trailingZeroBitCount != dominantSlot {
+                soloSteps = mask == previous && quietSteps <= 5 ? soloSteps + 1 : 1
+                if soloSteps >= minimumSteps { return true }
+            } else {
+                soloSteps = 0
+            }
+            previous = mask
+            quietSteps = 0
+        }
+        return false
+    }
+
     static let empty = MaskWindowSummary(
         activeSteps: 0,
         overlapSteps: 0,
@@ -882,7 +909,8 @@ func compactDominantSpeech(
     // Permanent .vsc enrollment eligibility requires positive LS-EEND single-speaker proof
     // across BOTH the full window and its first 10 seconds (matching enroll_profile's 10s cap).
     var enrollEligible = false
-    if summary.overlapFraction < 0.25 &&
+    if !summary.hasSecondaryTurn &&
+       summary.overlapFraction < 0.25 &&
        summary.singleSpeakerSteps >= 10 &&
        summary.dominantSlotShare >= 0.75,
        let fullDomSlot = summary.dominantSlot {
@@ -3269,8 +3297,9 @@ private func handleAnalyzeFile(_ data: Data) throws {
                 return
             }
             let summary = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: seg.start_ms, endMS: seg.end_ms)
-            if summary.overlapFraction >= 0.35 {
-                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
+            let overlaps = summary.overlapFraction >= 0.35
+            if overlaps || summary.hasSecondaryTurn {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: overlaps ? "overlap" : "unresolved", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
                 return
             }
             let samples: [Float]
@@ -3616,7 +3645,8 @@ private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?) 
         hiStep: cutStepOffset + cutStepCount
     )
 
-    if cutSummary.overlapFraction >= 0.25 || (cutSummary.singleSpeakerSteps >= 4 && cutSummary.dominantSlotShare < 0.75) {
+    if cutSummary.hasSecondaryTurn || cutSummary.overlapFraction >= 0.25 ||
+       (cutSummary.singleSpeakerSteps >= 4 && cutSummary.dominantSlotShare < 0.75) {
         throw WorkerEngineError.invalidRequest("multi_speaker_segment")
     }
     let compacted = compactDominantSpeech(samples16k: cutSamples, summary: cutSummary, ambientNoiseRMS: ambientNoise)
@@ -4714,7 +4744,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
             } else if let samples, !samples.isEmpty {
                 let slice = samples[samples.startIndex..<samples.endIndex]
                 let compacted = compactDominantSpeech(samples16k: slice, summary: summary, ambientNoiseRMS: ambientNoise)
-                if compacted.rejectedMultiSpeaker {
+                if compacted.rejectedMultiSpeaker || summary.hasSecondaryTurn {
                     if let slot = dominantSlot {
                         lastSlotGroup[slot] = nil
                     }

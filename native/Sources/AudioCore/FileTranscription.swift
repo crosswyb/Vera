@@ -81,6 +81,8 @@ enum QwenTempWAV {
 }
 
 struct LocalQuietValleyChunker {
+    private let rate: Int
+    static let silenceThreshold = 24
     let minFrames: Int
     let maxFrames: Int
     let windowFrames: Int
@@ -89,6 +91,7 @@ struct LocalQuietValleyChunker {
     private(set) var sentFrames = 0
 
     init(rate: Int = SpeechPCM.rate, minSeconds: Int = 22, maxSeconds: Int = 30) {
+        self.rate = rate
         self.minFrames = max(rate * 4, minSeconds * rate)
         self.maxFrames = max(self.minFrames + rate * 2, maxSeconds * rate)
         self.windowFrames = max(160, rate / 10)
@@ -100,6 +103,43 @@ struct LocalQuietValleyChunker {
         buffer.append(contentsOf: samples)
     }
 
+    // Prefer a real pause over assigning several turns to a single transcript row.
+    // Bound lookahead so decoder buffer sizes cannot move the cut. The 3s floor
+    // keeps even a six-hour file below the 8,000-segment analysis limit.
+    private func longPauseCut() -> Int? {
+        let limit = min(buffer.count, maxFrames + tailMergeFrames)
+        let minimumChunk = 3 * rate
+        guard limit >= 2 * minimumChunk else { return nil }
+        let minimumSignal = rate * 3 / 2
+        var signalFrames = 0
+        var quietFrames = 0
+        var candidate: Int?
+        for i in 0..<limit {
+            if abs(Int(buffer[i])) < Self.silenceThreshold {
+                quietFrames += 1
+                continue
+            }
+            if candidate == nil, quietFrames >= rate, signalFrames >= minimumSignal {
+                let midpoint = i - (quietFrames + 1) / 2
+                if midpoint >= minimumChunk && midpoint <= limit - minimumChunk {
+                    candidate = midpoint
+                    signalFrames = 0
+                }
+            }
+            quietFrames = 0
+            signalFrames += 1
+            if let candidate, signalFrames >= minimumSignal { return candidate }
+        }
+        return nil
+    }
+
+    private mutating func takeChunk(_ count: Int) -> [Int16] {
+        let chunk = Array(buffer.prefix(count))
+        buffer.removeFirst(count)
+        sentFrames += count
+        return chunk
+    }
+
     mutating func popChunkIfReady(expectedTotalFrames: Int? = nil) -> [Int16]? {
         guard buffer.count > maxFrames + tailMergeFrames else { return nil }
         if let expectedTotalFrames {
@@ -108,6 +148,7 @@ struct LocalQuietValleyChunker {
                 return nil
             }
         }
+        if let cut = longPauseCut() { return takeChunk(cut) }
         let searchStart = minFrames
         let searchLimit = max(searchStart, min(buffer.count, maxFrames) - windowFrames)
         let cut: Int
@@ -134,10 +175,7 @@ struct LocalQuietValleyChunker {
             }
             cut = min(buffer.count, bestStart + windowFrames / 2)
         }
-        let chunk = Array(buffer[0..<cut])
-        buffer.removeFirst(cut)
-        sentFrames += chunk.count
-        return chunk
+        return takeChunk(cut)
     }
 
     mutating func finish() -> [[Int16]] {
@@ -148,6 +186,9 @@ struct LocalQuietValleyChunker {
             } else {
                 break
             }
+        }
+        while let cut = longPauseCut() {
+            chunks.append(takeChunk(cut))
         }
         if !buffer.isEmpty {
             let tail = buffer
@@ -1022,7 +1063,7 @@ public final class FileTranscription {
             }
             let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
             let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
-            let isSilent = samples.allSatisfy { abs(Int($0)) < 24 }
+            let isSilent = samples.allSatisfy { abs(Int($0)) < LocalQuietValleyChunker.silenceThreshold }
             let item = PendingQwenChunk(samples: samples, startMS: start, endMS: end, isSilent: isSilent)
 
             if isSilent && pendingBatch.isEmpty {
