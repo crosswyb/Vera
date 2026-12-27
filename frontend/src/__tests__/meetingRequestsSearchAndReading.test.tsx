@@ -6,11 +6,12 @@ import {
   it,
   vi,
 } from 'vitest'
-import { act, fireEvent, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { toast } from '../components/liquid-glass/glass-toast'
 import type { TranscriptReading } from '../lib/types'
 import {
   alpha,
+  beta,
   deferred,
   dirty,
   mount,
@@ -42,6 +43,195 @@ vi.mock('../components/liquid-glass/glass-dialog', () => ({
 
 beforeEach(setupMeetingRequestTimers)
 afterEach(teardownMeetingRequestEnv)
+
+describe('top bar search boundaries', () => {
+  const hitPage = {
+    segments: [{ segment_id: 's', text: '合成补记终稿', source: 'manual' }],
+    segment_total: 1, questions: [], question_total: 0,
+  }
+  const libraryInput = () => screen.getByLabelText('搜索会议或资料')
+  const meetingInput = () => screen.getByLabelText('搜索本场转写或查证问题')
+  const main = () => within(screen.getByRole('main'))
+  const searchRequests = () => vi.mocked(fetch).mock.calls
+    .map(([path]) => String(path))
+    .filter(path => path.includes('/search?'))
+
+  async function openFiles() {
+    const pending = deferred()
+    const { refreshes } = mount(Promise.resolve(Response.json(snapshot())), pending,
+      '&segment_offset=0&question_offset=0')
+    await screen.findByText('阅读纪要')
+    return { pending, refreshes }
+  }
+
+  async function typeSearch(input: HTMLElement, value: string) {
+    await act(async () => { fireEvent.input(input, { target: { value } }) })
+  }
+
+  async function searchInMeeting() {
+    await typeSearch(meetingInput(), '合成补记终稿')
+    act(() => vi.advanceTimersByTime(200))
+    expect(searchRequests()).toEqual([
+      expect.stringContaining('/meetings/a/search?q=' + encodeURIComponent('合成补记终稿')),
+    ])
+  }
+
+  it('restores independent meeting-title and materials filters', async () => {
+    await openFiles()
+    fireEvent.click(screen.getByLabelText('返回全部会议'))
+    await typeSearch(libraryInput(), '甲')
+    expect(main().queryByText(beta.title)).toBeNull()
+    fireEvent.click(screen.getByTitle('全部资料'))
+    await screen.findByRole('heading', { name: '全部资料' })
+    expect(libraryInput()).toHaveValue('')
+    await typeSearch(libraryInput(), '合成资料')
+    fireEvent.click(screen.getByTitle('全部会议'))
+    expect(libraryInput()).toHaveValue('甲')
+    expect(main().getByText(alpha.title)).toBeVisible()
+    expect(main().queryByText(beta.title)).toBeNull()
+    fireEvent.click(screen.getByTitle('全部资料'))
+    expect(libraryInput()).toHaveValue('合成资料')
+  })
+
+  it('does not search a transcript for the title filter and restores that filter on top bar return', async () => {
+    const { refreshes } = await openFiles()
+    fireEvent.click(screen.getByLabelText('返回全部会议'))
+    await typeSearch(libraryInput(), '甲')
+    fireEvent.click(main().getByText(alpha.title))
+    await waitFor(() => expect(refreshes).toHaveLength(1))
+    await refreshes[0].send(snapshot())
+    act(() => vi.advanceTimersByTime(200))
+    expect(searchRequests()).toHaveLength(0)
+    expect(meetingInput()).toHaveValue('')
+    await searchInMeeting()
+    fireEvent.click(screen.getByLabelText('返回全部会议'))
+    expect(libraryInput()).toHaveValue('甲')
+    expect(main().getByText(alpha.title)).toBeVisible()
+    expect(main().queryByText(beta.title)).toBeNull()
+  })
+
+  it('returns from a transcript via the sidebar without hiding meetings or reviving a late result', async () => {
+    const { pending } = await openFiles()
+    await searchInMeeting()
+    fireEvent.click(screen.getByTitle('全部会议'))
+    await pending.send(hitPage)
+    expect(libraryInput()).toHaveValue('')
+    expect(main().getByText(alpha.title)).toBeVisible()
+    expect(main().getByText(beta.title)).toBeVisible()
+    expect(screen.queryByText('合成补记终稿')).toBeNull()
+  })
+
+  it('keeps a query within a meeting but never replays it in another meeting or on history back', async () => {
+    const { refreshes } = await openFiles()
+    await searchInMeeting()
+    navigate('#meeting/a?view=transcript')
+    expect(meetingInput()).toHaveValue('合成补记终稿')
+    navigate('#meeting/b?view=files')
+    await waitFor(() => expect(refreshes).toHaveLength(1))
+    await refreshes[0].send(snapshot(beta))
+    act(() => vi.advanceTimersByTime(200))
+    expect(searchRequests()).toHaveLength(1)
+    expect(meetingInput()).toHaveValue('')
+    window.history.replaceState(null, '', '#meeting/a?view=files')
+    fireEvent(window, new PopStateEvent('popstate'))
+    await waitFor(() => expect(refreshes).toHaveLength(2))
+    await refreshes[1].send(snapshot())
+    act(() => vi.advanceTimersByTime(200))
+    expect(meetingInput()).toHaveValue('')
+    expect(searchRequests()).toHaveLength(1)
+  })
+
+  it('finishes an in-flight search after switching tabs in the same meeting', async () => {
+    const { pending } = await openFiles()
+    await searchInMeeting()
+    expect(screen.getByText('正在检索本场会议…')).toBeVisible()
+    const transcript = within(screen.getByLabelText('会议内容')).getByRole('radio', { name: '实时转写 0' })
+    fireEvent.mouseDown(transcript)
+    fireEvent.click(transcript)
+    expect(transcript).toHaveAttribute('aria-checked', 'true')
+    await pending.send(hitPage)
+    fireEvent.focus(meetingInput())
+    expect(screen.queryByText('正在检索本场会议…')).toBeNull()
+    expect(screen.getByText('合成补记终稿')).toBeVisible()
+    expect(searchRequests()).toHaveLength(1)
+  })
+
+  it('does not replay the first page over an append when Enter beats the debounce', async () => {
+    mount()
+    await screen.findByText('阅读纪要')
+    const append = deferred()
+    const fetcher = vi.mocked(fetch)
+    const original = fetcher.getMockImplementation()!
+    fetcher.mockImplementation((path, opts) => {
+      if (!String(path).includes('/search?')) return original(path, opts)
+      if (String(path).includes('&segment_offset=1&')) return append.response
+      return Promise.resolve(Response.json({ ...hitPage, segment_total: 2, more_segments: true }))
+    })
+    await typeSearch(meetingInput(), '合成补记')
+    await act(async () => { fireEvent.keyDown(meetingInput(), { key: 'Enter' }) })
+    fireEvent.click(screen.getByText('加载更多'))
+    act(() => vi.advanceTimersByTime(200))
+    await append.send({
+      segments: [{ segment_id: 's2', text: '合成补记续页', source: 'manual' }],
+      segment_total: 2, questions: [], question_total: 0,
+    })
+    expect(searchRequests().map(path => new URL(path, window.location.href).searchParams.get('segment_offset')))
+      .toEqual(['0', '1'])
+    expect(screen.getByText('合成补记终稿')).toBeVisible()
+    expect(screen.getByText('合成补记续页')).toBeVisible()
+  })
+
+  it('cancels a pending search when two hash changes leave and return before the next render', async () => {
+    await openFiles()
+    await typeSearch(meetingInput(), '合成补记终稿')
+    act(() => {
+      navigate('#meeting/b?view=files')
+      navigate('#meeting/a?view=files')
+    })
+    act(() => vi.advanceTimersByTime(200))
+    expect(searchRequests()).toHaveLength(0)
+    expect(meetingInput()).toHaveValue('')
+  })
+
+  it('ignores an old search denial after a batched round-trip through the library', async () => {
+    const { pending } = await openFiles()
+    await searchInMeeting()
+    act(() => {
+      navigate('#meetings')
+      navigate('#meeting/a?view=files')
+    })
+    await pending.send({}, 401)
+    expect(screen.queryByLabelText('工作区访问码')).toBeNull()
+    expect(meetingInput()).toHaveValue('')
+    expect(screen.getByText('阅读纪要')).toBeVisible()
+  })
+
+  it('does not replay a query from a previous login in the same meeting', async () => {
+    const { refreshes } = await openFiles()
+    await searchInMeeting()
+    fireEvent.keyDown(meetingInput(), { key: 'Enter' })
+    const questions = within(screen.getByLabelText('结果类型')).getByRole('radio', { name: '查证问题 0' })
+    fireEvent.click(questions)
+    expect(questions).toHaveAttribute('aria-checked', 'true')
+    const beforeLogout = searchRequests()
+    dirty()
+    await waitFor(() => expect(refreshes).toHaveLength(1))
+    await refreshes[0].send({}, 401)
+    fireEvent.change(await screen.findByLabelText('工作区访问码'), { target: { value: 'second-synthetic' } })
+    fireEvent.click(screen.getByText('进入工作区'))
+    await waitFor(() => expect(refreshes).toHaveLength(2))
+    await refreshes[1].send(snapshot())
+    act(() => vi.advanceTimersByTime(200))
+    expect(searchRequests()).toEqual(beforeLogout)
+    expect(meetingInput()).toHaveValue('')
+    expect(screen.queryByText('本场搜索')).toBeNull()
+    expect(screen.getByText('阅读纪要')).toBeVisible()
+    await typeSearch(meetingInput(), '新检索词')
+    fireEvent.keyDown(meetingInput(), { key: 'Enter' })
+    expect(within(screen.getByLabelText('结果类型')).getByRole('radio', { name: '全部 0' }))
+      .toHaveAttribute('aria-checked', 'true')
+  })
+})
 
 it('projects search hits through the current authorized meeting, including pending, changed and missing cards', async () => {
   const card = { id: 'test-card', title: '示例现题', state: 'completed', meeting_id: 'a',

@@ -1,5 +1,5 @@
 import {registerNewSpeakerConsent,type NewSpeakerMode} from './components/meeting/speakerLiveConsent'
-import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { GlassStyles } from './components/liquid-glass'
 import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
@@ -96,6 +96,7 @@ import {
   type BackgroundLiveMeetingInfo,
 } from './lib/navigation'
 import { useNativeState } from './hooks/useNativeState'
+import { useScopedSearch } from './hooks/useScopedSearch'
 import type {
   AuditPromoteContext,
   AudioSourceKind,
@@ -850,8 +851,8 @@ export function App() {
   // Search state (scoped by meetingId)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const searchSeqRef = useRef(0)
-  const [searchQuery, setSearchQuery] = useState('')
-  const deferredSearchQuery = useDeferredValue(searchQuery)
+  const { searchQuery, deferredSearchQuery, setSearchQuery, clearMeetingQuery } =
+    useScopedSearch(route, activeMeetingId, authGeneration)
   const [meetingSearchOpen, setMeetingSearchOpen] = useState(false)
   const [fullSearchOpen, setFullSearchOpen] = useState(false)
   const [searchFilter, setSearchFilter] = useState<SearchFilterKind>('all')
@@ -862,6 +863,14 @@ export function App() {
     result: MeetingSearchResult
   } | null>(null)
   const [meetingSearchLoading, setMeetingSearchLoading] = useState(false)
+
+  // A new meeting or login must open its own content, even if the previous
+  // session expired with the full results pane covering the transcript.
+  useLayoutEffect(() => {
+    setFullSearchOpen(false)
+    setMeetingSearchOpen(false)
+    setSearchFilter('all')
+  }, [activeMeetingId, route, authGeneration])
 
   // Dialog states
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
@@ -1126,6 +1135,18 @@ export function App() {
   const homeMeetingsRef = useRef<MeetingRecord[]>([])
   homeMeetingsRef.current = home?.meetings ?? []
 
+  // Two history events may leave and re-enter the same meeting before React
+  // renders. Retire the old request on the first departure, including late 401s.
+  const leaveMeetingSearch = useCallback((nextRoute: RouteKind, nextId?: string) => {
+    if (routeRef.current !== 'meeting' ||
+        (nextRoute === 'meeting' && nextId === activeMeetingIdRef.current)) return
+    searchSeqRef.current += 1
+    clearMeetingQuery()
+    setSearchFilter('all')
+    setMeetingSearch(null)
+    setMeetingSearchLoading(false)
+  }, [clearMeetingQuery])
+
   const navigateTo = useCallback(
     (
       nextRoute: RouteKind,
@@ -1152,7 +1173,7 @@ export function App() {
         setSwitchPendingId(idOrSub)
         return
       }
-      searchSeqRef.current += 1
+      leaveMeetingSearch(nextRoute, idOrSub)
       setFullSearchOpen(false)
       setMeetingSearchOpen(false)
       if (
@@ -1223,7 +1244,7 @@ export function App() {
         }
       }
     },
-    [],
+    [leaveMeetingSearch],
   )
 
   /**
@@ -1298,6 +1319,7 @@ export function App() {
   useEffect(() => {
     const applyParsedRoute = () => {
       const parsed = parseHash(window.location.hash)
+      leaveMeetingSearch(parsed.route, parsed.meetingId)
       if (
         bootPrefetchRef.current &&
         (parsed.route !== 'meeting' || parsed.meetingId !== bootPrefetchRef.current.meetingId)
@@ -1321,7 +1343,6 @@ export function App() {
         if (parsed.meetingId && parsed.meetingId !== activeMeetingIdRef.current) {
           activeMeetingIdRef.current = parsed.meetingId
           setActiveMeetingId(parsed.meetingId)
-          searchSeqRef.current += 1
           summaryReqSeqRef.current += 1
           summaryInFlightRef.current = null
           olderRequestRef.current += 1
@@ -1349,7 +1370,7 @@ export function App() {
       window.removeEventListener('hashchange', applyParsedRoute)
       window.removeEventListener('popstate', applyParsedRoute)
     }
-  }, [])
+  }, [leaveMeetingSearch])
 
   // Keyboard shortcut: ⌘K / Ctrl+K -> focus search
   useEffect(() => {
@@ -2442,7 +2463,11 @@ export function App() {
 
   useEffect(() => {
     if (!authed || route !== 'meeting' || !searchQuery.trim()) return
-    const t = window.setTimeout(() => void runMeetingSearch(searchQuery), 180)
+    // Enter can run the first page before the timer fires. Preserve any later append.
+    const scheduled = searchSeqRef.current
+    const t = window.setTimeout(() => {
+      if (scheduled === searchSeqRef.current) void runMeetingSearch(searchQuery)
+    }, 180)
     return () => window.clearTimeout(t)
   }, [authed, route, searchQuery, runMeetingSearch])
 
@@ -3171,7 +3196,6 @@ export function App() {
     retrySnapshot: () => void loadSnapshot(activeMeetingId, true),
     returnToLiveMeeting: (mid: string) => navigateTo('meeting', mid, { skipSwitchCheck: true }),
     meetingTabChange: (tab: MeetingTabKey) => {
-      searchSeqRef.current += 1
       setFullSearchOpen(false)
       setReturnToClaimAudit(false)
       setMeetingTab(tab)
