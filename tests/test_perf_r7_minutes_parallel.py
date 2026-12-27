@@ -374,6 +374,43 @@ class R7MinutesParallelTests(unittest.TestCase):
                 self.assertGreater(track["max_in_flight"], 1)
                 self.assertLessEqual(track["max_in_flight"], workers)
 
+    def test_v1_literal_source_ids_across_batches_with_punctuation_and_long_quotes(self):
+        model = TextModel(None)
+        self.addCleanup(model.close)
+        # Exactly fill one batch, then emit two spans from a different revision.
+        segments = [
+            {"id": "first", "revision": 1, "text": "甲" * 17998},
+            {"id": "legacy", "revision": 2, "text": "！？"},
+            {"id": "tail", "revision": 3, "text": "_" * 159 + "Ⅷ乙"},
+        ]
+        work = {
+            "meeting": {"id": "synthetic", "title": "合成原话"},
+            "segments": segments,
+            "follow_ups": [{"text": "核对末句", "source_refs": [{"segment_id": "tail", "revision": 3}]}],
+        }
+
+        def reply(_system, content, **kwargs):
+            if content.get("batch_index") == 1:
+                self.assertEqual(content["segments"][-1], {"evidence_id": 114, "text": "！？"})
+                self.assertNotIn("follow_up_candidates", content)
+                refs = [114]
+            elif "segments" in content:
+                self.assertEqual(content["follow_up_candidates"][0]["evidence_ranges"], [[115, 116]])
+                self.assertEqual(content["segments"][-1], {"evidence_id": 116, "text": "乙"})
+                refs = [116]
+            else:
+                self.assertEqual([q["evidence_id"] for q in content["source_quotes"]], [113, 114, 115, 116])
+                refs = [116, 114]
+            return {"overview": "合成概述", "topics": [{"text": "末句", "evidence_ids": refs}]}
+
+        for workers in (1, 6):
+            with patch.object(model, "call", new=reply):
+                result = model.summarize({**work, "max_workers": workers})
+            self.assertEqual(result["topics"][0]["source_refs"], [
+                {"segment_id": "tail", "revision": 3, "quote": "乙"},
+                {"segment_id": "legacy", "revision": 2, "quote": "！？"},
+            ])
+
     def test_v1_exact_output_parity_under_adversarial_delays_and_retries(self):
         segs = _synthetic_v1_segments(target_chunks=14)
         base_work = {"meeting": {"id": "m-parity-v1", "title": "合成V1一致"}, "segments": segs}

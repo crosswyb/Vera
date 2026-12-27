@@ -28,13 +28,21 @@ class DetectionBatch:
         return proposal
 
 
+_HAS_ALNUM = re.compile(r'[^\W_]')  # Unicode word characters excluding underscore.
+
+
 def utterance_spans(text, limit):
     """Yield literal spans in transcript order, keeping short utterances intact."""
     for match in re.finditer(r'[^。！？?!\n]+[。！？?!\n]*|[。！？?!]+', text):
-        for start in range(match.start(), match.end(), limit):
-            end = min(start + limit, match.end())
-            if any(c.isalnum() for c in text[start:end]):
-                yield start, end
+        start, stop = match.span()
+        if stop - start <= limit:
+            if _HAS_ALNUM.search(text, start, stop):
+                yield start, stop
+            continue
+        for offset in range(start, stop, limit):
+            end = min(offset + limit, stop)
+            if _HAS_ALNUM.search(text, offset, end):
+                yield offset, end
 
 
 def quote_options(segments, cursor):

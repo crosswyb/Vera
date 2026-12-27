@@ -1502,24 +1502,32 @@ class TextModel:
 
         # Long meetings are mapped in bounded batches, then reduced. The archive
         # retains both audio tracks and every transcript segment.
-        evidence = {}
-        batches, batch, size = [], [], 0
+        # IDs are one-based and contiguous across batches. Keep the literal
+        # quotes and share one immutable identity per utterance. A long meeting
+        # needs full source-ref dictionaries only for the final cited items.
+        quotes = [None]
+        identities = [None]
+        batches = []
+        first, size = 1, 0
         for segment in distinct_utterances(work["segments"]):
-            if batch and size + len(segment["text"]) > 18000:
-                batches.append(batch)
-                batch, size = [], 0
             original = segment["text"]
-            # Include even fragments with no alphanumeric characters in the
-            # bounded source catalog, so older imports remain summarizable.
-            spans = list(utterance_spans(original, 160)) or [(0, min(len(original), 160))]
-            for start, end in spans:
-                evidence_id = len(evidence) + 1
-                evidence[evidence_id] = {"segment_id": segment["id"], "revision": segment["revision"],
-                                         "quote": original[start:end]}
-                batch.append(evidence_id)
+            if first < len(quotes) and size + len(original) > 18000:
+                batches.append(range(first, len(quotes)))
+                first, size = len(quotes), 0
+            start = len(quotes)
+            quotes.extend(original[a:b] for a, b in utterance_spans(original, 160))
+            if len(quotes) == start:
+                # Preserve punctuation-only fragments in older imports.
+                quotes.append(original[:160])
+            identity = (segment["id"], segment["revision"])
+            identities.extend([identity] * (len(quotes) - start))
             size += len(original)
-        if batch:
-            batches.append(batch)
+        if first < len(quotes):
+            batches.append(range(first, len(quotes)))
+
+        def source_ref(ref):
+            segment_id, revision = identities[ref]
+            return {"segment_id": segment_id, "revision": revision, "quote": quotes[ref]}
 
         workers = _resolve_minutes_max_workers(work.get("max_workers"))
         gate = (
@@ -1578,21 +1586,22 @@ class TextModel:
         def review(group):
             cited = {ref for note in group for section in SUMMARY_SECTIONS
                      for item in note[section] for ref in item["evidence_ids"]}
-            visible = {neighbor for ref in cited for neighbor in (ref - 1, ref, ref + 1) if neighbor in evidence}
+            visible = {neighbor for ref in cited for neighbor in (ref - 1, ref, ref + 1)
+                       if 0 < neighbor < len(quotes)}
             return summarize_part(SUMMARY_REVIEW_SYSTEM, {"meeting_title": work["meeting"]["title"],
                 "chunk_notes": group, "source_quotes": [
-                    {"evidence_id": ref, "text": evidence[ref]["quote"]} for ref in sorted(visible)]}, visible,
+                    {"evidence_id": ref, "text": quotes[ref]} for ref in sorted(visible)]}, visible,
                 phase="review")
 
         def _map_batch(batch_pair):
             batch_index, batch = batch_pair
             ids_by_segment = {}
-            for ref in batch:
-                source = evidence[ref]
-                ids_by_segment.setdefault((source["segment_id"], source["revision"]), []).append(ref)
+            if work.get("follow_ups"):
+                for ref in batch:
+                    ids_by_segment.setdefault(identities[ref], []).append(ref)
             content = {"meeting_title": work["meeting"]["title"], "batch_index": batch_index,
                        "batch_count": len(batches), "segments": [
-                           {"evidence_id": ref, "text": evidence[ref]["quote"]} for ref in batch]}
+                           {"evidence_id": ref, "text": quotes[ref]} for ref in batch]}
             follow_ups = []
             for item in work.get("follow_ups", []):
                 spans = [ids_by_segment.get((ref["segment_id"], ref["revision"])) for ref in item["source_refs"]]
@@ -1601,7 +1610,7 @@ class TextModel:
             if follow_ups:
                 content["follow_up_candidates"] = follow_ups
                 content["instruction"] = "按原话核对待办候选，有依据的行动写入actions，保留时间和条件。"
-            return summarize_part(SUMMARY_SYSTEM, content, set(batch), phase="extract")
+            return summarize_part(SUMMARY_SYSTEM, content, batch, phase="extract")
 
         notes = parallel_map_ordered(
             list(enumerate(batches, 1)),
@@ -1638,7 +1647,7 @@ class TextModel:
         draft = notes[0]
         result = {"overview": draft["overview"]}
         for section in SUMMARY_SECTIONS:
-            result[section] = [{"text": item["text"], "source_refs": [evidence[ref] for ref in dict.fromkeys(item["evidence_ids"])]}
+            result[section] = [{"text": item["text"], "source_refs": [source_ref(ref) for ref in dict.fromkeys(item["evidence_ids"])]}
                                for item in draft[section]]
         return validate_summary(result, work["segments"])
 
