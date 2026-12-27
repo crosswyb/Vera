@@ -91,15 +91,26 @@ class TransportRecoveryTest(unittest.TestCase):
 
     def test_sessions_are_reused_per_thread_without_sharing_mutable_sessions(self):
         model = self.model()
-        sessions = {}
-        barrier = threading.Barrier(2)
+        concurrent_barrier = threading.Barrier(2)
+        in_flight = set()
+        in_flight_lock = threading.Lock()
+        round_sessions = [[], []]
 
         def post(session, *_args, **_kwargs):
-            sessions.setdefault(threading.get_ident(), []).append(session)
-            return Response()
+            with in_flight_lock:
+                self.assertNotIn(session, in_flight)
+                in_flight.add(session)
+                is_first_round = len(round_sessions[0]) < 2
+                (round_sessions[0] if is_first_round else round_sessions[1]).append(session)
+            try:
+                if is_first_round:
+                    concurrent_barrier.wait(timeout=2)
+                return Response()
+            finally:
+                with in_flight_lock:
+                    in_flight.discard(session)
 
         def run():
-            barrier.wait(timeout=2)
             model.call("synthetic", {})
             model.call("synthetic", {})
 
@@ -107,12 +118,13 @@ class TransportRecoveryTest(unittest.TestCase):
             futures = [pool.submit(run) for _ in range(2)]
             for future in futures:
                 future.result(timeout=5)
-        pairs = list(sessions.values())
-        self.assertEqual(len(pairs), 2)
-        self.assertIs(pairs[0][0], pairs[0][1])
-        self.assertIs(pairs[1][0], pairs[1][1])
-        self.assertIsNot(pairs[0][0], pairs[1][0])
+        self.assertEqual(len(round_sessions[0]), 2)
+        self.assertIsNot(round_sessions[0][0], round_sessions[0][1])
+        self.assertEqual(len(round_sessions[1]), 2)
+        self.assertTrue(set(round_sessions[1]).issubset(set(round_sessions[0])))
+        self.assertEqual(len(model.sessions.sessions), 2)
         model.close()
+        self.assertFalse(model.sessions.sessions)
 
     def test_tls_handshake_timeout_is_not_reported_as_180_second_model_wait(self):
         class Connection:

@@ -656,12 +656,11 @@ class VaultQuery:
                 "未授权该目录正文或本次用途",
                 403,
             )
-            records = scoped(db, ART, p, vid)
-            from live.obsidian_suppression import load
+            from live.obsidian_vault import load_artifact_suppression
 
-            denied = load(db, p, v, records)
-            known = {r["path"]: r for r in records if r["state"] == "written"}
-            knownlines = {h for r in records for h in r.get("line_hashes", [])}
+            _, known, knownlines, denied = load_artifact_suppression(
+                self.service, db, p, v
+            )
         fs = VaultFS(v["root"], v["identity"])
 
         last_ver = None

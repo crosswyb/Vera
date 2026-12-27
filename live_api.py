@@ -2,17 +2,23 @@
 
 import copy
 import gzip
+import hashlib
+import mimetypes
 import os
 import re
+import stat
+from collections import OrderedDict
 from pathlib import Path
 import threading
 
-from flask import Flask, g, jsonify, render_template, request
+from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file
 from pydantic import ValidationError
 from werkzeug.exceptions import HTTPException
+from werkzeug.http import http_date, parse_date
 from werkzeug.routing import Map
+from werkzeug.security import safe_join
 
-from live.store import LiveError, LiveStore, require
+from live.store import LiveError, LiveStore, match_if_none_match, require
 
 
 _COMPRESSIBLE_MIMETYPES = frozenset({
@@ -24,6 +30,47 @@ _COMPRESSIBLE_MIMETYPES = frozenset({
     "text/javascript",
 })
 _GZIP_MIN_BYTES = 4096
+
+_STATIC_GZIP_MIN_BYTES = 1024
+_STATIC_CACHE_MAX_ENTRIES = 64
+_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_STATIC_GZIP_MAX_RAW_BYTES = 64 * 1024 * 1024
+_GZIP_RESP_CACHE_MAX_ENTRIES = 32
+_GZIP_RESP_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+_STATIC_COMPRESSIBLE_MIMETYPES = frozenset({
+    "application/javascript",
+    "text/javascript",
+    "text/css",
+    "image/svg+xml",
+    "application/json",
+    "text/html",
+    "text/plain",
+    "application/wasm",
+    "application/xml",
+    "text/xml",
+})
+_STATIC_EXT_MIMETYPES = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".html": "text/html",
+    ".txt": "text/plain",
+    ".wasm": "application/wasm",
+    ".xml": "application/xml",
+}
+_STATIC_SKIP_COMPRESS_EXTS = frozenset({
+    ".woff2", ".woff", ".png", ".webp", ".jpg", ".jpeg", ".gif", ".avif",
+    ".ico", ".gz", ".br", ".zst", ".zip", ".mp4", ".mp3", ".m4a", ".webm",
+    ".ogg", ".pdf",
+})
+_HASHED_STATIC_ASSET_RE = re.compile(
+    r"^app/(?:chunks|assets)/(?:.+/)?[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$"
+)
+_STATIC_IMMUTABLE_CC = "public, max-age=31536000, immutable"
+_STATIC_REVALIDATE_CC = "public, max-age=0, must-revalidate"
 
 
 _QVALUE_RE = re.compile(r"q\s*=\s*([0-9.]+)")
@@ -122,8 +169,267 @@ class _COWMap(Map):
         return shared
 
 
+def _is_hashed_static_filename(filename: str) -> bool:
+    if not filename or "\\" in filename:
+        return False
+    norm = filename.lstrip("/")
+    if ".." in norm.split("/"):
+        return False
+    return _HASHED_STATIC_ASSET_RE.fullmatch(norm) is not None
+
+
+def _static_cache_control(filename: str) -> str:
+    return _STATIC_IMMUTABLE_CC if _is_hashed_static_filename(filename) else _STATIC_REVALIDATE_CC
+
+
+def _guess_static_mimetype(resolved: Path) -> tuple[str, str | None]:
+    mimetype, encoding = mimetypes.guess_type(str(resolved))
+    if not mimetype:
+        mimetype = _STATIC_EXT_MIMETYPES.get(resolved.suffix.lower(), "application/octet-stream")
+    return mimetype, encoding
+
+
+def _is_static_compressible(resolved: Path, mimetype: str | None, encoding: str | None) -> bool:
+    if encoding is not None:
+        return False
+    if resolved.suffix.lower() in _STATIC_SKIP_COMPRESS_EXTS:
+        return False
+    return bool(
+        mimetype in _STATIC_COMPRESSIBLE_MIMETYPES
+        or (mimetype and mimetype.endswith(("+json", "+xml")))
+    )
+
+
+class _StaticGzipCache:
+    """Thread-safe bounded LRU pre-gzip cache for packaged /static/* assets."""
+
+    def __init__(self, maxsize=_STATIC_CACHE_MAX_ENTRIES, max_bytes=_STATIC_CACHE_MAX_BYTES):
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, bytes | None] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key: tuple) -> tuple[bool, bytes | None]:
+        with self._lock:
+            if key not in self._entries:
+                return False, None
+            self._entries.move_to_end(key)
+            return True, self._entries[key]
+
+    def put(self, key: tuple, gz_bytes: bytes | None) -> None:
+        size = len(gz_bytes) if gz_bytes is not None else 0
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old)
+            self._entries[key] = gz_bytes
+            self._total_bytes += size
+            while len(self._entries) > self._maxsize or self._total_bytes > self._max_bytes:
+                _, evicted = self._entries.popitem(last=False)
+                if evicted is not None:
+                    self._total_bytes -= len(evicted)
+
+    @property
+    def entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+
+class _GzipResponseCache:
+    """Thread-safe bounded LRU cache for after_request gzip bodies, keyed by (etag, level).
+
+    NEVER trusts an ETag alone: hits require exact raw length match AND either
+    O(1) bytes identity or exact blake2b-128 digest match.
+    """
+
+    def __init__(self, maxsize=_GZIP_RESP_CACHE_MAX_ENTRIES, max_bytes=_GZIP_RESP_CACHE_MAX_BYTES):
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        # key -> (raw_ref_or_None, blake2b_digest, raw_len, gz_bytes, accounted_bytes)
+        self._entries: OrderedDict[tuple, tuple[bytes | None, bytes, int, bytes, int]] = OrderedDict()
+        self._total_bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def get_or_compress(self, etag: str, body: bytes, compresslevel: int = 1) -> bytes:
+        key = (etag, compresslevel)
+        raw_len = len(body)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry[2] == raw_len:
+                raw_ref = entry[0]
+                if raw_ref is not None and body is raw_ref:
+                    self._entries.move_to_end(key)
+                    self.hits += 1
+                    return entry[3]
+                expected_digest = entry[1]
+                cached_gz = entry[3]
+            else:
+                expected_digest = None
+                cached_gz = None
+
+        body_digest = hashlib.blake2b(body, digest_size=16).digest()
+        if expected_digest is not None and body_digest == expected_digest:
+            with self._lock:
+                self.hits += 1
+                cur = self._entries.get(key)
+                if cur is not None and cur[1] == body_digest and cur[2] == raw_len:
+                    self._entries.move_to_end(key)
+                    return cur[3]
+            return cached_gz
+
+        gz_bytes = gzip.compress(body, compresslevel=compresslevel)
+        with self._lock:
+            self.misses += 1
+            gz_len = len(gz_bytes)
+            if gz_len < raw_len and gz_len <= self._max_bytes:
+                raw_ref = body if (raw_len <= self._max_bytes // 4 and raw_len + gz_len <= self._max_bytes) else None
+                accounted = (raw_len if raw_ref is not None else 0) + gz_len
+                old = self._entries.pop(key, None)
+                if old is not None:
+                    self._total_bytes -= old[4]
+                self._entries[key] = (raw_ref, body_digest, raw_len, gz_bytes, accounted)
+                self._total_bytes += accounted
+                while len(self._entries) > self._maxsize or self._total_bytes > self._max_bytes:
+                    _, evicted = self._entries.popitem(last=False)
+                    self._total_bytes -= evicted[4]
+        return gz_bytes
+
+    @property
+    def entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+
 class _CachingFlask(Flask):
     url_map_class = _COWMap
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._static_gzip_cache = _StaticGzipCache()
+
+    def send_static_file(self, filename):
+        static_folder = self.static_folder
+        if not static_folder:
+            abort(404)
+        joined = safe_join(str(static_folder), filename)
+        if joined is None:
+            abort(404)
+        static_root = Path(static_folder).resolve()
+        try:
+            resolved = Path(joined).resolve()
+        except OSError:
+            abort(404)
+        if not resolved.is_relative_to(static_root):
+            abort(404)
+        try:
+            st = resolved.stat()
+        except OSError:
+            abort(404)
+        if not stat.S_ISREG(st.st_mode):
+            abort(404)
+
+        cache_control = _static_cache_control(filename)
+        # An in-place package refresh may preserve mtime and file size.
+        signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        strong_etag = '"st:' + ":".join(f"{part:x}" for part in signature) + '"'
+        last_modified = http_date(st.st_mtime)
+        mimetype, encoding = _guess_static_mimetype(resolved)
+        compressible = (
+            _is_static_compressible(resolved, mimetype, encoding)
+            and st.st_size >= _STATIC_GZIP_MIN_BYTES
+        )
+
+        # Conditional 304 (skipped on Range requests so partial responses stay intact).
+        if "Range" not in request.headers:
+            inm = request.headers.get("If-None-Match")
+            if inm:
+                matched = match_if_none_match(inm, strong_etag)
+                if matched:
+                    resp = Response(b"", status=304)
+                    resp.headers["ETag"] = matched
+                    resp.headers["Last-Modified"] = last_modified
+                    resp.headers["Cache-Control"] = cache_control
+                    if compressible:
+                        resp.vary.add("Accept-Encoding")
+                    return resp
+            elif ims := request.headers.get("If-Modified-Since"):
+                ims_dt = parse_date(ims)
+                if ims_dt is not None and int(st.st_mtime) <= int(ims_dt.timestamp()):
+                    resp = Response(b"", status=304)
+                    resp.headers["ETag"] = strong_etag
+                    resp.headers["Last-Modified"] = last_modified
+                    resp.headers["Cache-Control"] = cache_control
+                    if compressible:
+                        resp.vary.add("Accept-Encoding")
+                    return resp
+
+        if (
+            request.method != "HEAD"
+            and "Range" not in request.headers
+            and compressible
+            and st.st_size <= _STATIC_GZIP_MAX_RAW_BYTES
+            and _accepts_gzip(request.headers.get("Accept-Encoding", ""))
+        ):
+            cache_key = (str(resolved), *signature)
+            hit, gz_bytes = self._static_gzip_cache.get(cache_key)
+            if not hit:
+                try:
+                    raw = resolved.read_bytes()
+                except OSError:
+                    abort(404)
+                compressed = gzip.compress(raw, compresslevel=6)
+                gz_bytes = compressed if len(compressed) < len(raw) else None
+                self._static_gzip_cache.put(cache_key, gz_bytes)
+            if gz_bytes is not None:
+                resp = Response(gz_bytes, status=200, mimetype=mimetype)
+                resp.headers["Content-Encoding"] = "gzip"
+                resp.headers["Content-Length"] = str(len(gz_bytes))
+                resp.headers["Cache-Control"] = cache_control
+                resp.headers["ETag"] = "W/" + strong_etag
+                resp.headers["Last-Modified"] = last_modified
+                resp.vary.add("Accept-Encoding")
+                return resp
+
+        resp = send_file(
+            resolved,
+            mimetype=mimetype,
+            conditional=False,
+            etag=False,
+            last_modified=st.st_mtime,
+        )
+        resp.set_etag(strong_etag.strip('"'))
+        resp.headers["Cache-Control"] = cache_control
+        resp.headers["Last-Modified"] = last_modified
+        if compressible:
+            resp.vary.add("Accept-Encoding")
+        try:
+            # Werkzeug strips W/ when parsing If-Range. A weak tag from the
+            # gzip representation must never qualify for an identity slice.
+            if_range = request.headers.get("If-Range")
+            resp.make_conditional(
+                request,
+                accept_ranges=if_range is None or if_range.strip() in {strong_etag, last_modified},
+                complete_length=st.st_size,
+            )
+        except Exception:
+            resp.close()
+            raise
+        return resp
 
 
 def create_app(database=None, config=None):
@@ -168,6 +474,9 @@ def create_app(database=None, config=None):
     app.config["WORKBENCH_CAPABILITIES"] = capabilities
     store = LiveStore(Path(app.config["LIVE_DB"]))
     app.extensions["live_store"] = store
+    gzip_response_cache = _GzipResponseCache()
+    app.extensions["gzip_response_cache"] = gzip_response_cache
+    app.extensions["static_gzip_cache"] = app._static_gzip_cache
 
     @app.before_request
     def boundary():
@@ -202,8 +511,20 @@ def create_app(database=None, config=None):
 
     @app.after_request
     def headers(response):
-        response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-                                 "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+        is_packaged_static = (
+            request.endpoint == "static"
+            and request.path.startswith("/static/")
+            and response.status_code in {200, 206, 304}
+            and "Cache-Control" in response.headers
+        )
+        security_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        }
+        if not is_packaged_static:
+            security_headers["Cache-Control"] = "no-store"
+        response.headers.update(security_headers)
         if (
             request.method != "HEAD"
             and response.status_code == 200
@@ -218,12 +539,15 @@ def create_app(database=None, config=None):
         ):
             body = response.get_data()
             if len(body) >= _GZIP_MIN_BYTES:
-                compressed = gzip.compress(body, compresslevel=1)
+                etag = response.headers.get("ETag")
+                if etag:
+                    compressed = gzip_response_cache.get_or_compress(etag, body, compresslevel=1)
+                else:
+                    compressed = gzip.compress(body, compresslevel=1)
                 if len(compressed) < len(body):
                     response.set_data(compressed)
                     response.headers["Content-Encoding"] = "gzip"
                     response.vary.add("Accept-Encoding")
-                    etag = response.headers.get("ETag")
                     if etag and etag.startswith('"'):
                         # RFC 9110 §8.8.3.3: content-coded transform weakens strong ETag.
                         response.headers["ETag"] = "W/" + etag

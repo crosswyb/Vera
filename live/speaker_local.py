@@ -3822,15 +3822,9 @@ class SpeakerLocalService:
         seg_meta_sig = tuple(seg_meta) if seg_meta else (0, 0, 0, 0, 0, 0)
         # Same-length corrections depend on the sequence even when aggregate
         # counts do not change. A legacy schema may lack one of its triggers.
-        dep_row = db.execute(
-            """SELECT COALESCE((SELECT seq FROM wb_speaker_dep_seq WHERE scope=?), 0)
-               WHERE (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
-                      AND name IN ('trg_wb_spk_dep_ins_v2','trg_wb_spk_dep_upd_v2','trg_wb_spk_dep_del_v2'))=3""",
-            (f"seg:{mid}",),
-        ).fetchone()
-        if dep_row is None:
+        dep_seq = self.wb.store.speaker_dep_seq(db, f"seg:{mid}")
+        if dep_seq is None:
             return None
-        dep_seq = int(dep_row[0])
         overlay_row = db.execute(
             """SELECT COUNT(*), COALESCE(MAX(id), ''), COALESCE(SUM(length(data)), 0)
                FROM records

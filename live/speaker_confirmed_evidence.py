@@ -17,7 +17,7 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
-from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
+from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, SPEAKER_LABEL, UNAVAILABLE, _get
 from live.speaker_profiles import OPAQUE, PROFILE
 from live.store import (
     LiveError,
@@ -173,8 +173,15 @@ class SpeakerConfirmedEvidence:
         row = _get(db, PERSON, pid)
         return row if self._owned(row, actor, project) and row["state"] == "active" else None
 
-    def _confirmed(self, db, actor, meeting, grant, refs):
-        rows = self.speaker._review_in(db, actor, meeting, grant, refs)["items"]
+    def _confirmed(self, db, actor, meeting, grant, refs, *, prefetched_segments=None):
+        if not refs:
+            return {}
+        if prefetched_segments is not None:
+            rows = self.speaker._review_in(
+                db, actor, meeting, grant, refs, prefetched_segments=prefetched_segments
+            )["items"]
+        else:
+            rows = self.speaker._review_in(db, actor, meeting, grant, refs)["items"]
         return {(row["segment_id"], row["revision"]): row for row in rows if row["state"] == "confirmed"}
 
     def link(self, actor, mid, change):
@@ -367,7 +374,7 @@ class SpeakerConfirmedEvidence:
                     and permission["authorization_version"] == grant["version"]
                     and permission["allowed"].get(linked["segment_id"]) == linked["version"])
 
-    def _link_batches(self, db, actor, meeting, grant, *, person_id, refs):
+    def _link_batches(self, db, actor, meeting, grant, *, person_id, refs, segment_ids=None):
         """Bound each SQL read, not the lifetime number of links in a meeting."""
         lower, upper = _meeting_range(meeting["id"])
         if person_id is not None:
@@ -388,6 +395,15 @@ class SpeakerConfirmedEvidence:
                 specific = " AND id IN (" + ",".join("?" for _ in keys) + ")"
                 yield [json.loads(row[1]) for row in db.execute(sql + specific, (*criteria, *keys))]
             return
+        if segment_ids is not None:
+            sorted_keys = [meeting["id"] + ":" + sid for sid in sorted(segment_ids)]
+            for i in range(0, len(sorted_keys), EVIDENCE_PAGE_SIZE):
+                chunk = sorted_keys[i : i + EVIDENCE_PAGE_SIZE]
+                specific = " AND id IN (" + ",".join("?" for _ in chunk) + ")"
+                rows = [json.loads(row[1]) for row in db.execute(sql + specific, (*criteria, *chunk))]
+                if rows:
+                    yield rows
+            return
         cursor = lower
         while True:
             batch = db.execute(sql + " AND id>? ORDER BY id LIMIT ?",
@@ -399,29 +415,78 @@ class SpeakerConfirmedEvidence:
                 return
             cursor = batch[-1][0]
 
-    def _rows(self, db, actor, meeting, grant, *, person_id=None, history=False, refs=None):
+    def _rows(self, db, actor, meeting, grant, *, person_id=None, history=False, refs=None, exact_name=None):
         mid, project = meeting["id"], meeting["project_id"]
+        if history:
+            if meeting["state"] != "ended":
+                return []
+            require_current_speaker_state(self.wb.store, db)
+        segment_ids = None
+        if exact_name is not None and refs is None:
+            lower, upper = _meeting_range(mid)
+            target_name = _fold(exact_name)
+            matching_sids = set()
+            for lid, lraw in db.execute(
+                """SELECT id,data FROM records
+                   WHERE kind=? AND id>=? AND id<?
+                     AND json_extract(data,'$.project_id')=?
+                     AND json_extract(data,'$.authorization_version')=?
+                     AND json_extract(data,'$.display_name') IS NOT NULL""",
+                (SPEAKER_LABEL, lower, upper, project, grant["version"]),
+            ):
+                lrow = json.loads(lraw)
+                dname = lrow.get("display_name")
+                if isinstance(dname, str) and _fold(dname) == target_name:
+                    matching_sids.add(lid[len(lower):])
+            if not matching_sids:
+                return []
+            segment_ids = matching_sids
         selected = {(ref.segment_id, ref.revision) for ref in refs} if refs is not None else None
-        output, people = [], {}
-        for batch in self._link_batches(db, actor, meeting, grant, person_id=person_id, refs=refs):
+        output, people, history_perms = [], {}, {}
+        for batch in self._link_batches(db, actor, meeting, grant, person_id=person_id, refs=refs, segment_ids=segment_ids):
             allowed = []
             for link in batch:
-                if (link["meeting_id"] != mid
-                        or (selected is not None and (link["segment_id"], link["revision"]) not in selected)
-                        or (history and not self._historically_approved(db, actor, meeting, grant, link))):
+                if link["meeting_id"] != mid:
+                    continue
+                if selected is not None and (link["segment_id"], link["revision"]) not in selected:
                     continue
                 pid = link["person_id"]
+                if history:
+                    if pid not in history_perms:
+                        history_perms[pid] = _get(db, HISTORY, mid + ":" + pid)
+                    perm = history_perms[pid]
+                    if not (
+                        self._owned(perm, actor, project)
+                        and perm["enabled"]
+                        and perm["expires_at"] > self.now()
+                        and perm["purpose"] == HISTORY_PURPOSE
+                        and perm["authorization_version"] == grant["version"]
+                        and perm["allowed"].get(link["segment_id"]) == link["version"]
+                    ):
+                        continue
                 if pid not in people:
                     people[pid] = self._person(db, actor, project, pid)
                 if people[pid]:
                     allowed.append(link)
+            if not allowed:
+                continue
             requested = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in allowed]
-            confirmed = self._confirmed(db, actor, meeting, grant, requested)
+            seg_keys = tuple(dict.fromkeys(mid + ":" + ref.segment_id for ref in requested))
+            segments = {}
+            for i in range(0, len(seg_keys), 500):
+                chunk = seg_keys[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for skey, sraw in db.execute(
+                    f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                    chunk,
+                ):
+                    segments[skey] = json.loads(sraw)
+            confirmed = self._confirmed(db, actor, meeting, grant, requested, prefetched_segments=segments)
             for link, ref in zip(allowed, requested):
                 current = confirmed.get((ref.segment_id, ref.revision))
                 if not current or current["attribution_version"] != link["attribution_version"]:
                     continue
-                raw = _get(db, "wb_segment", mid + ":" + ref.segment_id)
+                raw = segments.get(mid + ":" + ref.segment_id)
                 if not raw or _quote_signature(raw) != link["source_signature"]:
                     continue
                 output.append({"person_id": link["person_id"], "display_name": current["display_name"],
@@ -503,7 +568,7 @@ class SpeakerConfirmedEvidence:
         # immediate transaction serializes projection with concurrent changes.
         with self.wb.store.transaction() as db:
             meeting, grant = self.speaker._owner_grant(db, actor, mid)
-            rows = self._rows(db, actor, meeting, grant, person_id=value.person_id)
+            rows = self._rows(db, actor, meeting, grant, person_id=value.person_id, exact_name=value.exact_name)
             for historical in value.history_meeting_ids:
                 if historical == mid:
                     continue
@@ -511,7 +576,7 @@ class SpeakerConfirmedEvidence:
                     source, allowed = self.speaker._owner_grant(db, actor, historical)
                 except LiveError:
                     continue                    # no identifier/title or refusal detail
-                rows.extend(self._rows(db, actor, source, allowed, person_id=value.person_id, history=True))
+                rows.extend(self._rows(db, actor, source, allowed, person_id=value.person_id, history=True, exact_name=value.exact_name))
             if value.exact_name:
                 name = _fold(value.exact_name)
                 matching = [row for row in rows if _fold(row["display_name"]) == name]

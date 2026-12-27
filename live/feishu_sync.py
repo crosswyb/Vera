@@ -502,6 +502,8 @@ class FeishuSync:
             'wb_feishu_dispatch',
             'wb_feishu_versions',
             'idx_feishu_job_proj_created',
+            'idx_feishu_job_mtg_pending',
+            'idx_feishu_job_awaiting',
             'idx_feishu_receipt_proj_del',
             'idx_feishu_receipt_exp',
         )
@@ -511,7 +513,9 @@ class FeishuSync:
                 for row in db.execute(
                     """SELECT name FROM sqlite_master WHERE type='index'
                        AND name IN ('wb_feishu_dispatch','wb_feishu_versions',
-                                    'idx_feishu_job_proj_created','idx_feishu_receipt_proj_del',
+                                    'idx_feishu_job_proj_created',
+                                    'idx_feishu_job_mtg_pending','idx_feishu_job_awaiting',
+                                    'idx_feishu_receipt_proj_del',
                                     'idx_feishu_receipt_exp')"""
                 )
             }
@@ -526,6 +530,10 @@ class FeishuSync:
                     db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
                 if "idx_feishu_job_proj_created" not in existing:
                     db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                if "idx_feishu_job_mtg_pending" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_mtg_pending ON records(json_extract(data,'$.meeting_id'), json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state') IN ('awaiting','unknown')")
+                if "idx_feishu_job_awaiting" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_awaiting ON records(json_extract(data,'$.project_id'), coalesce(json_extract(data,'$.created_at'), 0) DESC, id) WHERE kind='wb_feishu_job' AND json_extract(data,'$.state')='awaiting'")
                 if "idx_feishu_receipt_proj_del" not in existing:
                     db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
                 if "idx_feishu_receipt_exp" not in existing:
@@ -676,10 +684,58 @@ class FeishuSync:
                        ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50""",
                     (principal['project_id'],))]
             if for_display:
+                retry_jobs = [job for job in jobs if job['state'] in {'failed', 'unknown'}]
+                caches_by_meeting = {}
+                test_cache = None
+                if retry_jobs:
+                    pid = principal['project_id']
+                    settings = _settings(db, pid)
+                    authorized = bool(_authorized(db, settings, pid))
+                    mids = list(dict.fromkeys(
+                        job['meeting_id'] for job in retry_jobs
+                        if job.get('test') is not True and job.get('meeting_id')
+                    ))
+                    meetings_by_id = {}
+                    if mids:
+                        placeholders = ','.join('?' for _ in mids)
+                        for mid_key, raw_m in db.execute(
+                            f"SELECT id, data FROM records WHERE kind='wb_meeting' AND id IN ({placeholders})",
+                            mids,
+                        ):
+                            meetings_by_id[mid_key] = json.loads(raw_m)
+                    qids_by_mid = {}
+                    for job in retry_jobs:
+                        mid_key = job.get('meeting_id')
+                        qid = job.get('question_id')
+                        if job.get('test') is not True and mid_key in meetings_by_id and qid:
+                            qids_by_mid.setdefault(mid_key, set()).add(qid)
+                    for mid_key, meeting in meetings_by_id.items():
+                        qids = list(qids_by_mid.get(mid_key, ()))
+                        questions_by_id = {}
+                        if qids:
+                            placeholders = ','.join('?' for _ in qids)
+                            for qid_key, raw_q in db.execute(
+                                f"SELECT id, data FROM records WHERE kind='wb_question' AND id IN ({placeholders})",
+                                qids,
+                            ):
+                                questions_by_id[qid_key] = json.loads(raw_q)
+                        caches_by_meeting[mid_key] = _SnapshotProjectionCache(
+                            db, meeting, questions_by_id, settings, authorized
+                        )
+                    test_cache = _SnapshotProjectionCache(
+                        db, {'id': None, 'project_id': pid}, {}, settings, authorized
+                    )
                 for job in jobs:
                     job['approvals'] = _approval_history(job)
                     if job['state'] in {'failed', 'unknown'}:
-                        job['retryable'] = bool(self._payload(db, job))
+                        if job.get('test') is True:
+                            job['retryable'] = bool(self._payload(db, job, _cache=test_cache))
+                        else:
+                            mid_key = job.get('meeting_id')
+                            cache = caches_by_meeting.get(mid_key) if mid_key else None
+                            job['retryable'] = bool(
+                                self._payload(db, job, _cache=cache)
+                            ) if cache is not None else False
             return jobs
 
     def pending(self, principal, offset=0, *, cursor=None, db=None):

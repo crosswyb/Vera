@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import copy
 import json
 import logging
+import os
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -90,17 +93,110 @@ EDIT_FIELDS = {
 KEY = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 _MINUTES_CACHE_MAXSIZE = 32
 
+# The source consists of final segments, their recording order, and verified
+# question cards. Internal minutes/Obsidian writes must not evict this cache.
+_MINUTES_SOURCE_SEQ_TRIGGERS = {
+    "trg_wb_min_src_ins": """CREATE TRIGGER trg_wb_min_src_ins AFTER INSERT ON records
+        WHEN (NEW.kind='wb_segment' AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.interim')
+          OR NEW.kind IN ('wb_question','wb_meeting')
+        BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END""",
+    "trg_wb_min_src_upd": """CREATE TRIGGER trg_wb_min_src_upd AFTER UPDATE ON records
+        WHEN (NEW.kind='wb_segment' AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.interim')
+          OR (OLD.kind='wb_segment' AND coalesce(json_extract(OLD.data,'$.type'),'')!='transcript.interim')
+          OR NEW.kind='wb_question' OR OLD.kind='wb_question'
+          OR (OLD.kind='wb_meeting' AND NEW.kind='wb_meeting' AND (
+              OLD.id<>NEW.id
+              OR json_extract(OLD.data,'$.project_id') IS NOT json_extract(NEW.data,'$.project_id')
+              OR json_extract(OLD.data,'$.recordings') IS NOT json_extract(NEW.data,'$.recordings')
+              OR json_extract(OLD.data,'$.state') IS NOT json_extract(NEW.data,'$.state')
+              OR json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')
+              OR json_extract(OLD.data,'$.permissions') IS NOT json_extract(NEW.data,'$.permissions')
+              OR json_extract(OLD.data,'$.capture_epochs') IS NOT json_extract(NEW.data,'$.capture_epochs')
+          ))
+          OR (OLD.kind='wb_meeting' AND NEW.kind<>'wb_meeting')
+          OR (OLD.kind<>'wb_meeting' AND NEW.kind='wb_meeting')
+        BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END""",
+    "trg_wb_min_src_del": """CREATE TRIGGER trg_wb_min_src_del AFTER DELETE ON records
+        WHEN (OLD.kind='wb_segment' AND coalesce(json_extract(OLD.data,'$.type'),'')!='transcript.interim')
+          OR OLD.kind IN ('wb_question','wb_meeting')
+        BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END""",
+}
+
+
+class _ProjectionFlight:
+    __slots__ = ("event", "results", "parts", "cacheable", "error", "leader_local")
+
+    def __init__(self, leader_local):
+        self.leader_local = leader_local
+        self.event = threading.Event()
+        self.results = {}
+        self.parts = None
+        self.cacheable = False
+        self.error = None
+
 
 class _MinutesQueryCache:
+    _VOLATILE_BUCKETS = ("projection", "snapshot", "transcript_digest", "budget_stats")
+
     def __init__(self, maxsize=_MINUTES_CACHE_MAXSIZE):
         self._maxsize = maxsize
         self._lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[tuple, _ProjectionFlight] = {}
+        self._conn_dv: dict[int, int] = {}
+        self._last_wv: int | None = None
+        self._last_probe_dv: int | None = None
+        self._ext_epoch: int = 0
         self._buckets = {
             "projection": OrderedDict(),
             "snapshot": OrderedDict(),
             "transcript_digest": OrderedDict(),
+            "snapshot_src": OrderedDict(),
+            "transcript_digest_src": OrderedDict(),
             "budget_stats": OrderedDict(),
         }
+
+    def observe_versions(self, store, db, entry_wv: int) -> int:
+        """Return a connection-independent external-change epoch without mutating store.write_version."""
+        conn_dv = db.execute("PRAGMA data_version").fetchone()[0]
+        probe_fn = getattr(store, "_read_probe_data_version", None)
+        has_probe = probe_fn is not None
+        probe_dv = None
+        if has_probe:
+            probe_lock = getattr(store, "_version_probe_lock", None)
+            if probe_lock is not None:
+                with probe_lock:
+                    probe_dv = probe_fn()
+            else:
+                probe_dv = probe_fn()
+        with self._lock:
+            if self._last_wv is not None and entry_wv < self._last_wv:
+                return self._ext_epoch
+            changed = False
+            if self._last_wv is not None and entry_wv == self._last_wv:
+                prev_conn_dv = self._conn_dv.get(id(db))
+                if prev_conn_dv is not None and conn_dv != prev_conn_dv:
+                    changed = True
+                if has_probe and (
+                    probe_dv is None
+                    or self._last_probe_dv is None
+                    or probe_dv != self._last_probe_dv
+                ):
+                    changed = True
+            if self._last_wv != entry_wv:
+                self._conn_dv.clear()
+                self._last_wv = entry_wv
+            self._conn_dv[id(db)] = conn_dv
+            if len(self._conn_dv) > 64:
+                self._conn_dv.clear()
+                self._conn_dv[id(db)] = conn_dv
+            if has_probe:
+                self._last_probe_dv = probe_dv
+            if changed:
+                self._ext_epoch += 1
+                for store_bucket in self._buckets.values():
+                    store_bucket.clear()
+            return self._ext_epoch
 
     def get(self, bucket, key):
         with self._lock:
@@ -117,6 +213,11 @@ class _MinutesQueryCache:
             store.move_to_end(key)
             while len(store) > self._maxsize:
                 store.popitem(last=False)
+
+    def clear_volatile(self):
+        with self._lock:
+            for name in self._VOLATILE_BUCKETS:
+                self._buckets[name].clear()
 
     def clear(self):
         with self._lock:
@@ -156,12 +257,14 @@ def _cache_probe(wb, db):
     files = database_files_signature(db_path)
     if files[0] is None or (entry_files is not None and entry_files != files):
         return None
+    if getattr(db, "file_identity", None) != files[0][:2]:
+        return None
     cache = _store_minutes_cache(store)
     if cache is None:
         return None
-    data_version = db.execute("PRAGMA data_version").fetchone()[0]
+    ext_epoch = cache.observe_versions(store, db, entry_wv)
     disk_sig = (files, _db_witness_token(wb, db))
-    return cache, db_path, data_version, entry_wv, disk_sig
+    return cache, db_path, ext_epoch, entry_wv, disk_sig
 
 
 def _cache_still_valid(wb, db, db_path, write_version, disk_sig):
@@ -169,10 +272,100 @@ def _cache_still_valid(wb, db, db_path, write_version, disk_sig):
     info = store.tx_cache_context(db)
     if info is None or store.write_version != write_version:
         return False
-    clean, entry_wv, _ = info
+    clean, entry_wv, entry_files = info
     if not clean or entry_wv != write_version:
         return False
-    return (database_files_signature(db_path), _db_witness_token(wb, db)) == disk_sig
+    files = database_files_signature(db_path)
+    if files[0] is None or getattr(db, "file_identity", None) != files[0][:2]:
+        return False
+    if entry_files is not None and entry_files != files:
+        return False
+    return (files, _db_witness_token(wb, db)) == disk_sig
+
+
+def _read_source_seq(db):
+    try:
+        row = db.execute(
+            """SELECT (SELECT seq FROM wb_minutes_source_seq WHERE singleton=1)
+               WHERE (SELECT COUNT(*) FROM sqlite_master
+                      WHERE type='trigger' AND tbl_name='records'
+                        AND sql IN (?,?,?))=3""",
+            tuple(_MINUTES_SOURCE_SEQ_TRIGGERS.values()),
+        ).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    if row is None or type(row[0]) is not int:
+        return None
+    return row[0]
+
+
+def _source_cache_probe(wb, db):
+    """Source-seq probe surviving self-written wb_minutes_*/wb_obsidian_* mutations.
+
+    Must ONLY be called AFTER check_current(wb.store, db) passes. Falls back to
+    _cache_probe() whenever triggers are absent, external writes occur, or the
+    transaction already has uncommitted changes.
+    """
+    store = wb.store
+    fence = getattr(store, "_minutes_restore_fence", None)
+    if fence is None or fence.bootstrap_error:
+        return None
+    if getattr(db, "writable_blob_opened", False):
+        return None
+    tx_ctx = getattr(store, "tx_cache_context", None)
+    info = tx_ctx(db) if tx_ctx else None
+    if info is None:
+        return None
+    clean, entry_wv, entry_files = info
+    if not clean or store.write_version != entry_wv:
+        return None
+    external_version = store.snapshot_external_version(db, passive=True)
+    if external_version is None:
+        return None
+    db_path = store._resolved_path
+    try:
+        st = os.stat(db_path)
+        stat_id = (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+    if getattr(db, "file_identity", None) != stat_id:
+        return None
+    if entry_files is not None and (entry_files[0] is None or entry_files[0][:2] != stat_id):
+        return None
+    source_seq = _read_source_seq(db)
+    if source_seq is None:
+        return None
+    cache = _store_minutes_cache(store)
+    if cache is None:
+        return None
+    witness_ok_fence_token = (id(fence), str(fence.authority), fence.file_name)
+    return cache, db_path, stat_id, external_version, source_seq, entry_wv, witness_ok_fence_token
+
+
+def _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source_seq, entry_wv):
+    store = wb.store
+    if getattr(db, "writable_blob_opened", False):
+        return False
+    info = store.tx_cache_context(db)
+    if info is None or store.write_version != entry_wv:
+        return False
+    clean, cur_wv, entry_files = info
+    if not clean or cur_wv != entry_wv:
+        return False
+    if store.snapshot_external_version(db, passive=True) != external_version:
+        return False
+    try:
+        st = os.stat(db_path)
+        cur_stat_id = (st.st_dev, st.st_ino)
+    except OSError:
+        return False
+    if cur_stat_id != stat_id:
+        return False
+    if getattr(db, "file_identity", None) != stat_id:
+        return False
+    if entry_files is not None and (entry_files[0] is None or entry_files[0][:2] != stat_id):
+        return False
+    return _read_source_seq(db) == source_seq
 
 
 def _recordings_sig(m):
@@ -185,6 +378,11 @@ def _speaker_fence_ok(wb, db):
 
         return int(bool(speaker_state_current(wb.store, db)))
     return 1
+
+
+def _speaker_projection_state(wb, db):
+    # Registration/teardown can change the owner-only overlay without a SQLite write.
+    return _speaker_fence_ok(wb, db), getattr(wb, "speaker_attribution", None) is not None
 
 
 def _budget_estimate_stats(wb, db, m):
@@ -240,6 +438,22 @@ def init(db):
     for table, definition in TABLES.items():
         db.execute(f"CREATE TABLE IF NOT EXISTS wb_minutes_{table}({definition})")
     db.execute("INSERT OR IGNORE INTO wb_minutes_schema(id,version) VALUES(1,1)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS wb_minutes_source_seq("
+        "singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL)"
+    )
+    db.execute("INSERT OR IGNORE INTO wb_minutes_source_seq(singleton,seq) VALUES(1,0)")
+    has_records = (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+        ).fetchone()
+        is not None
+    )
+    if has_records and _read_source_seq(db) is None:
+        for name, sql in _MINUTES_SOURCE_SEQ_TRIGGERS.items():
+            db.execute(f"DROP TRIGGER IF EXISTS {name}")
+            db.execute(sql)
+        db.execute("UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1")
 
 
 def forget(db, mid, project):
@@ -492,23 +706,44 @@ def _snapshot_index(source, cards):
 def _snapshot_cached(wb, db, m, *, mode="full"):
     """Return a full projection, its index or digest, or just the original transcript digest."""
     check_current(wb.store, db)
-    probe = _cache_probe(wb, db)
-    if probe is not None:
-        cache, db_path, data_version, write_version, disk_sig = probe
+    src_probe = _source_cache_probe(wb, db)
+    probe = None
+    if src_probe is not None:
+        cache, db_path, stat_id, external_version, source_seq, entry_wv, fence_token = src_probe
         key = (
             db_path,
-            data_version,
-            write_version,
+            stat_id,
+            external_version,
+            source_seq,
             m["project_id"],
             m["id"],
-            disk_sig,
             _recordings_sig(m),
+            fence_token,
         )
+        t_bucket = "transcript_digest_src"
+        s_bucket = "snapshot_src"
+    else:
+        probe = _cache_probe(wb, db)
+        if probe is not None:
+            cache, db_path, data_version, write_version, disk_sig = probe
+            key = (
+                db_path,
+                data_version,
+                write_version,
+                m["project_id"],
+                m["id"],
+                disk_sig,
+                _recordings_sig(m),
+            )
+            t_bucket = "transcript_digest"
+            s_bucket = "snapshot"
+
+    if src_probe is not None or probe is not None:
         if mode == "transcript":
-            digest = cache.get("transcript_digest", key)
+            digest = cache.get(t_bucket, key)
             if digest is not None:
                 return digest
-        hit = cache.get("snapshot", key) if mode != "transcript" else None
+        hit = cache.get(s_bucket, key) if mode != "transcript" else None
         if hit is not None:
             source_json, cards_json, digest, seg_rev, card_ver = hit
             if mode == "digest":
@@ -516,27 +751,31 @@ def _snapshot_cached(wb, db, m, *, mode="full"):
             if mode == "index":
                 return seg_rev, card_ver, digest
             return json.loads(source_json), json.loads(cards_json), digest
+
+    def can_cache():
+        if src_probe is not None:
+            return _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source_seq, entry_wv)
+        return probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig)
+
     source = final_segments(wb, db, m, include_disputed=True)
     if mode == "transcript":
         digest = _basis_digest(source, [])
-        if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
-            cache.put("transcript_digest", key, digest)
+        if can_cache():
+            cache.put(t_bucket, key, digest)
         return digest
+
     cards = verified_cards(wb, db, m, source)
     digest = _basis_digest(source, cards)
     seg_rev, card_ver = _snapshot_index(source, cards)
-    if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
-        cache.put(
-            "snapshot",
-            key,
-            (
-                json.dumps(source, ensure_ascii=False, separators=(",", ":")),
-                json.dumps(cards, ensure_ascii=False, separators=(",", ":")),
-                digest,
-                seg_rev,
-                card_ver,
-            ),
+    if can_cache():
+        entry_value = (
+            json.dumps(source, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(cards, ensure_ascii=False, separators=(",", ":")),
+            digest,
+            seg_rev,
+            card_ver,
         )
+        cache.put(s_bucket, key, entry_value)
     if mode == "digest":
         return digest
     if mode == "index":
@@ -811,6 +1050,51 @@ _SELF_EXCLUDE_RE = re.compile(
 )
 
 
+def _meeting_has_local_speakers_enabled(db, m, viewer, *, wb=None):
+    """Cheap PK check: returns False only when _confirmed_segment_speakers is guaranteed empty."""
+    if not viewer:
+        return False
+    has_records = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+    ).fetchone()
+    if not has_records:
+        return False
+    mid, project = m["id"], m["project_id"]
+    grant_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_speaker_local_grant' AND id=?",
+        (mid,),
+    ).fetchone()
+    if grant_row:
+        from live.speaker_restore_fence import speaker_state_current
+
+        grant = json.loads(grant_row[0])
+        return bool(
+            wb is not None
+            and speaker_state_current(wb.store, db)
+            and grant.get("enabled")
+            and grant.get("project_id") == project
+            and grant.get("owner_id") == viewer
+            and getattr(wb, "speaker_attribution", None) is not None
+        )
+    settings_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_voice_local_settings' AND id='default'"
+    ).fetchone()
+    if not settings_row or not bool(json.loads(settings_row[0]).get("enabled", False)):
+        return False
+    mstate_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_voice_local_meeting' AND id=?",
+        (mid,),
+    ).fetchone()
+    if not mstate_row:
+        return False
+    mstate = json.loads(mstate_row[0])
+    return bool(
+        mstate.get("project_id") == project
+        and mstate.get("owner_id") == viewer
+        and mstate.get("enabled", False)
+    )
+
+
 def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None):
     """Read-only projection of explicitly confirmed segment speakers for this meeting.
 
@@ -968,6 +1252,9 @@ def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None):
     return resolved
 
 
+_DEFAULT_CONFIRMED_SEGMENT_SPEAKERS = _confirmed_segment_speakers
+
+
 def _self_acceptance_matches(fact, ref):
     if (
         not ref.get("confirmed_speaker")
@@ -993,6 +1280,23 @@ def _self_acceptance_matches(fact, ref):
     return len(stripped) <= 12
 
 
+def _apply_self_acceptance(facts, is_ref_current):
+    # Recompute from the final non-undone speaker confirmations, rather than
+    # inheriting an earlier identity after the same source was corrected.
+    for f in facts:
+        if f["kind"] != "action" or "accepted" in f["roles"]:
+            continue
+        qualified = [
+            r
+            for r in f["source_refs"]
+            if is_ref_current(r) and _self_acceptance_matches(f, r)
+        ]
+        speakers = {r["confirmed_speaker"] for r in qualified}
+        if len(speakers) == 1:
+            f["roles"]["accepted"] = speakers.pop()
+            f.setdefault("field_sources", {})["accepted"] = qualified
+
+
 def apply_events(
     db,
     m,
@@ -1003,6 +1307,7 @@ def apply_events(
     wb=None,
     include_local_speakers=True,
     is_ref_current=None,
+    _return_dual=False,
 ):
     if is_ref_current is None:
         is_ref_current = lambda _ref: True
@@ -1150,8 +1455,10 @@ def apply_events(
         if include_local_speakers
         else {}
     )
+    facts_without_local = None
     if confirmed_speakers:
-        for f in facts:
+        targets = []
+        for f_idx, f in enumerate(facts):
             for idx, ref in enumerate(f.get("source_refs", [])):
                 if (
                     (f["id"], idx) in explicit_speaker_edits
@@ -1161,22 +1468,19 @@ def apply_events(
                     continue
                 key = (ref.get("segment_id"), ref.get("revision"))
                 if key in confirmed_speakers:
-                    ref["confirmed_speaker"] = confirmed_speakers[key]
-                    ref["speaker_source"] = "transcript_confirmed"
-    # Recompute from the final non-undone speaker confirmations, rather than
-    # inheriting an earlier identity after the same source was corrected.
-    for f in facts:
-        if f["kind"] != "action" or "accepted" in f["roles"]:
-            continue
-        qualified = [
-            r
-            for r in f["source_refs"]
-            if is_ref_current(r) and _self_acceptance_matches(f, r)
-        ]
-        speakers = {r["confirmed_speaker"] for r in qualified}
-        if len(speakers) == 1:
-            f["roles"]["accepted"] = speakers.pop()
-            f.setdefault("field_sources", {})["accepted"] = qualified
+                    targets.append((f_idx, idx, confirmed_speakers[key]))
+        if targets:
+            if _return_dual:
+                facts_without_local = copy.deepcopy(facts)
+            for f_idx, idx, speaker_name in targets:
+                ref = facts[f_idx]["source_refs"][idx]
+                ref["confirmed_speaker"] = speaker_name
+                ref["speaker_source"] = "transcript_confirmed"
+    _apply_self_acceptance(facts, is_ref_current)
+    if _return_dual:
+        if facts_without_local is not None:
+            _apply_self_acceptance(facts_without_local, is_ref_current)
+        return facts, facts_without_local
     return facts
 
 
@@ -1214,20 +1518,8 @@ def _projection_base(m):
     }
 
 
-def _build_projection_from_parts(
-    wb,
-    db,
-    m,
-    viewer,
-    *,
-    h,
-    item,
-    seg_rev_map,
-    card_ver_map,
-    cur_digest,
-    raw_facts,
-    allow_edits=True,
-    include_local_speakers=True,
+def _finalize_projection_from_facts(
+    m, h, item, seg_rev_map, card_ver_map, cur_digest, fs, _ref_is_current
 ):
     result = _projection_base(m)
     state = result["state"]
@@ -1243,28 +1535,6 @@ def _build_projection_from_parts(
     if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed"}:
         result["state"] = "stale"
 
-    def _ref_is_current(ref):
-        if not isinstance(ref, dict):
-            return False
-        seg = seg_rev_map.get(ref.get("segment_id"))
-        return bool(
-            seg is not None
-            and seg[0] == ref.get("revision")
-            and seg[1] == bool(ref.get("disputed"))
-        )
-
-    fs = [json.loads(raw) for raw in raw_facts]
-    if allow_edits:
-        apply_events(
-            db,
-            m,
-            run,
-            fs,
-            viewer,
-            wb=wb,
-            include_local_speakers=include_local_speakers,
-            is_ref_current=_ref_is_current,
-        )
     for fact in fs:
         if fact["kind"] == "verification":
             fact_stale = card_ver_map.get(fact["id"]) != fact.get(
@@ -1344,52 +1614,79 @@ def _build_projection_from_parts(
     return result, cur_digest
 
 
-def make_projection(
-    wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True, return_digest=False
+def _build_projection_from_parts(
+    wb,
+    db,
+    m,
+    viewer,
+    *,
+    h,
+    item,
+    seg_rev_map,
+    card_ver_map,
+    cur_digest,
+    raw_facts,
+    allow_edits=True,
+    include_local_speakers=True,
+    _return_dual=False,
 ):
-    from live.transcript_reading_archive import _coverage_incomplete
+    run, _rev = h
 
-    # Always enforce the restore fence before reading or populating any cache.
-    check_current(wb.store, db)
-    h = head(db, m)
-    head_run, head_rev = (h[0], h[1]) if h else (None, 0)
-    speaker_fence_ok = _speaker_fence_ok(wb, db)
-    probe = None if snapshot is not _DEFAULT_SNAPSHOT else _cache_probe(wb, db)
-    cache_key = None
-    if probe is not None:
-        cache, db_path, data_version, write_version, disk_sig = probe
-        summary = m.get("summary") or {}
-        meta_sig = (
-            m["title"],
-            m["state"],
-            summary.get("state", "local_only"),
-            encode(summary.get("error_details")) if summary.get("error_details") else "",
-            (m.get("base_files", {}).get("minutes_v2") or {}).get("state", "not_written"),
-            bool(_coverage_incomplete(m)),
-            wb.capabilities.get("model_request_limit") if not h else None,
-            _recordings_sig(m),
+    def _ref_is_current(ref):
+        if not isinstance(ref, dict):
+            return False
+        seg = seg_rev_map.get(ref.get("segment_id"))
+        return bool(
+            seg is not None
+            and seg[0] == ref.get("revision")
+            and seg[1] == bool(ref.get("disputed"))
         )
-        cache_key = (
-            db_path,
-            data_version,
-            write_version,
-            m["project_id"],
-            m["id"],
-            head_run,
-            head_rev,
-            viewer,
-            bool(allow_edits),
-            bool(include_local_speakers),
-            speaker_fence_ok,
-            disk_sig,
-            meta_sig,
-        )
-        hit = cache.get("projection", cache_key)
-        if hit is not None:
-            result_json, cur_digest = hit
-            obj = json.loads(result_json)
-            return (obj, cur_digest) if return_digest else obj
 
+    fs = [json.loads(raw) for raw in raw_facts]
+    fs_without_local = None
+    if allow_edits:
+        if _return_dual and include_local_speakers:
+            fs, fs_without_local = apply_events(
+                db,
+                m,
+                run,
+                fs,
+                viewer,
+                wb=wb,
+                include_local_speakers=True,
+                is_ref_current=_ref_is_current,
+                _return_dual=True,
+            )
+        else:
+            apply_events(
+                db,
+                m,
+                run,
+                fs,
+                viewer,
+                wb=wb,
+                include_local_speakers=include_local_speakers,
+                is_ref_current=_ref_is_current,
+            )
+
+    result, cur_digest = _finalize_projection_from_facts(
+        m, h, item, seg_rev_map, card_ver_map, cur_digest, fs, _ref_is_current
+    )
+    if _return_dual:
+        alt_false = (
+            _finalize_projection_from_facts(
+                m, h, item, seg_rev_map, card_ver_map, cur_digest, fs_without_local, _ref_is_current
+            )[0]
+            if fs_without_local is not None
+            else None
+        )
+        return result, cur_digest, alt_false
+    return result, cur_digest
+
+
+def _compute_projection_core(
+    wb, db, m, viewer, h, *, allow_edits, include_local_speakers, want_dual=False
+):
     if not h:
         from live.minutes_pipeline import catalog, batches
 
@@ -1408,56 +1705,233 @@ def make_projection(
                 "estimate_basis": "per_meeting_budget",
                 "complete": False,
             }
-        cur_digest = ""
-    else:
-        run, _rev = h
-        p = m["project_id"]
-        mid = m["id"]
-        item = db.execute(
-            "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
+        return result, "", None, True, None
+
+    run, _rev = h
+    p = m["project_id"]
+    mid = m["id"]
+    item = db.execute(
+        "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
+        (p, mid, run),
+    ).fetchone()
+    if not item:
+        return _projection_base(m), "", None, True, None
+
+    seg_rev_map, card_ver_map, cur_digest = _snapshot_index_for_query(wb, db, m)
+    raw_facts = [
+        r[0]
+        for r in db.execute(
+            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
             (p, mid, run),
-        ).fetchone()
-        if not item:
-            result = _projection_base(m)
-            cur_digest = ""
-        else:
-            seg_rev_map, card_ver_map, cur_digest = _snapshot_index_for_query(
-                wb, db, m
-            )
-            raw_facts = [
-                r[0]
-                for r in db.execute(
-                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
-                    (p, mid, run),
+        )
+    ]
+    parts = (h, item, seg_rev_map, card_ver_map, cur_digest, raw_facts)
+    if want_dual and include_local_speakers and allow_edits:
+        result, cur_digest, alt_false = _build_projection_from_parts(
+            wb,
+            db,
+            m,
+            viewer,
+            h=h,
+            item=item,
+            seg_rev_map=seg_rev_map,
+            card_ver_map=card_ver_map,
+            cur_digest=cur_digest,
+            raw_facts=raw_facts,
+            allow_edits=True,
+            include_local_speakers=True,
+            _return_dual=True,
+        )
+        return result, cur_digest, alt_false, (alt_false is None), parts
+
+    result, cur_digest = _build_projection_from_parts(
+        wb,
+        db,
+        m,
+        viewer,
+        h=h,
+        item=item,
+        seg_rev_map=seg_rev_map,
+        card_ver_map=card_ver_map,
+        cur_digest=cur_digest,
+        raw_facts=raw_facts,
+        allow_edits=allow_edits,
+        include_local_speakers=include_local_speakers,
+    )
+    return result, cur_digest, None, (not allow_edits), parts
+
+
+def make_projection(
+    wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True, return_digest=False
+):
+    from live.transcript_reading_archive import _coverage_incomplete
+
+    # Always enforce the restore fence before reading or populating any cache.
+    check_current(wb.store, db)
+    h = head(db, m)
+    head_run, head_rev = (h[0], h[1]) if h else (None, 0)
+    speaker_state = _speaker_projection_state(wb, db)
+    probe = None if snapshot is not _DEFAULT_SNAPSHOT else _cache_probe(wb, db)
+    want_local = bool(include_local_speakers)
+    allow_edits_bool = bool(allow_edits)
+    base_key = None
+    cache_key = None
+    if probe is not None:
+        cache, db_path, data_version, write_version, disk_sig = probe
+        summary = m.get("summary") or {}
+        meta_sig = (
+            m["title"],
+            m["state"],
+            summary.get("state", "local_only"),
+            encode(summary.get("error_details")) if summary.get("error_details") else "",
+            (m.get("base_files", {}).get("minutes_v2") or {}).get("state", "not_written"),
+            bool(_coverage_incomplete(m)),
+            wb.capabilities.get("model_request_limit") if not h else None,
+            _recordings_sig(m),
+        )
+        base_key = (
+            db_path,
+            data_version,
+            write_version,
+            m["project_id"],
+            m["id"],
+            head_run,
+            head_rev,
+            viewer,
+            allow_edits_bool,
+            speaker_state,
+            disk_sig,
+            meta_sig,
+        )
+        cache_key = (base_key, want_local)
+        hit = cache.get("projection", cache_key)
+        if hit is not None:
+            result_json, cur_digest = hit
+            obj = json.loads(result_json)
+            return (obj, cur_digest) if return_digest else obj
+        if (
+            want_local
+            and _confirmed_segment_speakers is _DEFAULT_CONFIRMED_SEGMENT_SPEAKERS
+            and (alt_hit := cache.get("projection", (base_key, False))) is not None
+            and not _meeting_has_local_speakers_enabled(db, m, viewer, wb=wb)
+        ):
+            result_json, cur_digest = alt_hit
+            cache.put("projection", cache_key, alt_hit)
+            obj = json.loads(result_json)
+            return (obj, cur_digest) if return_digest else obj
+
+        # Per-meeting singleflight on base_key so concurrent /minutes (True) and
+        # /files/summary (False) share the projection build without duplicating work.
+        with cache._inflight_lock:
+            hit = cache.get("projection", cache_key)
+            if hit is not None:
+                result_json, cur_digest = hit
+                obj = json.loads(result_json)
+                return (obj, cur_digest) if return_digest else obj
+            flight = cache._inflight.get(base_key)
+            if flight is None:
+                flight = _ProjectionFlight(want_local)
+                cache._inflight[base_key] = flight
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            flight.event.wait()
+            if flight.error is not None:
+                if want_local or not flight.leader_local or not isinstance(flight.error, Exception):
+                    raise flight.error
+                # An owner-only speaker lookup can fail even when the shared
+                # document is intact. Rebuild on the waiter's checked snapshot.
+                check_current(wb.store, db)
+            if flight.cacheable and want_local in flight.results:
+                result_json, cur_digest = flight.results[want_local]
+                obj = json.loads(result_json)
+                return (obj, cur_digest) if return_digest else obj
+            if (
+                flight.cacheable
+                and want_local
+                and False in flight.results
+                and _confirmed_segment_speakers is _DEFAULT_CONFIRMED_SEGMENT_SPEAKERS
+                and not _meeting_has_local_speakers_enabled(db, m, viewer, wb=wb)
+            ):
+                result_json, cur_digest = flight.results[False]
+                if _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+                    cache.put("projection", (base_key, True), (result_json, cur_digest))
+                obj = json.loads(result_json)
+                return (obj, cur_digest) if return_digest else obj
+            if flight.cacheable and want_local and flight.parts is not None:
+                # Leader built False; reuse loaded DB parts without re-scanning segments/facts.
+                p_h, p_item, seg_rev_map, card_ver_map, cur_digest, raw_facts = flight.parts
+                result, cur_digest, alt_false = _build_projection_from_parts(
+                    wb,
+                    db,
+                    m,
+                    viewer,
+                    h=p_h,
+                    item=p_item,
+                    seg_rev_map=seg_rev_map,
+                    card_ver_map=card_ver_map,
+                    cur_digest=cur_digest,
+                    raw_facts=raw_facts,
+                    allow_edits=allow_edits_bool,
+                    include_local_speakers=True,
+                    _return_dual=allow_edits_bool,
                 )
-            ]
-            result, cur_digest = _build_projection_from_parts(
+                if _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+                    result_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                    cache.put("projection", (base_key, True), (result_json, cur_digest))
+                    if alt_false is None:
+                        cache.put("projection", (base_key, False), (result_json, cur_digest))
+                return (result, cur_digest) if return_digest else result
+            # The leader's snapshot or its local overlay could not be reused.
+            result, cur_digest, _, _, _ = _compute_projection_core(
+                wb, db, m, viewer, h,
+                allow_edits=allow_edits_bool,
+                include_local_speakers=want_local,
+                want_dual=False,
+            )
+            return (result, cur_digest) if return_digest else result
+
+        try:
+            result, cur_digest, alt_false, alt_identical, parts = _compute_projection_core(
                 wb,
                 db,
                 m,
                 viewer,
-                h=h,
-                item=item,
-                seg_rev_map=seg_rev_map,
-                card_ver_map=card_ver_map,
-                cur_digest=cur_digest,
-                raw_facts=raw_facts,
-                allow_edits=allow_edits,
-                include_local_speakers=include_local_speakers,
+                h,
+                allow_edits=allow_edits_bool,
+                include_local_speakers=want_local,
+                want_dual=want_local and allow_edits_bool,
             )
+            if _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+                result_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                cache.put("projection", (base_key, want_local), (result_json, cur_digest))
+                flight.results[want_local] = (result_json, cur_digest)
+                if alt_identical:
+                    cache.put("projection", (base_key, not want_local), (result_json, cur_digest))
+                    flight.results[not want_local] = (result_json, cur_digest)
+                elif want_local and alt_false is not None:
+                    false_json = json.dumps(alt_false, ensure_ascii=False, separators=(",", ":"))
+                    cache.put("projection", (base_key, False), (false_json, cur_digest))
+                    flight.results[False] = (false_json, cur_digest)
+                flight.parts = parts
+                flight.cacheable = True
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with cache._inflight_lock:
+                cache._inflight.pop(base_key, None)
+            flight.event.set()
+        return (result, cur_digest) if return_digest else result
 
-    if (
-        cache_key is not None
-        and _cache_still_valid(wb, db, db_path, write_version, disk_sig)
-    ):
-        cache.put(
-            "projection",
-            cache_key,
-            (
-                json.dumps(result, ensure_ascii=False, separators=(",", ":")),
-                cur_digest,
-            ),
-        )
+    result, cur_digest, _, _, _ = _compute_projection_core(
+        wb, db, m, viewer, h,
+        allow_edits=allow_edits_bool,
+        include_local_speakers=want_local,
+        want_dual=False,
+    )
     return (result, cur_digest) if return_digest else result
 
 
@@ -1679,11 +2153,7 @@ def register_minutes(app, wb):
             check_current(wb.store, db)
             desired = request.args.get("run") or ""
             cursor = request.args.get("cursor") or ""
-            speaker_fence_ok = 1
-            if getattr(wb.store, "_speaker_restore_fence", None) is not None:
-                from live.speaker_restore_fence import speaker_state_current
-
-                speaker_fence_ok = int(bool(speaker_state_current(wb.store, db)))
+            speaker_state = _speaker_projection_state(wb, db)
             probe = _cache_probe(wb, db)
             disk_sig = probe[-1] if probe is not None else None
 
@@ -1692,7 +2162,8 @@ def register_minutes(app, wb):
                 if probe is None or getattr(wb, "_home_version", wb.store.write_version) != ver_before:
                     return False
                 _, db_path, _, write_version, signature = probe
-                return _cache_still_valid(wb, db, db_path, write_version, signature)
+                return (_cache_still_valid(wb, db, db_path, write_version, signature)
+                        and _speaker_projection_state(wb, db) == speaker_state)
 
             etag_before = (
                 '"min:'
@@ -1707,7 +2178,7 @@ def register_minutes(app, wb):
                         principal["role"],
                         int(bool(wb.capabilities.get("minutes_v2"))),
                         wb.capabilities.get("model_request_limit"),
-                        speaker_fence_ok,
+                        speaker_state,
                         s,
                         flt,
                         role or "",
@@ -1972,32 +2443,23 @@ def register_minutes(app, wb):
                 wb, db, m
             )
             require(cur_digest == item[0], "会议原文或纪要已更改，请重新核对", 409)
-            raw_facts = [
-                r[0]
-                for r in db.execute(
-                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
-                    (p, mid, h[0]),
-                )
-            ]
             action = body.get("action")
-            obj = None
-            if action in ("confirm", "choose_variant", "keep_variants", "rebind_task"):
-                obj, _ = _build_projection_from_parts(
-                    wb,
-                    db,
-                    m,
-                    owner,
-                    h=h,
-                    item=item,
-                    seg_rev_map=seg_rev_map,
-                    card_ver_map=card_ver_map,
-                    cur_digest=cur_digest,
-                    raw_facts=raw_facts,
-                    allow_edits=True,
-                    include_local_speakers=False,
-                )
             field = body.get("field")
             value = body.get("value")
+            raw_facts = None
+
+            def _load_raw_facts():
+                nonlocal raw_facts
+                if raw_facts is None:
+                    raw_facts = [
+                        r[0]
+                        for r in db.execute(
+                            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
+                            (p, mid, h[0]),
+                        )
+                    ]
+                return raw_facts
+
             if action == "confirm":
                 require(
                     field in EDIT_FIELDS
@@ -2007,25 +2469,22 @@ def register_minutes(app, wb):
                     "修改字段无效",
                     400,
                 )
-                require(
-                    any(
-                        f["id"] == body["fact_id"]
-                        for a in obj["sections"].values()
-                        for f in a
-                    ),
-                    "事项不存在",
-                    404,
-                )
-                matched = next(
-                    (
-                        f
-                        for section in obj["sections"].values()
-                        for f in section
-                        if f["id"] == body["fact_id"] and f.get("kind") != "source"
-                    ),
-                    None,
-                )
-                require(matched is not None, "请选择可修订的事实", 400)
+                fact_row = db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? AND id=?",
+                    (p, mid, h[0], body["fact_id"]),
+                ).fetchone()
+                if fact_row is None:
+                    if body["fact_id"].startswith("s-"):
+                        is_source_id = any(
+                            "s-" + stable([r["segment_id"], r["revision"], r["start"], r["end"]])[:24] == body["fact_id"]
+                            for raw in _load_raw_facts()
+                            for r in json.loads(raw).get("source_refs", ())
+                        )
+                        require(is_source_id, "事项不存在", 404)
+                        raise LiveError("请选择可修订的事实", 400)
+                    raise LiveError("事项不存在", 404)
+                matched = json.loads(fact_row[0])
+                require(matched.get("kind") != "source", "请选择可修订的事实", 400)
                 if field == "speaker":
                     idx = body.get("source_index")
                     require(
@@ -2044,15 +2503,11 @@ def register_minutes(app, wb):
                     "候选字段无效",
                     400,
                 )
-                f = next(
-                    (
-                        row
-                        for part in obj["sections"].values()
-                        for row in part
-                        if row["id"] == body["fact_id"]
-                    ),
-                    {},
-                )
+                fact_row = db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? AND id=?",
+                    (p, mid, h[0], body["fact_id"]),
+                ).fetchone()
+                f = json.loads(fact_row[0]) if fact_row else {}
                 choices = f.get("variants", {}).get(field) or []
                 require(len(choices) > 1, "该字段没有待核的分歧值", 409)
                 require(
@@ -2066,6 +2521,20 @@ def register_minutes(app, wb):
                     400,
                 )
             elif action == "rebind_task":
+                obj, _ = _build_projection_from_parts(
+                    wb,
+                    db,
+                    m,
+                    owner,
+                    h=h,
+                    item=item,
+                    seg_rev_map=seg_rev_map,
+                    card_ver_map=card_ver_map,
+                    cur_digest=cur_digest,
+                    raw_facts=_load_raw_facts(),
+                    allow_edits=True,
+                    include_local_speakers=False,
+                )
                 current = next(
                     (
                         f
@@ -2144,7 +2613,7 @@ def register_minutes(app, wb):
                 seg_rev_map=seg_rev_map,
                 card_ver_map=card_ver_map,
                 cur_digest=cur_digest,
-                raw_facts=raw_facts,
+                raw_facts=_load_raw_facts(),
                 allow_edits=True,
                 include_local_speakers=False,
             )

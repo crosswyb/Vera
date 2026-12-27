@@ -253,9 +253,13 @@ def read_completion(response, check, progress=None, *, timeout_seconds=None):
             pending.extend(chunk)
             pos = 0
             plen = len(pending)
+            nl = pending.find(b"\n", 0)
+            cr = pending.find(b"\r", 0)
             while pos < plen:
-                nl = pending.find(b"\n", pos)
-                cr = pending.find(b"\r", pos)
+                if 0 <= nl < pos:
+                    nl = pending.find(b"\n", pos)
+                if 0 <= cr < pos:
+                    cr = pending.find(b"\r", pos)
                 if nl < 0 and cr < 0:
                     break
                 if cr >= 0 and (nl < 0 or cr < nl):

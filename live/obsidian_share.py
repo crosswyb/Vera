@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_query import body_lines
 from live.obsidian_render import opaque
-from live.obsidian_vault import ART, EXCLUDE, USE, scoped
+from live.obsidian_vault import ART, EXCLUDE, USE, load_artifact_suppression, scoped
 from live.store import LiveError, require
 
 
@@ -206,10 +206,10 @@ class Shares:
                 (EXCLUDE, opaque(vid, mid)),
             ).fetchone()
             require(not (ex and json.loads(ex[0]).get("excluded")), "本场已排除", 403)
-            known = scoped(conn_db, ART, p, vid)
-            from live.obsidian_suppression import load
-
-            v = {**v, "_denied": load(conn_db, p, v, known)}
+            known_paths, _, known_lines, denied = load_artifact_suppression(
+                self.s, conn_db, p, v
+            )
+            v = {**v, "_denied": denied}
         grant = perms.get("model_granted_at") or perms.get("updated_at")
         require(grant is not None, "无法核实本场授权代次", 403)
         seal = (
@@ -225,8 +225,8 @@ class Shares:
             client,
             v,
             seal,
-            {r["path"] for r in known},
-            {h for r in known for h in r.get("line_hashes", [])},
+            known_paths,
+            known_lines,
         )
 
     @staticmethod

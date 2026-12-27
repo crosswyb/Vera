@@ -59,7 +59,9 @@ from live.store import (
     WB_SEG_REORDERED_MID_EXPR,
     _FTS_ASCII_WORD_RE,
     _FTS_CJK_RUN_RE,
+    database_files_signature,
     encode,
+    match_if_none_match,
     require,
     uid,
 )
@@ -1236,12 +1238,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if ask is not None:
             ask.forget_meeting(mid)
         error = None
-        with self.store.transaction() as db:
-            db.execute("PRAGMA secure_delete=ON")
+        with self.store.read_transaction() as db:
             m = self._meeting_for_deletion(db, principal, mid)
-            self.store.ensure_deletion_indexes(db, mid)
             try:
                 directory = self._deletion_directory(db, m)
+            except (OSError, LiveError) as exc:
+                directory = None
+                error = ("没有权限清理会议文件夹，请检查文件夹权限后重试删除。" if isinstance(exc, PermissionError)
+                         else str(exc) if isinstance(exc, LiveError) else "会议文件夹未能完全清理，请检查磁盘或文件占用后重试删除。")
+        if error is None:
+            try:
                 if m.get("directory"):
                     self.writer_for(m).clean_temporaries(m["directory"])
                 if directory and directory.exists():
@@ -1249,9 +1255,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             except (OSError, LiveError) as exc:
                 error = ("没有权限清理会议文件夹，请检查文件夹权限后重试删除。" if isinstance(exc, PermissionError)
                          else str(exc) if isinstance(exc, LiveError) else "会议文件夹未能完全清理，请检查磁盘或文件占用后重试删除。")
+        with self.store.transaction() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            m = self._meeting_for_deletion(db, principal, mid)
+            if error is not None:
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:
+                # A concurrent writer may have changed the indexes during file
+                # cleanup. Validate and repair in the purge transaction itself.
+                self.store.ensure_deletion_indexes(db, mid)
                 # Legacy rows may have only the key prefix. An explicit
                 # owner in the source record takes precedence over that prefix.
                 for kind in ("wb_segment", "wb_retranscript", SUMMARY_REVISION_RECORD):
@@ -2359,6 +2372,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._clear_retranscription(db, mid)
         self._save(db, meeting)
 
+    @staticmethod
+    def _import_saved_seq(db, mid, import_id):
+        stream_id = "file-" + import_id
+        # Legacy sources may be NULL or use a different key convention. Index
+        # the stream itself so every event type contributes its original watermark.
+        return db.execute(
+            """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
+               FROM events WHERE meeting=?
+                 AND substr(json_extract(data,'$.payload.stream_id'),1,5)='file-'
+                 AND json_extract(data,'$.payload.capture_epoch')=?
+                 AND json_extract(data,'$.payload.stream_id')=?""",
+            (mid, import_id, stream_id),
+        ).fetchone()[0] or 0
+
     def resume_import(self, principal, mid, value):
         # Hash the archived copy without holding the SQLite writer lock.
         with self.store.read_transaction() as db:
@@ -2410,10 +2437,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(0 <= start_ms <= duration, "音频断点超出范围", 409)
             # Older clients restarted this stream at seq=1, colliding with
             # durable transcript events. Also recover their sequence watermark.
-            saved_seq = db.execute("""SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
-                FROM events WHERE meeting=? AND json_extract(data,'$.payload.capture_epoch')=?
-                AND json_extract(data,'$.payload.stream_id')=?""",
-                (mid, value.import_id, "file-" + value.import_id)).fetchone()[0] or 0
+            saved_seq = self._import_saved_seq(db, mid, value.import_id)
             job.update(state="processing", processed_ms=start_ms, resume_from_ms=start_ms,
                        last_event_seq=max(int(job.get("last_event_seq") or 0), saved_seq),
                        resume_count=int(job.get("resume_count") or 0) + 1,
@@ -6407,6 +6431,66 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             hydrated = hydrate_claim_audit_document(self, db, m, doc)
             return neutral_audit_projection(db, principal, m, doc, hydrated,
                                             service=getattr(self, "speaker_audit_binding", None))
+
+    def get_claim_audit_with_etag(self, principal, mid, *, if_none_match=None):
+        """HTTP GET /claim-audit handler with strong ETag + 304 and full owner/ACL checks first."""
+        ver_before = self.store.sync_external_version()
+        with self.store.read_transaction() as db:
+            m = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            db_path = self.store._resolved_path
+            files_sig = database_files_signature(db_path)
+            service = getattr(self, "speaker_audit_binding", None)
+            has_binding_service = int(service is not None)
+            speaker_fence = getattr(self.store, "_speaker_restore_fence", None)
+            if speaker_fence is not None:
+                from live.speaker_restore_fence import speaker_state_current
+                speaker_fence_ok = int(bool(speaker_state_current(self.store, db)))
+            else:
+                speaker_fence_ok = 1
+
+            def still_current():
+                if self.store.sync_external_version() != ver_before:
+                    return False
+                if database_files_signature(db_path) != files_sig:
+                    return False
+                if int(getattr(self, "speaker_audit_binding", None) is not None) != has_binding_service:
+                    return False
+                if speaker_fence is not None:
+                    from live.speaker_restore_fence import speaker_state_current
+                    if int(bool(speaker_state_current(self.store, db))) != speaker_fence_ok:
+                        return False
+                return True
+
+            etag_before = (
+                '"ca:'
+                + digest(
+                    encode([
+                        self.boot_id,
+                        ver_before,
+                        files_sig,
+                        m["project_id"],
+                        mid,
+                        principal["id"],
+                        principal["role"],
+                        has_binding_service,
+                        speaker_fence_ok,
+                    ])
+                )[:32]
+                + '"'
+            )
+            if if_none_match:
+                matched = match_if_none_match(if_none_match, etag_before)
+                if matched and still_current():
+                    return None, matched, True
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            doc = json.loads(row[0]) if row else None
+            from live.speaker_audit_binding import neutral_audit_projection
+
+            hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            payload = neutral_audit_projection(db, principal, m, doc, hydrated, service=service)
+            return payload, (etag_before if still_current() else None), False
 
     def run_claim_audit(self, principal, mid, *, confirm_replace=False):
         with self.store.transaction() as db:

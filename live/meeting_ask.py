@@ -471,7 +471,8 @@ class MeetingAsk:
         ]
         return list(dict.fromkeys(mid for mid in candidates if isinstance(mid, str) and mid))
 
-    def _pending_answer(self, db, principal, saved):
+    def _pending_answer(self, db, principal, saved, *, readable_titles=None, current_recipient=_UNSET,
+                        checked=None, segments=None):
         # List only process-local receipts, never answer/question content.
         # No GET can persist an answer or bypass the existing display recheck.
         session = self.sessions.get(saved["session_id"])
@@ -482,7 +483,14 @@ class MeetingAsk:
         if not turn or turn.shown or turn.state not in {"working", "answered"}:
             return None
         if (turn.artifact_selection is not None
-                and self._current_artifacts(db, principal, turn.question, turn.recipient) != turn.artifact_selection):
+                and self._current_artifacts(
+                    db,
+                    principal,
+                    turn.question,
+                    turn.recipient,
+                    readable_titles=readable_titles,
+                    current_recipient=current_recipient,
+                ) != turn.artifact_selection):
             return None
         sources = {session.origin, turn.scope, turn.source, *turn.source_ids,
                    *(ref["meeting_id"] for ref in turn.provenance.values())}
@@ -490,7 +498,10 @@ class MeetingAsk:
             return None
         if turn.state == "answered" and turn.artifact_selection is None:
             try:
-                self.evidence.check(db, principal, [*turn.citations, *turn.provenance.values()], check_metadata=False)
+                self.evidence.check(
+                    db, principal, [*turn.citations, *turn.provenance.values()],
+                    check_metadata=False, checked=checked, segments=segments,
+                )
             except LiveError:
                 return None
         return {"turn_id": turn.id, "status": "ready" if turn.state == "answered" else "working"}
@@ -520,17 +531,68 @@ class MeetingAsk:
     def get_session(self, principal, sid):
         with self.lock, self.store.read_transaction() as db:
             saved = self._saved_session(db, principal, sid)
+            records = list(reversed(self._saved_turns(db, sid)))
+            session = self.sessions.get(sid)
+            pending_turn = next(reversed(session.turns.values()), None) if session else None
+            has_artifact = any(
+                record.get("artifact_receipt")
+                and not record.get("private_speaker_read")
+                and record.get("status") != "forgotten"
+                for record in records
+            ) or bool(pending_turn and pending_turn.artifact_selection is not None)
+            readable_titles = (
+                self.evidence.readable_meeting_titles(db, principal["project_id"])
+                if has_artifact
+                else None
+            )
+            current_recipient = (
+                self._recipient(db, allow_write=False) if has_artifact else _UNSET
+            )
+            checked = {}
+            segments = {}
+            owned_meetings = {}
+            history_policies = {}
+            preload_refs = []
+            for record in records:
+                if (record.get("private_speaker_read") or record.get("status") == "forgotten"
+                        or record.get("artifact_receipt")):
+                    continue
+                preload_refs.extend(record.get("provenance") or ())
+            if (pending_turn and session.durable and session.owner == principal["id"]
+                    and time.monotonic() - session.touched < SESSION_TTL
+                    and not pending_turn.shown and pending_turn.state == "answered"
+                    and pending_turn.artifact_selection is None):
+                preload_refs.extend(pending_turn.citations)
+                preload_refs.extend(pending_turn.provenance.values())
+            if preload_refs:
+                self.evidence.preload_check_context(
+                    db, principal, preload_refs,
+                    checked=checked, segments=segments,
+                )
             turns = []
-            for record in reversed(self._saved_turns(db, sid)):
-                turn = self._restore_turn(db, principal, record)
+            for record in records:
+                turn = self._restore_turn(
+                    db, principal, record,
+                    checked=checked, segments=segments,
+                    owned_meetings=owned_meetings, history_policies=history_policies,
+                    readable_titles=readable_titles, current_recipient=current_recipient,
+                )
                 turns.append({"question": turn.question, "meeting_id": turn.scope,
                               **self._response(turn, include_answer=True)})
             response = {"session_id": sid, "meeting_id": saved["meeting_id"], "turns": turns}
-            if pending := self._pending_answer(db, principal, saved):
+            if pending := self._pending_answer(
+                db,
+                principal,
+                saved,
+                readable_titles=readable_titles,
+                current_recipient=current_recipient,
+                checked=checked, segments=segments,
+            ):
                 response["pending_answer"] = pending
             return response
 
-    def _restore_turn(self, db, principal, saved):
+    def _restore_turn(self, db, principal, saved, *, readable_titles=None, current_recipient=_UNSET,
+                      checked=None, segments=None, owned_meetings=None, history_policies=None):
         turn = AskTurn(saved["question"], id=saved["turn_id"], state=saved["status"], scope=saved["meeting_id"],
                        scope_explicit=saved.get("scope_explicit", False))
         turn.shown = True
@@ -542,7 +604,14 @@ class MeetingAsk:
             turn.answer = "这条回答的会议依据已删除或修订。"
             return turn
         if receipt := saved.get("artifact_receipt"):
-            selection = self._current_artifacts(db, principal, turn.question, saved["recipient"])
+            selection = self._current_artifacts(
+                db,
+                principal,
+                turn.question,
+                saved["recipient"],
+                readable_titles=readable_titles,
+                current_recipient=current_recipient,
+            )
             if not selection or self._artifact_receipt(selection) != receipt:
                 turn.state, turn.answer = "forgotten", "这条回答引用的业务记忆或接收授权已变更。"
                 return turn
@@ -550,18 +619,39 @@ class MeetingAsk:
             turn.recipient, turn.answer = saved["recipient"], self._artifact_answer(turn)
             return turn
         try:
-            self.evidence.check(db, principal, saved["provenance"], check_metadata=False)
+            self.evidence.check(
+                db, principal, saved["provenance"],
+                check_metadata=False, checked=checked, segments=segments,
+            )
             for ref in saved["provenance"]:
                 if not ref.get("transcript_disputed"):
                     continue
                 mid = ref["meeting_id"]
-                meeting = self._owned_meeting(db, principal, mid)
+                if owned_meetings is not None and mid in owned_meetings:
+                    meeting = owned_meetings[mid]
+                    if isinstance(meeting, LiveError):
+                        raise LiveError(meeting.args[0], meeting.status, **meeting.details)
+                else:
+                    try:
+                        meeting = self._owned_meeting(db, principal, mid)
+                        if owned_meetings is not None:
+                            owned_meetings[mid] = meeting
+                    except LiveError as exc:
+                        if owned_meetings is not None:
+                            owned_meetings[mid] = exc
+                        raise
                 authorization = saved["authorized_sources"].get(mid, {})
                 recipient = saved["recipient"]
                 if authorization.get("mode") == "meeting":
                     allowed = self._meeting_allowed(meeting, recipient) and self._permission(meeting) == authorization["version"]
                 else:
-                    version, granted, excluded = self._history_policy(db, principal, mid, recipient)
+                    pol_key = (mid, recipient)
+                    if history_policies is not None and pol_key in history_policies:
+                        version, granted, excluded = history_policies[pol_key]
+                    else:
+                        version, granted, excluded = self._history_policy(db, principal, mid, recipient)
+                        if history_policies is not None:
+                            history_policies[pol_key] = (version, granted, excluded)
                     allowed = granted and not excluded and version == authorization.get("version")
                 require(allowed, "会议授权已变更", 409)
         except LiveError:
@@ -710,14 +800,16 @@ class MeetingAsk:
         # self.sessions here (canonical lock order: self.lock -> store transaction).
         self._purge_source_turns_batch(db, mid, project, [(segment_id, revision)])
 
-    def _stored_artifact_selection(self, db, project, owner_id, question, rid):
+    def _stored_artifact_selection(self, db, project, owner_id, question, rid, *, readable_titles=None):
         if not owner_id or not rid or not question:
             return None
         selection = self.wb.business_memory.artifact_selection(db, project, rid, question)
         if not selection:
             return None
         principal = {"id": owner_id, "project_id": project, "role": "owner"}
-        if self.evidence.needs_meeting_evidence(db, principal, question):
+        if self.evidence.needs_meeting_evidence(
+            db, principal, question, readable_titles=readable_titles
+        ):
             return None
         return selection
 
@@ -787,12 +879,18 @@ class MeetingAsk:
                 sid: json.loads(raw_session).get("owner")
                 for sid, raw_session in session_map.items()
             }
+            readable_titles = self.evidence.readable_meeting_titles(db, project)
             for row_id, raw_turn in artifact_rows:
                 rec = json.loads(raw_turn)
                 sid = row_id.split(":", 1)[0]
                 owner_id = session_owners.get(sid)
                 selection = self._stored_artifact_selection(
-                    db, project, owner_id, rec.get("question", ""), rec.get("recipient", "")
+                    db,
+                    project,
+                    owner_id,
+                    rec.get("question", ""),
+                    rec.get("recipient", ""),
+                    readable_titles=readable_titles,
                 )
                 if not selection or self._artifact_receipt(selection) != rec.get("artifact_receipt"):
                     rec.update(
@@ -883,6 +981,7 @@ class MeetingAsk:
             if has_artifact_turns:
                 with self.store.read_transaction() as db:
                     owner_projects = {}
+                    project_titles = {}
                     for sid, session in self.sessions.items():
                         for turn_id, turn in session.turns.items():
                             if turn.artifact_selection is None:
@@ -895,9 +994,18 @@ class MeetingAsk:
                                 ).fetchone()
                                 project = json.loads(row[0]).get("project_id", "") if row else ""
                                 owner_projects[session.owner] = project
+                            if project and project not in project_titles:
+                                project_titles[project] = self.evidence.readable_meeting_titles(
+                                    db, project
+                                )
                             current_sel = (
                                 self._stored_artifact_selection(
-                                    db, project, session.owner, turn.question, turn.recipient
+                                    db,
+                                    project,
+                                    session.owner,
+                                    turn.question,
+                                    turn.recipient,
+                                    readable_titles=project_titles.get(project),
                                 )
                                 if project
                                 else None
@@ -992,17 +1100,41 @@ class MeetingAsk:
                 }
                 meetings = []
                 use_meeting = self.evidence.archive is None
-                for m in self.store._all(db, "wb_meeting"):
-                    if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
-                        continue
-                    _, allowed, excluded = self._history_policy(
-                        db, principal, m["id"], recipient["recipient_id"],
-                        meeting=m if use_meeting else None,
-                        default=default,
-                        grant=grants.get(m["id"]),
+                if use_meeting:
+                    rows = db.execute(
+                        """SELECT id,
+                                  json_extract(data,'$.title'),
+                                  json_extract(data,'$.created_at'),
+                                  json_extract(data,'$.state'),
+                                  json_extract(data,'$.mode')
+                           FROM records
+                           WHERE kind='wb_meeting'
+                             AND json_extract(data,'$.project_id')=?
+                             AND json_extract(data,'$.state') IN ('active','ended')
+                             AND COALESCE(json_extract(data,'$.mode'),'')!='demo'""",
+                        (project,),
                     )
-                    meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
-                                     "allowed": allowed, "excluded": excluded})
+                    for mid, title, created_at, state, mode in rows:
+                        _, allowed, excluded = self._history_policy(
+                            db, principal, mid, recipient["recipient_id"],
+                            meeting={"state": state, "mode": mode},
+                            default=default,
+                            grant=grants.get(mid),
+                        )
+                        meetings.append({"meeting_id": mid, "title": title, "created_at": created_at,
+                                         "allowed": allowed, "excluded": excluded})
+                else:
+                    for m in self.store._all(db, "wb_meeting"):
+                        if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
+                            continue
+                        _, allowed, excluded = self._history_policy(
+                            db, principal, m["id"], recipient["recipient_id"],
+                            meeting=None,
+                            default=default,
+                            grant=grants.get(m["id"]),
+                        )
+                        meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
+                                         "allowed": allowed, "excluded": excluded})
                 return {"recipient": recipient, "default_allowed": bool(default.get("allowed") and
                         default.get("recipient_id") == recipient["recipient_id"]),
                         "meetings": sorted(meetings, key=lambda m: m["created_at"], reverse=True)}
@@ -1269,12 +1401,14 @@ class MeetingAsk:
         lines = [(c["scope"] + "：" if c["scope"] else "") + c["text"] for c in cards]
         return "\n".join(lines) if lines else "现有业务记忆不能直接回答这个问题。没有发送历史会议原文。"
 
-    def _current_artifacts(self, db, principal, question, rid):
-        current = self._recipient(db, allow_write=False)
+    def _current_artifacts(self, db, principal, question, rid, *, readable_titles=None, current_recipient=_UNSET):
+        current = self._recipient(db, allow_write=False) if current_recipient is _UNSET else current_recipient
         if not current or current["recipient_id"] != rid:
             return None
         selection = self.wb.business_memory.artifact_selection(db, principal["project_id"], rid, question)
-        if selection and not self.evidence.needs_meeting_evidence(db, principal, question):
+        if selection and not self.evidence.needs_meeting_evidence(
+            db, principal, question, readable_titles=readable_titles
+        ):
             return selection
         return None
 

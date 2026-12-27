@@ -10,7 +10,9 @@ from difflib import SequenceMatcher
 
 from live.memory_preferences import folded, mentions
 from live.source_reader import relevance_terms
-from live.store import _FTS_ASCII_WORD_RE, _FTS_CJK_RUN_RE, require
+from live.store import LiveError, _FTS_ASCII_WORD_RE, _FTS_CJK_RUN_RE, require
+
+_SQLITE_IN_CHUNK = 500
 
 
 _READABLE = {"active", "ended"}
@@ -538,15 +540,71 @@ class MeetingAskEvidence:
     def needs_scope(question):
         return _denies_lookup(question) or bool(_CURRENT.search(_scope_text(question)))
 
-    def needs_meeting_evidence(self, db, principal, question):
+    @staticmethod
+    @functools.lru_cache(maxsize=2048)
+    def _title_prefilter_anchors(title):
+        """Return sound casefolded >=2-char ASCII-alnum / CJK anchor tokens, or () for fallback."""
+        tokens = _TITLE_TOKEN.findall(title.strip())
+        if not tokens:
+            return ()
+        anchors = []
+        for tok in tokens:
+            if len(tok) < 2:
+                continue
+            if tok.isascii() and tok.isalnum():
+                anchors.append(tok.casefold())
+            elif "\u4e00" <= tok[0] <= "\u9fff":
+                anchors.append(tok)
+        if not anchors:
+            return ()
+        anchors.sort(key=len, reverse=True)
+        return tuple(anchors)
+
+    def readable_meeting_titles(self, db, project_id):
+        if self.archive is None:
+            return tuple(
+                title
+                for (title,) in db.execute(
+                    """SELECT json_extract(data,'$.title') FROM records
+                       WHERE kind='wb_meeting'
+                         AND json_extract(data,'$.project_id')=?
+                         AND json_extract(data,'$.state') IN ('active','ended')""",
+                    (project_id,),
+                )
+                if isinstance(title, str) and len(title.strip()) >= 2
+            )
+        return tuple(
+            meeting["title"]
+            for meeting in self._readable_meetings(db, project_id)
+            if isinstance(meeting.get("title"), str) and len(meeting["title"].strip()) >= 2
+        )
+
+    def needs_meeting_evidence(self, db, principal, question, *, readable_titles=None):
         """Use archive intent/title recognition before a different source class answers."""
         scope = _scope_text(question)
         if (self.needs_scope(question) or asks_history(question)
                 or _EXPLICIT_MULTI.search(scope) or _FACT_OR_ATTRIBUTION.search(scope)
                 or _DATE.search(scope) or _meeting_date(scope)):
             return True
-        meetings = self._readable_meetings(db, principal["project_id"])
-        return any(_named_meeting(question, meeting["title"]) for meeting in meetings)
+        titles = (
+            self.readable_meeting_titles(db, principal["project_id"])
+            if readable_titles is None
+            else readable_titles
+        )
+        if not titles:
+            return False
+        q_norm = question
+        if "\u0130" in q_norm or "\u0131" in q_norm:
+            q_norm = q_norm.replace("\u0130", "i").replace("\u0131", "i")
+        q_folded = q_norm.casefold()
+        anchors_for = self._title_prefilter_anchors
+        for title in titles:
+            anchors = anchors_for(title)
+            if anchors and not all(tok in q_folded for tok in anchors):
+                continue
+            if _named_meeting(question, title):
+                return True
+        return False
 
     def meeting(self, principal, meeting_id):
         with self._read() as db:
@@ -1275,9 +1333,13 @@ class MeetingAskEvidence:
         return chosen
 
     def _memory_anchors(self, db, meeting_id, refs, *, limit=4):
+        selected = list(refs[:limit])
+        if not selected:
+            return {}
+        loaded = self._segments_by_keys(db, [(meeting_id, ref["segment_id"]) for ref in selected])
         result = {}
-        for ref in refs[:limit]:
-            segment = self._segment(db, meeting_id, ref["segment_id"])
+        for ref in selected:
+            segment = loaded.get((meeting_id, ref["segment_id"]))
             if segment and not segment.get("transcript_disputed") and segment["revision"] == ref["revision"]:
                 result[segment["segment_id"]] = (segment, "")
         return result
@@ -1309,9 +1371,12 @@ class MeetingAskEvidence:
         if isinstance(refs, dict):
             refs = (refs,)
         require(len(refs) <= 6, "一次最多选择 6 段发言", 400)
+        if not refs:
+            return {}
+        loaded = self._segments_by_keys(db, [(meeting_id, ref["segment_id"]) for ref in refs])
         result = {}
         for ref in refs:
-            segment = self._segment(db, meeting_id, ref["segment_id"])
+            segment = loaded.get((meeting_id, ref["segment_id"]))
             require(segment and not segment.get("transcript_disputed") and segment["revision"] == ref["revision"],
                     "依据发言已被更正或撤回", 409,
                     code="source_revision_stale")
@@ -1358,6 +1423,50 @@ class MeetingAskEvidence:
                     break
         return continuations, adjacent
 
+    def _segments_by_keys(self, db, keys):
+        unique = list(dict.fromkeys(keys))
+        result = {key: None for key in unique}
+        if not unique:
+            return result
+        id_to_key = {f"{mid}:{sid}": (mid, sid) for mid, sid in unique}
+        db_ids = list(id_to_key)
+        for offset in range(0, len(db_ids), _SQLITE_IN_CHUNK):
+            chunk = db_ids[offset:offset + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.execute(
+                f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders}) "
+                "AND json_extract(data,'$.type')='transcript.final'",
+                chunk,
+            ).fetchall()
+            for row_id, raw in rows:
+                key = id_to_key.get(row_id)
+                if key is None:
+                    continue
+                segment = json.loads(raw)
+                if not self.archive or self.archive.segment(key[0], segment):
+                    result[key] = segment
+        return result
+
+    def preload_check_context(self, db, principal, evidence, *, checked, segments, meetings=None):
+        """Pre-validate unique meeting_ids and batch-load wb_segment rows for authorized meetings."""
+        missing_keys = []
+        for ref in evidence:
+            meeting_id = ref["meeting_id"]
+            if meeting_id not in checked:
+                try:
+                    meeting = self.check_meeting(db, principal, meeting_id)
+                    checked[meeting_id] = _meeting_info(meeting)
+                    if meetings is not None:
+                        meetings[meeting_id] = meeting
+                except LiveError as exc:
+                    checked[meeting_id] = exc
+            if not isinstance(checked[meeting_id], LiveError):
+                key = (meeting_id, ref["segment_id"])
+                if key not in segments:
+                    missing_keys.append(key)
+        if missing_keys:
+            segments.update(self._segments_by_keys(db, missing_keys))
+
     def _segment(self, db, meeting_id, segment_id):
         row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=? AND "
                          "json_extract(data,'$.type')='transcript.final'", (meeting_id + ":" + segment_id,)).fetchone()
@@ -1366,27 +1475,33 @@ class MeetingAskEvidence:
             return segment
         return None
 
-    def check(self, db, principal, evidence, *, check_metadata=True):
+    def check(self, db, principal, evidence, *, check_metadata=True, checked=None, segments=None):
         """Validate the exact evidence already prepared locally before allowing it to leave."""
-        checked = {}
-        segments = {}
+        # Preloading and validation must see the same refs, including one-shot iterators.
+        evidence = tuple(evidence)
+        if not evidence:
+            return
+        if checked is None:
+            checked = {}
+        if segments is None:
+            segments = {}
+        self.preload_check_context(db, principal, evidence, checked=checked, segments=segments)
+        fields = ("revision", "event_seq", "source", "capture_epoch", "occurred_at",
+                  "received_at", "audio_start_ms", "audio_end_ms")
         for ref in evidence:
             meeting_id = ref["meeting_id"]
-            if meeting_id not in checked:
-                checked[meeting_id] = _meeting_info(self.check_meeting(db, principal, meeting_id))
+            info = checked[meeting_id]
+            if isinstance(info, LiveError):
+                raise LiveError(info.args[0], info.status, **info.details)
             key = meeting_id, ref["segment_id"]
-            if key not in segments:
-                segments[key] = self._segment(db, *key)
-            segment = segments[key]
-            fields = ("revision", "event_seq", "source", "capture_epoch", "occurred_at",
-                      "received_at", "audio_start_ms", "audio_end_ms")
+            segment = segments.get(key)
             start, text = ref.get("text_start", 0), ref["text"]
             local_dispute = ref.get("transcript_disputed") and not check_metadata and text == ""
             fresh = (segment is not None and start >= 0 and
                      (local_dispute and segment.get("transcript_disputed") or
                       not ref.get("transcript_disputed") and not segment.get("transcript_disputed")
                       and bool(text) and text == segment["text"][start:start + len(text)])
-                     and all(ref.get(key) == segment.get(key) for key in fields)
+                     and all(ref.get(k) == segment.get(k) for k in fields)
                      and (not check_metadata or
-                          all(ref.get(key) == val for key, val in checked[meeting_id].items())))
+                          all(ref.get(k) == val for k, val in info.items())))
             require(fresh, "依据发言已被更正或撤回，请重新提问", 409, code="source_revision_stale")

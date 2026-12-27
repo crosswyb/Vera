@@ -161,6 +161,13 @@ def _writer_passages_unchanged(writer):
             and row[2] == _passage_schema_cookie(writer))
 
 
+def _writer_passages_unchanged_safe(writer):
+    try:
+        return _writer_passages_unchanged(writer)
+    except sqlite3.OperationalError:
+        return False
+
+
 def _passage_meta_stats_match(db, meeting_id=None):
     # Compare identities as well as counts: row IDs can be reused or swapped.
     # The standard content-backed FTS5 layout allows one ordered B-tree walk
@@ -184,13 +191,13 @@ def _passage_meta_stats_match(db, meeting_id=None):
                    WHERE m.meeting_id=d.meeting_id AND m.doc_id=d.doc_id
                      AND (p.rowid IS NULL OR {mismatch}))) LIMIT 1""", (meeting_id,)).fetchone() is None
     return db.execute(f"""
-        SELECT (SELECT COUNT(*) FROM {passages}) = (SELECT COUNT(*) FROM wb_local_passage_meta)
-          AND NOT EXISTS (SELECT 1 FROM {passages} p
-            LEFT JOIN wb_local_passage_meta m ON m.passage_rowid=p.rowid
-            WHERE m.passage_rowid IS NULL OR {mismatch})""").fetchone()[0] == 1
+        SELECT COUNT(*) = (SELECT COUNT(*) FROM wb_local_passage_meta)
+          AND COUNT(CASE WHEN m.passage_rowid IS NULL OR {mismatch} THEN 1 END) = 0
+        FROM {passages} p
+        LEFT JOIN wb_local_passage_meta m ON m.passage_rowid=p.rowid""").fetchone()[0] == 1
 
 
-def _passage_meta_synced(db, *, meeting_id=None):
+def _passage_meta_schema_ready(db):
     if not _has_passage_meta_table(db):
         return False
     if db.execute(
@@ -216,13 +223,17 @@ def _passage_meta_synced(db, *, meeting_id=None):
         }
         if not _PASSAGE_META_TRIGGERS.issubset(triggers):
             return False
-    if _is_passage_meta_dirty(db):
+    return not _is_passage_meta_dirty(db)
+
+
+def _passage_meta_synced(db, *, meeting_id=None):
+    if not _passage_meta_schema_ready(db):
         return False
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
     ).fetchone() is None:
         return True
-    if meeting_id is None and hasattr(db, "idle_writer_confirms") and db.idle_writer_confirms(_writer_passages_unchanged):
+    if hasattr(db, "idle_writer_confirms") and db.idle_writer_confirms(_writer_passages_unchanged):
         return True
     return _passage_meta_stats_match(db, meeting_id)
 
@@ -273,6 +284,7 @@ def remove_materials(db, mid, doc_id=None):
         where, params = "meeting_id=? AND doc_id=?", (mid, doc_id)
     has_meta = _has_passage_meta_table(db)
     was_clean = has_meta and not _is_passage_meta_dirty(db)
+    previously_verified = was_clean and _writer_passages_unchanged_safe(db)
     used_fast_path = False
     if has_meta:
         rowids = [
@@ -304,6 +316,8 @@ def remove_materials(db, mid, doc_id=None):
         db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1 WHERE id=1")
         if was_clean and used_fast_path:
             db.execute("UPDATE wb_local_passage_meta_dirty SET dirty=0 WHERE id=1")
+            if previously_verified:
+                _remember_passage_check(db)
     if doc_id is not None:
         require(deleted.rowcount == 1, "资料已移除或不属于本场会议", 404)
 
@@ -313,14 +327,56 @@ class MeetingReferences:
         self.wb = workbench
         self.store = workbench.store
         with self.store.read_transaction(fenced=True) as db:
-            synced = _passage_meta_synced(db)
-            # The host installs the minutes fence after creating the workbench.
-            # Rebuilding protected rows earlier would invalidate a healthy library.
-            self._pending_repair = not synced and not getattr(self.store, "_minutes_restore_fence", None) and (
+            has_witness = (
                 db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_witness'").fetchone()
                 is not None
             )
-        if not synced and not self._pending_repair:
+            has_passages = (
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'").fetchone()
+                is not None
+            )
+            schema_ready = _passage_meta_schema_ready(db)
+            already_confirmed = (
+                schema_ready
+                and has_passages
+                and hasattr(db, "idle_writer_confirms")
+                and db.idle_writer_confirms(_writer_passages_unchanged)
+            )
+            has_meta_rows = (
+                schema_ready
+                and has_passages
+                and not already_confirmed
+                and db.execute("SELECT 1 FROM wb_local_passage_meta LIMIT 1").fetchone() is not None
+            )
+            if already_confirmed or (schema_ready and not has_passages):
+                synced = True
+            elif not schema_ready:
+                synced = False
+            elif has_meta_rows:
+                # Verify once on the writer so we can seed temp.wb_passage_check
+                # without scanning wb_local_passage_content twice.
+                synced = None
+            else:
+                synced = _passage_meta_stats_match(db)
+            # The host installs the minutes fence after creating the workbench.
+            # Rebuilding protected rows earlier would invalidate a healthy library.
+            self._pending_repair = (
+                synced is False
+                and not getattr(self.store, "_minutes_restore_fence", None)
+                and has_witness
+            )
+        if synced is None:
+            with self.store.transaction() as db:
+                synced = _passage_meta_synced(db)
+                if synced:
+                    _remember_passage_check(db)
+                else:
+                    self._pending_repair = (
+                        not getattr(self.store, "_minutes_restore_fence", None) and has_witness
+                    )
+                    if not self._pending_repair:
+                        _ensure_passage_meta(db)
+        elif not synced and not self._pending_repair:
             with self.store.transaction() as db:
                 _ensure_passage_meta(db)
 
@@ -375,6 +431,13 @@ class MeetingReferences:
             if not _has_passage_meta_table(db) or _is_passage_meta_dirty(db):
                 _ensure_passage_meta(db)
             was_clean = not _is_passage_meta_dirty(db)
+            previously_verified = was_clean and (
+                _writer_passages_unchanged_safe(db)
+                or (
+                    db.execute("SELECT 1 FROM wb_local_passage_meta LIMIT 1").fetchone() is None
+                    and db.execute("SELECT 1 FROM wb_local_passage LIMIT 1").fetchone() is None
+                )
+            )
             names = {r[0] for r in db.execute("SELECT file_name FROM wb_local_material WHERE meeting_id=?", (mid,))}
             require(name not in names, "本场已有同名资料，请先移除或改名", 409)
             require(len(names) < MAX_DOCS_PER_MEETING, f"本场最多添加 {MAX_DOCS_PER_MEETING} 份资料", 409)
@@ -399,6 +462,8 @@ class MeetingReferences:
             )
             if was_clean:
                 db.execute("UPDATE wb_local_passage_meta_dirty SET dirty=0 WHERE id=1")
+                if previously_verified:
+                    _remember_passage_check(db)
         return {"doc_id": doc_id, "file_name": name, "chunk_count": len(parsed.chunks),
                 "extraction_note": parsed.warning}
 
