@@ -9,6 +9,7 @@ Covers all 5 targeted wins and all 4 harsh conditions:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -911,6 +912,66 @@ class Test50WHR6SpeakerProfilesCleanupEvidenceAndFeishu(unittest.TestCase):
                 store._put(db, PROFILE, f"{pi:032x}", prof_data)
         return store, wb, owner, profiles, caf_paths, sample_ids, fence
 
+    def test_profile_list_during_revocation_waits_for_the_committed_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix="vera-profile-read-") as td:
+            _, _, owner, profiles, _, ids, fence = self._seed_speaker_profiles_world(
+                Path(td).resolve(), num_profiles=2, samples_per_profile=2, num_meetings=1,
+            )
+            published = threading.Event()
+            reader_checked = threading.Event()
+            seal, read = fence.seal, fence._read
+
+            def hold_publication(db):
+                seal(db)
+                if not published.is_set():
+                    published.set()
+                    self.assertTrue(reader_checked.wait(5))
+
+            def observe_read(directory):
+                marker = read(directory)
+                if published.is_set():
+                    reader_checked.set()
+                return marker
+
+            # Hold the writer between independent publication and SQLite COMMIT.
+            with patch.object(fence, "seal", hold_publication), patch.object(fence, "_read", observe_read):
+                with ThreadPoolExecutor(2) as pool:
+                    revoke = pool.submit(profiles.remove_source, owner, ids[0], SourceWithdrawal(expected_sample_version=1))
+                    self.assertTrue(published.wait(5))
+                    listing = pool.submit(profiles.list_profiles, owner)
+                    self.assertEqual(revoke.result(timeout=6)["state"], "cleanup_pending")
+                    result = listing.result(timeout=6)
+            self.assertEqual(result, profiles.list_profiles(owner))
+            self.assertEqual(len(result["profiles"]), 2)
+            self.assertEqual(sum(p["samples"]["cleanup_pending"] for p in result["profiles"]), 1)
+
+    def test_profile_details_rechecks_after_commit_during_sample_verification(self):
+        with tempfile.TemporaryDirectory(prefix="vera-profile-read-") as td:
+            _, _, owner, profiles, _, ids, _ = self._seed_speaker_profiles_world(
+                Path(td).resolve(), num_profiles=1, samples_per_profile=3, num_meetings=1,
+            )
+            pid = f"{0:032x}"
+            verify = profiles._verify_samples_batch
+            committed = []
+            with ThreadPoolExecutor(1) as pool:
+                def verify_while_revoking(db, samples, **kwargs):
+                    # Each withdrawal lands after a validated snapshot. Even
+                    # during a re-read, scanning must not hold the writer slot.
+                    verified = verify(db, samples, **kwargs)
+                    if len(committed) < 2:
+                        sid = ids[len(committed)]
+                        change = SourceWithdrawal(expected_sample_version=1)
+                        result = pool.submit(profiles.remove_source, owner, sid, change).result(timeout=5)
+                        committed.append(result["state"])
+                    return verified
+
+                with patch.object(profiles, "_verify_samples_batch", verify_while_revoking):
+                    result = profiles.details(owner, pid)
+            self.assertEqual(committed, ["cleanup_pending", "cleanup_pending"])
+            self.assertEqual(result, profiles.details(owner, pid))
+            self.assertEqual(result["current_valid_sample_count"], 1)
+            self.assertEqual(result["samples"]["cleanup_pending"], 2)
+
     def test_04_speaker_profiles_30x15_byte_identical_tamper_fence_and_concurrency(self):
         """Item 2 + Conditions 1, 2, 3, 4: 30x15 profiles byte-identical output, low os.open, tamper/fence fail-closed, concurrent revocation."""
         with tempfile.TemporaryDirectory(prefix="vera-r6-spkp-") as td:
@@ -993,10 +1054,13 @@ class Test50WHR6SpeakerProfilesCleanupEvidenceAndFeishu(unittest.TestCase):
             t2.start()
             t1.join(timeout=15)
             t2.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
             self.assertEqual(errs, [])
             final_by_pid = {p["profile_id"]: p for p in profiles.list_profiles(owner)["profiles"]}
             self.assertEqual(final_by_pid[f"{5:032x}"]["state"], "forgotten")
             self.assertEqual(final_by_pid[f"{5:032x}"]["samples"]["cleanup_pending"], 15)
+            self.assertEqual(final_by_pid[f"{6:032x}"]["samples"]["cleanup_pending"], 1)
 
             # 5. Condition 4: Tampered speaker restore fence MUST fail closed!
             marker = fence.authority / fence.file_name

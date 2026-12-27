@@ -58,6 +58,10 @@ _TOKEN_RE = re.compile(r"[0-9a-f]{64}\Z")
 _DENIED = "本机发言人授权记录不可核对；发言人记忆暂不可用"
 
 
+class SpeakerSnapshotMismatch(LiveError):
+    """Two well-formed records disagree, possibly across a concurrent commit."""
+
+
 def _token(value):
     return isinstance(value, str) and _TOKEN_RE.fullmatch(value) is not None
 
@@ -359,17 +363,28 @@ class SpeakerRestoreFence:
             return active[db]
         return _marker(db) if _schema_ready(db) else None
 
-    def current(self, db):
-        if not self.initialized:
-            return False
+    def check_snapshot(self, db):
         try:
-            initial = self._write_base(db)
-            if initial is None:
-                return False
-            with self._directory() as directory:
-                return self._read(directory) == initial[0]
-        except (OSError, sqlite3.Error):
+            initial = self._write_base(db) if self.initialized else None
+            if initial is not None:
+                with self._directory() as directory:
+                    # Pair with seal's exclusive lock. A normal replacement
+                    # between open and fstat would unlink the file being read.
+                    fcntl.flock(directory, fcntl.LOCK_SH)
+                    marker = self._read(directory)
+                if marker != initial[0]:
+                    raise SpeakerSnapshotMismatch(_DENIED, 404)
+                return
+        except (OSError, sqlite3.Error) as exc:
+            raise LiveError(_DENIED, 404) from exc
+        raise LiveError(_DENIED, 404)
+
+    def current(self, db):
+        try:
+            self.check_snapshot(db)
+        except LiveError:
             return False
+        return True
 
     def seal(self, db):
         if not self.initialized:
@@ -420,5 +435,7 @@ def speaker_state_current(store, db):
 
 
 def require_current_speaker_state(store, db):
-    if not speaker_state_current(store, db):
+    fence = getattr(store, "_speaker_restore_fence", None)
+    if fence is None:
         raise LiveError(_DENIED, 404)
+    fence.check_snapshot(db)

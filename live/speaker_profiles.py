@@ -3,6 +3,7 @@
 The synthetic gate exercises the same local record/transaction contract but
 cannot authorize real subjects or assert that a signed vault is available.
 """
+from contextlib import ExitStack
 from hashlib import sha256
 import hmac
 import json
@@ -26,7 +27,7 @@ from live.store import (
     WB_SPK_SAMPLE_ACTIVE_WHERE,
     require,
 )
-from live.speaker_restore_fence import require_current_speaker_state, speaker_state_current
+from live.speaker_restore_fence import SpeakerSnapshotMismatch, require_current_speaker_state, speaker_state_current
 from live.speaker_profile_details import SpeakerProfileIdentity, project_profile_details, update_profile_identity
 from live.speaker_subject_binding import bind_enrollment, current_voice_binding
 
@@ -610,7 +611,8 @@ class SpeakerProfiles:
             self.wb.store._put(db,PROFILE,pid,profile)
             return self._summary(db,pid,profile)
 
-    def _summary(self, db, pid, profile, *, owner=None, details=False, samples=None, verified_samples=None):
+    def _summary(self, db, pid, profile, *, owner=None, details=False, samples=None,
+                 verified_samples=None, fence_verified=False):
         counts = {name: 0 for name in ("waiting_vault", "prepared", "active", "cleanup_pending", "removed")}
         if samples is None:
             samples = [
@@ -627,6 +629,8 @@ class SpeakerProfiles:
         for _, sample in samples:
             counts[sample["state"]] += 1
         owner = owner or _get(db, "member", profile["owner_id"])
+        if fence_verified and verified_samples is None:
+            verified_samples = self._verify_samples_batch(db, samples, fence_verified=True)
         projection = project_profile_details(
             self, db, owner, profile, samples, verified_samples=verified_samples
         )
@@ -635,47 +639,79 @@ class SpeakerProfiles:
         return {"profile_id": pid, "version": profile["version"], "state": profile["state"], "samples": counts,
                 "matching_available": False, **projection}
 
+    def _read_profiles(self, actor, project):
+        store = self.wb.store
+        for attempt in range(4):
+            # A withdrawal publishes its independent record just before COMMIT.
+            # On mismatch, discard the snapshot and wait for the writer. Pin
+            # and validate a new read before releasing the write slot.
+            with ExitStack() as barrier:
+                if attempt:
+                    barrier.enter_context(store.transaction())
+                with store.read_transaction() as db:
+                    try:
+                        owner = self.member(db, actor, "owner")
+                    except SpeakerSnapshotMismatch:
+                        if attempt:  # A mismatch under BEGIN IMMEDIATE is conclusive.
+                            raise
+                        continue
+                    barrier.close()
+                    result = project(db, owner)
+                    try:
+                        require_current_speaker_state(store, db)
+                    except SpeakerSnapshotMismatch:
+                        # Another withdrawal completed while scanning the samples.
+                        if attempt == 3:
+                            raise
+                        continue
+                    return owner, result
+
     def list_profiles(self, actor):
+        def load(db, owner):
+            rows = _all(db, PROFILE, "project_id", owner["project_id"])
+            all_samples = _owner_samples(db, owner["project_id"], owner["id"])
+            active_samples = [
+                (sid, sample)
+                for sid, sample in all_samples
+                if sample["state"] not in {"cleanup_pending", "removed"}
+            ]
+            verified_map = self._verify_samples_batch(db, active_samples, fence_verified=True)
+            if attempt == 0 and any(sid not in verified_map for sid, _ in active_samples):
+                return None
+            by_profile = {}
+            for sid, sample in all_samples:
+                # Unbound tombstones did not match the former per-profile lookup.
+                if isinstance(profile_id := sample.get("profile_id"), str):
+                    by_profile.setdefault(profile_id, []).append((sid, sample))
+            return {
+                "profiles": [
+                    self._summary(
+                        db,
+                        key,
+                        profile,
+                        owner=owner,
+                        samples=by_profile.get(key, ()),
+                        verified_samples=verified_map,
+                    )
+                    for key, profile in rows
+                    if profile["owner_id"] == owner["id"]
+                ],
+                "voice_matching": "not_validated",
+            }
+
         for attempt in range(2):
-            with self.wb.store.read_transaction() as db:
-                owner = self.member(db, actor, "owner")
-                rows = _all(db, PROFILE, "project_id", owner["project_id"])
-                all_samples = _owner_samples(db, owner["project_id"], owner["id"])
-                active_samples = [
-                    (sid, sample)
-                    for sid, sample in all_samples
-                    if sample["state"] not in {"cleanup_pending", "removed"}
-                ]
-                verified_map = self._verify_samples_batch(db, active_samples, fence_verified=True)
-                has_invalid = any(sid not in verified_map for sid, _ in active_samples)
-                if not has_invalid or attempt == 1:
-                    by_profile = {}
-                    for sid, sample in all_samples:
-                        # Unbound tombstones did not match the former per-profile lookup.
-                        if isinstance(profile_id := sample.get("profile_id"), str):
-                            by_profile.setdefault(profile_id, []).append((sid, sample))
-                    return {
-                        "profiles": [
-                            self._summary(
-                                db,
-                                key,
-                                profile,
-                                owner=owner,
-                                samples=by_profile.get(key, ()),
-                                verified_samples=verified_map,
-                            )
-                            for key, profile in rows
-                            if profile["owner_id"] == owner["id"]
-                        ],
-                        "voice_matching": "not_validated",
-                    }
+            owner, result = self._read_profiles(actor, load)
+            if result is not None:
+                return result
             self.sweep(project=owner["project_id"], owner_id=owner["id"])
 
     def details(self, actor, pid):
-        with self.wb.store.read_transaction() as db:
-            owner = self.member(db, actor, "owner")
+        def load(db, owner):
             profile = self._profile(db, owner, pid)
-            return self._summary(db, pid, profile, owner=owner, details=True)
+            return self._summary(db, pid, profile, owner=owner, details=True, fence_verified=True)
+
+        _, result = self._read_profiles(actor, load)
+        return result
 
     def update_identity(self, actor, pid, change):
         with self.wb.store.transaction() as db:
