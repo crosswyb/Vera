@@ -1,6 +1,7 @@
 """The desktop speaker queue must also wake when the web bridge is absent."""
 
 import contextlib
+import hashlib
 import json
 import os
 import sys
@@ -58,9 +59,10 @@ class SpeakerBackendWakeTest(unittest.TestCase):
 
     def _serve(self, desktop, serve, *, cleanup=False):
         f = self.f
-        workbench_cli.private_write(f.root / "credentials.json", json.dumps({"members": [
-            {"role": "owner", "token": f.owner_token}, {"role": "agent", "token": f.agent_token},
-        ]}))
+        if not (f.root / "credentials.json").exists():
+            workbench_cli.private_write(f.root / "credentials.json", json.dumps({"members": [
+                {"role": "owner", "token": f.owner_token}, {"role": "agent", "token": f.agent_token},
+            ]}))
         args = ["workbench", "serve", "--env-file", str(f.root / "isolated.env")]
         if desktop:
             args.append("--desktop")
@@ -94,6 +96,30 @@ class SpeakerBackendWakeTest(unittest.TestCase):
             workbench_cli._main()
             return None if reader.closed else reader.read()
 
+    def test_desktop_handshake_is_scoped_to_one_boot_and_rechecks_revocation(self):
+        f = self.f
+        previous = [f.owner_token, f.agent_token]
+
+        def serve(reader):
+            ready = json.loads(reader.read())
+            for token in previous:
+                response = f.client.get("/live/v2/home", headers={"Authorization": "Bearer " + token})
+                self.assertEqual(response.status_code, 401)
+            f.owner_token, f.agent_token = ready["owner_token"], ready["agent_token"]
+            f.local_token = ready["speaker_local_token"]
+            self.assertEqual(f.client.get("/live/v2/home", headers=f._owner_headers()).status_code, 200)
+            self.assertFalse(self._pending()["analyses"])
+            self.assertEqual(f.client.get("/internal/live/v2/speaker-local/pending",
+                                          headers=f._owner_headers()).status_code, 403)
+            previous.extend([f.owner_token, f.agent_token])
+
+        self._serve(True, serve)
+        self._serve(True, serve)
+        with f.wb.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='credential' AND id=?",
+                       (hashlib.sha256(previous[0].encode()).hexdigest(),))
+        self.assertEqual(f.client.get("/live/v2/home", headers=f._owner_headers()).status_code, 401)
+
     def test_desktop_cli_emits_private_wake_before_expiry_without_ui(self):
         f = self.f
         self.assertEqual(QUEUED_JOB_TTL_SECONDS, 60.0)
@@ -102,6 +128,7 @@ class SpeakerBackendWakeTest(unittest.TestCase):
             ready = json.loads(reader.read())
             self.assertEqual(ready["type"], "ready")
             self.assertIs(ready.get("speaker_local_wake"), True)
+            f.owner_token, f.agent_token = ready["owner_token"], ready["agent_token"]
             f.local_token = ready["speaker_local_token"]
             self.assertFalse(self._pending()["analyses"])
             f.clock += .05
@@ -169,7 +196,9 @@ class SpeakerBackendWakeTest(unittest.TestCase):
 
     def test_closed_pipe_does_not_undo_a_committed_job_or_log_contents(self):
         def serve(reader):
-            self.f.local_token = json.loads(reader.read())["speaker_local_token"]
+            ready = json.loads(reader.read())
+            self.f.owner_token, self.f.agent_token = ready["owner_token"], ready["agent_token"]
+            self.f.local_token = ready["speaker_local_token"]
             reader.close()
             with self.assertLogs("live.store", level="WARNING") as warnings:
                 self.assertEqual(self.f._request_analysis(self.mid).status_code, 200)

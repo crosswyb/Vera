@@ -3115,6 +3115,11 @@ class WorkbenchRuntime:
                         self.wb.progress(actor, work, kind, details)
                 else:
                     self.wb.progress(actor, work, kind, details)
+                    if kind == "generated_public_query":
+                        # Pin the locally screened draft only after its lease-checked write succeeds.
+                        work["question"] = {**work["question"], "public_query": details["query"],
+                                            "public_query_origin": "model"}
+                        work["question"].pop("auto_query_pending", None)
             # Keep the existing three-argument researcher contract compatible.
             stage.progress = progress
             guarded_model = isinstance(engine, Researcher) and isinstance(engine.model, TextModel)

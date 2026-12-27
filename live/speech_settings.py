@@ -187,6 +187,12 @@ class SpeechSettings(Contract):
 
     _normalize_hotwords = field_validator('custom_hotwords', mode='before')(normalize_custom_hotwords)
 
+    def cloud_hotwords_for_scope(self, provider, kind):
+        if (provider == 'dashscope' and kind == 'live'
+                and not self.providers.dashscope.effective_vocabulary_id):
+            return list(self.custom_hotwords)
+        return []
+
     def session(self, provider, kind):
         require(kind in PROVIDER_KINDS[provider], '这个服务不支持所选转写用途', 400)
         if provider in LOCAL_SPEECH_PROVIDERS:

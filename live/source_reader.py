@@ -8,6 +8,7 @@ import hashlib
 import math
 import re
 import threading
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -445,6 +446,45 @@ def restricted_speech(text):
     return bool(_RESTRICTED_SPEECH.search(text))
 
 
+_PRIVATE_NAME = re.compile(
+    r'(?:项目代号|代号|项目名称|客户名称|客户名|客户是|客户为|项目叫|项目名|code\s*name|client name)'
+    r'[\s:：是为叫“「"]*([\w.-]{2,40})', re.I)
+_ENCODED_QUERY = re.compile(r'\\|%[0-9a-fA-F]{2}|&#|[A-Za-z0-9+/_-]{6,}={1,2}')
+
+
+def _compact_term(text):
+    return re.sub(r'[\W_]+', '', unicodedata.normalize('NFKC', text).casefold())
+
+
+def _check_automatic_query(query, meeting, question):
+    """Screen automatic drafts locally. Heuristics cannot establish that every name is public."""
+    normalized = unicodedata.normalize('NFKC', query)
+    compact = _compact_term(normalized)
+    opaque = re.findall(r'[A-Za-z0-9+/_]{16,}', normalized)
+    fragments = re.findall(r'(?:[A-Za-z0-9+/]{2,4} ){3,}[A-Za-z0-9+/]{2,4}(?:==?)?(?!\w)', normalized)
+    if (not meeting.get('permissions', {}).get('auto_search') or question.get('restricted_context')
+            or not compact or len(query) > 128 or any(unicodedata.category(c).startswith('C') for c in normalized)
+            or restrict_public_query(normalized) or restrict_public_query(compact)
+            or restricted_speech(compact) or _ENCODED_QUERY.search(normalized)
+            or re.search(r'[0-9a-f]{12,}', compact)
+            or any(not token.islower() and not token.isupper() for token in opaque)
+            or any('=' in group or len(re.findall(r'[a-z][A-Z]|[a-zA-Z]\d', group)) >= 2
+                   for group in fragments)):
+        raise PublicQueryRequired('自动检索词未通过本机隐私检查，未发送到搜索服务')
+    # Compare without separators so splitting words cannot hide a copied name or passage.
+    context = [s['text'] for s in question.get('discussion_context', [])]
+    for text in [meeting.get('title', ''), question.get('title', ''), *context]:
+        if any(name in compact for raw in _PRIVATE_NAME.findall(text)
+               if len(name := _compact_term(raw)) >= 2):
+            raise PublicQueryRequired('自动检索词含客户或项目名称，未发送到搜索服务')
+    # Count words, not bytes or Latin letters. A standard or a multiword product
+    # name can easily exceed 16 characters on its own.
+    words = re.findall(r'[a-z0-9]+|[\u4e00-\u9fff]', normalized.casefold())
+    transcript = ''.join(map(_compact_term, context))
+    if any(''.join(words[i:i + 16]) in transcript for i in range(len(words) - 15)):
+        raise PublicQueryRequired('自动检索词含较长的会议原话，未发送到搜索服务')
+
+
 def restricted_meeting_context(segments, refs):
     """Respect restrictions stated around the transcript basis, including a nearby lead-in."""
     ids = {ref['segment_id'] for ref in refs}
@@ -700,7 +740,8 @@ class Researcher:
             if callable(getattr(self.model, "generate_public_query", None)):
                 draft = self.model.generate_public_query(meeting, question, **model_progress)
                 candidate = (getattr(draft, "public_query", "") or "").strip()
-                if candidate and not restrict_public_query(candidate):
+                if candidate:
+                    _check_automatic_query(candidate, meeting, question)
                     query = candidate
                     if progress:
                         progress("generated_public_query", {"query": query})
@@ -710,6 +751,8 @@ class Researcher:
                 raise PublicQueryRequired("未生成公开检索词，请补充后查证")
         if not query.strip():
             raise ValueError('缺少获准外发的公开检索词')
+        if question.get('public_query_origin') == 'model' and meeting.get('data_scope') in {'real', 'synthetic'}:
+            _check_automatic_query(query, meeting, question)
         if progress:
             progress("search_query", {"query": query})
         fast_search = (meeting.get("state") == "active" and meeting.get("input_kind", "live") != "audio_file" and not target)

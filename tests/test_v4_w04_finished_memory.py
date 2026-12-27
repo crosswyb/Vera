@@ -484,7 +484,7 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
             root = Path(temp_root)
             template_state = root / "template-state"
             template_out = root / "template-meetings"
-            owner_token = self._prepare_workspace_with_card(template_state, template_out, receiver.server_port)
+            self._prepare_workspace_with_card(template_state, template_out, receiver.server_port)
             base_question = "青岚样机核验条件" + ("丙" * 112) + "下交付核验有什么规定？"
 
             valid_cases = [
@@ -592,7 +592,7 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
                         raise AssertionError(f"serve exited before ready (rc={proc.returncode}):\n{err[-2000:]}")
                     handshake = json.loads(line)
                     mem_settings, ask_body = self._probe_running_server(
-                        handshake["port"], owner_token, case_question
+                        handshake["port"], handshake["owner_token"], case_question
                     )
                     with calls_lock:
                         case_calls = list(calls_by_question.get(case_question, ()))

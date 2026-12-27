@@ -11,6 +11,8 @@ import zipfile
 
 
 class LoopbackHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
     def server_bind(self):
         # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
         socketserver.TCPServer.server_bind(self)
@@ -71,6 +73,9 @@ def main():
     (directory / 'fixture-payload.bin').write_bytes(payload)
     with zipfile.ZipFile(directory / 'distribution.zip', 'w') as archive:
         archive.writestr('真实交互.app/Contents/Resources/中文 文件.txt', '合成应用内容')
+        program = zipfile.ZipInfo('真实交互.app/Contents/MacOS/Fixture')
+        program.external_attr = 0o100755 << 16
+        archive.writestr(program, payload, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr('__MACOSX/._真实交互.app', '合成元数据')
         alias = zipfile.ZipInfo('Applications')
         alias.create_system = 3
@@ -79,6 +84,20 @@ def main():
         archive.writestr('安装与首次使用.md', '合成安装说明')
     with zipfile.ZipFile(directory / 'unsafe.zip', 'w') as archive:
         archive.writestr('真实交互.app/../../escape.txt', '不可解压')
+    with zipfile.ZipFile(directory / 'too-many.zip', 'w') as archive:
+        for index in range(4097):
+            archive.writestr(f'真实交互.app/Contents/{index}.txt', 'test')
+    # Exercise the directory size checks without allocating large fixtures.
+    for name, sizes in [
+        ('large-file', [257 * 1024**2]),
+        ('large-total', [180 * 1024**2] * 3),
+        ('size-mismatch', [3]),
+    ]:
+        with zipfile.ZipFile(directory / f'{name}.zip', 'w') as archive:
+            for index, size in enumerate(sizes):
+                entry = zipfile.ZipInfo(f'真实交互.app/Contents/{index}.txt')
+                archive.writestr(entry, 'test', compress_type=zipfile.ZIP_DEFLATED)
+                entry.file_size = size
     server = LoopbackHTTPServer(('127.0.0.1', 0), DownloadFixture)
     server.payload = payload
     server.fixture_lock = Lock()
@@ -87,7 +106,7 @@ def main():
     temporary = ready.with_suffix('.tmp')
     temporary.write_text(json.dumps({'url': f'http://127.0.0.1:{server.server_port}'}))
     temporary.replace(ready)
-    server.serve_forever()
+    server.serve_forever(poll_interval=0.01)
 
 
 if __name__ == '__main__':

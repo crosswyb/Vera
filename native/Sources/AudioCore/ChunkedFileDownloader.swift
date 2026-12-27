@@ -116,10 +116,44 @@ internal enum ChunkedDownloadError: Error, Sendable {
     case resumeFileMismatch(expectedOffset: Int64, actualRead: Int64)
 }
 
+/// Probes and transfers must authorize each hop before URLSession sends it.
+/// Keep the CDN list explicit (see https://huggingface.co/.well-known/meta.json).
+internal class ModelDownloadDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let redirectHosts: Set<String> = [
+        "hf-mirror.com", "cdn-lfs.hf-mirror.com",
+        "modelscope.cn", "www.modelscope.cn", "cdn-lfs-cn-1.modelscope.cn",
+        "huggingface.co", "hf.co", "cdn-lfs.huggingface.co",
+        "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co",
+        "cas-bridge.xethub.hf.co", "cas-bridge.xethub-eu.hf.co",
+        "transfer.xethub.hf.co", "transfer.xethub-eu.hf.co",
+        "aws.cdn.hf.co", "us.aws.cdn.hf.co", "us-east-1.aws.cdn.hf.co",
+        "us-west-2.aws.cdn.hf.co", "eu-west-3.aws.cdn.hf.co", "ap-southeast-1.aws.cdn.hf.co",
+        "us.gcp.cdn.hf.co", "us-east1.us.gcp.cdn.hf.co", "us-central1.us.gcp.cdn.hf.co",
+        "us-west4.us.gcp.cdn.hf.co", "europe-west4.us.gcp.cdn.hf.co", "asia-southeast1.us.gcp.cdn.hf.co",
+    ]
+
+    static func allowsRedirect(to url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              let host = url.host(percentEncoded: true)?.lowercased() else { return false }
+        return redirectHosts.contains(host)
+    }
+
+    static func allowsResponse(_ response: HTTPURLResponse, requested: URL?) -> Bool {
+        guard let url = response.url else { return false }
+        return url == requested || allowsRedirect(to: url)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.allowsRedirect(to: request.url) ? request : nil)
+    }
+}
+
 /// Chunked streaming HTTP file downloader backed by `URLSessionDataDelegate`.
 /// Writes incoming payload in blocks, avoiding per-byte suspension. The manager
 /// checks the completed staging file before publishing the installation.
-internal final class ChunkedDownloadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+internal final class ChunkedDownloadSession: ModelDownloadDelegate, URLSessionDataDelegate, @unchecked Sendable {
     #if DEBUG
     @TaskLocal static var testProtocol: URLProtocol.Type?
     #endif
@@ -357,7 +391,8 @@ internal final class ChunkedDownloadSession: NSObject, URLSessionDataDelegate, @
             completionHandler(.cancel)
             return
         }
-        guard let http = response as? HTTPURLResponse else {
+        guard let http = response as? HTTPURLResponse,
+              Self.allowsResponse(http, requested: dataTask.originalRequest?.url) else {
             transfer.failure = ChunkedDownloadError.invalidResponse
             completionHandler(.cancel)
             return

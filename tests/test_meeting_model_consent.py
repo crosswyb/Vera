@@ -116,6 +116,12 @@ class MeetingModelConsent(unittest.TestCase):
             public_query="public fixture", web_search_requested=True))
         valid = self.wb.claim(self.agent)
         self.wb.validate_search_request(self.agent, valid)
+        changed = {**valid, "question": {**valid["question"], "public_query": "different fixture"}}
+        with self.assertRaises(LiveError):
+            self.wb.validate_search_request(self.agent, changed)
+        changed = {**valid, "question": {**valid["question"], "public_query_origin": "model"}}
+        with self.assertRaises(LiveError):
+            self.wb.validate_search_request(self.agent, changed)
         self.assertEqual(self.client.post(f"/live/v2/meetings/{self.mid}/permissions", headers=self.headers,
             json={"model": True, "model_recipient": self.original, "search": False}).status_code, 200)
         self.assertTrue(self.snapshot()["permissions"]["model"])
@@ -123,6 +129,22 @@ class MeetingModelConsent(unittest.TestCase):
         with self.assertRaises(LiveError):
             self.wb.validate_search_request(self.agent, valid)
         self.send.assert_not_called()
+
+    def test_edited_question_uses_automatic_query_under_live_dispatch_checks(self):
+        q = self.wb.question(self.owner, self.mid, NewQuestion(title="合成公开资料", public_query="公开资料"))
+        self.wb.edit(self.owner, q["id"], EditQuestion(expected_version=q["version"], title="查证最新公开标准"))
+        work = self.wb.claim(self.agent)
+        self.assertTrue(work["question"]["auto_query_pending"])
+        search = Mock(spec=["search"])
+        search.search.return_value = [{"url": "https://example.org/fixture", "title": "合成公开来源",
+                                       "content": "合成的公开资料正文，请核对原文及版本。" * 8}]
+        self.send.side_effect = lambda request, **_: self.public_answer(request)
+        with patch.object(self.runtime.model, "generate_public_query", return_value=Mock(public_query="ISO 9001")):
+            self.runtime._research(self.agent, work, Researcher(search, self.runtime.model))
+        search.search.assert_called_once_with("ISO 9001")
+        updated = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+        self.assertEqual((updated["state"], updated["public_query_origin"]), ("completed", "model"))
+        self.assertNotIn("auto_query_pending", updated)
 
     def test_search_setting_keeps_scope_for_same_target_but_not_disable_then_enable(self):
         first = self.search_recipient()

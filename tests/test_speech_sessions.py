@@ -277,6 +277,83 @@ class SpeechSessionTest(unittest.TestCase):
         self.assertEqual(revoke.status_code, 200)
         self.assertEqual(self.session(renew=True).status_code, 409)
 
+    def test_switching_live_to_local_fences_old_lease_even_after_switching_back(self):
+        self.assertEqual(self.authorize().status_code, 200)
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+        for revision, provider in [(1, 'apple_local'), (2, 'dashscope')]:
+            saved = self.client.put('/live/v2/settings/speech', headers=self.owner_headers, json={
+                'revision': revision, 'live_provider': provider, 'file_provider': 'deepseek',
+                'fallback_to_apple': True,
+            })
+            self.assertEqual(saved.status_code, 200, saved.get_json())
+            self.assertEqual(self.session(renew=True).status_code, 409)
+        self.assertEqual(self.authorize().status_code, 200)
+        self.assertEqual(self.session(renew=True).status_code, 409)
+        self.confirm_recording('system')
+        self.assertEqual(self.seal().get_json()['state'], 'complete')
+        self.assertEqual(self.capture(epoch='run-2').status_code, 200)
+        self.assertEqual(self.session(epoch='run-2').status_code, 200)
+
+    def test_hotword_edit_preserves_a_live_lease_bound_to_a_fixed_vocabulary(self):
+        settings = self.wb.provider_settings
+        speech = settings.current.speech
+        dash = speech.providers.dashscope.model_copy(update={'vocabulary_id': 'fixture-fixed-terms'})
+        dash = dash.model_copy(update={'vocabulary_binding': dash.vocabulary_fingerprint()})
+        providers = speech.providers.model_copy(update={'dashscope': dash})
+        settings.commit(settings.current.model_copy(update={
+            'revision': 2, 'speech': speech.model_copy(update={'providers': providers}),
+        }))
+        self.assertEqual(self.authorize().get_json()['custom_hotwords'], [])
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().get_json()['vocabulary_id'], 'fixture-fixed-terms')
+        saved = self.client.put('/live/v2/settings/speech', headers=self.owner_headers, json={
+            'revision': 2, 'live_provider': 'dashscope', 'file_provider': 'deepseek',
+            'fallback_to_apple': True, 'custom_hotwords': ['合成云杉'],
+        })
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        self.assertEqual(self.session(renew=True).status_code, 200)
+
+    def test_live_lease_follows_only_committed_region_changes(self):
+        self.assertEqual(self.authorize().status_code, 200)
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+        settings = self.wb.provider_settings
+        speech = settings.current.speech
+        dash = speech.providers.dashscope.model_copy(update={'base_url': 'https://dashscope-intl.aliyuncs.com'})
+        providers = speech.providers.model_copy(update={'dashscope': dash})
+        candidate = settings.current.model_copy(update={
+            'revision': 2, 'speech': speech.model_copy(update={'providers': providers}),
+        })
+        with patch.object(settings, '_atomic_write', side_effect=OSError('fixture write failure')):
+            with self.assertRaises(OSError):
+                settings.commit(candidate)
+        self.assertEqual(self.session(renew=True).status_code, 200)
+        settings.commit(candidate)
+        self.assertEqual(self.session(renew=True).status_code, 409)
+
+    def test_file_lease_checks_its_own_provider_and_account_after_settings_save(self):
+        self.mid, agent, _ = self._failed_file_import()
+        self.wb.resume_import(agent, self.mid, AudioImportResume(import_id='resume-file'))
+        task = dict(epoch='resume-file', kind='file', sources=('file',))
+        self.assertEqual(self.session(**task).status_code, 200)
+        saved = self.client.put('/live/v2/settings/speech', headers=self.owner_headers, json={
+            'revision': 1, 'live_provider': 'apple_local', 'file_provider': 'deepseek',
+            'fallback_to_apple': True,
+        })
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        self.assertEqual(self.session(**task, renew=True).status_code, 200)
+        settings = self.wb.provider_settings.current
+        speech = settings.speech
+        replacement = speech.providers.deepseek.model_copy(update={'api_key': 'fixture-other-account'})
+        providers = speech.providers.model_copy(update={'deepseek': replacement})
+        self.wb.provider_settings.commit(settings.model_copy(update={
+            'revision': 3, 'speech': speech.model_copy(update={'providers': providers}),
+        }))
+        self.assertEqual(self.session(**task, renew=True).status_code, 409)
+        self.assertEqual(self.authorize(provider='deepseek', kind='file', sources=('file',)).status_code, 200)
+        self.assertEqual(self.session(**task, renew=True).status_code, 409)
+
     def test_cloud_resume_after_switch_to_local_needs_current_consent(self):
         mid, agent, _ = self._failed_file_import()
         initial = self.wb.provider_settings.current
@@ -653,13 +730,14 @@ class SpeechSessionTest(unittest.TestCase):
             self.assertEqual(sess_zero.status_code, 200, sess_zero.get_json())
             self.assertNotIn('vocabulary_id', sess_zero.get_json())
             sync_mock.assert_not_called()
-            self.assertEqual(self.seal(epoch='run-zero', no_audio=True).status_code, 200)
 
         settings = self.wb.provider_settings.current
         self.wb.provider_settings.commit(settings.model_copy(update={
             'revision': settings.revision + 1,
             'speech': settings.speech.model_copy(update={'custom_hotwords': ('海若', 'Vera')}),
         }))
+        self.assertEqual(self.session(epoch='run-zero', renew=True).status_code, 409)
+        self.assertEqual(self.seal(epoch='run-zero', no_audio=True).status_code, 200)
         # Previous authorization had custom_hotwords=[]; adding custom_hotwords must force re-authorization (409)
         self.assertEqual(self.capture(epoch='run-unauth', provider='dashscope').status_code, 409)
 

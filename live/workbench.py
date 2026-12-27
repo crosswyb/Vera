@@ -2970,6 +2970,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def validate_search_request(self, principal, work):
         with self.store.read_transaction() as db:
             q, meeting = self._valid_work(db, principal, work)
+            expected = work["question"]
+            require(q.get("public_query_origin") in {"owner", "model"} and q.get("public_query")
+                    and q["public_query"] == expected.get("public_query")
+                    and q["public_query_origin"] == expected.get("public_query_origin"),
+                    "检索词或来源已变更，请重新查证", 409)
             require(self.meeting_model_allowed(db, meeting, work["meeting"])
                     and self.meeting_search_allowed(db, meeting, work["meeting"])
                     and not self.blocked_reason(meeting, q, db=db),
@@ -4714,8 +4719,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._event(db, m, 'research.brief_ready', {'question_id': q['id'], 'version': q['version']})
                 self._save(db, m)
             elif kind == "generated_public_query":
-                query = str(details.get("query", "")).strip()[:128]
-                require(bool(query) and not restrict_public_query(query), "未能生成允许外发的公开检索词", 400)
+                query = str(details.get("query", "")).strip()
+                require(q.get("auto_query_pending") and m["permissions"].get("auto_search")
+                        and 1 <= len(query) <= 128 and not restrict_public_query(query),
+                        "未能生成允许外发的公开检索词", 400)
                 q["public_query"] = query
                 q["public_query_origin"] = "model"
                 q.pop("auto_query_pending", None)

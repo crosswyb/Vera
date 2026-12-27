@@ -48,13 +48,6 @@ class SpeechWorkbench:
             sync.close()
 
     @staticmethod
-    def _cloud_hotwords_for_scope(settings, provider, kind):
-        if (provider == 'dashscope' and kind == 'live'
-                and not settings.speech.providers.dashscope.effective_vocabulary_id):
-            return list(settings.speech.custom_hotwords)
-        return []
-
-    @staticmethod
     def _cloud_vocabulary_destination_for_scope(settings, provider, kind, custom_hotwords):
         if (provider == 'dashscope' and kind == 'live' and custom_hotwords
                 and settings.speech.providers.dashscope.base_url):
@@ -167,7 +160,7 @@ class SpeechWorkbench:
                 require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
                 require(settings.speech.available(value.provider, kind), '语音服务还未通过测试', 409)
                 destination = settings.speech.session(value.provider, kind)['endpoint']
-                custom_hotwords = self._cloud_hotwords_for_scope(settings, value.provider, kind)
+                custom_hotwords = settings.speech.cloud_hotwords_for_scope(value.provider, kind)
                 vocab_dest = self._cloud_vocabulary_destination_for_scope(
                     settings, value.provider, kind, custom_hotwords)
                 scope = {'state': 'authorized', 'provider': value.provider, 'kind': kind,
@@ -192,8 +185,8 @@ class SpeechWorkbench:
                     if (previous.get('settings_revision') == settings.revision
                             and previous.get('source_revision') == value.source_revision):
                         return previous
-                    # A fresh confirmation of the same destination and sources
-                    # updates registration consent without cutting a live lease.
+                    # Reconfirming the same scope preserves its version. Renewal
+                    # separately checks the native task's original settings.
                     scope['version'] = previous['version']
             scope.update(updated_at=time.time(), actor_id=principal['id'])
             meeting['speech_authorization'] = scope
@@ -223,7 +216,7 @@ class SpeechWorkbench:
             if scope.get('version') is not None and job.get('authorization_version') == scope['version']:
                 confirmed_revision = job.get('settings_revision')
         require(confirmed_revision == settings.revision, '请主持人重新确认本场音频上传服务和音源', 409)
-        expected_hotwords = self._cloud_hotwords_for_scope(settings, provider, kind)
+        expected_hotwords = settings.speech.cloud_hotwords_for_scope(provider, kind)
         expected_vocab_dest = self._cloud_vocabulary_destination_for_scope(
             settings, provider, kind, expected_hotwords)
         require(scope.get('state') == 'authorized' and scope.get('provider') == provider and scope.get('kind') == kind
@@ -263,8 +256,13 @@ class SpeechWorkbench:
         require(scope.get('state') == 'authorized' and scope.get('version') == task.get('authorization_version'),
                 '音频上传授权已撤回或变更', 409)
         if renew:
-            # Renew the exact scope originally granted, across later settings saves.
             require(task.get('lease_until', 0) > time.time(), '音频上传授权已到期，请重新开始', 409)
+            # Reconfirmation may update the grant, but the native task still
+            # holds the endpoint and credentials issued at its own revision.
+            issued = task.get('settings_revision')
+            changed = self.provider_settings.speech_lease_revisions[(task['provider'], value.kind)]
+            require(type(issued) is int and changed <= issued <= self.provider_settings.current.revision,
+                    '语音设置已更新，请重新确认音频上传并重新开始', 409)
             return meeting, task, {}, False, None
         settings = self.provider_settings.current
         require(not task.get('lease_until'), '本任务已领取会话', 409)
@@ -278,7 +276,7 @@ class SpeechWorkbench:
 
     def speech_session(self, principal, mid, value, *, renew):
         if renew:
-            with self.store.transaction() as db:
+            with self.provider_settings.lock, self.store.transaction() as db:
                 meeting, task, result, _, _ = self._validate_speech_session(db, principal, mid, value, renew=True)
                 task['lease_until'] = time.time() + SPEECH_LEASE_SECONDS
                 self._save(db, meeting)
@@ -306,7 +304,7 @@ class SpeechWorkbench:
             require(self.provider_settings.current is pre_settings, '语音设置已更新，请重试', 409)
             vocab_id = sync.sync(base_url, api_key, target_model, terms)
 
-        with self.store.transaction() as db:
+        with self.provider_settings.lock, self.store.transaction() as db:
             meeting, task, result, need_vocab, settings = self._validate_speech_session(
                 db, principal, mid, value, renew=False
             )
@@ -334,7 +332,7 @@ class SpeechWorkbench:
             return []
         if settings is None:
             settings = self.provider_settings.current
-        return self._cloud_hotwords_for_scope(settings, 'dashscope', 'live')
+        return settings.speech.cloud_hotwords_for_scope('dashscope', 'live')
 
     def capture_finish(self, principal, mid, value):
         with self.store.transaction() as db:

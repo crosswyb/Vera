@@ -45,7 +45,7 @@ Live meetings and imported audio can use different transcription engines—for e
 
 New text model configurations default to **Auto** output limits and usually need no tuning: 8,192 tokens for standard generation and fast detection, 32,768 tokens for reasoning generation, and 65,536 tokens for DeepSeek official thinking mode (reasoning budgets cover both thinking and the final answer). Unrecognized compatible models fall back to conservative defaults and can be overridden in advanced settings if an endpoint imposes stricter limits. Existing custom values are preserved until you switch back to **Auto** and save.
 
-**You control what leaves your Mac for every meeting.** When using cloud transcription, you explicitly confirm which audio sources or files are sent to which speech provider. Sending transcript text to a text model and sending search queries to a search provider are authorized separately. If you want to review search queries first, turn off automatic search and approve them one by one.
+**You control what leaves your Mac for every meeting.** When using cloud transcription, you explicitly confirm which audio sources or files are sent to which speech provider. Sending transcript text to a text model and sending search queries to a search provider are authorized separately. With automatic search enabled for the meeting, Vera screens model-generated queries locally and sends them to the approved search provider without further prompts. It may expand or retry a search. Local checks can miss private names. For sensitive topics, turn off automatic search and provide your own search terms.
 
 ## Viewing Results on Mobile Feishu / Lark
 

@@ -18,7 +18,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from live.speech_settings import SpeechSettings
+from live.speech_settings import LOCAL_SPEECH_PROVIDERS, PROVIDER_KINDS, SpeechSettings
 from live.store import LiveError, require
 
 
@@ -538,6 +538,13 @@ class ProviderSettings:
                     "search": self.current.search.model_copy(update={"enabled": False, "api_key": "", "use_model_key": False})})
                 self.load_error = "已保存的搜索授权状态无法读取，搜索已关闭；请检查状态文件后重新确认设置。"
         self.search_addresses[self.current.search.provider] = self.current.search.base_url
+        # After restart we cannot attest to older settings. Within this process
+        # unrelated saves need not interrupt a running capture or file import.
+        self.speech_lease_revisions = {
+            (provider, kind): self.current.revision
+            for provider, kinds in PROVIDER_KINDS.items() if provider not in LOCAL_SPEECH_PROVIDERS
+            for kind in kinds
+        }
 
     def _profiles_for(self, active):
         profiles = [active] if active.name else []
@@ -640,7 +647,21 @@ class ProviderSettings:
                 self.search_epoch = epoch
                 self.search_state_invalid = False
                 self.search_addresses = addresses
+            # Keep only the last change revision, never a second copy of a key.
+            # Switching back before the next renewal must not revive an old task.
+            before, after = self.current.speech, candidate.speech
+            changed_leases = []
+            if before != after:
+                for provider, kind in self.speech_lease_revisions:
+                    selected = f"{kind}_provider"
+                    if (getattr(before, selected) != getattr(after, selected)
+                            or before.session(provider, kind) != after.session(provider, kind)
+                            or before.available(provider, kind) != after.available(provider, kind)
+                            or before.cloud_hotwords_for_scope(provider, kind) != after.cloud_hotwords_for_scope(provider, kind)):
+                        changed_leases.append((provider, kind))
             self._atomic_write(self.path, encoded)
+            for binding in changed_leases:
+                self.speech_lease_revisions[binding] = candidate.revision
             self.current = candidate
             self.model_profiles = profiles
             self.search_addresses[candidate.search.provider] = candidate.search.base_url

@@ -414,7 +414,7 @@ function StartMeetingDialogInner({
                   <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
                     disabled={created || !allowResearch || !searchRecipient}
                     onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
-                  <span>允许向搜索服务发送公开检索词并自动查证</span>
+                  <span>允许向搜索服务发送公开检索词，本场由模型拟词并自动查证</span>
                 </label>
                 <SearchDestination recipient={searchRecipient} />
               </div>
@@ -757,7 +757,7 @@ function ImportAudioDialogInner({
                     onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)}
                     className="mac-checkbox"
                   />
-                  <span>允许自动检索公开资料并生成参考回答</span>
+                  <span>允许自动检索公开资料，本次由模型拟词并发送给搜索服务</span>
                 </label>
                 <ModelDestination recipient={recipient} />
                 <SearchDestination recipient={searchRecipient} />
@@ -1027,7 +1027,7 @@ function PermissionsDialogInner({
                   onChange={(e) => setAutoSearch(e.target.checked)}
                   className="mac-checkbox"
                 />
-                <span>允许自动生成公开检索词并开始查证</span>
+                <span>允许模型为本场生成公开检索词并自动发送给搜索服务</span>
               </label>
             </div>
 

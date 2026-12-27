@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from live.source_reader import Researcher, requires_web_evidence
+from live.source_reader import PublicQueryRequired, Researcher, requires_web_evidence
 
 
 class QueryRoutingRepairsTest(unittest.TestCase):
@@ -74,3 +74,41 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             with self.subTest(question=question), self.assertRaisesRegex(ValueError, '公开检索词'):
                 self.engine.run(self.meeting, question, lambda _: None)
         self.search.search.assert_not_called()
+
+    def test_one_meeting_grant_covers_successive_public_questions_and_rewrites(self):
+        self.search.supports_multi_query = True
+        for query in ('Python 异步编程 官方文档', 'SQLite 事务隔离 官方文档'):
+            self.engine.run(self.meeting, {'title': query, 'evidence_need': 'public',
+                'public_query_origin': 'model', 'public_query': query}, lambda _: None)
+        sent = [call.args[0] for call in self.search.search.call_args_list]
+        for name in ('Python', 'SQLite'):
+            self.assertIn(name + ' official docs', sent)
+        self.assertIn('Python 异步编程 官方文档', sent)
+        self.assertIn('SQLite 事务隔离 官方文档', sent)
+
+    def test_public_names_in_discussion_are_not_mistaken_for_encoded_or_copied_passages(self):
+        for query in ('How to use the API', 'What is the best LLM for RAG', 'Kubernetes Ingress Controller',
+                      'ISO/IEC 27001:2022 信息安全管理体系', 'Retrieval Augmented Generation'):
+            with self.subTest(query=query):
+                self.engine.run(self.meeting, {'title': '公开技术资料', 'evidence_need': 'public',
+                    'public_query_origin': 'model', 'public_query': query,
+                    'discussion_context': [{'text': f'请查证 {query} 的公开资料。'}]}, lambda _: None)
+                self.search.search.assert_called_once_with(query)
+                self.search.search.reset_mock()
+
+    def test_sensitive_drafts_are_held_before_search_or_progress_on_both_routes(self):
+        self.search.supports_multi_query = True
+        progress = Mock()
+        stage = Mock(progress=progress)
+        base = {'title': '公开技术资料', 'evidence_need': 'public',
+                'discussion_context': [{'text': '项目代号是雾杉星桥，下一轮先核对样本再通知全部合作团队。'}]}
+        for query in ('雾杉星桥 行业报告', '雾 杉 星 桥 技术', '下一轮先核对样本再通知全部合作团队',
+                      'U3ludGhldGljTmFtZQ==', 'U3lu dGhl dGlj TmFt ZQ==',
+                      '53796e74 68657469 634e616d 65', r'\u96fe\u6749',
+                      '公\u200b开材料', '１ ３８ ００１３ ８０００', 'a' * 129):
+            self.model.generate_public_query.return_value = Mock(public_query=query)
+            for fields in ({'public_query_origin': 'model', 'public_query': query}, {'auto_query_pending': True}):
+                with self.subTest(query=query, fields=fields), self.assertRaises(PublicQueryRequired):
+                    self.engine.run(self.meeting, {**base, **fields}, stage)
+        self.search.search.assert_not_called()
+        progress.assert_not_called()
