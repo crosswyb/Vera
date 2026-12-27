@@ -21,7 +21,7 @@ from unittest.mock import patch
 from live import minutes_service
 from live.workbench import Workbench
 from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, TranscriptCorrection, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 def _apply_delta_python(prev_snap: dict, raw: dict) -> dict:

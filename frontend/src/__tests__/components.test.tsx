@@ -616,6 +616,81 @@ describe('meeting model consent', () => {
     })))
   })
 
+  it.each(['off', 'model', 'both'])('keeps example recipients independent and defaults off (%s)', async mode => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    const search = { ...b, name: '本地检索', base_url: 'https://search.invalid', fetch_url: 'https://fetch.invalid' }
+    render(<StartMeetingDialog open onOpenChange={vi.fn()} onCreate={onCreate}
+      settings={null} nativeAvailable defaultAudioSource="system" recipient={a} searchRecipient={search} />)
+    fireEvent.click(screen.getByLabelText(/允许本场转写发送到文字模型/))
+    fireEvent.change(screen.getByLabelText('会议类型'), { target: { value: 'synthetic' } })
+    const modelBox = screen.getByLabelText(/允许将手工输入的讨论/)
+    const searchBox = screen.getByLabelText(/允许向搜索服务发送公开检索词/)
+    expect(modelBox).not.toBeChecked()
+    expect(searchBox).not.toBeChecked()
+    expect(searchBox).toBeDisabled()
+    expect(screen.getByText(/文字接收方：示例模型.*model.invalid/)).toBeVisible()
+    expect(screen.getByText(/检索词接收方：本地检索.*search.invalid/)).toBeVisible()
+    expect(screen.getByText(/读取正文时.*fetch.invalid/)).toBeVisible()
+    if (mode !== 'off') fireEvent.click(modelBox)
+    if (mode === 'both') {
+      fireEvent.click(searchBox)
+      fireEvent.click(modelBox)
+      expect(searchBox).not.toBeChecked()
+      fireEvent.click(modelBox)
+      expect(searchBox).not.toBeChecked()
+      fireEvent.click(searchBox)
+    }
+    fireEvent.click(screen.getByText('创建会议'))
+    await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
+      dataScope: 'synthetic', allowResearch: mode !== 'off', allowSearch: mode === 'both',
+      modelRecipient: mode === 'off' ? undefined : a.recipient_id,
+      searchRecipient: mode === 'both' ? b.recipient_id : undefined,
+    })))
+  })
+
+  it('restricts built-in playback to an empty ungranted example and keeps playback read-only', () => {
+    const snapshot: MeetingSnapshot = {
+      meeting: { id: 'sample', title: '离线示例', state: 'active', mode: 'live', input_kind: 'live',
+        data_scope: 'synthetic', permissions: { model: false, search: false, auto_search: false } },
+      capabilities: { model_enabled: true, model_consent: a }, segments: [], questions: [], documents: [],
+    }
+    const props = buildMeetingViewProps(snapshot, null)
+    const view = render(<MeetingView {...props} />)
+    const rerender = (next: MeetingSnapshot) => view.rerender(<MeetingView {...props} snapshot={next} />)
+    fireEvent.click(screen.getByText('播放示例流程'))
+    expect(props.onRunDemo).toHaveBeenCalledOnce()
+    expect(screen.getByLabelText('补充讨论，或向 Vera 提问')).toBeVisible()
+    rerender({ ...snapshot, segment_count: 1 })
+    expect(screen.queryByText('播放示例流程')).toBeNull()
+    rerender({ ...snapshot, meeting: { ...snapshot.meeting, state: 'ended' } })
+    expect(screen.queryByText('播放示例流程')).toBeNull()
+    rerender({ ...snapshot, meeting: { ...snapshot.meeting, permissions: {
+      model: true, model_recipient: a.recipient_id, search: false, auto_search: false,
+    } } })
+    expect(screen.queryByText('播放示例流程')).toBeNull()
+    expect(screen.getByText(/讨论内容可发送到文字模型，未开启搜索/)).toBeVisible()
+    rerender({ ...snapshot, meeting: { ...snapshot.meeting, mode: 'demo' } })
+    expect(screen.getByText(/仅回看预置内容/)).toBeVisible()
+    expect(screen.queryByText('播放示例流程')).toBeNull()
+    expect(screen.queryByLabelText('补充讨论，或向 Vera 提问')).toBeNull()
+    expect(screen.queryByText('问 Vera')).toBeNull()
+    expect(screen.queryByText('启用本场查证')).toBeNull()
+  })
+
+  it('offers a new receipt for a live example after it ends, preserving the existing summary', () => {
+    const props = buildMeetingViewProps({
+      meeting: { id: 'previous', title: '历史示例', state: 'ended', mode: 'live', data_scope: 'synthetic',
+        permissions: { model: false, model_recipient_changed: true, search: false, auto_search: false },
+        summary: { state: 'completed', has_result: true } },
+      capabilities: { model_enabled: true, model_consent: a }, segments: [], questions: [], documents: [],
+    }, null, { meetingTab: 'summary', summaryContent: '保留的示例纪要' })
+    render(<MeetingView {...props} />)
+    expect(screen.getByText('保留的示例纪要')).toBeVisible()
+    expect(screen.getByText('重新确认本场授权')).toBeVisible()
+    fireEvent.click(screen.getByText('重新确认本场授权'))
+    expect(props.onOpenPermissionsDialog).toHaveBeenCalledOnce()
+  })
+
   it('does not transfer opt-in across targets in a new meeting', async () => {
     const onCreate = vi.fn().mockResolvedValue(undefined)
     const props = { open: true, onOpenChange: vi.fn(), onCreate, settings: null, nativeAvailable: false,
@@ -700,8 +775,8 @@ describe('meeting model consent', () => {
     const snapshot: MeetingSnapshot = {
       meeting: { id: 'sample', title: '合成测试', state: 'ended', data_scope: 'synthetic',
         summary: { state: 'failed', has_result: true, basis_stale: true, error: 'save_failed' },
-        permissions: { model: true, search: false, auto_search: false } },
-      capabilities: { model_enabled: true }, segments: [], questions: [], documents: [],
+        permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+      capabilities: { model_enabled: true, model_consent: a }, segments: [], questions: [], documents: [],
     }
     const props = buildMeetingViewProps(snapshot, null, { meetingTab, summaryContent: '保留人工修订' })
     const view = render(<MeetingView {...props} />)
@@ -725,8 +800,8 @@ describe('meeting model consent', () => {
     const snapshot: MeetingSnapshot = {
       meeting: { id: 'sample', title: '合成测试', state: 'ended', data_scope: 'synthetic',
         summary: { state: 'outcome_unknown', has_result: true, error: 'outcome_unknown' },
-        permissions: { model: true, search: false, auto_search: false } },
-      capabilities: { model_enabled: true }, segments: [], questions: [], documents: [],
+        permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+      capabilities: { model_enabled: true, model_consent: a }, segments: [], questions: [], documents: [],
     }
     const props = buildMeetingViewProps(snapshot, null, { meetingTab, summaryContent: '保留人工修订' })
     const view = render(<MeetingView {...props} />)
@@ -922,7 +997,7 @@ describe('meeting model consent', () => {
 
   it.each(['summary', 'files'] as const)('does not offer generation for a disabled or unconsented example on %s', (meetingTab) => {
     const example = (model: boolean, enabled: boolean): MeetingSnapshot => ({
-      meeting: { id: 'demo', title: '示例体验会议', state: 'ended', data_scope: 'synthetic',
+      meeting: { id: 'demo', title: '示例体验会议', state: 'ended', data_scope: 'synthetic', mode: 'demo',
         summary: { state: 'local_only' }, permissions: { model, search: false, auto_search: false } },
       capabilities: { model_enabled: enabled }, segments: [], questions: [], documents: [],
     })
@@ -934,6 +1009,12 @@ describe('meeting model consent', () => {
     expect(screen.queryByText('重新生成')).toBeNull()
     expect(props.onRegenerateSummary).not.toHaveBeenCalled()
     view.rerender(<MeetingView {...props} snapshot={example(true, true)} />)
+    expect(screen.queryByText('重新生成')).toBeNull()
+    const live = example(true, true)
+    live.meeting = { ...live.meeting, mode: 'live',
+      permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } }
+    live.capabilities = { model_enabled: true, model_consent: a }
+    view.rerender(<MeetingView {...props} snapshot={live} />)
     fireEvent.click(screen.getByText('重新生成'))
     expect(props.onRegenerateSummary).toHaveBeenCalledWith(true)
   })

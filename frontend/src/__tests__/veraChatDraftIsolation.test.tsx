@@ -36,7 +36,8 @@ function fixture() {
   const chat = (initialSessionId: string | null = 'A', meetingIds = ['A', 'B', 'C']) => (
     <VeraChatView
       api={api as never}
-      meetings={meetingIds.map(id => ({ id, title: '会议' + id, state: 'active' as const }))}
+      meetings={meetingIds.map(id => ({ id, title: '会议' + id, state: 'active' as const,
+        mode: id === 'demo' ? 'demo' : 'live' }))}
       initialSessionId={initialSessionId}
       onNotify={vi.fn()}
       onOpenSettingsAI={vi.fn()}
@@ -47,6 +48,20 @@ function fixture() {
   )
   return { ask, create, load, chat, history }
 }
+
+it('excludes built-in playback from scope selection and refuses to broaden a stale scope', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: 'demo', turns: [] })
+  render(chat('A', ['A', 'demo']))
+  const selector = await screen.findByRole('button', { name: '请选择范围' })
+  fireEvent.click(selector)
+  expect(screen.queryByRole('button', { name: '会议demo' })).toBeNull()
+  expect(screen.getByRole('button', { name: '会议A' })).toBeVisible()
+  fireEvent.click(selector)
+  edit('范围不能扩大')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  expect(ask).not.toHaveBeenCalled()
+})
 
 const input = () => screen.getByLabelText('向 Vera 提问')
 const edit = (value: string) => fireEvent.change(input(), { target: { value } })

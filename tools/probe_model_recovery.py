@@ -13,6 +13,11 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+if __package__:
+    from .probe_research_progress import probe_permissions
+else:
+    from probe_research_progress import probe_permissions
+
 
 def probe(backend, output, hold=False):
     calls, clients = Counter(), {}
@@ -79,7 +84,9 @@ def probe(backend, output, hold=False):
 
                 def new_meeting(name):
                     configure(name)
-                    m = request("/live/v2/meetings", {"title": f"模型恢复合成验证 {name}", "data_scope": "synthetic"})
+                    grant = probe_permissions(request, f"http://127.0.0.1:{provider.server_port}", search=False)
+                    m = request("/live/v2/meetings", {"title": f"模型恢复合成验证 {name}", "data_scope": "synthetic",
+                                                      "permissions": grant})
                     request(f"/live/v2/meetings/{m['id']}/utterances", {"text": "合成普通讨论，用于验证连接恢复。"})
                     return m["id"]
 

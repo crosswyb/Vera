@@ -43,7 +43,7 @@ from live.speaker_local import (
     SpeakerLocalSettingsUpdate,
 )
 from live.store import LiveError, LiveStore, SCHEMA_USER_VERSION, encode
-from live.workbench import Workbench
+from tests.workbench_search_fixture import offline_workbench
 from live.workbench_contracts import NewMeeting, Utterance
 
 
@@ -115,7 +115,7 @@ class Test50WHR4BackendRoutesCache(unittest.TestCase):
         os.environ["VERA_WORKBENCH_OUTPUT_ROOT"] = str(self.out_dir)
         self.clock = 1_750_000_000.0
         self.store = LiveStore(self.state_dir / "workbench.sqlite3")
-        self.wb = Workbench(self.store, self.out_dir, capabilities={"model_enabled": True, "search_enabled": True})
+        self.wb = offline_workbench(self.store, self.out_dir, capabilities={"model_enabled": True, "search_enabled": True})
         self.sl = SpeakerLocalService(self.wb, now=lambda: self.clock)
         self.wb.speaker_local = self.sl
         self.feishu = FeishuSync(self.store, _DummyFeishuCLI())

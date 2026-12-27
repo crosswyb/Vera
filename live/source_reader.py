@@ -596,12 +596,13 @@ def _explanation_result(answer):
 
 def _public_search_query(meeting, question, target):
     query = question.get('public_query', '').strip()
-    if question.get('web_search_requested'):
+    if question.get('web_search_requested') and question.get('public_query_origin') != 'model':
         return query  # Send only the text explicitly approved by the user.
-    if meeting.get('data_scope') == 'real' and question.get('public_query_origin') == 'model':
-        if question.get('restricted_context') or restrict_public_query(query):
+    if meeting.get('data_scope') in {'real', 'synthetic'} and question.get('public_query_origin') == 'model':
+        if (not meeting.get('permissions', {}).get('auto_search')
+                or question.get('restricted_context') or restrict_public_query(query)):
             return ''
-    if not query and meeting.get('data_scope') in {None, 'synthetic'}:
+    if not query and meeting.get('data_scope') is None:
         return question['title']
     if target or question.get('public_query_origin') != 'model':
         return query
@@ -671,33 +672,19 @@ class Researcher:
                                     'evidence_status': 'insufficient', 'meeting_resolution': 'missing'})
         target = target_for(question)
         query = _public_search_query(meeting, question, target)
-        timeout_retried = False
-
-        def model_step(call, *args, **kwargs):
-            nonlocal timeout_retried
-            try:
-                return call(*args, **kwargs)
-            except RequestOutcomeUnknown as exc:
-                diagnostic = exc.diagnostic or {}
-                if (timeout_retried or diagnostic.get('service') != 'model'
-                        or diagnostic.get('code') not in {'response_deadline', 'read_timeout', 'request_timeout'}):
-                    raise
-                timeout_retried = True
-                if progress:
-                    progress('model_timeout_retry', {'request_id': diagnostic.get('request_id')})
-            return call(*args, **kwargs)
-
+        # Each step may already have issued several chargeable requests.
+        # Only the transport can prove that a particular one was never sent.
         model_progress = {'progress': progress} if progress and getattr(self.model, 'supports_research_progress', False) is True else {}
         model_progress.update(dispatch)
         if is_grounded_explanation(question):
-            return _explanation_result(model_step(self.model.explain, meeting, question, **model_progress))
+            return _explanation_result(self.model.explain(meeting, question, **model_progress))
         must_search = requires_web_evidence(question) or (
             self.search is not None and question.get('public_query_origin') == 'owner'
             and bool((question.get('public_query') or '').strip()) and need != 'explanation'
         )
         if self.choose_search and not must_search:
             route_progress = model_progress if getattr(self.choose_search, '__self__', None) is self.model else {}
-            decision = model_step(self.choose_search, meeting, question, **route_progress)
+            decision = self.choose_search(meeting, question, **route_progress)
             if decision.route == "direct":
                 return _explanation_result(decision)
         if self.choose_search:
@@ -705,12 +692,13 @@ class Researcher:
         if self.search is None:
             raise ValueError('搜索服务尚未配置')
         if (not query.strip() and question.get("auto_query_pending")
-                and meeting.get("data_scope") == "real"
+                and meeting.get("mode") != "demo"
+                and meeting.get("data_scope") in {"real", "synthetic"}
                 and meeting.get("permissions", {}).get("auto_search")):
             if question.get("restricted_context"):
                 raise PublicQueryRequired("请核对并填写允许公开发送的检索词")
             if callable(getattr(self.model, "generate_public_query", None)):
-                draft = model_step(self.model.generate_public_query, meeting, question, **model_progress)
+                draft = self.model.generate_public_query(meeting, question, **model_progress)
                 candidate = (getattr(draft, "public_query", "") or "").strip()
                 if candidate and not restrict_public_query(candidate):
                     query = candidate
@@ -861,7 +849,7 @@ class Researcher:
                 and callable(getattr(type(self.model), 'quick_answer', None))):
             synthesis['hide_unverified_draft'] = True
             try:
-                candidate = validate_result({**model_step(self.model.quick_answer, meeting, synthesis, reading, **model_progress),
+                candidate = validate_result({**self.model.quick_answer(meeting, synthesis, reading, **model_progress),
                                              'sources': reading})
             except (ValueError, RequestOutcomeUnknown):
                 candidate = None  # The full answer has access to all of the source passages.
@@ -876,7 +864,7 @@ class Researcher:
                 progress('verified_brief', quick)
                 synthesis['verified_brief'] = quick['brief']['short_answer']
         try:
-            answer = model_step(self.model.answer, meeting, synthesis, reading, **model_progress)
+            answer = self.model.answer(meeting, synthesis, reading, **model_progress)
             checked = validate_result({**answer, "sources": sources})
         except (ValueError, RuntimeError):
             if not quick:

@@ -359,7 +359,7 @@ class W01AttributionAndFirstPaintTests(unittest.TestCase):
 
     def test_lease_timeout_without_dispatch_is_not_a_transport_event(self):
         mid = self.wb.create(self.owner, NewMeeting(title="无网络超时", data_scope="synthetic"))["id"]
-        q = self.wb.question(self.owner, mid, NewQuestion(title="仅领取任务"))
+        q = self.wb.question(self.owner, mid, NewQuestion(title="仅领取任务", public_query="合成公开依据"))
         work = self.wb.claim(self.agent)
         self.wb.reap_orphan_research_leases(
             active_lease_ids=set(), claimed_lease_ids={work["question"]["lease_id"]})
@@ -376,7 +376,7 @@ class W01AttributionAndFirstPaintTests(unittest.TestCase):
         from live.source_reader import DemoResearcher
 
         mid = self.wb.create(self.owner, NewMeeting(title="旧事件", data_scope="synthetic"))["id"]
-        q = self.wb.question(self.owner, mid, NewQuestion(title="合成重试"))
+        q = self.wb.question(self.owner, mid, NewQuestion(title="合成重试", public_query="合成公开依据"))
         with patch.dict(os.environ, {"VERA_DISABLE_SUMMARY_DIAGNOSTICS": "1"}):
             work = self.wb.claim(self.agent)
             result = DemoResearcher().run({**work["meeting"], "mode": "demo"}, work["question"], lambda _: None)

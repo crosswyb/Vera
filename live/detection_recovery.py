@@ -595,9 +595,11 @@ class DetectionRecovery:
             m = self._detection_authority(db, principal, work)
             if not task and m['coordinator_cursor'] >= work['cursor']:
                 return
+            optional_followup = result.optional_followup and not task
             if verify_memory := work.get('verify_memory'):
                 verify_memory(db, m)
-                self._refs(db, m, [{'segment_id': s['id'], 'revision': s['revision']} for s in work['segments']])
+            if verify_memory or optional_followup:
+                self._refs(db, m, refs_of(work['segments']))
             # The other lane can report a newer incident while this call is in flight.
             if m.get('detection_service_retry') == work['meeting'].get('detection_service_retry'):
                 self.clear_detection_service_error(m)
@@ -668,6 +670,7 @@ class DetectionRecovery:
                 if not s.get('is_new', s.get('event_seq', work['cursor']) > work['meeting']['coordinator_cursor']):
                     s['event_seq'] = -1
             rejected = list(result.failures)
+            accepted_followups = []
             blocked_count = 0
             if task and task['kind'] == 'correction' and not result.actions and not rejected:
                 rejected.append({'issues': [{'field': 'actions', 'code': 'missing_proposal'}], 'proposal': task['proposal']})
@@ -734,7 +737,7 @@ class DetectionRecovery:
                 before = copy.deepcopy(m)
                 blocked_actions = []
                 try:
-                    _, changed = self._commit_detection_actions(
+                    progress, changed = self._commit_detection_actions(
                         db, m, action_work, Decisions(actions=[action]), blocked_out=blocked_actions
                     )
                 except LiveError as exc:
@@ -744,11 +747,27 @@ class DetectionRecovery:
                     if exc.status not in {400, 404, 409}:
                         raise
                     code = exc.details.get('code', 'reference_not_found' if exc.status == 404 else 'context_stale')
+                    if optional_followup:
+                        # Only a rejected revision can fall back to the paid empty baseline.
+                        # Input, identity and permission failures still abort the entire transaction.
+                        if action.kind == 'revise_question' and (exc.status, code) in {
+                            (400, 'question_scope_conflict'), (409, 'question_version_stale'),
+                            (409, 'question_state_stale'), (409, 'question_unavailable'),
+                        }:
+                            continue
+                        raise
                     if not memory_inputs:
                         # Optional memory decisions are not independently authorized
                         # for a later correction task.
                         rejected.append({'issues': [{'field': f'actions.{index}', 'code': code}], 'proposal': action.model_dump()})
                 else:
+                    if optional_followup:
+                        # The per-item writer rolls up even blocked actions. Rebuild once below
+                        # from the original context and the actions that actually took effect.
+                        m['rolling_state'] = before.get('rolling_state', {})
+                        if blocked_actions or not progress:
+                            continue
+                        accepted_followups.append(action)
                     if blocked_actions:
                         blocked_count += len(blocked_actions)
                     else:
@@ -783,7 +802,10 @@ class DetectionRecovery:
                 self.store._put(db, 'wb_detection_task', task['id'], task)
                 self._event(db, m, 'detection.' + task['state'], {'task_id': task['id'], 'action_count': len(result.actions)})
             else:
-                self._defer_detection(db, m, work, DetectionBatch(result.actions, rejected, result.raw_count, effective_saturated))
+                if optional_followup:
+                    result = DetectionBatch(actions=accepted_followups, raw_count=result.raw_count if accepted_followups else 0)
+                else:
+                    self._defer_detection(db, m, work, DetectionBatch(result.actions, rejected, result.raw_count, effective_saturated))
                 m.update(coordinator_cursor=work['cursor'], coordinator_state='pending' if m['semantic_seq'] > work['cursor'] else 'idle',
                     coordinator_error=None, coordinator_error_details=None, coordinator_error_message=None, coordinator_continuations=0,
                     detection_protocol=1)

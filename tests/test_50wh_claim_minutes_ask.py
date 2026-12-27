@@ -43,7 +43,7 @@ from live.model_budget import ModelBudget
 from live.provider_settings import ModelService, ProviderSettings
 from live.reference_parser import MAX_CHUNKS, MAX_TEXT_CHARS, parse_reference_document
 from live.store import LiveError, LiveStore, fts_segment_tokens
-from live.workbench import Workbench
+from tests.workbench_search_fixture import offline_workbench
 from live.workbench_contracts import NewMeeting, Utterance
 from live.workbench_runtime import TextModel
 
@@ -374,7 +374,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
         self.addCleanup(store.close)
         seed = store.seed(fixture=True)
         owner = store.authenticate(seed["members"][0]["token"])
-        wb = Workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
+        wb = offline_workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
         return store, wb, owner
 
     def test_n_minus_1_dirty_state_upgrade_backfill_and_rollback_resync(self):
@@ -382,7 +382,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
         store = LiveStore(db_path)
         seed = store.seed(fixture=True)
         owner = store.authenticate(seed["members"][0]["token"])
-        wb = Workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
+        wb = offline_workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
         m1 = wb.create(owner, NewMeeting(title="升级前会议一", data_scope="synthetic"))
         m2 = wb.create(owner, NewMeeting(title="升级前会议二", data_scope="synthetic"))
 
@@ -620,7 +620,7 @@ class MeetingAskAndEvidence50WHTests(unittest.TestCase):
         self.addCleanup(store.close)
         seed = store.seed(fixture=True)
         owner = store.authenticate(seed["members"][0]["token"])
-        wb = Workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
+        wb = offline_workbench(store, self.root / "meetings", {"model_enabled": True, "search_enabled": True})
         settings = ProviderSettings(self.root / "settings.json")
         ask = MeetingAsk(wb, settings)
         self.addCleanup(ask.close)

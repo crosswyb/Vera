@@ -663,7 +663,7 @@ def register_workbench(app, store):
     @app.post("/live/v2/meetings")
     def workbench_create():
         value = body(NewMeeting)
-        if value.data_scope == "real" and value.permissions is None:
+        if value.permissions is None:
             value.permissions = MeetingPermissions()  # No implicit consent from older clients.
         return jsonify(wb.create(g.member, value, require_recipient=True)), 201
 
@@ -862,7 +862,7 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/utterances")
     def workbench_utterance(mid):
-        return jsonify(wb.utterance(g.member, mid, body(Utterance)))
+        return jsonify(wb.utterance(g.member, mid, body(Utterance), interactive=True))
 
     @app.post("/internal/live/v2/meetings/<mid>/audio-events")
     def workbench_audio(mid):
@@ -1054,7 +1054,7 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/questions")
     def workbench_question(mid):
-        return jsonify(wb.question(g.member, mid, body(NewQuestion))), 201
+        return jsonify(wb.question(g.member, mid, body(NewQuestion), interactive=True)), 201
 
     @app.post("/live/v2/meetings/<mid>/questions/<qid>/evidence")
     def workbench_question_evidence(mid, qid):
@@ -1062,11 +1062,11 @@ def register_workbench(app, store):
 
     @app.patch("/live/v2/questions/<qid>")
     def workbench_edit(qid):
-        return jsonify(wb.edit(g.member, qid, question_write_body(EditQuestion)))
+        return jsonify(wb.edit(g.member, qid, question_write_body(EditQuestion), interactive=True))
 
     @app.post("/live/v2/questions/<qid>/actions")
     def workbench_action(qid):
-        return jsonify(wb.action(g.member, qid, question_write_body(QuestionAction)))
+        return jsonify(wb.action(g.member, qid, question_write_body(QuestionAction), interactive=True))
 
     @app.post("/live/v2/meetings/<mid>/controls")
     def workbench_controls(mid):

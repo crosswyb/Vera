@@ -629,8 +629,8 @@ export function summaryStateLabel(state?: string): string {
 export function meetingModelActionAllowed(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
   const grant = meeting.permissions
   const recipient = capabilities?.model_consent?.recipient_id
-  return Boolean(capabilities?.model_enabled && grant?.model && (meeting.data_scope === 'synthetic' ||
-    (recipient && !grant.model_recipient_changed && grant.model_recipient === recipient)))
+  return Boolean(meeting.mode !== 'demo' && capabilities?.model_enabled && grant?.model &&
+    recipient && !grant.model_recipient_changed && grant.model_recipient === recipient)
 }
 
 // Both the summary tab and the file card must use the live, scoped receipt.
@@ -649,8 +649,7 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
   const grant = meeting.permissions
   const recipient = capabilities?.model_consent?.recipient_id
   const needsSettings = !capabilities?.model_enabled || !recipient
-  const synthetic = meeting.data_scope === 'synthetic'
-  if (synthetic && (!grant?.model || !capabilities?.model_enabled)) {
+  if (meeting.mode === 'demo') {
     return {
       label: existing ? '已保留原纪要' : '示例会议未启用自动纪要',
       message: failure,

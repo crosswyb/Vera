@@ -56,25 +56,19 @@ class AnswerBriefTest(unittest.TestCase):
                 self.assertEqual(result['answer'], ANSWER['answer'])
                 search.search.assert_called_once()
 
-    def test_answer_deadline_reuses_read_sources_and_retries_only_once(self):
+    def test_answer_deadline_keeps_read_sources_without_replaying_the_answer(self):
         from unittest.mock import Mock
         from live.workbench_runtime import OutcomeUnknown
         timeout = OutcomeUnknown(diagnostic={'code': 'response_deadline', 'service': 'model'})
-        for second_timeout in (False, True):
-            with self.subTest(second_timeout=second_timeout):
-                model, search, stage = Mock(), Mock(), Mock()
-                search.search.return_value = [{'url': SOURCES[0]['url'], 'content': QUOTE * 5}]
-                model.answer.side_effect = [timeout, timeout if second_timeout else ANSWER]
-                run = lambda: Researcher(search, model).run({}, {'title': '行情', 'public_query': '行情'}, stage)
-                if second_timeout:
-                    with self.assertRaises(OutcomeUnknown):
-                        run()
-                else:
-                    self.assertEqual(run()['evidence_status'], 'mixed')
-                self.assertEqual(model.answer.call_count, 2)
-                self.assertIs(model.answer.call_args_list[0].args[2], model.answer.call_args_list[1].args[2])
-                search.search.assert_called_once_with('行情')
-                self.assertEqual(sum(c.args[0] == 'model_timeout_retry' for c in stage.progress.call_args_list), 1)
+        model, search, stage = Mock(), Mock(), Mock()
+        search.search.return_value = [{'url': SOURCES[0]['url'], 'content': QUOTE * 5}]
+        model.answer.side_effect = [timeout, ANSWER]
+        with self.assertRaises(OutcomeUnknown):
+            Researcher(search, model).run({}, {'title': '行情', 'public_query': '行情'}, stage)
+        self.assertEqual(model.answer.call_count, 1)
+        search.search.assert_called_once_with('行情')
+        self.assertTrue(any(c.args[0] == 'sources_ready' and c.args[1]['sources'] for c in stage.progress.call_args_list))
+        self.assertFalse(any(c.args[0] == 'model_timeout_retry' for c in stage.progress.call_args_list))
 
     def test_industry_questions_from_meeting_require_search_even_for_legacy_cards(self):
         from unittest.mock import Mock
@@ -96,7 +90,7 @@ class AnswerBriefTest(unittest.TestCase):
         q = {'title': '行情', 'evidence_need': 'public', 'public_query': '内存 2025年 价格走势',
              'public_query_origin': 'model', 'discussion_context': [{'is_basis': True, 'text': '今年涨了吗？'}]}
         engine = Researcher(search, None)
-        engine.run({'data_scope': 'real'}, q, lambda _: None)
+        engine.run({'data_scope': 'real', 'permissions': {'auto_search': True}}, q, lambda _: None)
         search.search.assert_called_once_with('内存 价格走势')
         engine.run({'data_scope': 'real'}, {**q, 'public_query_origin': 'owner'}, lambda _: None)
         self.assertEqual(search.search.call_args.args[0], '内存 2025年 价格走势')

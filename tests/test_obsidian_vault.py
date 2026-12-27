@@ -648,6 +648,105 @@ class SyntheticVaultServiceTests(unittest.TestCase):
         self.assertEqual(self.service.indexes.items, {})
         self.assertEqual(self.client.post(endpoint, json=args).status_code, 403)
 
+    def test_inflight_search_cannot_restore_old_results_after_revocation(self):
+        import sqlite3
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from live.obsidian_query import VaultQuery
+
+        notes = self.vault / "已授权"
+        notes.mkdir()
+        body = "在甲区安装合成展板。"
+        (notes / "展板.md").write_text(body)
+        endpoint = "/live/v2/vaults/" + self.vid + "/search"
+        args = {"query": "甲区", "explicit": True, "purpose": "understand"}
+        pool = self.service.indexes
+        get, decorate = pool.get, VaultQuery.decorate
+
+        def search():
+            return self.app.test_client().post(endpoint, json=args)
+
+        for point in ("before_get", "after_page", "after_fallback", "regrant"):
+            with self.subTest(point=point):
+                self.configure(read_folders=["已授权"], purposes=["understand"])
+                self.assertEqual(search().json["results"][0]["text"], body)
+                waiting, resume = threading.Event(), threading.Event()
+
+                def hold():
+                    waiting.set()
+                    self.assertTrue(resume.wait(5))
+
+                def get_index(*a, **kw):
+                    if threading.current_thread().name.startswith("vault-reader"):
+                        if point == "before_get":
+                            hold()
+                        elif point == "after_fallback":
+                            raise sqlite3.OperationalError("FTS disabled")
+                    return get(*a, **kw)
+
+                def finish_page(*a, **kw):
+                    if point != "before_get" and threading.current_thread().name.startswith("vault-reader"):
+                        hold()
+                    return decorate(*a, **kw)
+
+                with (
+                    patch.object(pool, "get", get_index),
+                    patch.object(VaultQuery, "decorate", finish_page),
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-reader") as workers,
+                ):
+                    old = workers.submit(search)
+                    try:
+                        self.assertTrue(waiting.wait(5))
+                        self.configure(purposes=[])
+                        self.assertEqual(search().status_code, 403)
+                        self.assertFalse(self.service.shares.hits)
+                        if point == "regrant":
+                            self.configure(purposes=["understand"])
+                    finally:
+                        resume.set()
+                    response = old.result(timeout=5)
+                self.assertIn(response.status_code, (403, 409))
+                self.assertNotIn("results", response.json)
+                self.assertNotIn(body, str(response.json))
+                self.assertFalse(self.service.shares.hits)
+                if point == "regrant":
+                    self.assertEqual(search().json["results"][0]["text"], body)
+                    self.service.shares.close()
+                    self.assertEqual(search().status_code, 409)
+                    self.assertFalse(self.service.shares.hits)
+                else:
+                    self.assertFalse(pool.items)
+
+    def test_monitor_cannot_recreate_index_after_revocation(self):
+        import threading
+
+        (self.vault / "已授权").mkdir()
+        pool = self.service.indexes
+        get = pool.get
+        ready, resume = threading.Event(), threading.Event()
+        stale = []
+
+        def get_index(*a, **kw):
+            ready.set()
+            if not resume.wait(5):
+                raise AssertionError("monitor resume timed out")
+            index = get(*a, **kw)
+            stale.append(index)
+            return index
+
+        with patch.object(pool, "get", get_index):
+            self.configure(read_folders=["已授权"], purposes=["understand"])
+            try:
+                self.assertTrue(ready.wait(5))
+                worker = self.service.index_monitor.thread
+                self.configure(purposes=[])
+            finally:
+                resume.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+        self.assertFalse(stale)
+        self.assertFalse(pool.items)
+
     def test_http_preview_is_frozen_complete_or_explicitly_stale(self):
         self.configure(
             enabled=True, outputs=["minutes", "personal"], ack_local_visibility=True

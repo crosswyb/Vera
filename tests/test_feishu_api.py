@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from live.source_reader import DemoResearcher
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class SyntheticFeishu:

@@ -108,6 +108,7 @@ export interface DossierPaneProps {
   onBack: () => void
   onDetailTabChange: (tab: DetailTabKey) => void
   evidenceContext?: EvidenceContext
+  readOnly?: boolean
   isOwner?: boolean
   questionFeedback?: string
   onOpenFeishuSettings?: () => void
@@ -190,6 +191,7 @@ export const DossierPane = memo(function DossierPane({
   onBack,
   onDetailTabChange,
   evidenceContext,
+  readOnly = false,
   isOwner = false,
   questionFeedback,
   onOpenFeishuSettings,
@@ -410,7 +412,7 @@ export const DossierPane = memo(function DossierPane({
 
           {/* Trigger origin & question action controls */}
           {readable && !pending && <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            {canApprove && (
+            {!readOnly && canApprove && (
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -420,7 +422,7 @@ export const DossierPane = memo(function DossierPane({
                 {busyAction === 'approve' ? '正在提交…' : '确认查证'}
               </button>
             )}
-            {canSetQuery && (
+            {!readOnly && canSetQuery && (
               <button
                 type="button"
                 onClick={() => onSetPublicQuery(question)}
@@ -446,7 +448,7 @@ export const DossierPane = memo(function DossierPane({
               </button>
             )}
 
-            <div className="relative ml-auto">
+            {!readOnly && <div className="relative ml-auto">
               <button
                 type="button"
                 onClick={() => setMenuOpen((v) => !v)}
@@ -499,7 +501,7 @@ export const DossierPane = memo(function DossierPane({
                   )}
                 </div>
               )}
-            </div>
+            </div>}
           </div>}
 
           {pending && <p role="status" className="text-[13px] text-[var(--muted)]">等待确认本轮查证状态，未自动重试。</p>}

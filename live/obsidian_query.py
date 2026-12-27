@@ -693,7 +693,7 @@ class VaultQuery:
         authorized.strict = full_authorized
 
         try:
-            index = self.service.indexes.get(vid, v["epoch"])
+            index = self.service.indexes.get(vid, v["epoch"], authorize=full_authorized)
             result = index.page(
                 fs,
                 v["read_folders"],
@@ -806,5 +806,19 @@ class VaultQuery:
                     "digest": line_hash,
                 },
             )
-            self.service.shares.remember(p, v, purpose, hit)
-        return data
+        # Both the FTS and file fallback may have finished just before a
+        # revocation. Do not hand off either page under an old grant.
+        shares = self.service.shares
+        with shares.registering_hits():
+            current = self._snapshot(p, v["id"])
+            require(
+                current["epoch"] == v["epoch"]
+                and current["read_folders"]
+                and current["read_folders"] == v["read_folders"]
+                and purpose in current["purposes"],
+                "授权已变化，结果已丢弃",
+                409,
+            )
+            for hit in data["results"]:
+                shares.remember(p, v, purpose, hit)
+            return data

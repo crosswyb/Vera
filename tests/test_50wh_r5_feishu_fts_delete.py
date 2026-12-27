@@ -37,7 +37,7 @@ from live.source_reader import DemoResearcher
 from live.store import SQLITE_CACHE_SIZE_KIB, LiveStore, fts_segment_tokens
 from live.workbench import Workbench
 from live.workbench_contracts import NewMeeting, NewQuestion, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 def _status_payload(open_id="ou_synth_1", user_name="合成用户", *, verified=True, available=True, app_id="cli_synth"):

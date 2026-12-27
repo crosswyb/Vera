@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
+from itertools import chain
 import json
 import logging
 import os
@@ -1046,7 +1047,7 @@ _SELF_EXCLUDE_RE = re.compile(
     r"别(?:让|交|给|找|再)|"
     r"有人|你(?:们|来|牵头|负责|约|去|写|做)?|他们|她们|"
     r"(?:让|叫|要|说|安排|通知|指派)我|(?:他|她)说|"
-    r"如果|假如|要是|可能|或许|也许|能否|是否|建议|提议|据说|听说|待定|取消|撤销|吗|？|\?"
+    r"如果|假如|要是|可能|或许|也许|能否|是否|建议|提议|据说|听说|待定|取消|撤销|撤回|收回承诺|作废|不算|吗|？|\?"
 )
 
 
@@ -1095,7 +1096,31 @@ def _meeting_has_local_speakers_enabled(db, m, viewer, *, wb=None):
     )
 
 
-def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None):
+def _live_speaker_segments(db, mid, ids):
+    keys = sorted({mid + ":" + sid for sid in ids})
+    if not keys:
+        return {}
+    placeholders = ",".join("?" for _ in keys)
+    live = {}
+    for key, raw in db.execute(
+        f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+        keys,
+    ):
+        seg = json.loads(raw)
+        sid = key[len(mid) + 1 :]
+        if (
+            seg.get("meeting_id") == mid
+            and seg.get("id", sid) == sid
+            and seg.get("segment_id", sid) == sid
+            and seg.get("type") == "transcript.final"
+            and not seg.get("retracted")
+            and not seg.get("transcript_disputed")
+        ):
+            live[sid] = seg
+    return live
+
+
+def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None, source_cache=None):
     """Read-only projection of explicitly confirmed segment speakers for this meeting.
 
     Strictly enforces:
@@ -1121,21 +1146,9 @@ def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None):
     ).fetchone()
     if not has_records:
         return {}
-    keys = sorted({mid + ":" + sid for sid, _ in needed})
-    placeholders = ",".join("?" for _ in keys)
-    live_segments = {}
-    for key, raw in db.execute(
-        f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
-        keys,
-    ):
-        seg = json.loads(raw)
-        if (
-            seg.get("meeting_id") == mid
-            and seg.get("type") == "transcript.final"
-            and not seg.get("retracted")
-            and not seg.get("transcript_disputed")
-        ):
-            live_segments[seg.get("segment_id") or key.split(":", 1)[1]] = seg
+    live_segments = _live_speaker_segments(db, mid, (sid for sid, _ in needed))
+    if source_cache is not None:
+        source_cache.update(live_segments)
     valid = {
         (sid, rev)
         for sid, rev in needed
@@ -1260,6 +1273,8 @@ def _self_acceptance_matches(fact, ref):
         not ref.get("confirmed_speaker")
         or ref.get("disputed")
         or ref.get("relation") != "direct"
+        or fact.get("status", "stated") not in {"stated", "assigned", "accepted"}
+        or (fact.get("fields") or {}).get("condition")
     ):
         return False
     quote = ref.get("quote") or ""
@@ -1280,16 +1295,60 @@ def _self_acceptance_matches(fact, ref):
     return len(stripped) <= 12
 
 
-def _apply_self_acceptance(facts, is_ref_current):
+_SENTENCE_STOPS = "。！？!?；;\n"
+_SENTENCE_END = re.compile(f"[{_SENTENCE_STOPS}]")
+
+
+def _acceptance_context_matches(ref, source):
+    """Check the bound occurrence in its full sentence, without expanding the shared quote."""
+    if not source or type(ref.get("revision")) is not int or source.get("revision") != ref["revision"]:
+        return False
+    text = source.get("text") or ""
+    if "start" not in ref and "end" not in ref:
+        # Older confirmations without offsets can only identify an entire utterance.
+        return text == ref["quote"]
+    start, end = ref.get("start"), ref.get("end")
+    if not (type(start) is int and type(end) is int and 0 <= start < end <= len(text)):
+        return False
+    if text[start:end] != ref["quote"]:
+        return False
+    left = max(text.rfind(stop, 0, start) for stop in _SENTENCE_STOPS) + 1
+    stop = _SENTENCE_END.search(text, end - 1)
+    sentence = text[left : stop.end() if stop else len(text)].rstrip("；;\n")
+    return bool(_SELF_ACCEPT_RE.search(sentence) and not _SELF_EXCLUDE_RE.search(sentence))
+
+
+def _apply_self_acceptance(db, mid, facts, is_ref_current, sources):
     # Recompute from the final non-undone speaker confirmations, rather than
     # inheriting an earlier identity after the same source was corrected.
+    pending = []
     for f in facts:
         if f["kind"] != "action" or "accepted" in f["roles"]:
             continue
-        qualified = [
+        candidates = [
             r
             for r in f["source_refs"]
             if is_ref_current(r) and _self_acceptance_matches(f, r)
+        ]
+        if candidates:
+            pending.append((f, candidates))
+    if not pending:
+        return
+    # The local attribution pass usually loaded these rows already. Manual edits
+    # in the shared view only need the remaining candidate source ids.
+    # Standalone minutes without a transcript store have only their literal
+    # quotes. A live workbench must never fall back to an unbound quotation.
+    has_store = bool(sources) or db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+    ).fetchone()
+    if has_store:
+        needed = {r["segment_id"] for _, refs in pending for r in refs if r.get("segment_id")}
+        sources.update(_live_speaker_segments(db, mid, needed - sources.keys()))
+    for f, candidates in pending:
+        qualified = [
+            ref for ref in candidates
+            if (not has_store and "segment_id" not in ref)
+            or _acceptance_context_matches(ref, sources.get(ref.get("segment_id")))
         ]
         speakers = {r["confirmed_speaker"] for r in qualified}
         if len(speakers) == 1:
@@ -1450,8 +1509,9 @@ def apply_events(
         )
     # Project confirmed per-segment speaker identities from transcript attribution
     # into owner-local views without explicit minutes overrides (never into shared 03).
+    sources = {}
     confirmed_speakers = (
-        _confirmed_segment_speakers(db, m, viewer, facts, wb=wb)
+        _confirmed_segment_speakers(db, m, viewer, facts, wb=wb, source_cache=sources)
         if include_local_speakers
         else {}
     )
@@ -1476,10 +1536,8 @@ def apply_events(
                 ref = facts[f_idx]["source_refs"][idx]
                 ref["confirmed_speaker"] = speaker_name
                 ref["speaker_source"] = "transcript_confirmed"
-    _apply_self_acceptance(facts, is_ref_current)
+    _apply_self_acceptance(db, m["id"], chain(facts, facts_without_local or ()), is_ref_current, sources)
     if _return_dual:
-        if facts_without_local is not None:
-            _apply_self_acceptance(facts_without_local, is_ref_current)
         return facts, facts_without_local
     return facts
 
@@ -1498,12 +1556,14 @@ def _projection_base(m):
         "generation_issue": {
             k: v
             for k, v in (m.get("summary", {}).get("error_details") or {}).items()
-            if k in ("code", "phase", "first_span", "last_span", "message")
+            if k in ("code", "phase", "first_span", "last_span", "message",
+                     "group_ix", "error_code", "correction_attempts")
             and (m.get("summary", {}).get("error_details") or {}).get("code")
             in (
                 "minutes_incomplete_slice",
                 "minutes_cost_paused",
                 "minutes_call_limit_insufficient",
+                "minutes_handshake_not_sent",
             )
         },
         "file_state": (m.get("base_files", {}).get("minutes_v2") or {}).get(

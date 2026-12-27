@@ -25,6 +25,7 @@ function cause(detail?: DetectionFailure | null, fallback?: string | null): stri
     case 'model_contract_invalid': case 'invalid_output': return '模型结果未通过校验，请检查模型设置。'
     case 'read_timeout': case 'response_deadline': case 'request_timeout': return '等待响应超时，未收到完整结果。'
     case 'output_incomplete': case 'connection_interrupted': return '未收到完整结果。'
+    case 'tls_handshake_interrupted': return '建立安全连接时中断，请检查网络和模型服务。'
     case 'tls_error': case 'tls_handshake_timeout': return '安全连接异常，请检查网络和证书。'
     case 'dns_error': case 'connection_refused': case 'network_unreachable': case 'proxy_error':
     case 'connection_error': case 'connect_timeout': return '无法连接模型服务，请检查网络和服务地址。'
@@ -56,7 +57,7 @@ export function detectionStatus(snapshot: MeetingSnapshot | null, stale = false,
   if (!demo) {
     if (capabilities?.model_enabled === false) permission = 'disabled'
     else if (m.permissions?.model_recipient_changed === true) permission = 'changed'
-    else if (m.data_scope === 'real' && m.permissions?.model === false) permission = 'missing'
+    else if (m.permissions?.model === false) permission = 'missing'
   }
   if (m.research_paused === true) {
     return { label: '自动查证已暂停', tone: 'neutral', permission }
@@ -70,8 +71,8 @@ export function detectionStatus(snapshot: MeetingSnapshot | null, stale = false,
   const primary = m.coordinator_retry
   const service = m.detection_service_retry
   const authorized = demo || (m.mode === 'live' && capabilities?.model_enabled === true &&
-    (m.data_scope === 'synthetic' || (m.data_scope === 'real' && m.permissions?.model === true &&
-      (m.permissions.model_recipient_changed === undefined || m.permissions.model_recipient_changed === false))))
+    (m.data_scope === 'real' || m.data_scope === 'synthetic') && m.permissions?.model === true &&
+    (m.permissions.model_recipient_changed === undefined || m.permissions.model_recipient_changed === false))
   const ready = authorized && m.research_paused === false
   const known = !!state && ['idle', 'pending', 'running', 'retry_wait', 'failed', 'outcome_unknown'].includes(state)
   const validRetries = (primary == null || ['running', 'scheduled', 'exhausted'].includes(primary.state ?? '')) &&

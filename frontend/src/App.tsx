@@ -3293,7 +3293,7 @@ export function App() {
       editQuestion?: QuestionRecord,
       auditPromoteContext?: AuditPromoteContext,
     ) => {
-      if (!activeMeetingId || (auditPromoteContext && !canRequestAuditModel)) return
+      if (!activeMeetingId || activeSnapshot?.meeting.mode === 'demo' || (auditPromoteContext && !canRequestAuditModel)) return
       if (editQuestion) clearQuestionFeedback()
       setQuestionDialogState({
         open: true,
@@ -3867,8 +3867,12 @@ export function App() {
   const knownMaterials = home?.materials ?? EMPTY_MATERIALS
 
   const permissionsDialogOpen = Boolean(activeSnapshot && permissionTarget === activeMeetingId)
+  const questionTarget = questionDialogState.meetingId || activeMeetingId
+  const questionMeeting = activeSnapshot && questionTarget === activeSnapshot.meeting.id
+    ? activeSnapshot.meeting
+    : knownMeetings.find(meeting => meeting.id === questionTarget)
   const questionDialogOpen =
-    questionDialogState.open &&
+    questionDialogState.open && questionMeeting?.mode !== 'demo' &&
     (!questionDialogState.editing ||
       canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) &&
     (!questionDialogState.auditPromoteContext ||
@@ -4294,13 +4298,12 @@ export function App() {
         />
       )}
 
-      {permissionsDialogOpen && (
+      {permissionsDialogOpen && activeSnapshot?.meeting.mode !== 'demo' && (
         <PermissionsDialog
           key={activeMeetingId}
           open={permissionsDialogOpen}
           recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
           searchRecipient={activeSnapshot?.capabilities?.search_enabled ? activeSnapshot.capabilities.search_consent : undefined}
-          synthetic={activeSnapshot?.meeting.data_scope === 'synthetic'}
           effectiveTheme={effectiveTheme}
           onOpenChange={(open) => setPermissionTarget(open ? activeMeetingId : null)}
           initial={

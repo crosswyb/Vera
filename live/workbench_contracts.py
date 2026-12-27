@@ -22,6 +22,16 @@ class MeetingPermissionsUpdate(MeetingPermissions):
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
 
 
+def has_consent_receipt(meeting):
+    """Older examples could have a preselected grant and recipient without showing either destination."""
+    if meeting.get("mode") == "demo":
+        return False
+    return meeting.get("data_scope") == "real" or (
+        meeting.get("data_scope") == "synthetic"
+        and (meeting.get("permissions") or {}).get("example_consent_version") == 1
+    )
+
+
 class NewMeeting(Contract):
     title: str = Field(min_length=1, max_length=120)
     data_scope: Literal["synthetic", "real"] = "real"

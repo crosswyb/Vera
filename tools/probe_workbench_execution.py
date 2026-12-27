@@ -15,9 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
-    from .probe_research_progress import ANSWER, QUOTE
+    from .probe_research_progress import ANSWER, QUOTE, probe_permissions
 else:
-    from probe_research_progress import ANSWER, QUOTE
+    from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def verify_research_order(database, mid, questions, running_ids, searches):
@@ -149,7 +149,8 @@ def probe(backend, output, hold=False):
                     api_key="synthetic-local", enabled=True, reasoning_effort="max", max_tokens=8192, detection_mode="fast")
                 search.update(provider="tavily", base_url=endpoint, api_key="synthetic-local", enabled=True, use_model_key=False)
                 request("/live/v2/settings", {"revision": settings["revision"], "model": model, "search": search}, "PUT")
-                mid = request("/live/v2/meetings", {"title": "执行优化打包验收（合成）", "data_scope": "synthetic"})["id"]
+                mid = request("/live/v2/meetings", {"title": "执行优化打包验收（合成）", "data_scope": "synthetic",
+                                                      "permissions": probe_permissions(request, endpoint)})["id"]
 
                 def say(text):
                     request(f"/live/v2/meetings/{mid}/utterances", {"text": text})

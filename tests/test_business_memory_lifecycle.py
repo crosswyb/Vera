@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from live.business_memory import BusinessMemory, LearnedMemory
 from live.store import LiveError, LiveStore
+from live.workbench_contracts import has_consent_receipt
 
 
 RECIPIENT = "model-a"
@@ -32,6 +33,8 @@ class BusinessMemoryTest(unittest.TestCase):
         self.memory = BusinessMemory(SimpleNamespace(
             store=self.store,
             capabilities={"model_enabled": True},
+            meeting_model_allowed=lambda _db, m: (has_consent_receipt(m)
+                and m["permissions"]["model"] and m["permissions"]["model_recipient"] == RECIPIENT),
             _summary_revisions=lambda _db, _meeting_id: [],
         ))
         self.memory.configure(self.owner, RECIPIENT, True, realtime=True, history=True)
@@ -39,7 +42,8 @@ class BusinessMemoryTest(unittest.TestCase):
     def meeting(self, mid, day, *segments, state="ended", allowed=True):
         meeting = {"id": mid, "project_id": self.project, "title": mid, "state": state, "data_scope": "synthetic",
                    "created_at": when(day), "ended_at": when(day) + 120 if state == "ended" else None,
-                   "permissions": {"model": allowed, "updated_at": 1}}
+                   "permissions": {"model": allowed, "updated_at": 1, "model_recipient": RECIPIENT,
+                                   "example_consent_version": 1}}
         with self.store.transaction() as db:
             self.store._put(db, "wb_meeting", mid, meeting)
             for sequence, text in enumerate(segments, 1):

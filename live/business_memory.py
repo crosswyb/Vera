@@ -38,7 +38,7 @@ from live.store import (
     WB_SEG_REORDERED_WHERE,
     require,
 )
-from live.workbench_contracts import Contract
+from live.workbench_contracts import Contract, has_consent_receipt
 
 
 class LearningPaused(LiveError):
@@ -1538,8 +1538,7 @@ class BusinessMemory:
             return
         project = meeting["project_id"]
         config = self._config(db, project)
-        if (migrating and source.get("automatic", True) and config.get("recipient_id") != source["recipient_id"]
-                and meeting.get("data_scope") != "synthetic"):
+        if migrating and source.get("automatic", True) and config.get("recipient_id") != source["recipient_id"]:
             # Current recipient policy cannot retrospectively prove which automatic-learning
             # permission was in force for a different, possibly legacy recipient.
             return
@@ -1621,8 +1620,8 @@ class BusinessMemory:
         if receipt.get("permission") != self._permission(meeting):
             return None
         perms = meeting.get("permissions") or {}
-        if receipt.get("legacy_model_required") and meeting.get("data_scope") != "synthetic" and not (
-                perms.get("model") and perms.get("model_recipient") == receipt["recipient_id"]):
+        if receipt.get("legacy_model_required") and not (
+                has_consent_receipt(meeting) and perms.get("model") and perms.get("model_recipient") == receipt["recipient_id"]):
             return None
         if group.get("archive_used"):
             version = group.get("archive_version")
@@ -1741,18 +1740,18 @@ class BusinessMemory:
         return permission.get("memory_source_version", permission.get("updated_at"))
 
     def _current_model_allowed(self, db, meeting):
-        return bool((meeting.get("permissions") or {}).get("model")
-                    and (meeting.get("data_scope") == "synthetic" or self.wb.meeting_model_allowed(db, meeting)))
+        return self.wb.meeting_model_allowed(db, meeting)
 
     def _source_allowed(self, source, config, meeting):
         if source and source.get("reopen_id"):
             return False  # Eligible to authorize; never an existing source grant.
         # Older automatic jobs relied on this meeting's model permission.
         # Explicit history and future-learning grants are separate authorities.
-        if (source and meeting and meeting.get("data_scope") != "synthetic" and source.get("automatic", True)
+        if (source and meeting and source.get("automatic", True)
                 and "learn_future" not in config and not config.get("learn_completed")):
             permission = meeting.get("permissions") or {}
-            if not permission.get("model") or permission.get("model_recipient") != config["recipient_id"]:
+            if (not has_consent_receipt(meeting) or not permission.get("model")
+                    or permission.get("model_recipient") != config["recipient_id"]):
                 return False
         return bool(source and not source.get("excluded") and meeting
                     and meeting["state"] == "ended" and meeting.get("mode") != "demo"

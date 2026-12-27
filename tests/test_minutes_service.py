@@ -1,8 +1,13 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from live.minutes_pipeline import generate, ScanPage
 from live.minutes_service import page_callbacks
+from live.minutes_pipeline import IncompleteSlice
+from live.output_validation import OutputValidationError
+from live.provider_settings import ModelService
+from live.workbench_runtime import TextModel, WorkbenchRuntime
 from live.store import LiveError
 from live.workbench_contracts import NewMeeting, Utterance
 from tests.workbench_search_fixture import create_app
@@ -107,6 +112,55 @@ class MinutesServiceTests(unittest.TestCase):
         resp = self.client.get(self.base + path, headers=self.h)
         self.assertEqual(resp.status_code, 200, resp.data)
         return resp.json
+
+    def test_incomplete_group_preserves_last_draft_and_publishes_only_bounded_diagnostics(self):
+        self.build()
+        old = self.get("/minutes?section=actions")
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
+        work = self.wb.summary_work(self.agent)
+        model = TextModel(None, ModelService())
+        runtime = WorkbenchRuntime(self.wb, model=model)
+        self.addCleanup(runtime.close)
+        cause = OutputValidationError([{"field": "private-model-field", "code": "quote_mismatch"}],
+                                      corrections=1, response={"raw": "private-model-response"})
+        error = IncompleteSlice("extract", [1], group_ix=2, cause=cause)
+        error.args = ("private-model-response",)
+        with patch.object(model, "summarize", side_effect=error):
+            runtime._summarize(self.agent, work)
+        after = self.get("/minutes?section=actions")
+        self.assertEqual(old["items"], after["items"])
+        self.assertEqual(old["revision"], after["revision"])
+        issue = after["generation_issue"]
+        self.assertEqual(issue["code"], "minutes_incomplete_slice")
+        self.assertEqual((issue["phase"], issue["first_span"], issue["last_span"]), ("extract", 1, 1))
+        self.assertEqual((issue["group_ix"], issue["error_code"], issue["correction_attempts"]),
+                         (2, "quote_mismatch", 1))
+        self.assertIn("人员", issue["message"])
+        self.assertIn("引文", issue["message"])
+        self.assertNotIn("private-model", str(issue))
+        with self.wb.store.read_transaction() as db:
+            summary = self.wb.store._get(db, "wb_meeting", self.mid)["summary"]
+        self.assertNotIn("private-model", str(summary["error_details"]))
+
+    def test_slice_correction_excludes_prior_response_and_preflight_does_not_split(self):
+        work = self.wb.summary_work(self.agent)
+        model = TextModel(None, ModelService())
+        self.addCleanup(model.close)
+        prompts = []
+        def reply(_system, payload, **kwargs):
+            prompts.append(payload)
+            return ({"unexpected": "private-model-response"} if len(prompts) == 1
+                    else {"coverage": [1], "claims": []})
+        with patch.object(model, "call", side_effect=reply):
+            model.summarize(work)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("validation_feedback", prompts[1])
+        self.assertIn("correction_instruction", prompts[1])
+        self.assertNotIn("private-model-response", str(prompts[1]))
+        with patch.object(model, "call", side_effect=ValueError("private-local-preflight")) as send:
+            with self.assertRaises(LiveError):
+                model.summarize(work)
+        self.assertEqual(send.call_count, 1)
 
     def test_automatic_completion_readers_private_notes_and_revision(self):
         self.build()

@@ -38,7 +38,13 @@ def main():
         response = session.get(endpoint + path, timeout=4) if value is None else session.post(endpoint + path, json=value, timeout=4)
         response.raise_for_status()
         return response.json()
-    meeting = api("/live/v2/meetings", {"title": "合成语音至查证文档实测", "data_scope": "synthetic"})
+    # --allow-synthetic-network explicitly opts this probe into the selected services.
+    caps = api("/live/v2/home")["capabilities"]
+    grants = {"model": True, "model_recipient": caps["model_consent"]["recipient_id"]}
+    if caps.get("search_enabled"):
+        grants.update(search=True, auto_search=True, search_recipient=caps["search_consent"]["recipient_id"])
+    meeting = api("/live/v2/meetings", {"title": "合成语音至查证文档实测", "data_scope": "synthetic",
+                                        "permissions": grants})
     mid = meeting["id"]
     api(f"/live/v2/meetings/{mid}/controls", {"action": "pause_research"})
     phrase = "这是一段合成的会议测试。请查一下智能体和工作流有什么区别，给出公开文档的参考证据，说明哪些问题还不能确定。"

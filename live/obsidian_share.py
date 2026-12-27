@@ -138,6 +138,14 @@ class Shares:
                     if k[position] == vid:
                         del collection[k]
 
+    @contextmanager
+    def registering_hits(self):
+        # The final grant check and the page of hits must precede or follow
+        # forget() together, even when the request began before revocation.
+        with self.lock:
+            require(not self._sessions.retired, "分享服务已关闭", 409)
+            yield
+
     def remember(self, p, v, purpose, hit):
         l = hit["vault_lineage"]
         pick = Pick(l["block_id"], hit["path"], hit["line"], l["digest"])

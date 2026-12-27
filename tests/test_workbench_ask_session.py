@@ -248,6 +248,40 @@ class AskIntegration(unittest.TestCase):
                          {meeting["date"] for meeting in shown["coverage"]})
         self.assertTrue(all("meeting_title" not in u for u in utterances))
 
+    def test_built_in_playback_is_not_a_meeting_evidence_source(self):
+        mid = self.api("POST", "meetings", {"title": "千帆演示回看", "data_scope": "synthetic"}, status=201)["id"]
+        self.api("POST", f"meetings/{mid}/demo", {})
+        ask = self.wb.meeting_ask
+        recipient = ask.current_recipient()["recipient_id"]
+        for ended in (False, True):
+            if ended:
+                self.wb.control(self.owner, mid, "end")
+            with self.store.read_transaction() as db:
+                self.assertNotIn("千帆演示回看", ask.evidence.readable_meeting_titles(db, self.owner["project_id"]))
+                self.assertNotIn(mid, [m["id"] for m in ask.evidence._readable_meetings(db, self.owner["project_id"])])
+                self.assertEqual(ask._history_policy(db, self.owner, mid, recipient)[1:], (False, True))
+            self.api("POST", "ask/session", {"meeting_id": mid}, status=409)
+            for path in ("session", "workspace-session"):
+                self.api("POST", f"meetings/{mid}/ask/{path}", {}, status=409)
+            self.global_send(self.open_global(), scope_meeting_id=mid,
+                             question="工作流和智能体的区别是什么？", status=409)
+        self.assertFalse(self.provider.calls)
+
+    def test_old_one_time_prompt_cannot_send_playback_in_global_or_cross_meeting_ask(self):
+        # Simulate a saved approval issued by the prior build, where playback
+        # could be returned as a candidate and not be explicitly excluded.
+        sid, local = self.open_global(), self.open_ask()
+        global_prompt = self.global_send(sid, question="《梧桐春季评审》里，梧桐验收口径怎么定的？")
+        cross_prompt = self.history(local)
+        self.assertEqual((global_prompt["status"], cross_prompt["status"]), ("approve", "approve"))
+        with self.store.transaction() as db:
+            prior = self.store._get(db, "wb_meeting", self.old)
+            self.wb._save(db, {**prior, "mode": "demo"})
+        for send, session_id, prompt in ((self.global_send, sid, global_prompt), (self.send, local, cross_prompt)):
+            with self.subTest(scope=send.__name__):
+                send(session_id, turn_id=prompt["turn_id"], approval_id=prompt["approval_id"], status=409)
+        self.assertFalse(self.provider.calls)
+
     def test_global_partial_or_exact_one_time_disclosure(self):
         self.grant(True, self.current)
         sid = self.open_global()

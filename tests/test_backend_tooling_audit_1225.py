@@ -288,6 +288,8 @@ class BackendToolingAudit1225Test(unittest.TestCase):
             (ModelBudgetExhausted, "budget_exhausted", False),
         ):
             fake_model = MagicMock(spec=TextModel)
+            fake_model.config = wb.provider_settings.current.model
+            fake_model.from_settings = False
             fake_model.scene_gate.side_effect = exc_cls("synthetic gate failure")
             work = {
                 "meeting": {"id": mid, "mode": "live", "data_scope": "synthetic", "coordinator_cursor": 0, "rolling_state": {}},
@@ -302,6 +304,7 @@ class BackendToolingAudit1225Test(unittest.TestCase):
                 patch.object(wb, "coordinator_failed") as failed_mock,
             ):
                 runtime._coordinate(agent, work, model=fake_model)
+            fake_model.scene_gate.assert_called_once()
             fake_model.decisions.assert_not_called()
             failed_mock.assert_called_once()
             self.assertEqual(failed_mock.call_args.args[2], expected_unknown)

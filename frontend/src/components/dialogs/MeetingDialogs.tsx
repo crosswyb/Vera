@@ -207,11 +207,9 @@ function StartMeetingDialogInner({
   const [speakerMode,setSpeakerMode]=useState<NewSpeakerMode>('off')
   const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
   const [approved, setApproved] = useState<string>()
-  const [exampleResearch, setExampleResearch] = useState(true)
   const [approvedSearch, setApprovedSearch] = useState<string>()
-  const allowSearch = scope === 'synthetic' ? exampleResearch :
-    Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
-  const allowResearch = scope === 'synthetic' ? exampleResearch : Boolean(approved && approved === recipient?.recipient_id)
+  const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
+  const allowResearch = Boolean(approved && approved === recipient?.recipient_id)
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -235,7 +233,6 @@ function StartMeetingDialogInner({
       setScope('real');setSpeakerMode('off')
       setApproved(undefined)
       setApprovedSearch(undefined)
-      setExampleResearch(true)
       setUploadAgreed(false)
       setError('')
     }
@@ -279,8 +276,8 @@ function StartMeetingDialogInner({
         ...(syntheticSpeaker && scope==='synthetic' && speakerMode!=='off'?{speakerMode}:{}),
         audioSource,
         allowResearch,
-        modelRecipient: scope === 'real' && allowResearch ? approved : undefined,
-        searchRecipient: scope === 'real' && allowResearch && allowSearch ? approvedSearch : undefined,
+        modelRecipient: allowResearch ? approved : undefined,
+        searchRecipient: allowResearch && allowSearch ? approvedSearch : undefined,
         allowSearch: allowResearch && allowSearch,
         speechScope: needsConsent ? speechScope : null,
       })
@@ -308,7 +305,7 @@ function StartMeetingDialogInner({
               title={created ? '会议已创建' : '开始一场会议'}
               description={created
                 ? scope === 'synthetic' ? '可重试进入示例会议，无需再次授权。' : '可继续收听，取消后仍可从会议列表进入。'
-                : '自动收音转写，同步识别待查证问题'}
+                : scope === 'synthetic' ? '不录音，可手动加入讨论。播放内置示例请保留两项授权关闭。' : '自动收音转写，同步识别待查证问题'}
               onClose={() => onOpenChange(false)}
             />
 
@@ -402,19 +399,16 @@ function StartMeetingDialogInner({
                 <input
                   type="checkbox"
                   checked={allowResearch}
-                  disabled={created || (scope === 'real' && !recipient)}
+                  disabled={created || !recipient}
                   onChange={(e) => {
-                    if (scope === 'synthetic') setExampleResearch(e.target.checked)
-                    else {
-                      setApproved(e.target.checked ? recipient?.recipient_id : undefined)
-                      if (!e.target.checked) setApprovedSearch(undefined)
-                    }
+                    setApproved(e.target.checked ? recipient?.recipient_id : undefined)
+                    if (!e.target.checked) setApprovedSearch(undefined)
                   }}
                   className="mac-checkbox"
                 />
-                <span>允许本场转写发送到文字模型，查证并会后自动生成纪要</span>
+                <span>{scope === 'synthetic' ? '允许将手工输入的讨论发送到文字模型，识别问题并在会后生成纪要' : '允许本场转写发送到文字模型，查证并会后自动生成纪要'}</span>
               </label>
-              {scope === 'real' && <>
+              <div className="space-y-3.5">
                 <ModelDestination recipient={recipient} />
                 <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
                   <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
@@ -423,7 +417,7 @@ function StartMeetingDialogInner({
                   <span>允许向搜索服务发送公开检索词并自动查证</span>
                 </label>
                 <SearchDestination recipient={searchRecipient} />
-              </>}
+              </div>
 
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
@@ -931,24 +925,22 @@ function PermissionsDialogInner({
   initial,
   recipient,
   searchRecipient,
-  synthetic = false,
   onSave,
 }: {
   recipient?: ModelConsent
   searchRecipient?: ModelConsent
-  synthetic?: boolean
   open: boolean
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   initial: MeetingPermissions
   onSave: (perms: MeetingPermissions) => Promise<void>
 }) {
-  const token = synthetic ? 'synthetic' : recipient?.recipient_id
-  const prior = initial.model && !initial.model_recipient_changed && (synthetic || (token && initial.model_recipient === token)) ? token : undefined
+  const token = recipient?.recipient_id
+  const prior = initial.model && !initial.model_recipient_changed && initial.model_recipient === token ? token : undefined
   const [approved, setApproved] = useState(prior)
   const model = Boolean(approved && approved === token)
-  const searchToken = synthetic ? 'synthetic' : searchRecipient?.recipient_id
-  const priorSearch = prior && initial.search && (synthetic || (searchToken && initial.search_recipient === searchToken)) ? searchToken : undefined
+  const searchToken = searchRecipient?.recipient_id
+  const priorSearch = prior && initial.search && !initial.search_recipient_changed && initial.search_recipient === searchToken ? searchToken : undefined
   const [approvedSearch, setApprovedSearch] = useState(priorSearch)
   const search = Boolean(approvedSearch && approvedSearch === searchToken)
   const [autoSearch, setAutoSearch] = useState(Boolean(priorSearch && initial.auto_search))
@@ -970,8 +962,8 @@ function PermissionsDialogInner({
     setBusy(true)
     setError('')
     try {
-      await onSave({ model, model_recipient: model && !synthetic ? approved : undefined,
-        search: model && search, search_recipient: model && search && !synthetic ? approvedSearch : undefined,
+      await onSave({ model, model_recipient: model ? approved : undefined,
+        search: model && search, search_recipient: model && search ? approvedSearch : undefined,
         auto_search: model && search && autoSearch })
       onOpenChange(false)
     } catch (err) {
@@ -1013,7 +1005,7 @@ function PermissionsDialogInner({
                 />
                 <span>允许转写发送到文字模型</span>
               </label>
-              {!synthetic && <ModelDestination recipient={recipient} />}
+              <ModelDestination recipient={recipient} />
               {initial.model_recipient_changed && <p className="text-xs text-[var(--warning)]">原授权不适用于当前接收方，请核对后重新勾选。</p>}
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
@@ -1025,7 +1017,7 @@ function PermissionsDialogInner({
                 />
                 <span>允许使用搜索服务</span>
               </label>
-              {!synthetic && <SearchDestination recipient={searchRecipient} />}
+              <SearchDestination recipient={searchRecipient} />
               {initial.search_recipient_changed && <p className="text-xs text-[var(--warning)]">旧搜索授权不适用于当前接收方；可保留文字模型授权，搜索需重新勾选。</p>}
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input

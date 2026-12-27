@@ -491,7 +491,14 @@ class ProviderSettingsTest(unittest.TestCase):
                                 ("https://gateway.example/v1/chat/completions", "Bearer new-fixture-secret")])
         self.assertIsNot(runtime.model, first_model)
         snapshot = self.wb.snapshot(self.owner, meeting["id"])
-        self.assertEqual(snapshot["meeting"]["permissions"], meeting["permissions"])
+        # Preserve the stored receipt, but never project it as authority for a different service.
+        with self.store.read_transaction() as db:
+            self.assertEqual(self.store._get(db, "wb_meeting", meeting["id"])["permissions"], meeting["permissions"])
+        projected = snapshot["meeting"]["permissions"]
+        self.assertFalse(projected["model"])
+        self.assertTrue(projected["model_recipient_changed"])
+        self.assertFalse(projected["search"])
+        self.assertFalse(projected["auto_search"])
         self.assertEqual(len(snapshot["segments"]), 1)
         with sqlite3.connect(first_model.budget.path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 2)
@@ -656,7 +663,7 @@ class ProviderSettingsTest(unittest.TestCase):
         raw = quote * 8
         search = TavilySearch("tavily-fixture-secret", self.budget(), "https://api.tavily.com/search")
         meeting = self.wb.create(self.owner, NewMeeting(title="Tavily 合成验证", data_scope="synthetic"))
-        self.wb.question(self.owner, meeting["id"], NewQuestion(title="工作流定义"))
+        self.wb.question(self.owner, meeting["id"], NewQuestion(title="工作流定义", public_query="工作流定义"))
         work = self.wb.claim(self.agent)
         class Model:
             def answer(_, meeting, question, sources):

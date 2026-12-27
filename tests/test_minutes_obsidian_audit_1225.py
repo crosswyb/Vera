@@ -23,7 +23,7 @@ from live.obsidian_index import LocalIndex
 from live.provider_settings import ModelService, SearchService, Services
 from live.search_providers import source_url
 from live.store import LiveError
-from live.workbench_contracts import NewMeeting, Utterance
+from live.workbench_contracts import MeetingPermissions, NewMeeting, Utterance
 from live.workbench_runtime import WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -699,17 +699,7 @@ class ObsidianAndStorageAudit1225Tests(unittest.TestCase):
         )
         self.wb.provider_settings.current = Services(search=SearchService(), model=cfg)
         self.wb.meeting_ask.sync_recipient()
-        recipient = self.wb.meeting_ask.current_recipient()["recipient_id"]
-        with self.wb.store.transaction() as db:
-            m_row = self.wb.store._get(db, "wb_meeting", self.mid)
-            m_row.update(
-                permissions={
-                    "model": True,
-                    "model_recipient": recipient,
-                    "updated_at": 10,
-                }
-            )
-            self.wb.store._put(db, "wb_meeting", self.mid, m_row)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         text_model = TextModel(
             ModelBudget(path=str(self.root / "share-budget.sqlite3"), limit=8), cfg
         )

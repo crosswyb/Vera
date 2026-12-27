@@ -12,7 +12,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from probe_research_progress import ANSWER, QUOTE
+from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def _synthetic_minutes(content):
@@ -139,7 +139,8 @@ def probe(backend):
                     raise TimeoutError("detection strategy probe did not reach expected state")
 
                 def create_import(title, paused=False):
-                    mid = request("/live/v2/meetings", {"title": title, "data_scope": "synthetic", "input_kind": "audio_file"})["id"]
+                    mid = request("/live/v2/meetings", {"title": title, "data_scope": "synthetic", "input_kind": "audio_file",
+                                                         "permissions": probe_permissions(request, endpoint)})["id"]
                     if paused:
                         request(f"/live/v2/meetings/{mid}/controls", {"action": "pause_research"})
                     request(f"/internal/live/v2/meetings/{mid}/audio-import", {
@@ -167,7 +168,8 @@ def probe(backend):
                 append(imported, texts)
                 if not blocked.wait(8):
                     raise TimeoutError("imported detection did not start")
-                live = request("/live/v2/meetings", {"title": "实时优先合成验收", "data_scope": "synthetic"})["id"]
+                live = request("/live/v2/meetings", {"title": "实时优先合成验收", "data_scope": "synthetic",
+                                                       "permissions": probe_permissions(request, endpoint)})["id"]
                 started = time.monotonic()
                 request(f"/live/v2/meetings/{live}/utterances", {"text": "实时合成：请查证这个当前提出的问题。"})
                 if not realtime_seen.wait(5):

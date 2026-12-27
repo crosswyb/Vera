@@ -12,7 +12,7 @@ from filelock import FileLock
 
 from live.store import LiveError
 from live.workbench_cli import compact_database
-from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, QuestionAction, Utterance
+from live.workbench_contracts import AudioEvent, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -411,7 +411,7 @@ class PerformanceOptimizationTest(unittest.TestCase):
 
     def test_derived_meta_cold_source_offload_http_trim_and_clean_deletion(self):
         from live.source_reader import DemoResearcher
-        m = self.wb.create(self.owner, NewMeeting(title="冷热分离与删除清理", data_scope="synthetic"))
+        m = self.wb.create(self.owner, NewMeeting(title="冷热分离与删除清理", data_scope="synthetic", permissions=MeetingPermissions()))
         mid = m["id"]
         self.wb.demo(self.owner, mid)
         q = self.wb.question(self.owner, mid, NewQuestion(title="切流核验标准", public_query="gateway rollout"))

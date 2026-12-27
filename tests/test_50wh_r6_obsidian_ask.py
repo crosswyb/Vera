@@ -303,6 +303,7 @@ class ObsidianAndAskR6Tests(unittest.TestCase):
                         "permissions": {
                             "model": True,
                             "model_recipient": rid,
+                            "example_consent_version": 1,
                             "model_granted_at": now,
                             "updated_at": now,
                         },
@@ -606,6 +607,7 @@ class ObsidianAndAskR6Tests(unittest.TestCase):
                         "permissions": {
                             "model": True,
                             "model_recipient": rid,
+                            "example_consent_version": 1,
                             "model_granted_at": now,
                             "updated_at": now,
                         },

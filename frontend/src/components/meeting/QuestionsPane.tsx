@@ -41,7 +41,7 @@ export interface QuestionsPaneProps {
   effectiveTheme: 'light' | 'dark'
   onFilterChange: (filter: QueueFilterKind) => void
   onSelectQuestion: (id: string) => void
-  onAddQuestion: () => void
+  onAddQuestion?: () => void
   onOpenFeishuSettings?: () => void
 }
 
@@ -518,7 +518,7 @@ export const QuestionsPane = memo(function QuestionsPane({
             {view.counts.all}
           </span>
         </h2>
-        <button
+        {onAddQuestion && <button
           id="new-question"
           type="button"
           disabled={isEnded}
@@ -527,7 +527,7 @@ export const QuestionsPane = memo(function QuestionsPane({
         >
           <Plus className="w-3.5 h-3.5" />
           <span>问 Vera</span>
-        </button>
+        </button>}
       </div>
 
       {vaultApi&&<LocalVaultLookup key={meetingScopeKey} api={vaultApi} purpose="verify" meetingId={meetingId} initialQuery={questions.find(q=>q.id===selectedQuestionId)?.title}/>}

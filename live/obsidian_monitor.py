@@ -224,7 +224,7 @@ class IndexMonitor:
             v = s.grant(db, p, vid)
             _, known, lines, denied = load_artifact_suppression(s, db, p, v)
         fs = VaultFS(v["root"], v["identity"])
-        idx = s.indexes.get(vid, epoch)
+        idx = s.indexes.get(vid, epoch, authorize=full_authorize)
         with idx.lock:
             full_authorize()
             idx.next_refresh = 0

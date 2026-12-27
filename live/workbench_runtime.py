@@ -29,7 +29,9 @@ from live.model_budget import ModelBudget, ModelBudgetExhausted
 from live.model_transport import ModelHTTPError, ModelSessions, model_headers, model_http_error, retry_after_seconds
 from live.search_providers import install_keepalive_adapter
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
-from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
+from live.failure_diagnostics import (
+    HANDSHAKE_INTERRUPTS, RequestOutcomeUnknown, describe_failure, minutes_slice_details, request_details, transport_details,
+)
 from live.detection import DetectionBatch, normalize_question_reference, parse_detection, quote_options, utterance_spans
 from live.original_evidence import official_source, target_for
 from live.output_validation import OutputValidationError, issues_for
@@ -53,6 +55,7 @@ from live.claim_audit import (
     LISTEN_DELEGATION_ONLY_INSTRUCTION,
     SCENE_GATE_SYSTEM,
     decode_json_object,
+    is_explicit_delegation_text,
     run_claim_audit_pipeline,
     slice_listen_delegation_segments,
 )
@@ -81,6 +84,7 @@ COORDINATOR_SYSTEM = """你是会议查证协调器。输入的转写、meeting_
 【1. 识别范围与触发标准】
 - 明确真实请求用create_question；非明确但有价值的待查证问题用candidate。应用默认把已识别问题自动加入查证队列，无需逐条批准；普通讨论或引用/假设中的查一下不触发。
 - “请调研”“了解一下目前有哪些方案”“找资料验证”“对比主流做法”“怎么建评测”“有没有开源/发布/国标/标准”等都是查证请求，不要求出现“查一下”或问号。结合连续发言和meeting_state理解指代和范围；回顾已做的调研不重复触发。
+- 在本批新原话中逐句检查影响当前判断的公开标准、条文、产品技术规格和数字阈值。对象和疑问可能分在相邻两句，语音转写也可能没有问号。新建问题前先核对上下文、转述、否定、撤回与现场答复，不能把内部目标数值当成外部要求。
 - 逐个看新发言中尚待回答的问题，而非给整批发言选一个意图。当同一段密集讨论了多个不同模型/版本/方案对比时，把独立问题分别拆出建题（在action_limit内勿漏后半程对比问题）；但若同一轮连续讨论围绕同一品类工具选型（如电脑操控代理的开源情况、支持平台、底层模型差异与综合排名，最终目标是给出一份统一试用结论），优先收敛合并为1道覆盖所问维度的综合选型对比题，仅对点名具体产品或特定版本的独立事实核查单独拆题，避免短时间内碎片化连拆多卡。先定位本题原话，结合前后文还原指代，确认问题是否已被回答。务必忠实对齐发言人的问题意图极性：严格区分“如何验证/检测某现象（评测识别视角）”与“为何训练/处理后仍出现某现象及如何避免/消除（工程优化视角）”，禁止把“如何避免被识别”反写成“如何验证识别”。陈述需求、设计偏好、行动、共识或举例本身只留给会议纪要，不扩写成“有哪些行业方案、案例或效果”。无从确定具体问题时不主动搜索。
 - 没人说“查一下”时，只在讨论正围绕某个判断展开、原话依赖一个尚未确定的事实或概念时用candidate。留意向其他人确认的猜测、反问、拿来决策的外部数据和说法，不限于明确委托。讨论发生在内部项目或客户业务背景下也照此判断；例如在讨论自研项目时提到“缺真实数据如何建评测体系/评分标准”、“基模型预训练是否覆盖地方标准”、“群里所发国标对评测框架的要求”，虽然带有内部项目背景，但核心依赖业界方法论、预训练机理或公开国标原文，必须保留为candidate或create_question。若同段既表达内部需求又询问外部现状，单独保留该疑问，即使公开资料只能回答其中一部分。已有条件足以解释的原理、术语差别和计算可以建解释题。同一段讨论里相近角度的问题合并为一题，指向不同答案的独立问题分别判断。只有答案完全掌握在现场人员手中的事项不建题，除非明确要求核对内部记录，此时标internal。
 - 以下四类禁止新建问题，直接跳过：
@@ -187,6 +191,7 @@ BACKGROUND_MODEL_SLOTS = threading.BoundedSemaphore(2)
 from live.minutes_pipeline import (
     DEFAULT_RATE_LIMIT_BASE_DELAY as _MINUTES_RATE_LIMIT_BASE_DELAY,
     DEFAULT_RATE_LIMIT_MAX_RETRIES as _MINUTES_RATE_LIMIT_MAX_RETRIES,
+    IncompleteSlice,
     _RateLimitGate,
     _StageCancelled,
     _guard_stage_check,
@@ -448,6 +453,76 @@ class OutcomeUnknown(RequestOutcomeUnknown):
     pass
 
 
+class _HandshakeInterrupted(OutcomeUnknown):
+    """Raised only by the model transport, never inferred from stored errors."""
+
+
+class _MinutesHandshakeInterrupted(_HandshakeInterrupted):
+    """Exit the broken HTTP session and model slot before reconciling this attempt."""
+
+    def __init__(self, request, ticket, usage):
+        super().__init__(diagnostic=usage["diagnostic"])
+        self.request, self.ticket, self.usage = request, ticket, usage
+
+
+class _MinutesNotSent(RuntimeError):
+    """A known transport failure, neither an unknown outcome nor invalid output."""
+
+    def __init__(self, diagnostic):
+        super().__init__("minutes handshake interrupted")
+        self.diagnostic = {
+            **diagnostic, "code": "minutes_handshake_not_sent", "error_code": diagnostic["code"],
+            "message": "未能与模型服务建立安全连接，这一笔请求尚未发出。此前完成的请求仍可能计费，请检查网络后重试。",
+        }
+
+
+class _MinutesDispatch:
+    """One exact prompt, shared across 429 callbacks but never across corrections."""
+
+    def __init__(self, meter, recheck, dispatch):
+        from live.minutes_budget import LOCAL_DELAYS
+        self.meter, self.recheck, self.dispatch = meter, recheck, dispatch
+        self.reconnected = False
+        self.local_delays = iter(LOCAL_DELAYS)
+
+    def __call__(self):
+        self.dispatch()
+
+    def run(self, invoke, budget):
+        from live.minutes_budget import before_send_retry
+        while True:
+            try:
+                return before_send_retry(invoke, delays=self.local_delays)
+            except _MinutesHandshakeInterrupted as exc:
+                if exc.request is not self:
+                    raise
+                # Keep the request ceiling slot. Only this proven-unsent cost
+                # ticket may be released, even if the lease was just revoked.
+                try:
+                    budget.record(exc.diagnostic["request_id"], exc.usage)
+                finally:
+                    self.meter.unused(exc.ticket, require_held=True)
+                    self.meter.on_unsent()
+                if self.reconnected or not self.meter.reconnects.acquire(blocking=False):
+                    raise _MinutesNotSent(exc.diagnostic) from None
+                self.reconnected = True
+            # No database/provider lock, HTTP session or model slot during backoff.
+            self.recheck()
+            time.sleep(1)
+            self.recheck()
+
+
+class _ResearchDispatch:
+    """Per-task live gate. Routing, answers and corrections share one reconnect."""
+
+    def __init__(self, check, reconnect):
+        self.check = check
+        self.reconnect = reconnect
+
+    def __call__(self):
+        self.check()
+
+
 class MemoryContextChanged(LiveError):
     def __init__(self):
         super().__init__("记忆依据或授权已变更，将按本场发言继续", 409)
@@ -460,6 +535,62 @@ _TRIAGE_BYPASS_RE = re.compile(
     r"千问|智谱|本体|图谱",
     re.I,
 )
+
+
+_CHECK_REQUEST_RE = re.compile(
+    r"(?:^|[，,。？！?!\s])(?:查一下|查一查|搜一下|查证一下|检索一下|核实一下|核对一下|找资料验证)|"
+    r"(?:请|帮我|帮忙|麻烦你)(?:再)?(?:查|搜|核实|核对|核一下|调研|检索|验证)"
+)
+_EXTERNAL_OBJECT_RE = re.compile(
+    r"国标|行标|标准|规范|法规|政策|条例|条文|官网|官方|公开数据|厂商|技术参数|规格|说明书|白皮书|"
+    r"开源协议|发布说明|限值|(?:GB/?T?|ISO|IEC|RFC)\s*\d",
+    re.I,
+)
+_UNRESOLVED_RE = re.compile(
+    r"是否|是不是|有没有|能否|能不能|可否|可不可以|多少|哪[个条种项年天些]|何时|什么时候|怎么规定|怎么要求|"
+    r"究竟|到底|对不对|不确定|不清楚|没弄清|(?:未|没)确认|存疑"
+)
+_SPEC_DETAIL_RE = re.compile(
+    r"参数|阈值|上限|下限|功率|电压|电流|频率|容量|延迟|带宽|精度|"
+    r"\d\s*(?:[%％℃]|[毫千兆]?[瓦伏安秒米克赫]|(?:[kmg]?(?:w|v|a|hz|b|bps)|ms)(?![a-z]))",
+    re.I,
+)
+_REPORTED_OR_INTERNAL_RE = re.compile(
+    r"(?:上次|当时|昨天|之前|曾经|以前).{0,20}(?:查|核对|核实|要求|调研)|"
+    r"(?:领导|老板|同事|别人|对方|他|她)(?:刚才|当时)?(?:说|让|叫|问|要求)|"
+    r"转述|引用|举例|假设|假如|[“「『\"](?:请|帮我|查一下|核实)|"
+    r"(?:项目|内部|我们|团队|开发|交付|确认|核对|核实|查).{0,12}(?:进度|进展|排期|开会|日程|完成了多少|做完)|发到群里"
+)
+_RESOLVED_RE = re.compile(
+    r"(?:不用|不必|无需|不需要|不要|别)(?:再)?(?:查|搜|核实|核对|验证)|"
+    r"(?:已经|刚刚?|现场|当场)(?:核实|确认|查到|答复|回答|拍板)|^(?:是的|没错|确认了|查到了)[，,。！\s]|"
+    r"^(?:就是|是)?\s*\d+(?:\.\d+)?\s*(?:[%％]|[a-zA-Z]{1,5}|[毫千兆]?[瓦伏秒米克]|个|天|年)?[。！!]*$"
+)
+
+
+class _FollowupPaused(Exception):
+    """A scheduling pause blocks an optional request, but keeps paid work valid."""
+
+
+def _detection_focus(options):
+    """Select literal new anchors only. Context and final eligibility stay with the coordinator."""
+    focus = []
+    previous_object = False
+    for index, option in enumerate(options):
+        text = option["quote"].strip()
+        if _REPORTED_OR_INTERNAL_RE.search(text) or _RESOLVED_RE.search(text):
+            previous_object = False
+            continue
+        external = bool(_EXTERNAL_OBJECT_RE.search(text))
+        request = is_explicit_delegation_text(text) or _CHECK_REQUEST_RE.search(text)
+        direct_detail = external or (previous_object and _SPEC_DETAIL_RE.search(text))
+        pending = _UNRESOLVED_RE.search(text) or (direct_detail and text.endswith(("？", "?", "吗", "吗。")))
+        if request or ((external or previous_object) and pending):
+            following = options[index + 1]["quote"].strip() if index + 1 < len(options) else ""
+            if not _RESOLVED_RE.search(following):
+                focus.append(option)
+        previous_object = external
+    return focus
 
 
 def _trim_short_answer(text, limit=200):
@@ -606,6 +737,7 @@ def _normalize_meeting_reply(raw, contract=MeetingReply):
 class TextModel:
     supports_research_progress = True
     supports_single_pass_brief = True
+    from_settings = False
 
     def __init__(self, budget, config=None):
         self.budget = budget
@@ -666,10 +798,22 @@ class TextModel:
         kwargs=dict(conversation_id=conversation_id,progress=progress,detection=detection,routing=routing,
                     before_request=before_request,before_dispatch=before_dispatch,realtime=realtime,observe_dispatch=observe_dispatch,
                     memory_phase=memory_phase,on_response=on_response,audit=audit)
-        if ACTIVE.get() is None:
-            return self._call_once(system,content,**kwargs)
-        # Waiting outside both model-slot pools preserves real-time priority.
-        return before_send_retry(lambda:self._call_once(system,content,**kwargs))
+        if ACTIVE.get() is not None:
+            # Waiting outside both model-slot pools preserves real-time priority.
+            def invoke():
+                return self._call_once(system, content, **kwargs)
+            if isinstance(before_dispatch, _MinutesDispatch) and before_dispatch.meter is ACTIVE.get():
+                return before_dispatch.run(invoke, self.budget)
+            return before_send_retry(invoke)
+        try:
+            return self._call_once(system, content, **kwargs)
+        except _HandshakeInterrupted:
+            if (not isinstance(before_dispatch, _ResearchDispatch)
+                    or not before_dispatch.reconnect.acquire(blocking=False)):
+                raise
+        # The old Session has been discarded. Re-enter all slot, lease,
+        # destination and budget checks with exactly this request's prompt.
+        return self._call_once(system, content, **kwargs)
 
     def _call_once(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
              before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None,
@@ -694,6 +838,8 @@ class TextModel:
             started = time.monotonic()
             timeout = self.config.timeout_seconds
             connect_timeout = min(20, timeout)
+            if getattr(self._usage_local, "stage", None) == "triage":
+                timeout = min(15, timeout)
             if progress:
                 progress('model_dispatch_check', {})  # Recheck lease after waiting for a model slot, before reserving quota.
                 if not routing:
@@ -786,8 +932,8 @@ class TextModel:
                     self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                     raise OutcomeUnknown(diagnostic=diagnostic) from None
                 except requests.RequestException as exc:
-                    # Record only the exception class: messages can contain private
-                    # request details. Preserve the reservation; never retry here.
+                    # Never log messages or payloads. The caller may recover a
+                    # proven pre-send interruption only after this slot exits.
                     diagnostic = transport_details(exc, "model", timeout=timeout, connect_timeout=connect_timeout,
                         response_received=response_received,
                         elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
@@ -795,7 +941,16 @@ class TextModel:
                         diagnostic.update(http_status=200, received_bytes=size)
                     usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
                                                   routing=routing, memory_phase=memory_phase, audit=audit)
-                    self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
+                    failure = {**usage_meta, "error_kind": type(exc).__name__, "diagnostic": diagnostic}
+                    if (not response_received and diagnostic["code"] in HANDSHAKE_INTERRUPTS
+                            and is_summary and not progress and on_response and cost_ticket
+                            and isinstance(before_dispatch, _MinutesDispatch) and before_dispatch.meter is meter):
+                        raise _MinutesHandshakeInterrupted(
+                            before_dispatch, cost_ticket, {**failure, "state": "not_sent"}
+                        ) from None
+                    self.budget.record(reservation, {**failure, "state": "outcome_unknown"})
+                    if diagnostic["code"] in HANDSHAKE_INTERRUPTS:
+                        raise _HandshakeInterrupted(diagnostic=diagnostic) from None
                     raise OutcomeUnknown(diagnostic=diagnostic) from None
             if not isinstance(result, dict):
                 raise ValueError("model response contract rejected")
@@ -835,8 +990,26 @@ class TextModel:
                     audit=False, correction_instruction=None, request_runner=None):
         system += "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n" + _contract_json_schema_text(contract)
         prompt = content
+        slice_request = bool(correction_instruction and usage_stage in {"summary_extract", "summary_review"})
         for attempt in range(2):
+            received = False
+            dispatch = before_dispatch
+            if (request_runner and before_request and before_dispatch and on_response
+                    and system.startswith(SUMMARY_ROLE) and not progress):
+                from live.minutes_budget import ACTIVE, Meter
+                meter = ACTIVE.get()
+                if isinstance(meter, Meter) and meter.on_unsent:
+                    dispatch = _MinutesDispatch(meter, before_request, before_dispatch)
+
+            def mark_received():
+                nonlocal received
+                if on_response:
+                    on_response()
+                received = True
+
             def request_once():
+                nonlocal received
+                received = False
                 if before_request:
                     before_request()
                 with self._usage_scope(usage_stage, correction=bool(attempt)):
@@ -846,9 +1019,9 @@ class TextModel:
                                     **({"audit": True} if audit else {}),
                                     **({"memory_phase": memory_phase} if memory_phase else {}),
                                     **({"realtime": True} if realtime else {}),
-                                    **({"before_dispatch": before_dispatch} if before_dispatch else {}),
+                                    **({"before_dispatch": dispatch} if dispatch else {}),
                                     **({"observe_dispatch": observe_dispatch} if observe_dispatch else {}),
-                                    **({"on_response": on_response} if on_response else {}),
+                                    **({"on_response": mark_received} if on_response or slice_request else {}),
                                     **({"before_request": before_request} if before_request and not before_dispatch else {}))
             raw = None
             try:
@@ -856,6 +1029,7 @@ class TextModel:
                     raw = request_once()
                 else:
                     raw = request_runner(request_once, prompt, correction=bool(attempt))
+                received = True
                 if progress:
                     progress("model_validating", {})
                 if contract is MeetingSummaryDraft:
@@ -869,6 +1043,10 @@ class TextModel:
                 value = parse(candidate_raw) if parse else contract.model_validate(candidate_raw)
                 return validate(value) if validate else value
             except (ValueError, ValidationError) as exc:
+                if slice_request and not received:
+                    # A local configuration, permission or encoding failure
+                    # is not rejected model output. Do not split or resend.
+                    raise LiveError("纪要请求未通过本机检查，未收到可核对的结果。", 409) from None
                 if isinstance(exc, OutputValidationError) and exc.terminal:
                     exc.corrections = attempt
                     raise
@@ -913,7 +1091,8 @@ class TextModel:
                     for code in dict.fromkeys(issue["code"] for issue in issues):
                         correction += REVIEW_REPAIR_HINTS.get(code, "")
                 prompt = {**content, "validation_feedback": issues, "correction_instruction": correction}
-                if contract not in {LearningResult, TopicEvidenceAssessment, AskArtifactReply} and not issubclass(contract, LearningReview):
+                if (not slice_request and contract not in {LearningResult, TopicEvidenceAssessment, AskArtifactReply}
+                        and not issubclass(contract, LearningReview)):
                     prev_raw = raw if raw is not None else getattr(exc, "doc", None)
                     if prev_raw is not None:
                         prompt["previous_response"] = prev_raw
@@ -957,11 +1136,13 @@ class TextModel:
         if not new_segments:
             return TriageDecision(has_signal=False)
         joined = " ".join(item["text"] for item in new_segments)
-        if len(joined) >= 180 or _TRIAGE_BYPASS_RE.search(joined):
+        if (len(joined) >= 180 or _TRIAGE_BYPASS_RE.search(joined)
+                or _detection_focus([{"quote": item["text"]} for item in new_segments])):
             return TriageDecision(has_signal=True)
         system = (
             "结合preceding_context（前序语境）、active_topic与new_segments，判断本批新发言是否包含值得查证的显式/隐式问题、"
             "待核验事实断言、概念原理疑问、或对已有问题的直接答复/范围修改。"
+            "留意相邻发言中影响当前判断的公开标准、技术规格与数字阈值疑问，即使没有问号也放行。"
             "仅对纯寒暄、点头确认、跳过议程或无未决疑问的简单进度播报返回 has_signal=false。"
             "有疑点时尽量放行 has_signal=true，宁可交由下一步核查也不要漏掉真实问题。"
             '只返回JSON：{"has_signal":true/false,"has_in_meeting_answer":false,"candidate_quote_ids":[]}'
@@ -1045,6 +1226,15 @@ class TextModel:
             return DetectionBatch(failures=[{'issues': issues_for(exc), 'proposal': task.get('proposal') if task else None}])
         result = parse_detection(raw, work, options)
         if not memory:
+            meeting = work["meeting"]
+            if (work.get("allow_detection_followup") and before_request and before_dispatch
+                    and work.get("lane") == "realtime" and not task and not work.get("verify_memory")
+                    and not work.get("listen_delegation_only") and meeting.get("input_kind", "live") == "live"
+                    and (meeting.get("scene_gate") or {}).get("mode", "work") in {"work", "user_override_work"}
+                    and result.raw_count == 0 and not result.actions and not result.failures and not result.saturated):
+                focus = _detection_focus(options)
+                if focus:
+                    return self._check_detection_focus(work, system, content, focus, result, before_request, before_dispatch)
             return result
         # Memory-assisted decisions can select a current utterance. Retain only
         # its verbatim language so no historical detail reaches subsequent
@@ -1073,6 +1263,56 @@ class TextModel:
             actions.append(action.model_copy(update=clean))
         failures = [{'issues': failure['issues'], 'proposal': None} for failure in result.failures]
         return DetectionBatch(actions, failures, result.raw_count, result.saturated)
+
+    def _check_detection_focus(self, work, system, content, focus, baseline, before_request, before_dispatch):
+        # Stay below the normal batch limit so a full optional reply cannot schedule a recovery scan.
+        limit = min(2, content["action_limit"] - 1)
+        if limit < 1:
+            return baseline
+        # Even an empty fallback must recheck the full input in the commit transaction.
+        baseline.optional_followup = True
+        prompt = {**content, "grounding_options": focus, "action_limit": limit}
+        system += (
+            "\n只复核 grounding_options 中的原话是否包含遗漏的明确查证委托或影响当前判断的未决外部事实。"
+            "用 recent_segments 消歧并核对现场答复、撤回和转述，用 existing_questions 判断同题提及或修订。"
+            "禁止取消问题。只选上述原话编号，其他发言仅作语境。没有遗漏仍返回空 actions。"
+        )
+
+        def check_active(guard):
+            if guard() is False:
+                raise _FollowupPaused()
+
+        try:
+            with self._usage_scope("detection_followup"):
+                raw = self.call(system, prompt, conversation_id=work["meeting"].get("id"), detection=True,
+                                realtime=True, before_request=lambda: check_active(before_request),
+                                before_dispatch=lambda: check_active(before_dispatch))
+            report = parse_detection(raw, {**work, "questions": content["existing_questions"]}, focus)
+        except (_FollowupPaused, RequestOutcomeUnknown, requests.RequestException, ModelHTTPError, ModelBudgetExhausted,
+                CompletionLimit, ValueError):
+            # A paid, valid baseline must not be replayed because an optional response failed.
+            report = None
+        # A withdrawal, changed input/recipient or stop while awaiting the reply still fences both results.
+        before_request()
+        if not report or report.raw_count > limit:
+            return baseline
+        actions = []
+        for action in report.actions:
+            if action.kind not in {"candidate", "create_question", "revise_question"}:
+                continue
+            if not action.grounding_quote_id and not any(
+                action.grounding_quote in option["quote"]
+                and any(ref.segment_id == option["segment_id"] and ref.revision == option["revision"]
+                        for ref in action.source_refs)
+                for option in focus
+            ):
+                continue
+            actions.append(action)
+        if not actions:
+            return baseline
+        # Optional invalid siblings have no independent correction mandate.
+        return DetectionBatch(actions=actions, raw_count=report.raw_count,
+                              original_literal_quotes=report.original_literal_quotes, optional_followup=True)
 
     def quick_answer(self, meeting, question, sources, *, progress=None, before_dispatch=None, synthesis_memory=None):
         return self.answer(meeting, question, sources, progress=progress, quick=True,
@@ -1755,6 +1995,8 @@ class WorkbenchRuntime:
             (state_dir / "model-usage.sqlite3") if state_dir is not None else None
         )
         model = TextModel(ModelBudget(path=model_usage_db, limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), config.model) if model_enabled else None
+        if model:
+            model.from_settings = True
         search = None
         try:
             if model and search_enabled:
@@ -2422,7 +2664,7 @@ class WorkbenchRuntime:
         # Worker only, under settings.lock. The subsequent DB check also compares
         # the claimed and live consent token/epoch, including A → B → A.
         require(not self.stop_event.is_set(), "应用正在退出", 409)
-        if work["meeting"]["data_scope"] == "synthetic":
+        if work["meeting"]["data_scope"] == "synthetic" and not getattr(service, "from_settings", False):
             return
         active = self.wb.provider_settings.current.model
         require(active.enabled and active.configured and isinstance(service, TextModel)
@@ -2482,10 +2724,17 @@ class WorkbenchRuntime:
                 if work["meeting"]["mode"] == "demo":
                     decisions = demo_decisions(work)
                 elif isinstance(service, TextModel):
+                    configured_model = self.wb.provider_settings.current.model
+                    pinned_model = service.config
+
                     def check_detection():
                         with self.wb.provider_settings.lock:
                             self._check_meeting_client(service, work)
-                            self.wb.validate_coordinator_request(actor, work)
+                            if work["meeting"]["data_scope"] == "synthetic":
+                                require(service.config is pinned_model
+                                        and self.wb.provider_settings.current.model == configured_model,
+                                        "模型接收方已变更", 409)
+                            return self.wb.validate_coordinator_request(actor, work)
                     check_detection()
                     if work.get("needs_scene_gate") and not work.get("detection_task"):
                         gate_mode = "work"
@@ -2501,7 +2750,7 @@ class WorkbenchRuntime:
                                 )
                                 if matched_opt is not None:
                                     gate_mode = "listen"
-                        except (LiveError, RequestOutcomeUnknown, ModelBudgetExhausted):
+                        except (LiveError, RequestOutcomeUnknown, ModelBudgetExhausted, ModelHTTPError):
                             raise
                         except Exception:
                             gate_mode = "work"
@@ -2535,10 +2784,15 @@ class WorkbenchRuntime:
                                     saving = True
                                     self.wb.commit_decisions(actor, work, decisions)
                                 return
-                        except LiveError:
-                            raise
-                        except Exception:
-                            pass  # Fail open to full decisions if triage fails.
+                        except RequestOutcomeUnknown as exc:
+                            from live.workbench import transient_detection_failure
+                            details = exc.diagnostic or {}
+                            if not (transient_detection_failure(details) or (
+                                    details.get("service") == "model" and details.get("code") == "response_deadline")):
+                                raise
+                        except ValueError:
+                            pass  # Invalid triage output is not a negative decision.
+                    memory_requested = False
                     if (work.get("lane") == "realtime" and not work.get("detection_task")
                             and not work.get("listen_delegation_only")
                             and (exp_mem == "1" or (exp_mem is None
@@ -2547,6 +2801,7 @@ class WorkbenchRuntime:
                         texts = [s["text"] for s in work["segments"] if s["event_seq"] > work["meeting"]["coordinator_cursor"]]
                         enriched = self._with_memory(actor, work, service, texts, detection=True)
                         if enriched.get("verify_memory"):
+                            memory_requested = True
                             if exp_mem != "1":
                                 # A single enriched response can't prove which actions
                                 # were independent of memory. Keep the unassisted batch.
@@ -2589,7 +2844,9 @@ class WorkbenchRuntime:
                             except MemoryContextChanged:
                                 saving = False
                                 check_detection()
-                    decisions = service.decisions(work, before_request=check_detection, before_dispatch=check_detection)
+                    decisions = service.decisions(
+                        {**work, "allow_detection_followup": not memory_requested},
+                        before_request=check_detection, before_dispatch=check_detection)
                 else:
                     decisions = service.decisions(work)
             if not self.stop_event.is_set():
@@ -2644,46 +2901,37 @@ class WorkbenchRuntime:
         try:
             service = model or self.model
             summary_ctx = threading.local()
-            in_flight_dispatches = 0
+            in_flight = set()
+            any_dispatched = False
 
             def set_phase(phase, *, correction=False):
                 summary_ctx.phase = phase
                 summary_ctx.correction = bool(correction)
 
             def authorize(dispatch=None):
-                nonlocal in_flight_dispatches
+                nonlocal any_dispatched
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)
-                    if dispatch == "unknown":
-                        in_flight_dispatches += 1
-                        try:
-                            self.wb.check_summary_work(
-                                actor, work, dispatch=dispatch,
-                                model=getattr(getattr(service, "config", None), "provider", None),
-                                request_phase=getattr(summary_ctx, "phase", None),
-                                is_correction=bool(getattr(summary_ctx, "correction", False)),
-                            )
-                        except BaseException:
-                            in_flight_dispatches = max(0, in_flight_dispatches - 1)
-                            raise
-                    elif dispatch == "dispatched":
-                        in_flight_dispatches = max(0, in_flight_dispatches - 1)
-                        self.wb.check_summary_work(
-                            actor, work, dispatch=dispatch,
-                            model=getattr(getattr(service, "config", None), "provider", None),
-                            request_phase=getattr(summary_ctx, "phase", None),
-                            is_correction=bool(getattr(summary_ctx, "correction", False)),
-                            still_in_flight=in_flight_dispatches > 0,
-                        )
-                    elif dispatch:
-                        self.wb.check_summary_work(
-                            actor, work, dispatch=dispatch,
-                            model=getattr(getattr(service, "config", None), "provider", None),
-                            request_phase=getattr(summary_ctx, "phase", None),
-                            is_correction=bool(getattr(summary_ctx, "correction", False)),
-                        )
-                    else:
+                    if not dispatch:
                         self.wb.check_summary_work(actor, work)
+                        return
+                    if dispatch in ("dispatched", "not_dispatched"):
+                        # Only settle this worker's handoff. A prior unknown
+                        # cannot be erased by another worker finishing last.
+                        in_flight.discard(getattr(summary_ctx, "pending", None))
+                        summary_ctx.pending = None
+                        any_dispatched |= dispatch == "dispatched"
+                        dispatch = "dispatched" if any_dispatched else "not_dispatched"
+                    self.wb.check_summary_work(
+                        actor, work, dispatch=dispatch,
+                        model=getattr(getattr(service, "config", None), "provider", None),
+                        request_phase=getattr(summary_ctx, "phase", None),
+                        is_correction=bool(getattr(summary_ctx, "correction", False)),
+                        still_in_flight=bool(in_flight),
+                    )
+                    if dispatch == "unknown":
+                        summary_ctx.pending = object()
+                        in_flight.add(summary_ctx.pending)
 
             # Handoff can terminate before send; only a response proves disclosure.
             # It does not prove a complete, valid or saved summary.
@@ -2700,7 +2948,9 @@ class WorkbenchRuntime:
                 from live.minutes_service import page_callbacks
                 guarded.update(page_callbacks(self.wb, actor, work))
                 from live.minutes_budget import Meter
-                guarded["minutes_cost_guard"] = Meter(self.wb, actor, work)
+                guarded["minutes_cost_guard"] = Meter(
+                    self.wb, actor, work, on_unsent=lambda: authorize("not_dispatched")
+                )
             result = service.summarize(guarded)
             if not self.stop_event.is_set():
                 with self.wb.provider_settings.lock:
@@ -2711,10 +2961,8 @@ class WorkbenchRuntime:
                     notify_vault(self.wb, minutes_owner, work["meeting"]["id"], "after_minutes")
         except Exception as exc:
             code = "outcome_unknown" if isinstance(exc, RequestOutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
-            details = describe_failure(exc, "summarizing")
-            from live.minutes_pipeline import IncompleteSlice
-            if isinstance(exc,IncompleteSlice):
-                details.update(code="minutes_incomplete_slice",message=str(exc),phase=exc.phase,first_span=exc.spans[0],last_span=exc.spans[-1])
+            details = (minutes_slice_details(exc) if isinstance(exc, IncompleteSlice)
+                       else describe_failure(exc, "summarizing"))
             if isinstance(exc, LiveError) and exc.details.get("code") == "minutes_cost_paused":
                 code = "budget_exhausted"
                 details.update(code="minutes_cost_paused",message=str(exc))
@@ -2853,20 +3101,34 @@ class WorkbenchRuntime:
                     self.wb.progress(actor, work, kind, details)
             # Keep the existing three-argument researcher contract compatible.
             stage.progress = progress
-            if (isinstance(engine, Researcher) and isinstance(engine.model, TextModel)
-                    and work["meeting"]["data_scope"] == "real"):
+            guarded_model = isinstance(engine, Researcher) and isinstance(engine.model, TextModel)
+            if guarded_model:
+                reconnect = threading.BoundedSemaphore(1)
+                pinned_model, pinned_search = engine.model.config, engine.search
+                configured = self.wb.provider_settings.current
+                may_search = not local_only and not is_grounded_explanation(work["question"])
+
                 def check_research():
                     with self.wb.provider_settings.lock:
                         self._check_meeting_client(engine.model, work)
+                        if work["meeting"]["data_scope"] == "synthetic":
+                            # An isolated fixture may use an injected loopback
+                            # client. Fence both it and the active settings.
+                            current = self.wb.provider_settings.current
+                            require(engine.model.config is pinned_model and current.model == configured.model,
+                                    "模型接收方已变更", 409)
+                            if may_search and pinned_search is not None:
+                                require(engine.search is pinned_search and current.search == configured.search,
+                                        "搜索接收方已变更", 409)
                         self.wb.progress(actor, work, "model_dispatch_check", {})
                         if search_authorized.is_set():
                             self.wb.validate_search_request(actor, work)
                 check_research()
-                stage.before_dispatch = check_research
+                stage.before_dispatch = _ResearchDispatch(check_research, reconnect)
 
                 def authorize_search():
                     with self.wb.provider_settings.lock:
-                        self._check_meeting_client(engine.model, work)
+                        check_research()
                         config = self.wb.provider_settings.current
                         current = config.search
                         # Only the immutable client whose actual target/account is
@@ -2893,11 +3155,13 @@ class WorkbenchRuntime:
                     try:
                         def authorize():
                             with self.wb.provider_settings.lock:
+                                if guarded_model:
+                                    check_research()
                                 self._check_memory_recipient(engine.model, enriched)
                                 self.wb.validate_memory_research_request(actor, enriched)
 
                         result = engine.run(work["meeting"], {**question, "memory_context": enriched["memory_context"],
-                                                              "authorize_memory": authorize}, stage)
+                            "authorize_memory": _ResearchDispatch(authorize, reconnect) if guarded_model else authorize}, stage)
                         with self.wb.provider_settings.lock:
                             self._check_memory_recipient(engine.model, enriched)
                             self.wb.finish(actor, enriched, result)
@@ -2928,7 +3192,10 @@ class WorkbenchRuntime:
                         def authorize_hints():
                             nonlocal memory_handed_off
                             with self.wb.provider_settings.lock:
-                                self._check_meeting_client(engine.model, work)
+                                if guarded_model:
+                                    check_research()
+                                else:
+                                    self._check_meeting_client(engine.model, work)
                                 self._check_memory_recipient(engine.model, enriched)
                                 self.wb.validate_memory_research_request(actor, enriched)
                                 # Handoff is not proof of network receipt. Suppress any
@@ -2937,7 +3204,8 @@ class WorkbenchRuntime:
 
                         # Only an explicitly authorized work item can supply this capability;
                         # never infer a credential-bearing context from a callback's attributes.
-                        synthesis_options["synthesis_memory"] = (hints, authorize_hints)
+                        synthesis_options["synthesis_memory"] = (
+                            hints, _ResearchDispatch(authorize_hints, reconnect) if guarded_model else authorize_hints)
             result = engine.run(work["meeting"], work["question"], stage, **synthesis_options)
             if not self.stop_event.is_set():
                 if memory_handed_off or search_authorized.is_set():

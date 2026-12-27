@@ -18,6 +18,7 @@ class DetectionBatch:
     raw_count: int = 0
     saturated: bool = False
     original_literal_quotes: list = field(default_factory=list)
+    optional_followup: bool = False
 
     def dismissal_proposal(self, action):
         proposal = action.model_dump()

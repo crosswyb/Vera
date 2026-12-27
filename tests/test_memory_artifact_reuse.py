@@ -11,6 +11,7 @@ from tests import test_workbench_ask_session as ask
 from tests import test_business_memory_lifecycle as legacy
 from live.business_memory import BusinessMemory
 from live.workbench_contracts import MeetingPermissions
+from live.provider_settings import SearchService
 
 RULE = "青杉样机验收须附复核单。"
 QUESTION = "青杉样机验收需要附什么？"
@@ -126,6 +127,11 @@ class ArtifactJourney(unittest.TestCase):
     def test_search_only_change_retains_cards_and_raw_revocation_is_independent(self):
         mids, eid, _ = self.seed_a()
         self.consent(self.recipient)
+        settings = self.wb.provider_settings
+        search = SearchService(provider="tavily", base_url="http://127.0.0.1:1/fixture",
+                               enabled=True, use_model_key=False, api_key="fixture-only")
+        settings.current = settings.current.model_copy(update={"search": search})
+        self.wb.meeting_ask.sync_recipient()
         self.wb.capabilities["search_enabled"] = True
         mid = mids[0]
         with self.store.read_transaction() as db:

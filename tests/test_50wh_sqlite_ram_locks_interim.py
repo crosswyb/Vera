@@ -35,7 +35,7 @@ from live.store import (
 )
 from live.transcript_relisten import finish_relisten
 from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

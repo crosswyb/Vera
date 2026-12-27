@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from live.failure_diagnostics import RequestOutcomeUnknown
+
 class ModelHTTPError(RuntimeError):
     """HTTP status shared by transport diagnostics, independent of legacy agents."""
 
@@ -85,14 +87,18 @@ class ModelSessions:
                 self.sessions.add(session)
             self.busy.add(session)
         session.cookies.clear()
+        broken = False
         try:
             yield session
+        except (RequestOutcomeUnknown, requests.RequestException):
+            broken = True
+            raise
         finally:
             session.cookies.clear()
             closing = False
             with self.lock:
                 self.busy.discard(session)
-                if (self.retired and self._in_flight == 0) or len(self._idle) >= self.max_idle:
+                if broken or (self.retired and self._in_flight == 0) or len(self._idle) >= self.max_idle:
                     self.sessions.discard(session)
                     closing = True
                 else:

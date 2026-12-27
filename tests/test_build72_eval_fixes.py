@@ -17,6 +17,7 @@ from live.workbench_contracts import (
     AudioEvent,
     AudioImport,
     EditQuestion,
+    MeetingPermissions,
     NewMeeting,
     NewQuestion,
     RecordingStart,
@@ -395,7 +396,7 @@ class Build72EvalFixesTest(unittest.TestCase):
         self.assertNotIn("## S0002 · 00:00:00", rendered)
 
     def test_v28_revised_question_uses_updated_title_in_new_version_filename_preserving_v1(self):
-        syn = self.wb.create(self.owner, NewMeeting(title="合成改题文件验证", data_scope="synthetic"))
+        syn = self.wb.create(self.owner, NewMeeting(title="合成改题文件验证", data_scope="synthetic", permissions=MeetingPermissions()))
         mid = syn["id"]
         self.wb.demo(self.owner, mid)
         q = self.wb.question(self.owner, mid, NewQuestion(title="AUFG组件中存储的切片内容是什么"))

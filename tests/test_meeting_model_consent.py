@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import ssl
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ import requests
 
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import EditQuestion, NewQuestion, Utterance
+from live.workbench_contracts import EditQuestion, NewMeeting, NewQuestion, Utterance
 from live.workbench_runtime import OutcomeUnknown, WorkbenchRuntime
 from live_api import create_app
 from tests import test_provider_settings as fixtures
@@ -353,6 +354,40 @@ class MeetingModelConsent(unittest.TestCase):
             self.assertEqual(q["memory_used"]["entries"], [{"id": entry["id"], "version": entry["version"]}])
             self.assertIn("不能作为纯公开资料转发", self.store._get(db, "wb_document", q["artifact_id"])["content"])
             self.assertFalse(self.wb.feishu_sync._shareable(db, work["meeting"], q))
+
+    def _stop_during_handshake(self, change):
+        _, search, engine, work = self.public_memory_work()
+        def do_handshake(request, **kwargs):
+            if self.send.call_count == 1:
+                change()
+            raise requests.exceptions.SSLError(ssl.SSLEOFError(8, "synthetic"))
+        self.send.side_effect = do_handshake
+        self.runtime._research(self.agent, work, engine)
+        self.assertEqual(self.send.call_count, 1)
+        search.search.assert_called_once_with("public standard")
+        self.assertFalse(self.wb.snapshot(self.owner, self.mid)["documents"])
+
+    def test_reconnect_needs_same_model_recipient(self):
+        self._stop_during_handshake(self.change)
+
+    def test_reconnect_revalidates_meeting_authorization(self):
+        def revoke():
+            response = self.client.post(f"/live/v2/meetings/{self.mid}/permissions", headers=self.headers,
+                                        json={"model": False, "search": False})
+            self.assertEqual(response.status_code, 200)
+        self._stop_during_handshake(revoke)
+        self.assertFalse(self.snapshot()["permissions"]["model"])
+
+    def test_queued_synthetic_detection_cannot_use_retired_client(self):
+        mid = self.wb.create(self.owner, NewMeeting(title="合成设备", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="查一下公开标准。"))
+        self.wb.control(self.owner, self.mid, "pause_research")
+        work = self.wb.coordinator_work(self.agent)
+        self.assertEqual(mid, work["meeting"]["id"])
+        pinned = self.runtime.model
+        self.change()
+        self.runtime._coordinate(self.agent, work, pinned)
+        self.send.assert_not_called()
 
     def test_live_memory_revoke_at_prepared_handoff_stops_model_and_does_not_replay(self):
         _, search, engine, work = self.public_memory_work()

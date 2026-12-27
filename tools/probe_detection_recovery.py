@@ -16,7 +16,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from probe_research_progress import ANSWER, QUOTE
+from probe_research_progress import ANSWER, QUOTE, probe_permissions
 
 
 def probe(backend, output, hold_file=None):
@@ -129,7 +129,8 @@ def probe(backend, output, hold_file=None):
                 model.update(provider='openai_compatible', base_url=endpoint, name='synthetic-recovery', api_key='synthetic-local', enabled=True)
                 search.update(provider='tavily', base_url=endpoint, api_key='synthetic-local', enabled=True, use_model_key=False)
                 request('/live/v2/settings', {'revision': settings['revision'], 'model': model, 'search': search}, 'PUT')
-                mid = request('/live/v2/meetings', {'title': '识别故障隔离验收（合成）', 'data_scope': 'synthetic'})['id']
+                mid = request('/live/v2/meetings', {'title': '识别故障隔离验收（合成）', 'data_scope': 'synthetic',
+                                                    'permissions': probe_permissions(request, endpoint)})['id']
 
                 def wait_for(predicate, timeout=20):
                     deadline = time.monotonic() + timeout

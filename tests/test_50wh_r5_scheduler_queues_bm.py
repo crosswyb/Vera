@@ -171,11 +171,12 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
             seed = store.seed(fixture=True)
             owner = store.authenticate(seed["members"][0]["token"])
-            active_m = wb.create(owner, NewMeeting(title="防节流坍塌测试会", data_scope="synthetic"))
             from live.meeting_ask import MeetingAsk
             ps = ProviderSettings(root / "providers.json")
             wb.provider_settings = ps
             wb.meeting_ask = MeetingAsk(wb, ps)
+            wb.meeting_ask.sync_recipient()
+            active_m = wb.create(owner, NewMeeting(title="防节流坍塌测试会", data_scope="synthetic"))
             rt = WorkbenchRuntime(wb)
             dummy_model = object.__new__(TextModel)
             dummy_model.config = ps.current.model
@@ -302,14 +303,15 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
             wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True})
             seed = store.seed(fixture=True)
             owner = store.authenticate(seed["members"][0]["token"])
-            m = wb.create(owner, NewMeeting(title="失败防空转测试会", data_scope="synthetic"))
-            wb.utterance(owner, m["id"], Utterance(segment_id="s1", text="用于验证失败任务不空转。"))
-            wb.control(owner, m["id"], "end")
-
             from live.meeting_ask import MeetingAsk
             ps = ProviderSettings(root / "providers.json")
             wb.provider_settings = ps
             wb.meeting_ask = MeetingAsk(wb, ps)
+            wb.meeting_ask.sync_recipient()
+            m = wb.create(owner, NewMeeting(title="失败防空转测试会", data_scope="synthetic"))
+            wb.utterance(owner, m["id"], Utterance(segment_id="s1", text="用于验证失败任务不空转。"))
+            wb.control(owner, m["id"], "end")
+
             rt = WorkbenchRuntime(wb)
             dummy_model = object.__new__(TextModel)
             dummy_model.config = ps.current.model
@@ -540,6 +542,11 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                 self.assertEqual(rt.next_audio_check, saved_audio)
                 self.assertEqual(rt.next_reading_check, saved_reading)
 
+                from live.meeting_ask import MeetingAsk
+                ps = ProviderSettings(root / "providers.json")
+                wb.provider_settings = ps
+                wb.meeting_ask = MeetingAsk(wb, ps)
+                wb.meeting_ask.sync_recipient()
                 # Let idle_wait back off again, then permissions() must wake immediately
                 mode[0] = "idle"
                 self.assertTrue(idle.wait(5), "scheduler did not return to idle")
@@ -548,10 +555,6 @@ class Test50WHR5SchedulerQueuesBM(unittest.TestCase):
                     wb.permissions(owner, m["id"], MeetingPermissions(model=True, search=False, auto_search=False))
 
                 # Verify explicit business_memory configure/backfill/control_learning wake learning immediately
-                from live.meeting_ask import MeetingAsk
-                ps = ProviderSettings(root / "providers.json")
-                wb.provider_settings = ps
-                wb.meeting_ask = MeetingAsk(wb, ps)
                 rec_id = wb.meeting_ask.current_recipient()["recipient_id"]
                 dummy_model = object.__new__(TextModel)
                 dummy_model.config = ps.current.model

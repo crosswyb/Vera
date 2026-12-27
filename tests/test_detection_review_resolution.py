@@ -19,6 +19,13 @@ class DetectionReviewResolutionTest(unittest.TestCase):
     snapshot = recovery.DetectionRecoveryTest.snapshot
     bad_batch = recovery.DetectionRecoveryTest.bad_batch
 
+    def confirm_public_query(self, question):
+        # Recovery must keep the distinct question without sending an unapproved query.
+        self.assertEqual(question['state'], 'needs_query')
+        self.assertFalse(question['public_query'])
+        return self.wb.action(self.owner, question['id'], QuestionAction(
+            action='approve', expected_version=question['version'], public_query='合成公开日期'))
+
     def followup(self):
         self.say('合成材料的范围是什么？', 'original')
         work = self.work()
@@ -449,6 +456,7 @@ class DetectionReviewResolutionTest(unittest.TestCase):
                     'evidence_need': 'public', **changed}])
                 snap = self.snapshot()
                 question = next(q for q in snap['questions'] if q['title'] == '合成交付日期')
+                question = self.confirm_public_query(question)
                 self.assertEqual((question['state'], question['external_fact']), ('queued', '合成交付日期'))
                 self.assertEqual(question['grounding_quote'], '合成预算是多少、交付日期是什么？')
                 self.assertNotIn('合成预算', [q['title'] for q in snap['questions']])
@@ -547,6 +555,7 @@ class DetectionReviewResolutionTest(unittest.TestCase):
                     self.assertNotIn('合成交付日期', [q['title'] for q in self.snapshot()['questions']])
                 else:
                     question = next(q for q in self.snapshot()['questions'] if q['title'] == '合成交付日期')
+                    question = self.confirm_public_query(question)
                     self.assertEqual((question['state'], question['grounding_quote']), ('queued', quote))
                     self.assertFalse(self.snapshot()['detection_tasks'])
                 self.assertEqual(self.snapshot()['automation_progress']['dismissed'], 1)
@@ -595,6 +604,7 @@ class DetectionReviewResolutionTest(unittest.TestCase):
             'evidence_need': 'public', 'external_fact': '合成西区交付日期'}])
         question = next(q for q in self.snapshot()['questions'] if q['title'] == '合成交付日期')
         self.assertEqual(question['grounding_quote'], '合成西区交付日期？')
+        question = self.confirm_public_query(question)
         self.assertEqual(question['state'], 'queued')
         self.assertFalse(self.snapshot()['detection_tasks'])
 
@@ -790,6 +800,7 @@ class DetectionReviewResolutionTest(unittest.TestCase):
                     self.assertEqual((stored['state'], stored['superseded_by']), ('superseded', ignored['detection_task']['id']))
                 else:
                     question = next(q for q in snap['questions'] if q['title'] == '合成交付日期')
+                    question = self.confirm_public_query(question)
                     self.assertEqual((question['state'], question['grounding_quote']), ('queued', '合成西区交付日期？'))
                     self.assertEqual(stored['state'], 'completed')
                     self.assertNotIn('superseded_by', stored)

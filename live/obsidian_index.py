@@ -370,11 +370,15 @@ class IndexPool:
         self.items = {}
         self.closed = False
 
-    def get(self, vid, epoch):
+    def get(self, vid, epoch, *, authorize=None):
         with self.lock:
             require(not self.closed, "本机索引已关闭", 409)
             idx = self.items.get((vid, epoch))
             if idx is None:
+                # Serialize the last grant check and insertion with drop(). A
+                # reader delayed before get() must not revive a retired epoch.
+                if authorize is not None:
+                    authorize()
                 idx = self.items[(vid, epoch)] = LocalIndex()
             return idx
 

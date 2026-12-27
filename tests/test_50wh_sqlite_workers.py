@@ -33,7 +33,7 @@ from live.store import (
     WB_SEG_REORDERED_WHERE,
     encode,
 )
-from live.workbench import Workbench
+from tests.workbench_search_fixture import offline_workbench
 from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import WorkbenchRuntime
 
@@ -88,7 +88,7 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
         self.owner = self.store.authenticate(self.seed["members"][0]["token"])
         self.agent = self.store.authenticate(self.seed["members"][3]["token"])
         self.pid = self.seed["project_id"]
-        self.wb = Workbench(
+        self.wb = offline_workbench(
             self.store,
             self.output_root,
             capabilities={
@@ -186,7 +186,7 @@ class FiftyWhSqliteWorkersTest(unittest.TestCase):
         # Re-open with upgraded N code
         store2 = LiveStore(self.db_path)
         self.addCleanup(store2.close)
-        wb2 = Workbench(store2, self.output_root, capabilities={"model_enabled": True, "search_enabled": True})
+        wb2 = offline_workbench(store2, self.output_root, capabilities={"model_enabled": True, "search_enabled": True})
 
         with store2.read_transaction() as db:
             idxs = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}

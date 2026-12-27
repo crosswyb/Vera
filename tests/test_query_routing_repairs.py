@@ -9,7 +9,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
         self.search, self.model = Mock(), Mock()
         self.search.search.return_value = []
         self.engine = Researcher(self.search, self.model, choose_search=self.model.choose_search)
-        self.meeting = {'data_scope': 'real'}
+        self.meeting = {'data_scope': 'real', 'permissions': {'auto_search': True}}
 
     def test_internal_status_stays_local_with_missing_or_incorrect_intent(self):
         for title in ['我们内部系统目前支持哪些审批？', '我们项目最新进展是什么？']:

@@ -8,7 +8,7 @@ from pathlib import Path
 from live.speaker_local import MEETING_KIND, SpeakerLocalService, SpeakerLocalSettingsUpdate
 from live.store import LiveStore
 from live.transcript_refiner import collect_speech_hotwords
-from live.workbench import Workbench
+from tests.workbench_search_fixture import offline_workbench
 from live.workbench_contracts import NewMeeting
 
 
@@ -19,7 +19,7 @@ class BackendCacheEpochFallbackTests(unittest.TestCase):
         root = Path(temp.name)
         self.store = LiveStore(root / "store.sqlite3")
         self.addCleanup(self.store.close)
-        self.wb = Workbench(self.store, root / "meetings", capabilities={"model_enabled": True})
+        self.wb = offline_workbench(self.store, root / "meetings", capabilities={"model_enabled": True})
         self.store.seed(fixture=True)
         self.owner = self.store.authenticate("fixture-owner-0")
 

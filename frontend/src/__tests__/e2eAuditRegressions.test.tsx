@@ -234,8 +234,10 @@ describe('E2E visual & ordering regression fixes', () => {
 
     render(
       <ClaimAuditPane
-        meeting={makeMeeting({ state: 'ended', data_scope: 'synthetic', permissions: { model: true, search: false, auto_search: false } })}
-        capabilities={{ model_enabled: true }}
+        meeting={makeMeeting({ state: 'ended', data_scope: 'synthetic',
+          permissions: { model: true, model_recipient: 'a'.repeat(64), search: false, auto_search: false } })}
+        capabilities={{ model_enabled: true,
+          model_consent: { recipient_id: 'a'.repeat(64), name: '合成模型', base_url: 'https://model.invalid' } }}
         doc={doc}
         loading={false}
         error={null}

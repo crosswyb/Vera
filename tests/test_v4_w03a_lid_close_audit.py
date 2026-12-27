@@ -440,7 +440,7 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 2. Path 1: Research / source_reader.py:722-734 (internal retry vs wake)
     # ------------------------------------------------------------------
-    def test_w03a_research_source_reader_three_fault_classes_and_internal_timeout_retry(self):
+    def test_w03a_research_source_reader_three_fault_classes_and_no_timeout_replay(self):
         for run_no in (1, 2):
             with self.subTest(run=run_no):
                 # (a) Pre-handoff block (permission revoked before _research dispatches): 0 wire requests.
@@ -468,8 +468,7 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
                 self.assertEqual(len(self.loopback.received_requests), 0)
 
                 # (b) Post-handoff read_timeout (lid close mid-response):
-                #     source_reader.py:722-734 retries ONCE internally (2 calls/handoffs/received),
-                #     then enters outcome_unknown; subsequent wb.recover() adds 0 calls.
+                #     one handoff, then outcome_unknown; subsequent wb.recover() adds 0 calls.
                 mid_b = self._create_f10_meeting(data_scope="synthetic")
                 with self.store.read_transaction() as db:
                     seg_b = self.wb._final_utterances(db, self.store._get(db, "wb_meeting", mid_b))[0]
@@ -519,15 +518,14 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
 
                 q_state = self.wb.snapshot(self.owner, mid_b)["questions"][0]["state"]
                 self.assertEqual(q_state, "outcome_unknown")
-                # Proves source_reader.py:722-734 issued 1 initial + 1 internal timeout retry = 2 wire arrivals!
-                self.assertEqual(self.model.local_calls, 2)
-                self.assertEqual(len(wire_arrivals), 2)
-                self.assertEqual(len(self.loopback.received_requests), 2)
+                self.assertEqual(self.model.local_calls, 1)
+                self.assertEqual(len(wire_arrivals), 1)
+                self.assertEqual(len(self.loopback.received_requests), 1)
 
                 # Wake / process restart recovery MUST NOT re-dispatch outcome_unknown research!
                 self.wb.recover()
-                self.assertEqual(self.model.local_calls, 2)
-                self.assertEqual(len(self.loopback.received_requests), 2)
+                self.assertEqual(self.model.local_calls, 1)
+                self.assertEqual(len(self.loopback.received_requests), 1)
 
                 # (c) Post-response disk write failure (wb_document save_failed -> local publish recovery = 0 model calls).
                 mid_c = self._create_f10_meeting(data_scope="synthetic")
@@ -616,16 +614,21 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
                 self.assertEqual(snap_final["coordinator_retry"]["state"], "exhausted")
                 self.assertIsNone(self.wb.coordinator_work(self.agent, lane="realtime"))
 
-                # Contrast with post-response local SQLite/disk save failure: 0 retries, immediate outcome_unknown.
-                mid_save = self._create_f10_meeting(data_scope="synthetic")
-                self.model.reset_counters()
-                self.loopback.reset({"actions": []})
-                work_save = self.wb.coordinator_work(self.agent, lane="realtime")
-                with patch.object(self.wb, "commit_detection", side_effect=OSError("synthetic sqlite io error")):
-                    self.runtime._coordinate(self.agent, work_save, self.model)
-                snap_save = self.wb.snapshot(self.owner, mid_save)["meeting"]
-                self.assertEqual(snap_save["coordinator_state"], "outcome_unknown")
-                self.assertEqual((self.model.local_calls, self.model.handoffs, len(self.loopback.received_requests)), (1, 1, 1))
+                # Only the empty reply to F10's direct request gets one distinct
+                # focus check. Neither path may replay after a local save failure.
+                for actions, count in (([{"kind": "no_action"}], 1), ([], 2)):
+                    mid_save = self._create_f10_meeting(data_scope="synthetic")
+                    self.model.reset_counters()
+                    self.loopback.reset({"actions": actions})
+                    work_save = self.wb.coordinator_work(self.agent, lane="realtime")
+                    with patch.object(self.wb, "commit_detection", side_effect=OSError("synthetic sqlite io error")) as commit:
+                        self.runtime._coordinate(self.agent, work_save, self.model)
+                    commit.assert_called_once()
+                    snap_save = self.wb.snapshot(self.owner, mid_save)["meeting"]
+                    self.assertEqual(snap_save["coordinator_state"], "outcome_unknown")
+                    received = self.loopback.received_requests
+                    self.assertEqual((self.model.local_calls, self.model.handoffs, len(received)), (count,) * 3)
+                    self.assertEqual(len({r["body_sha256"] for r in received}), count)
 
     # ------------------------------------------------------------------
     # 4. Path 3: Triage Failure -> Full Decisions (workbench_runtime.py:1954-1978)

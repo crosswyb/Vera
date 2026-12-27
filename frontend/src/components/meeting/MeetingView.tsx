@@ -1073,7 +1073,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     '音频收听未能正常启动或已中断，请检查音源与系统权限后重试。'
 
   const detection = detectionStatus(snapshot, props.snapshotFailed, props.detectionPending)
-  const showResearchWarning = !isSynthetic && detection.permission &&
+  const grant = meeting.permissions
+  const canPlayExample = isSynthetic && !snapIsDemo && meeting.state === 'active' &&
+    meeting.mode === 'live' && meeting.input_kind === 'live' && !props.snapshotFailed &&
+    !grant?.model && !grant?.search && !grant?.auto_search &&
+    !grant?.model_recipient_changed && !grant?.search_recipient_changed &&
+    (snapshot.segment_count ?? segments.length) === 0 && questions.length === 0
+  const showResearchWarning = !snapIsDemo && detection.permission &&
     (!isEnded || detection.permission === 'changed' || meeting.research_paused === false)
   const badgeTone = isEnded ? 'neutral' : detection.tone
   const badgeStyles = {
@@ -1284,7 +1290,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                   打开会议文件夹
                 </GlassDropdownMenuItem>
               )}
-              {isOwner && (!isEnded || !isSynthetic) && (
+              {isOwner && !snapIsDemo && (
                 <GlassDropdownMenuItem onSelect={props.onOpenPermissionsDialog}>
                   <ShieldCheck className="w-4 h-4 mr-2" />
                   本场联网查证授权
@@ -1801,15 +1807,20 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         {isSynthetic && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--body-ink)]">
-              示例资料 · 不使用麦克风，不调用联网服务
+              {snapIsDemo ? '内置演示 · 仅回看预置内容，不调用文字模型或搜索服务'
+                : grant?.search_recipient_changed ? '无录音示例 · 搜索接收方已更改，请在本场授权中重新确认。'
+                : grant?.model && !detection.permission
+                  ? grant.search ? '无录音示例 · 讨论内容可发送到文字模型，公开检索词可发送到搜索服务。'
+                    : '无录音示例 · 讨论内容可发送到文字模型，未开启搜索。'
+                  : '无录音示例 · 未启用本场文字模型或搜索服务。'}
             </span>
-            <button
+            {canPlayExample && <button
               type="button"
               onClick={() => void props.onRunDemo()}
               className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
             >
               播放示例流程
-            </button>
+            </button>}
           </div>
         )}
       </div>
@@ -2040,7 +2051,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             </div>
           ) : effectiveTab === 'summary' ? (
             (() => {
-              const showClaimAuditSwitch = isOwner && isEnded
+              const showClaimAuditSwitch = isOwner && isEnded && !snapIsDemo
               const activeSummarySubTab =
                 showClaimAuditSwitch && props.summarySubTab === 'claim_audit' ? 'claim_audit' : 'summary'
               const unresolvedP0 =
@@ -2111,7 +2122,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         </div>
                       )}
                     </div>
-                    {activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
+                    {!snapIsDemo && activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
                       <div className="flex items-center gap-2">
                         {isOwner && (
                           <>
@@ -2272,7 +2283,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
               onSelectQuestion={props.onSelectQuestion}
-              onAddQuestion={handleAddQuestion}
+              onAddQuestion={snapIsDemo ? undefined : handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           ) : (
@@ -2334,7 +2345,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
               onSelectQuestion={props.onSelectQuestion}
-              onAddQuestion={handleAddQuestion}
+              onAddQuestion={snapIsDemo ? undefined : handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           </div>
@@ -2347,6 +2358,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           }`}
         >
           <DossierPane
+            readOnly={snapIsDemo}
             key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
             allQuestions={currentQuestions}

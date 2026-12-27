@@ -42,11 +42,16 @@ def local_preflight(fn, *args):
         raise
 
 
-def before_send_retry(fn, *, wait=time.sleep):
-    for delay in (2, 8, None):
+LOCAL_DELAYS = (2, 8)
+
+
+def before_send_retry(fn, *, wait=time.sleep, delays=None):
+    delays = iter(LOCAL_DELAYS) if delays is None else delays
+    while True:
         try:
             return fn()
         except NotDispatched:
+            delay = next(delays, None)
             if delay is None:
                 raise
             wait(delay)
@@ -252,7 +257,9 @@ def use(meter):
 
 
 class Meter:
-    def __init__(self, wb, actor, work):
+    def __init__(self, wb, actor, work, *, on_unsent=None):
+        self.on_unsent = on_unsent
+        self.reconnects = threading.Semaphore(6)
         self.wb, self.actor, self.work = wb, actor, work
         self.p, self.mid = work["meeting"]["project_id"], work["meeting"]["id"]
         self._lock = threading.Lock()
@@ -302,13 +309,15 @@ class Meter:
             )
             return rid, rate
 
-    def unused(self, ticket):
+    def unused(self, ticket, *, require_held=False):
         with self._lock, self.wb.store.transaction() as db:
             check_current(self.wb.store, db)
-            db.execute(
-                "DELETE FROM wb_minutes_charge WHERE project=? AND mid=? AND id=?",
+            released = db.execute(
+                "DELETE FROM wb_minutes_charge WHERE project=? AND mid=? AND id=? AND state='held'",
                 (self.p, self.mid, ticket[0]),
             )
+            if require_held:
+                require(released.rowcount == 1, "本次费用预留已变化，已停止重试", 409)
 
     def settle(self, ticket, usage):
         u, v = usage.get("prompt_tokens"), usage.get("completion_tokens")

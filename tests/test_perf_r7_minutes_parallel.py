@@ -740,14 +740,6 @@ class R7MinutesParallelTests(unittest.TestCase):
             resources.callback(wb.store.close)
             seed = wb.store.seed(fixture=True)
             owner, _, _, agent = [wb.store.authenticate(m["token"]) for m in seed["members"]]
-            mid = wb.create(
-                owner,
-                NewMeeting(title="并发断连竞态", data_scope="synthetic", permissions=MeetingPermissions(model=True)),
-            )["id"]
-            for i in range(10):
-                wb.utterance(owner, mid, Utterance(text=f"并发片段{i}。" * 650, segment_id=f"s{i}"))
-            wb.control(owner, mid, "end")
-            work = wb.summary_work(agent)
             both_entered = threading.Barrier(2)
             req1_done = threading.Event()
 
@@ -807,6 +799,15 @@ class R7MinutesParallelTests(unittest.TestCase):
                 )
             )
             wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": cfg})
+            wb.meeting_ask.sync_recipient()
+            mid = wb.create(
+                owner,
+                NewMeeting(title="并发断连竞态", data_scope="synthetic", permissions=MeetingPermissions(model=True)),
+            )["id"]
+            for i in range(10):
+                wb.utterance(owner, mid, Utterance(text=f"并发片段{i}。" * 650, segment_id=f"s{i}"))
+            wb.control(owner, mid, "end")
+            work = wb.summary_work(agent)
             model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), cfg)
             resources.callback(model.close)
             runtime = WorkbenchRuntime(wb, model=model)

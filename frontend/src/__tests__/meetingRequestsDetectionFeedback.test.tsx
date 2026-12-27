@@ -65,6 +65,8 @@ describe('new speech detection feedback', () => {
 
   it.each([
     [failed, '问题识别已中断', '未收到完整结果', true, undefined],
+    [{ ...failed, coordinator_error_details: { code: 'tls_handshake_interrupted', message: '私密内容' } },
+      '问题识别已中断', '建立安全连接时中断', true, undefined],
     [{ coordinator_state: 'outcome_unknown' }, '问题识别已中断', '上次识别结果未确认', true, undefined],
     [{ coordinator_state: 'failed', coordinator_error: 'model_contract_invalid',
       coordinator_error_details: { issues: [{ code: 'invalid_json' }] } }, '问题识别已中断', '结果未通过校验', true, undefined],

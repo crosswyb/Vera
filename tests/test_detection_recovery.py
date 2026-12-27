@@ -28,9 +28,8 @@ class DetectionRecoveryTest(unittest.TestCase):
         members = self.wb.store.seed(fixture=True)['members']
         self.owner, self.agent = [self.wb.store.authenticate(m['token']) for m in (members[0], members[-1])]
         self.mid = self.wb.create(self.owner, NewMeeting(title='隔离恢复验收', data_scope='synthetic'))['id']
-        self.model = TextModel.__new__(TextModel)
+        self.model = TextModel(None, config=self.wb.provider_settings.current.model)
         self.model.call = Mock()
-        self.model.sessions = Mock()
         self.runtime = WorkbenchRuntime(self.wb, model=self.model, researcher=Mock())
         self.addCleanup(self.runtime.close)
 

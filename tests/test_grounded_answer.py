@@ -51,19 +51,16 @@ class GroundedAnswerTest(unittest.TestCase):
         self.assertEqual(result['evidence_status'], 'model_explanation')
         self.assertNotIn('grounding_quote', call.call_args.args[1])
 
-    def test_direct_timeout_retries_once_without_switching_to_search(self):
+    def test_unknown_direct_outcome_never_replays_or_switches_to_search(self):
         model = TextModel(None, ModelService())
         self.addCleanup(model.close)
-        timeout = OutcomeUnknown(diagnostic={'code': 'response_deadline', 'service': 'model'})
-        for second in (ANSWER, timeout):
+        for code in ('response_deadline', 'read_timeout', 'request_timeout'):
+            timeout = OutcomeUnknown(diagnostic={'code': code, 'service': 'model'})
             stage, search = Mock(), Mock()
             engine = Researcher(search, model, choose_search=model.choose_search)
-            with self.subTest(second_timeout=second is timeout), patch.object(model, 'call', side_effect=[timeout, second]) as call:
-                if second is timeout:
-                    with self.assertRaises(OutcomeUnknown):
-                        engine.run({}, QUESTION, stage)
-                else:
-                    self.assertEqual(engine.run({}, QUESTION, stage)['answer'], ANSWER['answer'])
-                self.assertEqual(call.call_count, 2)
-                self.assertEqual(sum(c.args[0] == 'model_timeout_retry' for c in stage.progress.call_args_list), 1)
+            with self.subTest(code=code), patch.object(model, 'call', side_effect=[timeout, ANSWER]) as call:
+                with self.assertRaises(OutcomeUnknown):
+                    engine.run({}, QUESTION, stage)
+                self.assertEqual(call.call_count, 1)
+                self.assertFalse(any(c.args[0] == 'model_timeout_retry' for c in stage.progress.call_args_list))
                 search.search.assert_not_called()

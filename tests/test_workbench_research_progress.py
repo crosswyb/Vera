@@ -1,6 +1,8 @@
 """Observable research before completion, with real local SSE and task fences."""
 
 import json
+import sqlite3
+import ssl
 import tempfile
 import threading
 import unittest
@@ -8,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import requests
 
 from live.model_budget import ModelBudget
 from tests.loopback_http import LoopbackThreadingHTTPServer
@@ -150,21 +154,96 @@ class ResearchProgressTest(unittest.TestCase):
         self.assertTrue(payloads[0]["stream"])
         self.assertEqual((payloads[0]["max_tokens"], payloads[0]["reasoning_effort"]), (8192, "max"))
 
-    def test_stream_deadline_after_http_200_retries_and_publishes_once(self):
+    def test_stream_deadline_after_http_200_keeps_sources_without_replay(self):
         from itertools import chain, repeat
         work = self.wb.claim(self.agent)
         self.model.config = self.model.config.model_copy(update={'timeout_seconds': 180})
         final = [sse({'content': json.dumps(ANSWER)}), sse(finish='stop'), b'data: [DONE]\n\n']
-        with patch('live.workbench_runtime.time') as clock, patch('requests.Session.post',
+        with patch('live.workbench_runtime.time') as clock, patch('requests.Session.send',
                 side_effect=[Response([sse({'reasoning_content': '推理中'})]), Response(final)]) as post:
             clock.monotonic.side_effect = chain([0, 180.022, 180.022], repeat(181))
             self.runtime._research(self.agent, work)
         q = self.question()
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 1)
         self.search.search.assert_called_once()
-        self.assertEqual(q['state'], 'completed')
-        self.assertEqual(q['progress']['model']['timeout_retry'], 'sent')
+        self.assertEqual(q['state'], 'outcome_unknown')
+        self.assertEqual(q['error_details']['code'], 'response_deadline')
+        self.assertTrue(q['progress']['sources'])
+        self.assertNotIn('timeout_retry', q['progress']['model'])
+        self.assertFalse(self.wb.snapshot(self.owner, self.mid)['documents'])
+
+    @staticmethod
+    def _validate_conn():
+        raise requests.exceptions.SSLError(ssl.SSLEOFError(8, "private-fixture"))
+
+    def _respond(self, *actions):
+        bodies, sessions = [], []
+        work = self.wb.claim(self.agent)
+        def send(session, prepared, **kwargs):
+            sessions.append(session)
+            bodies.append(prepared.body)
+            step = actions[len(bodies)-1]
+            if callable(step):
+                step()
+            return Response([sse({'content': json.dumps(step)}), sse(finish='stop'), b'data: [DONE]\n\n'])
+        with patch('requests.Session.send', autospec=True, side_effect=send):
+            self.runtime._research(self.agent, work)
+        self.search.search.assert_called_once()
+        return bodies, sessions
+
+    def test_reconnect_replays_only_the_correction_in_a_new_session(self):
+        bodies, sessions = self._respond({}, self._validate_conn, ANSWER)
+        self.assertEqual(self.question()['state'], 'completed')
+        self.assertEqual(len(bodies), 3)
+        self.assertNotEqual(bodies[0], bodies[1])
+        self.assertEqual(bodies[1], bodies[2])
+        self.assertIsNot(sessions[1], sessions[2])
+        self.assertNotIn(sessions[1], self.model.sessions.sessions)
+        with sqlite3.connect(self.budget.path) as db:
+            usage = [json.loads(r[0]) for r in db.execute("SELECT usage FROM requests ORDER BY id")]
+        self.assertEqual([u["correction"] for u in usage], [False, True, True])
+        self.assertEqual([u["stage"] for u in usage], ["research_answer"] * 3)
+        self.assertEqual(usage[1]["diagnostic"]["code"], "tls_handshake_interrupted")
+        self.assertNotIn("private-fixture", json.dumps(usage))
         self.assertEqual(len(self.wb.snapshot(self.owner, self.mid)['documents']), 1)
+
+    def test_single_reconnect_is_shared_by_first_answer_and_correction(self):
+        bodies, _ = self._respond(self._validate_conn, {}, self._validate_conn, ANSWER)
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertNotEqual(bodies[1], bodies[2])
+        self.assertEqual(self.question()['state'], 'outcome_unknown')
+
+    def test_repeat_handshake_failure_stops_at_two_attempts(self):
+        bodies, _ = self._respond(self._validate_conn, self._validate_conn, ANSWER)
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(self.question()['state'], 'outcome_unknown')
+        self.assertTrue(self.question()['progress']['sources'])
+
+    def test_cancellation_before_reconnect_does_not_send_again(self):
+        def cancel():
+            self.wb.action(self.owner, self.question()['id'], QuestionAction(action="cancel", expected_version=1))
+            self._validate_conn()
+        bodies, _ = self._respond(cancel, ANSWER)
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(self.question()['state'], 'cancelled')
+
+    def test_reconnect_cannot_bypass_budget(self):
+        self.budget.limit = 1
+        bodies, _ = self._respond(self._validate_conn, ANSWER)
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(self.question()['error_details']['code'], 'budget_exhausted')
+
+    def test_reconnect_is_fenced_by_search_settings_even_in_synthetic_scope(self):
+        def switch():
+            settings = self.wb.provider_settings
+            with settings.lock:
+                changed = settings.current.search.model_copy(update={"base_url": "https://new.invalid/v1"})
+                settings.current = settings.current.model_copy(update={"search": changed})
+            self._validate_conn()
+        bodies, _ = self._respond(switch, ANSWER)
+        self.assertEqual(len(bodies), 1)
+        self.assertNotEqual(self.question()['state'], 'completed')
 
     def test_provider_returning_json_is_accepted_without_second_request(self):
         body = json.dumps({"choices": [{"message": {"content": json.dumps(ANSWER)}, "finish_reason": "stop"}]}).encode()
@@ -178,7 +257,7 @@ class ResearchProgressTest(unittest.TestCase):
     def test_interrupted_stream_keeps_sources_and_specific_failure_without_publishing_draft(self):
         frames = [sse({"content": '{"brief":{"short_answer":"尚未核验'})]
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", return_value=Response(frames)) as post:
+        with patch("requests.Session.send", return_value=Response(frames)) as post:
             self.runtime._research(self.agent, work)
         q = self.question()
         self.assertEqual(q["state"], "outcome_unknown")
@@ -264,7 +343,7 @@ class ResearchProgressTest(unittest.TestCase):
         bad = {**ANSWER, "claims": [{"text": "编造的主张", "source_id": "source-1", "quote": "原文中不存在的引文"}]}
         frames = [sse({"content": json.dumps(bad)}), sse(finish="stop"), b"data: [DONE]\n\n"]
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", return_value=Response(frames)) as post:
+        with patch("requests.Session.send", return_value=Response(frames)) as post:
             self.runtime._research(self.agent, work)
         q = self.question()
         self.assertEqual(q["state"], "failed")
@@ -277,7 +356,7 @@ class ResearchProgressTest(unittest.TestCase):
         frames = [sse({"content": '{"brief":{"short_answer":"未完成'}),
                   sse(finish="length", usage={"completion_tokens": 8192}), b"data: [DONE]\n\n"]
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", return_value=Response(frames)) as post:
+        with patch("requests.Session.send", return_value=Response(frames)) as post:
             self.runtime._research(self.agent, work)
         self.assertEqual(self.question()["state"], "failed")
         self.assertIn("8192", self.question()["error"])
@@ -301,7 +380,7 @@ class ResearchProgressTest(unittest.TestCase):
     def test_newline_free_stream_is_bounded_before_a_frame_completes(self):
         frames = [b"data: " + b"x" * 1_000_001]
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", return_value=Response(frames)) as post:
+        with patch("requests.Session.send", return_value=Response(frames)) as post:
             self.runtime._research(self.agent, work)
         q = self.question()
         self.assertEqual(q["error_details"]["code"], "response_too_large")
@@ -314,7 +393,7 @@ class ResearchProgressTest(unittest.TestCase):
         frames += [sse({"content": json.dumps(ANSWER, ensure_ascii=False)}), sse(finish="stop"), b"data: [DONE]\n\n"]
         self.assertGreater(sum(map(len, frames)), 1_000_000)
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", return_value=Response(frames)) as post:
+        with patch("requests.Session.send", return_value=Response(frames)) as post:
             self.runtime._research(self.agent, work)
         self.assertEqual(self.question()["state"], "completed")
         self.assertEqual(post.call_count, 1)

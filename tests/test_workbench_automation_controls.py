@@ -63,7 +63,7 @@ class AutomationControlsTest(unittest.TestCase):
         self.assertEqual(self.wb.claim(self.agent)["question"]["version"], 2)
 
     def test_manual_retry_executes_while_automation_is_paused(self):
-        question = self.wb.question(self.owner, self.mid, NewQuestion(title="合成手动查证"))
+        question = self.wb.question(self.owner, self.mid, NewQuestion(title="合成手动查证", public_query="合成公开资料"))
         work = self.wb.claim(self.agent)
         self.wb.fail(self.agent, work, "synthetic_failure")
         self.wb.control(self.owner, self.mid, "pause_research")
@@ -75,7 +75,7 @@ class AutomationControlsTest(unittest.TestCase):
         self.assertEqual(self.wb.snapshot(self.owner, self.mid)["documents"][0]["state"], "saved")
 
     def test_pause_does_not_discard_started_research(self):
-        self.wb.question(self.owner, self.mid, NewQuestion(title="合成已开始的查证"))
+        self.wb.question(self.owner, self.mid, NewQuestion(title="合成已开始的查证", public_query="合成公开资料"))
         work = self.wb.claim(self.agent)
         self.wb.control(self.owner, self.mid, "pause_research")
         self.wb.finish(self.agent, work, self.result(work))
@@ -130,7 +130,7 @@ class AutomationControlsTest(unittest.TestCase):
         for n in range(7):
             self.discover(n, *[f"自动排队 {n * 3 + i}" for i in range(3)])
         self.wb.control(self.owner, self.mid, "pause_research")
-        question = self.wb.question(self.owner, self.mid, NewQuestion(title="暂停后手动添加"))
+        question = self.wb.question(self.owner, self.mid, NewQuestion(title="暂停后手动添加", public_query="合成公开资料"))
         self.assertEqual(question["state"], "backlog")
         manual = self.wb.claim(self.agent)
         self.assertIsNotNone(manual)
@@ -208,7 +208,7 @@ class AutomationControlsTest(unittest.TestCase):
     def test_end_cancel_and_revocation_still_reject_late_results(self):
         for action in ("end", "cancel", "revoke"):
             with self.subTest(action=action):
-                question = self.wb.question(self.owner, self.mid, NewQuestion(title="失效结果 " + action))
+                question = self.wb.question(self.owner, self.mid, NewQuestion(title="失效结果 " + action, public_query="合成公开资料"))
                 work = self.wb.claim(self.agent)
                 self.wb.control(self.owner, self.mid, "pause_research")
                 if action == "end":

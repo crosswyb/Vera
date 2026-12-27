@@ -932,14 +932,14 @@ export const TranscriptPane = React.memo(function TranscriptPane({
       </div>
 
       {/* Floating bottom composer (keyed by meeting.id to isolate drafts across meeting switches) */}
-      <TranscriptComposer
+      {meeting.mode !== 'demo' && <TranscriptComposer
         key={meeting.id}
         meetingId={meeting.id}
         effectiveTheme={effectiveTheme}
         isEnded={isEnded}
         onAddUtterance={onAddUtterance}
         onOpenQuestionFromComposer={onOpenQuestionFromComposer}
-      />
+      />}
 
       {openSpeakerSegId &&
         speakerLocalView?.feature_enabled &&

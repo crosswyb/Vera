@@ -62,6 +62,7 @@ from live.speaker_local import (
 from live.store import LiveError, LiveStore, fts_segment_tokens
 from live.transcript_refiner import collect_speech_hotwords
 from live.workbench import Workbench
+from tests.workbench_search_fixture import offline_workbench
 from live.workbench_contracts import NewMeeting
 
 
@@ -109,7 +110,7 @@ class TestDeriskPR131ReferencesAskPool(unittest.TestCase):
         self.addCleanup(store.close)
         seed = store.seed(fixture=True)
         owner = store.authenticate(seed["members"][0]["token"])
-        wb = Workbench(store, self.root / f"meetings-{secrets.token_hex(4)}", {"model_enabled": True, "search_enabled": True})
+        wb = offline_workbench(store, self.root / f"meetings-{secrets.token_hex(4)}", {"model_enabled": True, "search_enabled": True})
         settings = ProviderSettings(state_dir / "settings.json")
         ask = MeetingAsk(wb, settings)
         self.addCleanup(ask.close)

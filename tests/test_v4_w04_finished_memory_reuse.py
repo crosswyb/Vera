@@ -423,7 +423,8 @@ class W04FinishedMemoryReuseTests(unittest.TestCase):
                 update={
                     "revision": settings.current.revision + 1,
                     "search": settings.current.search.model_copy(
-                        update={"provider": "tavily", "base_url": "https://api.tavily.com", "enabled": False, "use_model_key": False}
+                        update={"provider": "tavily", "base_url": "http://127.0.0.1:1/fixture",
+                                "api_key": "fixture-only", "enabled": True, "use_model_key": False}
                     ),
                 }
             )

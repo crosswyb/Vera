@@ -52,7 +52,8 @@ from live.artifact_writer import digest
 from live.store import LiveError, encode
 from live import summary_revision_export as rev_export
 from live.workbench_contracts import NewMeeting, TranscriptCorrection, Utterance
-from live_api import _GzipResponseCache, _StaticGzipCache, create_app
+from live_api import _GzipResponseCache, _StaticGzipCache
+from tests.workbench_search_fixture import create_app
 from tests import test_speaker_confirmed_evidence as spk_harness
 
 

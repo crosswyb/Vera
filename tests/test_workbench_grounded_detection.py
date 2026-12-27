@@ -10,7 +10,8 @@ from live_api import create_app
 
 class GroundedDetectionTest(unittest.TestCase):
     def setUp(self):
-        self.model = TextModel.__new__(TextModel)
+        self.model = TextModel(None, config=object())
+        self.addCleanup(self.model.close)
         self.market = '现在原料涨了，成品的价格有跟上吗？'
         self.concept = '边际成本是什么意思？'
         self.work = {'cursor': 3, 'meeting': {'coordinator_cursor': 1}, 'questions': [], 'segments': [
@@ -85,7 +86,6 @@ class GroundedDetectionTest(unittest.TestCase):
             segment = work['segments'][0]
             proposal = {**self.explanation, 'source_refs': [{'segment_id': segment['id'], 'revision': segment['revision']}]}
             self.model.call = Mock(return_value={'actions': [{**proposal, 'grounding_quote': '转写中没有的词'}]})
-            self.model.sessions = Mock()
             runtime = WorkbenchRuntime(wb, model=self.model, researcher=Mock())
             try:
                 runtime._coordinate(agent, work)

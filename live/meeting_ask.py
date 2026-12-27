@@ -38,7 +38,7 @@ from live.store import (
     require,
     safe_json_instr_needle,
 )
-from live.workbench_contracts import Contract, SourceRef
+from live.workbench_contracts import Contract, SourceRef, has_consent_receipt
 from live.workbench_runtime import OutcomeUnknown, TextModel
 
 
@@ -1058,13 +1058,15 @@ class MeetingAsk:
             value = grant or {}
         if default is None:
             default = self._history_default(db, principal)
-        meeting = meeting or self.evidence.check_meeting(db, principal, mid)
+        meeting = meeting or self.evidence.history_meeting(db, principal, mid)
         default_applies = (default.get("recipient_id") == recipient_id and default.get("allowed") and
-                           meeting["state"] == "ended" and meeting.get("mode") != "demo")
+                           meeting["state"] == "ended")
         allowed = (value.get("recipient_id") == recipient_id if value.get("allowed") else
                    bool(default_applies and not value))
         version = str(value.get("version", "")) + ":" + str(default.get("version", ""))
-        return version, allowed and not value.get("excluded"), bool(value.get("excluded"))
+        # A grant can predate the switch from an empty example to built-in playback.
+        excluded = meeting.get("mode") == "demo" or bool(value.get("excluded"))
+        return version, bool(allowed and not excluded), excluded
 
     def _grant(self, db, principal, mid, recipient_id):
         return self._history_policy(db, principal, mid, recipient_id)[:2]
@@ -1141,7 +1143,9 @@ class MeetingAsk:
 
     def set_history_grant(self, principal, mid, value):
         with self.settings.lock, self.store.transaction() as db:
-            self._owned_meeting(db, principal, mid)
+            meeting = self.evidence.history_meeting(db, principal, mid)
+            self.store._acl(db, principal, meeting["project_id"], {"owner"})
+            require(not value.allowed or meeting.get("mode") != "demo", "内置演示不参与历史问答", 409)
             recipient_id = self._recipient(db)["recipient_id"]
             require(value.recipient_id == recipient_id, "模型接收方已变更，请重新打开记忆设置", 409)
             if value.allowed:
@@ -1696,7 +1700,7 @@ class MeetingAsk:
 
     def _meeting_allowed(self, meeting, recipient):
         permissions = meeting.get("permissions") or {}
-        return meeting["data_scope"] == "synthetic" or bool(
+        return has_consent_receipt(meeting) and bool(
             permissions.get("model") and recipient and permissions.get("model_recipient") == recipient)
 
     def _allow_origin(self, meeting, recipient):

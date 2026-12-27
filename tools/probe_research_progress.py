@@ -24,10 +24,33 @@ ANSWER = {"brief": {"short_answer": "合成资料描述按步骤组织任务，�
     "uncertainty": ["实际部署能力未验证。"], "evidence_status": "mixed"}
 
 
-def probe(backend, post_meeting=False, large_sse=False):
-    release = threading.Event()
-    response_done = threading.Event()
-    requests_seen = {"search": 0, "model": 0}
+def probe_permissions(request, endpoint, *, search=True):
+    """Grant only the ephemeral local services started by the calling probe."""
+    caps = request("/live/v2/home")["capabilities"]
+    model = caps["model_consent"]
+    if model["base_url"].rstrip("/") != endpoint or not endpoint.startswith("http://127.0.0.1:"):
+        raise ValueError("unexpected probe model")
+    grant = {"model": True, "model_recipient": model["recipient_id"]}
+    if search:
+        target = caps["search_consent"]
+        if target["base_url"] != endpoint + "/search" or target.get("fetch_url"):
+            raise ValueError("unexpected probe search")
+        grant.update(search=True, auto_search=True, search_recipient=target["recipient_id"])
+    return grant
+
+
+def configure_services(request, services):
+    settings = request("/live/v2/settings")
+    model = {k: v for k, v in settings["model"].items() if k != "api_key_configured"}
+    search = {k: v for k, v in settings["search"].items() if k not in {"api_key_configured", "effective_key_configured"}}
+    endpoint = "http://127.0.0.1:" + str(services.server_port)
+    model.update(provider="openai_compatible", base_url=endpoint, name="synthetic-probe", api_key="synthetic-local", enabled=True)
+    search.update(provider="tavily", base_url=endpoint, api_key="synthetic-local", enabled=True, use_model_key=False)
+    request("/live/v2/settings", {"revision": settings["revision"], "model": model, "search": search}, "PUT")
+    return probe_permissions(request, endpoint)
+
+
+def start_services(release, response_done, requests_seen, large_sse=False):
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -76,6 +99,14 @@ def probe(backend, post_meeting=False, large_sse=False):
 
     services = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=services.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    return services
+
+
+def probe(backend, post_meeting=False, large_sse=False):
+    release = threading.Event()
+    response_done = threading.Event()
+    requests_seen = {"search": 0, "model": 0}
+    services = start_services(release, response_done, requests_seen, large_sse)
     environment = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
     environment["PATH"] = "/usr/bin:/bin"
     result = {}
@@ -103,14 +134,9 @@ def probe(backend, post_meeting=False, large_sse=False):
                     with opener.open(urllib.request.Request(base + path, data=data, headers=headers, method=method), timeout=5) as response:
                         return json.loads(response.read())
 
-                settings = request("/live/v2/settings")
-                model = {k: v for k, v in settings["model"].items() if k != "api_key_configured"}
-                search = {k: v for k, v in settings["search"].items() if k not in {"api_key_configured", "effective_key_configured"}}
-                endpoint = "http://127.0.0.1:" + str(services.server_port)
-                model.update(provider="openai_compatible", base_url=endpoint, name="synthetic-probe", api_key="synthetic-local", enabled=True)
-                search.update(provider="tavily", base_url=endpoint, api_key="synthetic-local", enabled=True, use_model_key=False)
-                request("/live/v2/settings", {"revision": settings["revision"], "model": model, "search": search}, "PUT")
-                meeting = request("/live/v2/meetings", {"title": "流式打包验收（合成）", "data_scope": "synthetic"})
+                grants = configure_services(request, services)
+                meeting = request("/live/v2/meetings", {"title": "流式打包验收（合成）", "data_scope": "synthetic",
+                                                      "permissions": grants})
                 mid = meeting["id"]
                 request(f"/live/v2/meetings/{mid}/questions", {"title": "工作流如何组织任务", "public_query": "workflow steps"})
 

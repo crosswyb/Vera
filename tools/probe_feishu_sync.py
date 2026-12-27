@@ -6,9 +6,15 @@ import os
 import select
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
+
+if __package__:
+    from .probe_research_progress import configure_services, start_services
+else:
+    from probe_research_progress import configure_services, start_services
 
 
 # Mach-O fixture exercises binary discovery with exactly the PATH of a Finder launch.
@@ -49,6 +55,7 @@ def run(backend):
         subprocess.run([backend, 'init', *args], env=env, stdout=subprocess.DEVNULL, check=True, timeout=30)
         p = subprocess.Popen([backend, 'serve', *args, '--desktop', '--port','0'], env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        services = None
         try:
             assert select.select([p.stdout], [], [], 30)[0], 'server startup timed out'
             ready = json.loads(p.stdout.readline())
@@ -65,8 +72,20 @@ def run(backend):
             assert req('feishu/folder', {'folder':folder})['name']=='合成文件夹'
             group = req('feishu/chats', {'query':'合成'})['items'][0]
             req('feishu/settings', {'revision':cfg['revision'], 'enabled':True, 'folder':folder,'chat_id':group['id']}, 'PUT')
-            mid = req('meetings', {'title':'飞书会中验收（合成）', 'data_scope':'synthetic'})['id']
-            req(f'meetings/{mid}/demo', {})
+            # Built-in playback is local-only. Exercise the real sharing path with
+            # an explicitly bound text meeting, a local search and a local model.
+            release = threading.Event()
+            release.set()
+            services = start_services(release, threading.Event(), {'model': 0, 'search': 0})
+
+            def request(path, data=None, method=None):
+                return req(path.removeprefix('/live/v2/'), data, method)
+
+            grants = configure_services(request, services)
+            mid = req('meetings', {'title':'飞书会中验收（合成）', 'data_scope':'synthetic',
+                                   'permissions':grants})['id']
+            req(f'meetings/{mid}/questions', {'title':'工作流如何组织任务', 'public_query':'workflow steps',
+                                             'web_search_requested':True})
             deadline = time.monotonic()+25
             while time.monotonic() < deadline:
                 jobs = req('feishu/settings')['jobs']
@@ -82,6 +101,9 @@ def run(backend):
             return {'status':'passed', 'cli':'synthetic Mach-O, no network', 'stage':'active meeting',
                     'checked':['saved Markdown','selected folder','selected chat','short answer and link','receipt in settings']}
         finally:
+            if services is not None:
+                services.shutdown()
+                services.server_close()
             p.terminate()
             try: p.wait(8)
             except subprocess.TimeoutExpired:

@@ -44,7 +44,7 @@ from live.store import (
     encode,
 )
 from live.workbench import Workbench
-from live.workbench_contracts import NewMeeting, Utterance
+from live.workbench_contracts import MeetingPermissions, NewMeeting, Utterance
 from live.workbench_runtime import TextModel, WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -404,11 +404,7 @@ class DeriskNetSql132135Tests(unittest.TestCase):
         )
         self.wb.provider_settings.current = Services(search=SearchService(), model=cfg)
         self.wb.meeting_ask.sync_recipient()
-        recipient = self.wb.meeting_ask.current_recipient()["recipient_id"]
-        with self.store.transaction() as db:
-            mrow = self.store._get(db, "wb_meeting", mid)
-            mrow["permissions"] = {"model": True, "model_recipient": recipient, "updated_at": 10}
-            self.store._put(db, "wb_meeting", mid, mrow)
+        self.wb.permissions(self.owner, mid, MeetingPermissions(model=True))
 
         budget = ModelBudget(path=str(self.root / f"obs-b-{time.time_ns()}.sqlite3"), limit=2)
         self.addCleanup(budget.close)

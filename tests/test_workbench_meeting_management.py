@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from live.source_reader import DemoResearcher
 from live.store import LiveError
-from live.workbench_contracts import AudioImport, AudioImportFinish, NewMeeting, NewQuestion, Utterance
+from live.workbench_contracts import AudioImport, AudioImportFinish, MeetingPermissions, NewMeeting, NewQuestion, Utterance
 from live_api import create_app
 
 
@@ -223,12 +223,9 @@ class MeetingManagementTest(unittest.TestCase):
     def test_late_summary_and_coordinator_cannot_recreate_deleted_meeting(self):
         self.wb.utterance(self.owner, self.mid, Utterance(text="合成会议决定明天继续"))
         self.wb.control(self.owner, self.mid, "end")
-        with self.store.transaction() as db:
-            m = self.store._get(db, "wb_meeting", self.mid)
-            m["permissions"]["model"] = True
-            m["summary"]["state"] = "pending"
-            self.wb._save(db, m)
         self.wb.capabilities["model_enabled"] = True
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
+        self.wb.retry_summary(self.owner, self.mid)
         work = self.wb.summary_work(self.agent)
         self.assertIsNotNone(work)
         self.assertEqual(self.delete().status_code, 200)

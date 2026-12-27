@@ -40,9 +40,12 @@ class LocalMaterialsTests(unittest.TestCase):
         return res.get_json()
 
     def create_meeting(self, enabled=True):
+        caps = self.request("GET", "/live/v2/home")["capabilities"]
         return self.request("POST", "/live/v2/meetings", 201, json={
             "title": "合成资料测试", "data_scope": "synthetic",
-            "permissions": {"model": enabled, "search": enabled, "auto_search": enabled},
+            "permissions": {"model": enabled, "search": enabled, "auto_search": enabled,
+                            "model_recipient": caps["model_consent"]["recipient_id"] if enabled else None,
+                            "search_recipient": caps["search_consent"]["recipient_id"] if enabled else None},
         })["id"]
 
     def attach(self, status=201, token="fixture-owner-0", url=None):

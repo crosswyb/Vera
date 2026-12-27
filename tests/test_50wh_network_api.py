@@ -26,7 +26,7 @@ from live.provider_settings import ModelService, SearchService, Services
 from live.search_providers import DeepSeekSearch, KeepAliveHTTPAdapter, SearchOutcomeUnknown
 from live.speaker_local import SpeakerLocalSettingsUpdate
 from live.speech_settings import DashScopeVocabularySync
-from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, QuestionAction, Utterance
+from live.workbench_contracts import AudioEvent, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import TextModel
 from tests.workbench_search_fixture import create_app
 
@@ -604,11 +604,7 @@ class Network50WHTests(unittest.TestCase):
         )
         self.wb.provider_settings.current = Services(search=SearchService(), model=cfg)
         self.wb.meeting_ask.sync_recipient()
-        recipient = self.wb.meeting_ask.current_recipient()["recipient_id"]
-        with self.store.transaction() as db:
-            mrow = self.store._get(db, "wb_meeting", mid)
-            mrow["permissions"] = {"model": True, "model_recipient": recipient, "updated_at": 10}
-            self.store._put(db, "wb_meeting", mid, mrow)
+        self.wb.permissions(self.owner, mid, MeetingPermissions(model=True))
 
         tm = TextModel(ModelBudget(path=str(self.root / "obs-budget.sqlite3"), limit=8), cfg)
         self.addCleanup(tm.close)
@@ -754,6 +750,10 @@ class Network50WHTests(unittest.TestCase):
         self.addCleanup(search.close)
         search._TOTAL_TIMEOUT_SECONDS = 25.0
         search._READ_IDLE_TIMEOUT_SECONDS = 0.35
+        # Capture the pooled session used by the failing request. A replacement
+        # has not dispatched yet, so it has no reason to have an adapter mounted.
+        with search.sessions.acquire() as original:
+            pass
 
         t0 = time.perf_counter()
         with self.assertRaises(SearchOutcomeUnknown):
@@ -761,9 +761,10 @@ class Network50WHTests(unittest.TestCase):
         dt = time.perf_counter() - t0
         self.assertLess(dt, 2.0, f"SearchHTTP hung instead of hitting idle timeout ({dt:.2f}s)")
 
-        # Verify KeepAliveHTTPAdapter is mounted on acquired session
+        self.assertIsInstance(original.get_adapter("https://example.invalid"), KeepAliveHTTPAdapter)
         with search.sessions.acquire() as sess:
-            self.assertIsInstance(sess.get_adapter("https://example.invalid"), KeepAliveHTTPAdapter)
+            self.assertIsNot(sess, original)
+            self.assertNotIn(original, search.sessions.sessions)
 
         # (b) model_stream.read_completion lowers 180s socket timeout to STREAM_IDLE_TIMEOUT (0.35s)
         with patch.object(model_stream, "STREAM_IDLE_TIMEOUT", 0.35):

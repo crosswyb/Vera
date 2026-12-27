@@ -43,9 +43,8 @@ from live.transcript_relisten import (
     finish_relisten,
     invalidate_relisten_support,
 )
-from live.workbench import Workbench
 from live.workbench_contracts import NewMeeting, Utterance
-from tests.workbench_search_fixture import create_app
+from tests.workbench_search_fixture import create_app, offline_workbench
 
 
 def _explain_text(db, sql, params=()):
@@ -495,7 +494,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             _seed_v2_minutes_run(self.wb, db, meeting, self.owner["project_id"], facts_count=2)
         other = create_app(self.db_path, {
             "TESTING": True, "WORKBENCH_ROOT": self.root / "meetings",
-            "WORKBENCH_CAPABILITIES": {"minutes_v2": True, "model_enabled": True},
+            "WORKBENCH_CAPABILITIES": {"minutes_v2": True, "model_enabled": True, "search_enabled": True},
         }).extensions["workbench"]
         self.addCleanup(other.store.close)
         url = f"/live/v2/meetings/{mid}/minutes?section=actions"
@@ -515,7 +514,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
     def test_older_reader_cannot_seed_current_transcript_or_budget_in_another_connection(self):
         other = create_app(self.db_path, {
             "TESTING": True, "WORKBENCH_ROOT": self.root / "meetings",
-            "WORKBENCH_CAPABILITIES": {"minutes_v2": True, "model_enabled": True},
+            "WORKBENCH_CAPABILITIES": {"minutes_v2": True, "model_enabled": True, "search_enabled": True},
         }).extensions["workbench"]
         self.addCleanup(other.store.close)
         mid = self.wb.create(self.owner, NewMeeting(title="并发读测试", data_scope="synthetic"))["id"]
@@ -944,7 +943,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
         s1 = LiveStore(legacy_path)
         seed = s1.seed(fixture=True)
         owner = s1.authenticate(seed["members"][0]["token"])
-        wb1 = Workbench(s1, self.root / "legacy_meetings", {"model_enabled": True, "minutes_v2": True})
+        wb1 = offline_workbench(s1, self.root / "legacy_meetings", {"model_enabled": True, "minutes_v2": True})
         m = wb1.create(owner, NewMeeting(title="老库升级会", data_scope="synthetic"))
         mid = m["id"]
         wb1.utterance(owner, mid, Utterance(segment_id="s1", text="老库原话一。"))

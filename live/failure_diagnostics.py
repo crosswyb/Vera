@@ -3,6 +3,7 @@
 import errno
 import json
 import sqlite3
+import ssl
 
 import requests
 
@@ -14,6 +15,7 @@ REASONS = {
     "read_timeout": ("响应超时", "等待服务响应时发生读取超时，未收到完整结果。", "对照实际耗时检查网络和服务状态；读取超时不等同于上游限流。"),
     "connect_timeout": ("连接超时", "在 {timeout} 秒连接时限内未能建立服务连接。", "检查网络和服务地址后重试。"),
     "tls_handshake_timeout": ("安全连接握手超时", "在 {timeout} 秒连接时限内未完成 HTTPS 安全握手，尚未取得模型响应。", "检查网络、VPN 和服务接入节点；这不是模型生成超时或限流的证据。"),
+    "tls_handshake_interrupted": ("安全连接握手中断", "建立 HTTPS 连接时对端中断握手，本次请求尚未发出。", "请检查网络和服务接入节点。"),
     "tls_error": ("安全连接失败", "TLS 证书或安全连接校验失败。", "检查系统时间、证书和服务地址后重试。"),
     "dns_error": ("域名解析失败", "无法解析服务地址的域名。", "检查 BaseURL 和本机 DNS 或网络连接。"),
     "connection_refused": ("连接被拒绝", "目标服务拒绝建立连接。", "确认服务已启动，端口和 BaseURL 正确。"),
@@ -52,15 +54,29 @@ def request_details(code, service="model", *, timeout=None, elapsed_ms=None, req
     return result
 
 
+HANDSHAKE_INTERRUPTS = frozenset({"tls_handshake_timeout", "tls_handshake_interrupted"})
+_CONNECT_FRAMES = {"do_handshake", "_validate_conn", "_ssl_wrap_socket_and_match_hostname", "ssl_wrap_socket"}
+_AFTER_CONNECT_FRAMES = {"getresponse", "begin", "_read_status", "read", "readinto", "read_chunked",
+                         "iter_content", "iter_lines", "sendall", "_send_output", "_send_request", "endheaders"}
+
+
 def transport_details(exc, service, *, timeout, elapsed_ms, request_id, connect_timeout=5, response_received=False):
     # urllib3 often wraps DNS errors/read timeouts in ConnectionError. Inspect
     # exception types and links only; str(exc) may contain keys, URLs or prompts.
-    pending, names, seen, errnos, frames = [exc], set(), set(), set(), set()
+    pending, names, seen, errnos, frames = [(exc, True)], set(), set(), set(), set()
+    handshake = interrupted = timed_out = cert_error = other_ssl = False
+    after_send = response_received
     while pending and len(seen) < 20:
-        item = pending.pop()
+        item, causal = pending.pop()
         if id(item) in seen or not isinstance(item, BaseException):
             continue
         seen.add(id(item)); names.add(type(item).__name__)
+        after_send |= getattr(item, "response", None) is not None
+        cert_error |= isinstance(item, ssl.SSLCertVerificationError) or hasattr(item, "verify_code")
+        other_ssl |= isinstance(item, ssl.SSLError) and not isinstance(item, ssl.SSLEOFError)
+        if causal:
+            interrupted |= isinstance(item, (ssl.SSLEOFError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+            timed_out |= isinstance(item, (TimeoutError, requests.Timeout)) or type(item).__name__ == "ReadTimeoutError"
         if type(getattr(item, "errno", None)) is int:
             errnos.add(item.errno)
         trace = item.__traceback__
@@ -69,22 +85,37 @@ def transport_details(exc, service, *, timeout, elapsed_ms, request_id, connect_
                 break
             # Function identities distinguish handshake vs response timeouts.
             # Never retain traceback text, locals, URLs or exception messages.
-            frames.add(trace.tb_frame.f_code.co_name)
+            name = trace.tb_frame.f_code.co_name
+            frames.add(name)
+            handshake |= causal and name in _CONNECT_FRAMES
             trace = trace.tb_next
-        pending.extend([item.__cause__, item.__context__, getattr(item, "reason", None)])
-        pending.extend(arg for arg in item.args if isinstance(arg, BaseException))
-    handshake = not response_received and bool(frames & {"do_handshake", "_validate_conn", "_ssl_wrap_socket_and_match_hostname", "ssl_wrap_socket"})
-    code = ("tls_handshake_timeout" if handshake and names & {"ReadTimeout", "ReadTimeoutError"} else
-            "tls_error" if isinstance(exc, requests.exceptions.SSLError) else
+        # Implicit context may belong to an earlier operation. It can veto a
+        # reconnect, never provide the evidence that authorizes one.
+        pending.append((item.__context__, False))
+        pending.extend((arg, causal) for arg in (item.__cause__, getattr(item, "reason", None), *item.args)
+                       if isinstance(arg, BaseException))
+    proxy = "ProxyError" in names or "_connect_tls_proxy" in frames
+    cert_error |= bool(names & {"CertificateError", "SSLCertVerificationError"}
+                       or frames & {"assert_hostname", "_match_hostname"})
+    # HTTPS pools validate TCP as well as TLS. Establishing the socket (or
+    # resolving its address) alone does not prove a TLS handshake was reached.
+    tcp = (isinstance(exc, requests.ConnectTimeout) or names & {
+        "ConnectTimeoutError", "NewConnectionError", "NameResolutionError", "gaierror"
+    } or frames & {"_new_conn", "create_connection", "getaddrinfo"})
+    at_handshake = handshake and not (after_send or tcp or frames & _AFTER_CONNECT_FRAMES)
+    before_send = at_handshake and not (pending or proxy or cert_error or other_ssl)
+    code = ("proxy_error" if proxy else
+            "tls_handshake_timeout" if before_send and timed_out else
+            "tls_handshake_interrupted" if before_send and interrupted else
+            "tls_error" if cert_error or names & {"SSLError", "SSLEOFError"} else
             "connect_timeout" if isinstance(exc, requests.ConnectTimeout) else
             "read_timeout" if isinstance(exc, requests.ReadTimeout) or "ReadTimeoutError" in names else
             "dns_error" if names & {"gaierror", "NameResolutionError"} else
             "network_unreachable" if errnos & {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN} else
             "connection_refused" if "ConnectionRefusedError" in names or errno.ECONNREFUSED in errnos else
-            "proxy_error" if isinstance(exc, requests.exceptions.ProxyError) else
             "connection_interrupted" if isinstance(exc, requests.exceptions.ChunkedEncodingError) else
             "request_timeout" if isinstance(exc, requests.Timeout) else "connection_error")
-    phase = ("tls_handshake" if code in {"tls_handshake_timeout", "tls_error"} else
+    phase = ("tls_handshake" if at_handshake and (code in HANDSHAKE_INTERRUPTS or code == "tls_error") else
              "resolving" if code == "dns_error" else "connecting" if code in {"connect_timeout", "connection_refused", "network_unreachable"} else
              "receiving" if response_received else "waiting_response")
     details = request_details(code, service,
@@ -92,6 +123,44 @@ def transport_details(exc, service, *, timeout, elapsed_ms, request_id, connect_
         elapsed_ms=elapsed_ms, request_id=request_id)
     details.update(transport_phase=phase, connect_timeout_seconds=connect_timeout)
     return details
+
+
+SLICE_REASONS = {
+    "coverage_mismatch": "原话未完整覆盖",
+    "field_out_of_window": "字段超出本组范围",
+    "span_out_of_range": "引用片号越界",
+    "quote_mismatch": "引文与原话不符",
+    "occurrence_out_of_range": "重复引文的位置无法确认",
+    "continuation_stalled": "续页未推进",
+    "continuation_limit": "续页达到上限",
+    "excerpt_out_of_range": "摘录编号越界",
+    "excerpt_offset_mismatch": "摘录位置不符",
+    "excerpt_claim_mismatch": "行动和人员的引用不一致",
+    "field_value_mismatch": "字段与所引原话不符",
+    "audit_candidates_mismatch": "未逐项核对全部主张",
+    "output_token_limit": "输出达到上限",
+    "output_incomplete": "输出不完整",
+    "invalid_json": "响应格式不完整",
+    "invalid_output": "返回内容未通过校验",
+}
+
+
+def minutes_slice_details(exc):
+    """Never copy an exception, a provider field name or a proposed quote into the archive."""
+    phases = {"extract": "提取", "review": "复读", "audit": "逐项核对"}
+    groups = ("主题与条件", "交付与期限", "人员分工", "原因与回应")
+    phase = exc.phase if exc.phase in phases else "review"
+    index = exc.group_ix
+    group = groups[index] if type(index) is int and 0 <= index < len(groups) else ""
+    code = exc.error_code if exc.error_code in SLICE_REASONS else "invalid_output"
+    spans = [i for i in exc.spans if type(i) is int and i > 0]
+    return {
+        "stage": "summarizing", "code": "minutes_incomplete_slice", "phase": phase,
+        "error_code": code, "correction_attempts": int(exc.corrections == 1),
+        **({"first_span": min(spans), "last_span": max(spans)} if spans else {}),
+        **({"group_ix": index} if group else {}),
+        "message": f"纪要{phases[phase]}未完成。{group}{SLICE_REASONS[code]}。已保留完成的片段，本次未发布。",
+    }
 
 
 def describe_failure(exc, stage, service="model"):

@@ -408,6 +408,8 @@ def _confirmation(db, principal, settings, corrupted):
 
 
 def _shareable_question(db, meeting, question, *, _cache=None):
+    if meeting.get("mode") == "demo":
+        return False
     cache_key = (question.get('id'), question.get('version'), question.get('generation'))
     if _cache is not None and cache_key in _cache.shareable_results:
         return _cache.shareable_results[cache_key]

@@ -530,6 +530,12 @@ class MeetingAskEvidence:
         return self.store.read_transaction(fenced=fenced)
 
     def check_meeting(self, db, principal, meeting_id):
+        meeting = self.history_meeting(db, principal, meeting_id)
+        require(meeting.get("mode") != "demo", "内置演示不参与会议问答", 409, code="ask_meeting_unavailable")
+        return meeting
+
+    def history_meeting(self, db, principal, meeting_id):
+        # An owner can still revoke a grant that predates built-in playback.
         meeting = self.workbench._meeting(db, principal, meeting_id)
         require(meeting["state"] in _READABLE, "会议正在删除或已不可用", 409, code="ask_meeting_unavailable")
         if self.archive:
@@ -568,6 +574,7 @@ class MeetingAskEvidence:
                     """SELECT json_extract(data,'$.title') FROM records
                        WHERE kind='wb_meeting'
                          AND json_extract(data,'$.project_id')=?
+                         AND COALESCE(json_extract(data,'$.mode'),'') != 'demo'
                          AND json_extract(data,'$.state') IN ('active','ended')""",
                     (project_id,),
                 )
@@ -615,6 +622,7 @@ class MeetingAskEvidence:
         while rows := db.execute(
             """SELECT id, data FROM records WHERE kind='wb_meeting' AND id>?
                AND json_extract(data,'$.project_id')=? AND id!=?
+               AND COALESCE(json_extract(data,'$.mode'),'') != 'demo'
                AND json_extract(data,'$.state') IN ('active','ended') ORDER BY id LIMIT ?""",
             (after, project_id, exclude, _BATCH)
         ).fetchall():

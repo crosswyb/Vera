@@ -891,7 +891,7 @@ const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
 export function VeraChatView({
   allowLocalVault,
   api,
-  meetings,
+  meetings: allMeetings,
   initialSessionId,
   initialMeetingId,
   meetingEntryId,
@@ -902,6 +902,7 @@ export function VeraChatView({
   onOpenAnswerFeedback,
   onOpenManualQuestion,
 }: VeraChatViewProps) {
+  const meetings = useMemo(() => allMeetings.filter(m => m.mode !== 'demo'), [allMeetings])
   const effectiveEntryMeetingId = meetingEntryId || null
   const initialScope = effectiveEntryMeetingId || initialMeetingId || ''
   const [sessionsOpen, setSessionsOpen] = useState(true)

@@ -35,6 +35,10 @@ class AuditFixTest(unittest.TestCase):
         self.owner, self.agent = [self.wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
         self.mid = self.wb.create(self.owner, NewMeeting(title="Synthetic audit", data_scope="synthetic"))["id"]
 
+    def play_demo(self):
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions())
+        self.wb.demo(self.owner, self.mid)
+
     def runtime(self, **kwargs):
         runtime = WorkbenchRuntime(self.wb, **kwargs)
         self.wb.runtime = runtime
@@ -155,7 +159,7 @@ class AuditFixTest(unittest.TestCase):
             service = SimpleNamespace(summarize=summarize)
             pool, function = runtime.summary_pool, runtime._summarize
         else:
-            self.wb.demo(self.owner, self.mid)
+            self.play_demo()
             self.wb.question(self.owner, self.mid, NewQuestion(title="合成待查证问题"))
             work = self.wb.claim(self.agent)
             def research(meeting, question, stage):
@@ -204,7 +208,7 @@ class AuditFixTest(unittest.TestCase):
 
     def test_worker_recovery_preserves_an_already_committed_answer(self):
         runtime = self.runtime()
-        self.wb.demo(self.owner, self.mid)
+        self.play_demo()
         self.wb.question(self.owner, self.mid, NewQuestion(title="合成问题"))
         work = self.wb.claim(self.agent)
         result = DemoResearcher().run(work["meeting"], work["question"], lambda _: None)
@@ -231,7 +235,7 @@ class AuditFixTest(unittest.TestCase):
         self.assertIsNone(self.wb.capabilities["retention_days"])
 
     def test_completed_answer_can_be_saved_after_meeting_ends(self):
-        self.wb.demo(self.owner, self.mid)
+        self.play_demo()
         self.wb.question(self.owner, self.mid, NewQuestion(title="Synthetic question"))
         work = self.wb.claim(self.agent)
         result = DemoResearcher().run(work["meeting"], work["question"], lambda _: None)
@@ -245,7 +249,7 @@ class AuditFixTest(unittest.TestCase):
         self.assertTrue(self.wb.writer.path(published["path"]).is_file())
 
     def test_end_does_not_revive_publication_after_permissions_changed(self):
-        self.wb.demo(self.owner, self.mid)
+        self.play_demo()
         self.wb.question(self.owner, self.mid, NewQuestion(title="Synthetic question"))
         work = self.wb.claim(self.agent)
         result = DemoResearcher().run(work["meeting"], work["question"], lambda _: None)
@@ -257,7 +261,7 @@ class AuditFixTest(unittest.TestCase):
         self.assertEqual(self.wb.publish(doc["id"])["state"], "superseded")
 
     def test_end_and_restart_with_pending_sibling_preserve_completed_publication(self):
-        self.wb.demo(self.owner, self.mid)
+        self.play_demo()
         self.wb.question(self.owner, self.mid, NewQuestion(title="已完成回答"))
         work = self.wb.claim(self.agent)
         result = DemoResearcher().run(work["meeting"], work["question"], lambda _: None)

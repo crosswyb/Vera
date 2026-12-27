@@ -1,23 +1,27 @@
 """Offline transport and coordinator recovery through the actual request path."""
 
+import errno
 import json
 import socket
+import ssl
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 from tests.loopback_http import LoopbackThreadingHTTPServer
 import urllib3
 
 from live.failure_diagnostics import RequestOutcomeUnknown, transport_details
-from live.model_budget import ModelBudget
-from live.model_transport import retry_after_seconds
+from live.model_budget import ModelBudget, ModelBudgetExhausted
+from live.model_transport import ModelRequestError, retry_after_seconds
 from live.provider_settings import ModelService
+from live.store import LiveError
+from live.workbench import transient_detection_failure
 from live.workbench_contracts import Decisions, NewMeeting, Utterance
 from live.workbench_runtime import TextModel, WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
@@ -172,6 +176,102 @@ class TransportRecoveryTest(unittest.TestCase):
             with self.assertRaises(RequestOutcomeUnknown):
                 self.model().call("synthetic", {})
         self.assertEqual(post.call_count, 1)
+
+    @staticmethod
+    def _validate_conn(cause):
+        raise requests.exceptions.SSLError(cause)
+
+    def test_handshake_needs_positive_phase_and_cause_without_contradictory_evidence(self):
+        eof = ssl.SSLEOFError(8, "private")
+        def getresponse():
+            self._validate_conn(eof)
+        def _read_status():
+            self._validate_conn(eof)
+        def do_handshake():
+            raise requests.exceptions.ProxyError(eof)
+        def classify(fail, received=False):
+            try:
+                fail()
+            except requests.RequestException as exc:
+                details = transport_details(exc, 'model', timeout=180, elapsed_ms=1, request_id=6,
+                                            response_received=received)
+                self.assertNotIn('private', json.dumps(details))
+                return details
+            self.fail("missing transport error")
+        for cause in (eof, ConnectionResetError(errno.ECONNRESET, 'private')):
+            details = classify(lambda: self._validate_conn(cause))
+            self.assertEqual(details['code'], 'tls_handshake_interrupted')
+            self.assertEqual(details['transport_phase'], 'tls_handshake')
+            self.assertTrue(transient_detection_failure(details))
+        for cause in (ssl.SSLError('private'), ssl.SSLCertVerificationError(1, 'private')):
+            details = classify(lambda: self._validate_conn(cause))
+            self.assertEqual(details['code'], 'tls_error')
+            self.assertFalse(transient_detection_failure(details))
+        for fail in (getresponse, _read_status, do_handshake):
+            self.assertFalse(transient_detection_failure(classify(fail)))
+        self.assertFalse(transient_detection_failure(classify(lambda: self._validate_conn(eof), received=True)))
+
+    def test_tls_failure_without_guarded_research_does_not_retry(self):
+        model = self.model()
+        self.addCleanup(model.close)
+        with patch('requests.Session.send', side_effect=lambda *_a, **_kw:
+                   self._validate_conn(ssl.SSLEOFError(8, 'private'))) as send:
+            with self.assertRaises(RequestOutcomeUnknown):
+                model.call('synthetic', {}, before_dispatch=lambda: None)
+        self.assertEqual(send.call_count, 1)
+        self.assertFalse(model.sessions._idle)
+
+    def test_plain_tcp_timeout_inside_connection_validation_is_not_a_tls_handshake(self):
+        def _new_conn():
+            raise requests.ConnectTimeout("private")
+        def _validate_conn():
+            _new_conn()
+        try:
+            _validate_conn()
+        except requests.ConnectTimeout as exc:
+            details = transport_details(exc, 'model', timeout=180, elapsed_ms=1, request_id=1)
+        self.assertEqual(details['code'], 'connect_timeout')
+        self.assertEqual(details['transport_phase'], 'connecting')
+        self.assertNotIn("private", json.dumps(details))
+
+    def test_only_the_optional_triage_has_a_short_read_timeout(self):
+        model = self.model()
+        self.addCleanup(model.close)
+        with patch('requests.Session.send', side_effect=requests.ReadTimeout()) as send:
+            with self.assertRaises(RequestOutcomeUnknown):
+                model.triage_detection({'meeting': {}, 'cursor': 1, 'segments': [
+                    {'event_seq': 1, 'id': 's', 'text': '大家先休息。'}]}, before_request=lambda: None)
+            with self.assertRaises(RequestOutcomeUnknown):
+                model.call('synthetic', {}, routing=True, before_dispatch=lambda: None)
+        self.assertEqual([c.kwargs['timeout'] for c in send.call_args_list], [(20, 15), (20, 180)])
+
+    def test_triage_falls_back_only_for_recoverable_failures(self):
+        work = {"questions": [], "segments": [{"text": "合成发言", "event_seq": 1}], "cursor": 1,
+                "lane": "realtime", "meeting": {"mode": "live", "data_scope": "real", "coordinator_cursor": 0}}
+        runtime = WorkbenchRuntime.__new__(WorkbenchRuntime)
+        runtime.stop_event = threading.Event()
+        runtime.wb = Mock(capabilities={"detection_triage": True})
+        runtime.wb.provider_settings.lock = threading.RLock()
+        runtime._check_meeting_client = Mock()
+        model = self.model()
+        self.addCleanup(model.close)
+        def network(code):
+            return RequestOutcomeUnknown(diagnostic={"service": "model", "code": code})
+        for failure, recover in (
+                (network("read_timeout"), True), (network("connection_error"), True),
+                (network("tls_handshake_interrupted"), True), (ValueError("synthetic"), True),
+                (network("tls_error"), False), (network("proxy_error"), False),
+                (ModelRequestError(401), False), (ModelRequestError(429, "insufficient_quota"), False),
+                (LiveError("synthetic", 403), False), (ModelBudgetExhausted("limit reached"), False),
+                (RuntimeError("unexpected"), False)):
+            with self.subTest(failure=type(failure), diagnostic=getattr(failure, 'diagnostic', None)):
+                runtime.wb.reset_mock()
+                with patch.object(model, 'triage_detection', side_effect=failure), patch.object(
+                        model, 'decisions', return_value=Decisions(actions=[])) as full:
+                    runtime._coordinate(None, work, model)
+                self.assertEqual(full.call_count, int(recover))
+                self.assertEqual(runtime.wb.coordinator_failed.call_count, int(not recover))
+                self.assertEqual(runtime.wb.commit_decisions.call_count, int(recover))
 
     def test_retry_after_is_bounded_and_accepts_http_date(self):
         response = Response()

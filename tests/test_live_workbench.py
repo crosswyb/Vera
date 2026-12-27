@@ -16,7 +16,7 @@ from live.source_reader import DeepSeekSearch, DemoResearcher, Researcher, read_
 from live.store import LiveError
 from live.workbench import Workbench
 from live.workbench_cli import check_provider
-from live.workbench_contracts import AudioEvent, Decisions, EditQuestion, NewMeeting, NewQuestion, QuestionAction, Utterance
+from live.workbench_contracts import AudioEvent, Decisions, EditQuestion, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
 from live_api import create_app
 
@@ -82,6 +82,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_coordinator_failure_reports_safe_code_and_keeps_unread_input(self):
         self.wb.capabilities["model_enabled"] = True
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.wb.capabilities["debounce_seconds"] = 0
         self.wb.utterance(self.owner, self.mid, Utterance(text="请查一下工作流"))
         work = self.wb.coordinator_work(self.agent)
@@ -283,7 +284,7 @@ class WorkbenchTest(unittest.TestCase):
         class Model:
             def answer(self, *args):
                 raise AssertionError("must not synthesize snippets")
-        result = Researcher(Search(), Model()).run(self.m, {"title": "问题"}, lambda s: None)
+        result = Researcher(Search(), Model()).run(self.m, {"title": "问题", "public_query": "合成公开文档"}, lambda s: None)
         self.assertEqual(result["evidence_status"], "insufficient")
         self.assertFalse(result["claims"])
 
@@ -564,6 +565,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_unread_coordinator_input_survives_context_window_and_action_limit(self):
         self.wb.capabilities.update(model_enabled=True, debounce_seconds=0)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         for i in range(121):
             self.wb.audio(self.agent, self.mid, self.audio(i + 1, text=f"独立请求{i}", segment=f"s{i}"))
         handled = set()
@@ -586,6 +588,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_four_actions_keep_same_utterance_available_for_a_fifth_question(self):
         self.wb.capabilities.update(model_enabled=True, debounce_seconds=0)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.wb.audio(self.agent, self.mid, self.audio(text="合成发言包含五个独立查证请求"))
         work = self.wb.coordinator_work(self.agent)
         actions = [self.decision(work, "create_question", title=f"独立问题{i}").actions[0] for i in range(4)]
@@ -612,6 +615,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_saturated_coordinator_stops_on_repeated_actions_and_preserves_cursor(self):
         self.wb.capabilities.update(model_enabled=True, debounce_seconds=0)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.wb.audio(self.agent, self.mid, self.audio())
         work = self.wb.coordinator_work(self.agent)
         actions = [self.decision(work, "create_question", title=f"独立问题{i}").actions[0] for i in range(4)]
@@ -626,6 +630,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_saturated_coordinator_has_a_finite_continuation_limit(self):
         self.wb.capabilities.update(model_enabled=True, debounce_seconds=0)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.wb.audio(self.agent, self.mid, self.audio())
         for batch in range(3):
             work = self.wb.coordinator_work(self.agent)
@@ -639,6 +644,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_retracted_only_coordinator_batch_can_advance_without_final_text(self):
         self.wb.capabilities.update(model_enabled=True, debounce_seconds=0)
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.wb.audio(self.agent, self.mid, self.audio())
         self.wb.audio(self.agent, self.mid, self.audio(2, revision=2, text="", kind="transcript.retracted"))
         work = self.wb.coordinator_work(self.agent)

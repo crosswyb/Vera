@@ -57,7 +57,7 @@ class FailureDiagnosticsTest(unittest.TestCase):
 
     def run_question(self, **post_args):
         work = self.wb.claim(self.agent)
-        with patch("requests.Session.post", **post_args) as post:
+        with patch("requests.Session.send", **post_args) as post:
             self.runtime._research(self.agent, work)
         return self.wb.snapshot(self.owner, self.mid)["questions"][0], post
 
@@ -70,11 +70,11 @@ class FailureDiagnosticsTest(unittest.TestCase):
         self.assertIn("超时", question["error"])
         self.assertNotIn("180", question["error"], "the configured timeout is not the actual elapsed time")
         self.assertNotIn("fixture-secret", json.dumps(question))
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 1)
         model = question['progress']['model']
-        self.assertEqual(model['timeout_retry'], 'sent')
-        self.assertNotEqual(model['timeout_request_id'], model['retry_request_id'])
-        self.assertEqual(model['retry_request_id'], question['error_details']['request_id'])
+        self.assertNotIn('timeout_retry', model)
+        self.assertEqual(model['attempt'], 1)
+        self.assertTrue(question['progress']['sources'])
         self.search.search.assert_called_once()
 
     def test_http_rejection_reaches_question_instead_of_research_unavailable(self):
@@ -115,7 +115,10 @@ class FailureDiagnosticsTest(unittest.TestCase):
                 self.assertEqual(post.call_count, 1)
 
     def test_search_timeout_is_identified_as_search_instead_of_model_failure(self):
-        self.runtime.researcher = Researcher(TavilySearch("fixture-secret", self.budget, "https://fixture.invalid"), self.model)
+        settings = self.wb.provider_settings.current
+        client = TavilySearch(settings.search.key(settings.model), self.budget, settings.search.base_url)
+        self.addCleanup(client.close)
+        self.runtime.researcher = Researcher(client, self.model)
         q, post = self.run_question(side_effect=requests.ReadTimeout("fixture-secret"))
         details = q["error_details"]
         self.assertEqual((details["stage"], details["service"], details["timeout_seconds"]), ("searching", "search", 25))

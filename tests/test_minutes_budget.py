@@ -11,6 +11,7 @@ from tests.loopback_http import LoopbackThreadingHTTPServer
 
 from live import minutes_budget as fee
 from live.model_budget import ModelBudget
+from live.workbench_contracts import MeetingPermissions
 from live.workbench_runtime import TextModel, SUMMARY_ROLE
 from tests import test_minutes_service as fixture
 
@@ -87,7 +88,10 @@ class MinutesBudget(TestCase):
             )
         )
         ps.current = ps.current.model_copy(update={"model": model})
+        self.wb.meeting_ask.sync_recipient()
+        self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
         self.pricing("10", "1", "2")
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
         work = self.wb.summary_work(self.agent)
         meter = fee.Meter(self.wb, self.agent, work)
         svc = TextModel(
