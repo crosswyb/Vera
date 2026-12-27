@@ -33,6 +33,7 @@ function deferred() {
 
 function boot(options: {
   existing?: boolean
+  guide?: boolean
   grant?: boolean
   stale?: boolean
   unversioned?: boolean
@@ -61,7 +62,7 @@ function boot(options: {
       providers: { dashscope: { destinations: { live: endpoint } } },
     },
   }
-  location.hash = options.existing ? '#meeting/live' : '#meetings'
+  location.hash = options.guide ? '#guide' : options.existing ? '#meeting/live' : '#meetings'
   window.__ZSJH_WORKBENCH_ACCESS__ = 'synthetic-live'
   const native: NativeState = {
     ready: true, captureState: 'idle', canStart: true, canSelectSource: true, modelState: 'installed',
@@ -116,7 +117,10 @@ function boot(options: {
   const grants = () => writes.filter(w => w.url.endsWith('/speech-authorization'))
   const starts = () => actions.filter(a => a.action === 'startCapture')
   const open = async () => {
-    fireEvent.click((await screen.findAllByRole('button', { name: '开始会议' }))[0])
+    const surface = options.guide
+      ? within(await screen.findByRole('region', { name: '让会议中的问题，有据可查' }))
+      : screen
+    fireEvent.click((await surface.findAllByRole('button', { name: '开始会议' }))[0])
     return within(await screen.findByRole('dialog'))
   }
   const start = async () => fireEvent.click(await screen.findByRole('button', { name: '开始收听' }))
@@ -158,9 +162,9 @@ describe('live meeting retry and consent', () => {
     expect(starts()).toHaveLength(0)
   })
 
-  it('keeps a created meeting pending after cancellation and never starts it from a late response', async () => {
+  it.each(['meetings', 'guide'])('keeps a created meeting pending after cancellation and never starts it from a late response on %s', async entry => {
     const { gate, release } = deferred()
-    const { open, creations, starts, grants } = boot({ gate })
+    const { open, creations, starts, grants } = boot({ gate, guide: entry === 'guide' })
     const dialog = await open()
     fireEvent.click(dialog.getByLabelText(uploadLabel))
     fireEvent.click(dialog.getByRole('button', { name: '创建并开始收听' }))
@@ -171,6 +175,7 @@ describe('live meeting retry and consent', () => {
     await release()
     expect(starts()).toHaveLength(0)
     expect(creations()).toHaveLength(1)
+    expect(next.getByLabelText('会议类型')).toBeEnabled()
     expect(next.getByRole('button', { name: '创建并开始收听' })).toBeDisabled()
   })
 

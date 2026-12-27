@@ -1043,7 +1043,8 @@ describe('50WH R5 Liquid-Glass Theme Switch, SVG Taint Cache & Downsampled Blur 
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark'
       return new Proxy(st, {
         get(target, prop, receiver) {
-          if (prop === 'stroke') return isDark ? 'rgb(238, 238, 238)' : 'rgb(17, 17, 17)'
+          if (prop === 'stroke') return document.documentElement.style.getPropertyValue('--icon-stroke') ||
+            (isDark ? 'rgb(238, 238, 238)' : 'rgb(17, 17, 17)')
           const val = Reflect.get(target, prop, receiver)
           return typeof val === 'function' ? val.bind(target) : val
         },
@@ -1078,6 +1079,11 @@ describe('50WH R5 Liquid-Glass Theme Switch, SVG Taint Cache & Downsampled Blur 
     drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
     expect(createdImages).toBe(imagesAfterSwitching)
 
+    // An inline theme variable can change the stroke without changing the SVG's own color or data-theme.
+    document.documentElement.style.setProperty('--icon-stroke', 'rgb(42, 57, 89)')
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: { left: 0, top: 0, right: 100, bottom: 40 } })
+    expect(decodeURIComponent(drawnSvgSrcs.at(-1) ?? '')).toContain('rgb(42, 57, 89)')
+    document.documentElement.style.removeProperty('--icon-stroke')
     root.remove()
   })
 

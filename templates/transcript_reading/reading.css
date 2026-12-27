@@ -108,6 +108,8 @@ h2 {
 .find-status { margin: .38rem 0 0; display: block; color: var(--quiet); min-height: 1.45em; }
 .find-hit { color: inherit; background: #f5e6a2; padding: 0; }
 .find-current { background: #eab377; outline: 1px solid #785932; outline-offset: .04em; }
+::highlight(reading-match) { background-color: #f5e6a2; }
+::highlight(reading-match-active) { background-color: #eab377; text-decoration: underline 1.5px solid #785932; }
 @media (max-width: 480px) {
   .find-top { grid-template-columns: minmax(0, 1fr); gap: .36rem; }
   .find-field input { font-size: 16px; }
@@ -116,4 +118,5 @@ h2 {
 @media print {
   .find-panel { display: none !important; }
   mark.find-hit { background: transparent !important; color: inherit; outline: none; }
+  ::highlight(reading-match), ::highlight(reading-match-active) { background-color: transparent !important; text-decoration: none; }
 }

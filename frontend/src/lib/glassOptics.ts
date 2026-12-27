@@ -39,7 +39,8 @@ export const POPOVER_GLASS_OPTICS: GlassOptics = {
   borderColor: '#000000',
   borderAlpha: 0.08,
   borderWidth: 0.8,
-  shadow: 0.5,
+  // GlassCard + caller already render the CSS drop shadow (matches CARD_OPTICS.shadow = 0).
+  shadow: 0,
   dark: {
     tint: 0.9,
     tintColor: '#1a202c',
@@ -56,7 +57,8 @@ export const DIALOG_GLASS_OPTICS: GlassOptics = {
   borderColor: '#000000',
   borderAlpha: 0.08,
   borderWidth: 0.8,
-  shadow: 0.65,
+  // GlassDialogContent + GlassCard already render the CSS drop shadows (matches CARD_OPTICS.shadow = 0).
+  shadow: 0,
   dark: {
     tint: 0.92,
     tintColor: '#171c26',

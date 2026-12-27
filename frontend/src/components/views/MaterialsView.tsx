@@ -44,6 +44,7 @@ export const MaterialsView = memo(function MaterialsView({
   const catalogListRef = useRef<HTMLDivElement | null>(null)
   const materialListRef = useRef<HTMLElement | null>(null)
   const materialItemsRef = useRef<HTMLDivElement | null>(null)
+  const previewScrollRef = useRef<HTMLDivElement | null>(null)
 
   const q = searchQuery.trim().toLowerCase()
 
@@ -144,6 +145,7 @@ export const MaterialsView = memo(function MaterialsView({
   }
 
   useEffect(() => {
+    if (previewScrollRef.current) previewScrollRef.current.scrollTop = 0
     if (selectedMaterial) {
       void loadMaterialContent(selectedMaterial)
     } else {
@@ -188,6 +190,7 @@ export const MaterialsView = memo(function MaterialsView({
     <section
       id="materials-view"
       aria-labelledby="materials-title"
+      data-glass-skip=""
       className="h-full min-h-0 flex flex-col bg-[var(--surface)]"
     >
       {/* Header */}
@@ -384,7 +387,7 @@ export const MaterialsView = memo(function MaterialsView({
                 </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5">
+              <div ref={previewScrollRef} className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5">
                 {loadingArtifact ? (
                   <p className="text-[13px] text-[var(--muted)]">正在读取资料正文…</p>
                 ) : artifactError ? (
@@ -406,6 +409,7 @@ export const MaterialsView = memo(function MaterialsView({
                 ) : (
                   <MarkdownView
                     content={selectedContent}
+                    scrollContainerRef={previewScrollRef}
                     generatedHeading={{ titles: [selectedMaterial.title] }}
                     literalText={[
                       selectedMaterial.title,

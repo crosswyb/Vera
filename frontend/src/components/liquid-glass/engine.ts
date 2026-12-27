@@ -16,6 +16,8 @@
 // COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { currentThemeEpoch } from './theme-signature'
+
 export type Rgb = [number, number, number]
 export type Rgba = [number, number, number, number]
 
@@ -1252,14 +1254,17 @@ void main() {
   }
 
   // Drop shadow: tight + ambient, kept near the glass, faded before the canvas edge.
-  float vFade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
-  // (uShadowFlush: the shadow is whole from the edge on, with no lighter band between it and the glass.)
-  float outside = mix(smoothstep(-4.0 * scale, 14.0 * scale, dist), 1.0, uShadowFlush);
-  float near = 1.0 - smoothstep(-6.0 * scale, shadowSoft, caster(local - vec2(0.0, shadowOffset)));
-  float far = 1.0 - smoothstep(-10.0 * scale, shadowSoft * 1.5, caster(local - vec2(0.0, shadowOffset * 1.6)));
   float border = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
-  float sh = clamp((near + far) * shadowAmount * vFade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, border);
-  vec4 outsideCol = vec4(0.0, 0.0, 0.0, 1.0 - dim(1.0 - sh));
+  vec4 outsideCol = vec4(0.0);
+  if (shadowAmount > 0.0) {
+    float vFade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+    // (uShadowFlush: the shadow is whole from the edge on, with no lighter band between it and the glass.)
+    float outside = mix(smoothstep(-4.0 * scale, 14.0 * scale, dist), 1.0, uShadowFlush);
+    float near = 1.0 - smoothstep(-6.0 * scale, shadowSoft, caster(local - vec2(0.0, shadowOffset)));
+    float far = 1.0 - smoothstep(-10.0 * scale, shadowSoft * 1.5, caster(local - vec2(0.0, shadowOffset * 1.6)));
+    float sh = clamp((near + far) * shadowAmount * vFade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, border);
+    outsideCol = vec4(0.0, 0.0, 0.0, 1.0 - dim(1.0 - sh));
+  }
 
   // Glow (see below): its strength here. It stays inside the glass unless a halo is asked for
   // (uGlowHalo: 1 = around the body, 2 = around the blob; and how much).
@@ -1516,25 +1521,32 @@ void main() {
   // that, so a picture the glass lies on is not taken for a neighbour. It counts once it differs
   // from the page's surface by more than a neighbour's colour can reach in through those soft
   // patches (uUnder: from where, and where in full): on a plain page it is the surface itself.
-  float into = clamp(-dist / mirrorShape.x, 0.0, 1.0);
-  float look = mirrorShape.y * (1.0 - into);
-  vec2 rimAt = uCenter + local - dir * dist;
-  vec2 across = vec2(-dir.y, dir.x) * mirrorShape.z * 0.7;
-  bool mirrors = uMirror.x + uMirror.y > 0.0 && into < 1.0;
-  float inside = min(uHalf.x, uHalf.y);
-  vec3 seen = vec3(0.0);
-  vec3 under = mirrors ? vec3(0.0) : uSurface;
-  for (int i = 0; i < 3; i++) {
-    float ahead = look * (0.4 + 0.3 * float(i));
-    vec2 at = rimAt + dir * ahead;
-    seen += (around(at, mirrorShape.z) * 0.4 + around(at + across, mirrorShape.z) * 0.3 + around(at - across, mirrorShape.z) * 0.3) * uSeen[i];
-    if (mirrors) {
-      vec2 below = rimAt - dir * min(ahead, inside);
-      under += (around(below, mirrorShape.z) * 0.4 + around(below + across, mirrorShape.z) * 0.3 + around(below - across, mirrorShape.z) * 0.3) * uSeen[i];
+  // Wave-uniform guard: when neither this lens nor any melted neighbour mirrors surroundings,
+  // uAround is bound to transparent 1x1 blank.back so around() identically evaluates to uSurface.
+  float into = 1.0;
+  vec3 seen = uSurface;
+  vec3 under = uSurface;
+  if (uReach > 0.0 || uNearCount > 0.0) {
+    into = clamp(-dist / mirrorShape.x, 0.0, 1.0);
+    float look = mirrorShape.y * (1.0 - into);
+    vec2 rimAt = uCenter + local - dir * dist;
+    vec2 across = vec2(-dir.y, dir.x) * mirrorShape.z * 0.7;
+    bool mirrors = uMirror.x + uMirror.y > 0.0 && into < 1.0;
+    float inside = min(uHalf.x, uHalf.y);
+    seen = vec3(0.0);
+    under = mirrors ? vec3(0.0) : uSurface;
+    for (int i = 0; i < 3; i++) {
+      float ahead = look * (0.4 + 0.3 * float(i));
+      vec2 at = rimAt + dir * ahead;
+      seen += (around(at, mirrorShape.z) * 0.4 + around(at + across, mirrorShape.z) * 0.3 + around(at - across, mirrorShape.z) * 0.3) * uSeen[i];
+      if (mirrors) {
+        vec2 below = rimAt - dir * min(ahead, inside);
+        under += (around(below, mirrorShape.z) * 0.4 + around(below + across, mirrorShape.z) * 0.3 + around(below - across, mirrorShape.z) * 0.3) * uSeen[i];
+      }
     }
+    vec3 lies = abs(under - uSurface);
+    under = mix(uSurface, under, smoothstep(uUnder.x, uUnder.y, max(max(lies.r, lies.g), lies.b)));
   }
-  vec3 lies = abs(under - uSurface);
-  under = mix(uSurface, under, smoothstep(uUnder.x, uUnder.y, max(max(lies.r, lies.g), lies.b)));
   // The light is white where it lands; the far side and the bottom are lit by what bounces back
   // from the surroundings, and take their colour (white from anything dark or grey).
   float seenMax = max(max(seen.r, seen.g), seen.b);
@@ -1549,17 +1561,19 @@ void main() {
   // nowhere: the tint covers the glass to its edge.
   // (uMirror: on the line, in the band inside it, that band's depth, the dimming. uSeen.w: the gain.)
   // much: how far what is seen differs from what is under; hue: that difference at full strength.
-  vec3 differs = (seen - under) * uSeen.w;
-  float much = max(max(abs(differs.r), abs(differs.g)), abs(differs.b));
-  vec3 hue = differs / max(much, 1e-4);
-  much = min(much, 1.0);
-  // On the rim it is the rim light's own line, no thicker; the band begins inside that line.
-  float band = pow(1.0 - into, uFall) * uMirror.y * smoothstep(0.0, rimW * 1.8, -dist);
-  float mirror = min(lit * max(rimLine * uMirror.x, band), 1.0) * much * mirrorShare;
-  // What it lacks of the colour under the glass is taken out of the glass; then the glass is
-  // lifted towards the neighbour's colour: dark glass mirrors it on any page.
-  glass *= 1.0 - max(-hue, 0.0) * mirror * uMirror.w;
-  glass += max(clamp(under + hue, 0.0, 1.0) - glass, 0.0) * mirror;
+  if (uReach > 0.0 || uNearCount > 0.0) {
+    vec3 differs = (seen - under) * uSeen.w;
+    float much = max(max(abs(differs.r), abs(differs.g)), abs(differs.b));
+    vec3 hue = differs / max(much, 1e-4);
+    much = min(much, 1.0);
+    // On the rim it is the rim light's own line, no thicker; the band begins inside that line.
+    float band = pow(1.0 - into, uFall) * uMirror.y * smoothstep(0.0, rimW * 1.8, -dist);
+    float mirror = min(lit * max(rimLine * uMirror.x, band), 1.0) * much * mirrorShare;
+    // What it lacks of the colour under the glass is taken out of the glass; then the glass is
+    // lifted towards the neighbour's colour: dark glass mirrors it on any page.
+    glass *= 1.0 - max(-hue, 0.0) * mirror * uMirror.w;
+    glass += max(clamp(under + hue, 0.0, 1.0) - glass, 0.0) * mirror;
+  }
 
   // Glow: light let in at one point, fading smoothly with distance. It brightens whatever glass
   // is near, evenly from the middle to the rim, a melted blob included (the halo is above),
@@ -1867,8 +1881,11 @@ function createEngine(): GlassEngine | null {
       else gl.uniform4f(to, a, b, c, d)
     }
   }
-  /** What a view's canvas shows now: its uniforms (empty = nothing usable), its CSS box, and whether it uses cursor light. */
-  const shown = new WeakMap<GlassView, { sent: number[]; box: string; cursorLight?: boolean }>()
+  /** What a view's canvas shows now: its uniforms (empty = nothing usable), CSS box, cursor light flag, and cached screen geometry/aim. */
+  const shown = new WeakMap<
+    GlassView,
+    { sent: number[]; box: string; cursorLight?: boolean; sx: number; sy: number; hx: number; hy: number; aim: number; mix: number }
+  >()
 
   const views = new Set<GlassView>()
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -1888,15 +1905,6 @@ function createEngine(): GlassEngine | null {
   const resolved = new Map<string, Rgba>()
   const themedResolved = new Map<string, Rgba>()
   let themedEpoch = ''
-  const stripSwitchingClass = (cls: string) =>
-    cls.includes('vera-theme-switching')
-      ? cls.replace(/\bvera-theme-switching\b/g, '').replace(/\s+/g, ' ').trim()
-      : cls
-  const currentThemeEpoch = () => {
-    const html = document.documentElement
-    const body = document.body
-    return `${stripSwitchingClass(html.className)}|${html.getAttribute('data-theme') ?? ''}|${html.getAttribute('style') ?? ''}|${body?.className ?? ''}|${body?.getAttribute('data-theme') ?? ''}|${body?.getAttribute('style') ?? ''}`
-  }
   const parseFastRgba = (css: string): Rgba | null => {
     const s = css.trim().toLowerCase()
     if (s === 'transparent') return [0, 0, 0, 0]
@@ -2214,17 +2222,36 @@ function createEngine(): GlassEngine | null {
     return moving
   }
 
-  /** The way the cursor light comes from for a lens (uLightDir, as an angle), and how much the rim leans to it (uLightMix). */
-  const aimOf = (m: GlassLens) => {
-    const dx = pointer.x - m.screenX
-    const dy = pointer.y - m.screenY
+  /** Cursor light fades smoothly to 0 past 200px→320px from a lens so distant reading/scrolling burns 0 GPU draws. */
+  const CURSOR_LIGHT_FULL = 200
+  const CURSOR_LIGHT_FAR = 320
+  const isInert = (v: GlassView) => !!hostOf(v)?.closest('[inert], [aria-hidden="true"]')
+  const proximityOf = (sx: number, sy: number, hx: number, hy: number) => {
+    const ex = Math.max(0, Math.abs(pointer.x - sx) - hx)
+    const ey = Math.max(0, Math.abs(pointer.y - sy) - hy)
+    const d = Math.hypot(ex, ey)
+    if (d <= CURSOR_LIGHT_FULL) return 1
+    if (d >= CURSOR_LIGHT_FAR) return 0
+    return 1 - smooth(CURSOR_LIGHT_FULL, CURSOR_LIGHT_FAR, d)
+  }
+  const aimAt = (sx: number, sy: number, hx: number, hy: number, enabled: boolean, baseMix = pointer.mix) => {
+    if (!enabled || baseMix <= 0) return { aim: -Math.PI / 2, mix: 0 }
+    const prox = proximityOf(sx, sy, hx, hy)
+    if (prox <= 0) return { aim: -Math.PI / 2, mix: 0 }
+    const dx = pointer.x - sx
+    const dy = pointer.y - sy
     const d = Math.hypot(dx, dy)
     // The light turns in half-degree steps (one step is less than a level of rim light on an
     // 8-bit screen), and stays put while it is off: a cursor moving far away, or over glass
     // without cursor light, leaves the frame as it is.
-    const mix = m.cursorLight ? pointer.mix : 0
-    const aim = mix > 0 && d > 0.5 ? (Math.round(Math.atan2(dy, dx) * (360 / Math.PI)) * Math.PI) / 360 : -Math.PI / 2
+    const mix = baseMix * prox
+    const aim = d > 0.5 ? (Math.round(Math.atan2(dy, dx) * (360 / Math.PI)) * Math.PI) / 360 : -Math.PI / 2
     return { aim, mix }
+  }
+  /** The way the cursor light comes from for a lens (uLightDir, as an angle), and how much the rim leans to it (uLightMix). */
+  const aimOf = (m: GlassLens) => {
+    const g = m.scale && m.scale > 0 ? m.scale : 1
+    return aimAt(m.screenX, m.screenY, m.hx * g, m.hy * g, !!m.cursorLight)
   }
   /** A glass's light of a press (LIGHT) as its shader takes it (uLight): centre and radius (canvas px, from the lens centre) and how white; null while it is out. */
   const shineOf = (lit: Lit, m: GlassLens): [number, number, number, number] | null => {
@@ -2477,10 +2504,12 @@ function createEngine(): GlassEngine | null {
   const draw = (v: GlassView, refresh: boolean, repaint: boolean, read?: GlassLens | null) => {
     const m = read !== undefined ? read : v.lens(refresh)
     let on = shown.get(v)
-    if (!on) shown.set(v, (on = { sent: [], box: '' }))
+    if (!on) shown.set(v, (on = { sent: [], box: '', sx: 0, sy: 0, hx: 0, hy: 0, aim: -Math.PI / 2, mix: 0 }))
     if (!m || m.width < 2 || m.height < 2) {
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
       on.sent.length = 0
+      on.cursorLight = false
+      on.mix = 0
       return
     }
     on.cursorLight = !!m.cursorLight
@@ -2716,6 +2745,13 @@ function createEngine(): GlassEngine | null {
     set('uOutlineWidth', outlined / unit)
     set('uBorderAlpha', clamp(m.borderAlpha ?? 1))
     const { aim, mix: lightMix } = aimOf(m)
+    const gScale = m.scale && m.scale > 0 ? m.scale : 1
+    on.sx = m.screenX
+    on.sy = m.screenY
+    on.hx = m.hx * gScale
+    on.hy = m.hy * gScale
+    on.aim = aim
+    on.mix = lightMix
     set('uLightDir', Math.cos(aim), Math.sin(aim))
     set('uLightMix', lightMix)
     const glow = m.glow ?? flashOf(v)
@@ -2870,22 +2906,25 @@ function createEngine(): GlassEngine | null {
     const still = reduced.matches
     let anyCursorLight = false
     for (const v of views) {
-      if (v.visible && shown.get(v)?.cursorLight !== false) {
+      if (!v.visible || isInert(v)) continue
+      const prev = shown.get(v)
+      if (prev?.cursorLight === false) continue
+      if (!prev || prev.sent.length === 0 || prev.mix > 0 || proximityOf(prev.sx, prev.sy, prev.hx, prev.hy) > 0) {
         anyCursorLight = true
         break
       }
     }
-    const target = pointer.active && !still && anyCursorLight ? 1 : 0
+    const target = pointer.active && !still ? 1 : 0
     const before = pointer.mix
-    if (!anyCursorLight && !views.size) {
-      pointer.mix = 0
+    if (!anyCursorLight) {
+      pointer.mix = target
     } else {
       pointer.mix += (target - pointer.mix) * Math.min(1, dt * 6)
       if (Math.abs(pointer.mix - target) < 0.002) pointer.mix = target
     }
-    const relight = pointer.moved || pointer.mix !== before
+    const relight = pointer.moved || (anyCursorLight && pointer.mix !== before)
     pointer.moved = false
-    let running = pointer.mix !== target
+    let running = anyCursorLight && pointer.mix !== target
     busy = ranLast
     // Motion from outside the engine first: the glass it moves is measured and drawn after it, on this frame.
     if (stepDrivers(dt)) running = busy = true
@@ -2916,7 +2955,20 @@ function createEngine(): GlassEngine | null {
       if (melts && v.visible !== shownButtons.has(v)) regroup = true
       if (!v.visible) continue
       const again = v.repaint === true
-      const wantsRelight = relight && (shown.get(v)?.cursorLight !== false || beam.id !== -1)
+      let wantsRelight = false
+      if (relight) {
+        if (beam.id !== -1) {
+          wantsRelight = true
+        } else if (!isInert(v)) {
+          const prev = shown.get(v)
+          if (!prev || prev.sent.length === 0) {
+            wantsRelight = prev?.cursorLight !== false
+          } else if (prev.cursorLight !== false) {
+            const next = aimAt(prev.sx, prev.sy, prev.hx, prev.hy, true)
+            wantsRelight = next.mix !== prev.mix || (next.mix > 0 && next.aim !== prev.aim)
+          }
+        }
+      }
       if (moving || glowing || v.dirty || again || wantsRelight) {
         const refresh = v.dirty
         v.dirty = false
@@ -2992,7 +3044,25 @@ function createEngine(): GlassEngine | null {
       pointer.active = true
       let wants = false
       for (const v of views) {
-        if (v.visible && shown.get(v)?.cursorLight !== false) {
+        if (!v.visible || isInert(v)) continue
+        const prev = shown.get(v)
+        if (prev?.cursorLight === false) continue
+        if (!prev || prev.sent.length === 0) {
+          wants = true
+          break
+        }
+        const prox = proximityOf(prev.sx, prev.sy, prev.hx, prev.hy)
+        if (prev.mix > 0) {
+          if (prox <= 0 || pointer.mix < 1) {
+            wants = true
+            break
+          }
+          const next = aimAt(prev.sx, prev.sy, prev.hx, prev.hy, true)
+          if (next.mix !== prev.mix || next.aim !== prev.aim) {
+            wants = true
+            break
+          }
+        } else if (prox > 0) {
           wants = true
           break
         }
@@ -3001,7 +3071,7 @@ function createEngine(): GlassEngine | null {
         pointer.mix = 0
         return
       }
-      if (!wants && pointer.mix === 0) return
+      if (!wants) return
       pointer.moved = true
       wake()
     },
@@ -3212,19 +3282,21 @@ function createEngine(): GlassEngine | null {
     },
     true,
   )
-  // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
-  // Ignore pure transient `vera-theme-switching` class additions/removals so
-  // removing the transition-suppression class on the next frame never causes a second full repaint.
-  let lastRootThemeEpoch = currentThemeEpoch()
-  new MutationObserver(() => {
-    const nextEpoch = currentThemeEpoch()
-    if (nextEpoch === lastRootThemeEpoch) return
-    lastRootThemeEpoch = nextEpoch
+  // Theme switches (class="dark", data-theme, color-scheme, theme CSS vars) re-read every colour;
+  // dialog scroll-lock mutations (`overflow`, `scroll-behavior`, `--scrollbar*`) and transient
+  // `vera-theme-switching` class toggles are ignored to avoid full-app re-snapshot storms.
+  let lastRootTheme = currentThemeEpoch()
+  const themeObserver = new MutationObserver(() => {
+    const next = currentThemeEpoch()
+    if (next === lastRootTheme) return
+    lastRootTheme = next
     invalidateAll()
-  }).observe(document.documentElement, {
+  })
+  themeObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class', 'data-theme', 'style'],
   })
+  themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] })
   new MutationObserver(invalidateAll).observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidateAll)
   // A radial bend scales with the viewport.

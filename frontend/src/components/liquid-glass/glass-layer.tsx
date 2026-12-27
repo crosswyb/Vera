@@ -41,6 +41,7 @@
 import { isValidElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
 import { drawAround, drawDom } from './dom-snapshot'
+import { currentThemeEpoch } from './theme-signature'
 import {
   BUD,
   DESIGN_HEIGHT,
@@ -585,11 +586,8 @@ export function GlassLayer({
     let pressed = false
     let hovered = false
     let ready = false
-    const readThemeSig = () => {
-      const html = document.documentElement
-      return `${html.getAttribute('data-theme') ?? ''}|${html.classList.contains('dark') ? '1' : '0'}`
-    }
-    let lastThemeSig = readThemeSig()
+    let lastThemeSig = currentThemeEpoch()
+    let animating = false
     const page = {
       canvas: document.createElement('canvas'),
       ctx: null as CanvasRenderingContext2D | null,
@@ -623,6 +621,8 @@ export function GlassLayer({
       read: '',
       /** A scroll asked for the frame being drawn: the page went by as one piece, nothing behind the glass changed. */
       scrolled: false,
+      /** An overlapping external container scrolled behind this glass: re-snapshot on the 120 ms cadence. */
+      scrollBehind: false,
       timer: 0,
       /** The glass this one melted into when the picture was taken (COHESION): left out of it. */
       near: undefined as Element[] | undefined,
@@ -710,6 +710,7 @@ export function GlassLayer({
           view.grow = 1
           if (colorT !== 1) view.dirty = true
           colorT = 1
+          animating = false
           return false
         }
         const greeting = settle > 0
@@ -746,11 +747,13 @@ export function GlassLayer({
         view.grow = scale.x
         const fading = 1 - colorT > 0.004
         colorT = fading ? colorT + (1 - colorT) * Math.min(1, dt * 14) : 1
-        return a || b || c || d || e || greeting || nodding || nodDue || bend > 0 || fading || (clear && live && view.visible)
+        const stepping = a || b || c || d || e || greeting || nodding || nodDue || bend > 0 || fading
+        animating = stepping
+        return stepping || (clear && live && view.visible)
       },
       lens: (refresh) => {
         if (refresh) {
-          const nextThemeSig = readThemeSig()
+          const nextThemeSig = currentThemeEpoch()
           if (nextThemeSig !== lastThemeSig) {
             lastThemeSig = nextThemeSig
             page.stale = true
@@ -888,8 +891,16 @@ export function GlassLayer({
         const above = Math.max(10, Math.ceil(hy * (1 + most) - h / 2 + 2), melt, Math.ceil(beside / 3), outward)
         // Below the glass the canvas keeps room for its drop shadow. Glass that casts none (a card:
         // its shadow is CSS) needs no more there than above it, and a canvas that much smaller is
-        // that much less to paint, upload, shade and copy on every frame.
-        const padBottom = Math.max(!cast ? above : Math.round(sh * Math.max(0.8, below + 0.08) + 4) + (beside ? 8 : 0), outward)
+        // that much less to paint, upload, shade and copy on every frame. When shadowOffset or
+        // shadowSoftness is explicitly tuned tighter, size to its real reach instead of the 0.8*sh floor.
+        const shadowTuned = tuned?.shadowOffset !== undefined || tuned?.shadowSoftness !== undefined
+        const padBottom = Math.max(
+          above,
+          !cast
+            ? above
+            : Math.round(sh * (shadowTuned ? below + 0.08 : Math.max(0.8, below + 0.08)) + (shadowTuned ? 10 : 4)) + (beside ? 8 : 0),
+          outward,
+        )
         // Glass that grows keeps its canvas to steps of GROW: the rest of a step is spare room above it.
         const padTop = above + (roomX > 0 || roomY > 0 ? (GROW - ((Math.ceil(h) + above + padBottom) % GROW)) % GROW : 0)
         // Glass that grows sideways keeps its canvas's width to steps of GROW_WIDE: the rest of a step is spare room past its right edge.
@@ -1054,6 +1065,7 @@ export function GlassLayer({
                     dy + h + padBottom < page.box.bottom + 0.05
                   const byScroll = page.scrolled
                   page.scrolled = false
+                  const scrollBehind = page.scrollBehind
                   // Glass this one melts into (COHESION) is the same body now: the picture leaves it out.
                   if (page.near !== view.near) {
                     page.near = view.near
@@ -1061,18 +1073,19 @@ export function GlassLayer({
                   }
                   // The page is re-painted when the glass moves over it, and at most every 120 ms otherwise.
                   // `live` reads it again every frame at 60 Hz, and every second or third frame on a faster display.
-                  // Not while the page scrolls and the glass rides along (`carried`): nothing behind it
-                  // changes then, and a picture every 120 ms of a scroll is a hitch every 120 ms on a
-                  // phone. It takes one once the scroll has ended instead, for what the scroll brought in.
-                  // (Glass inside its picture takes the next one where it comes to rest, or at once
-                  // when the colour of the page itself has changed: a theme.)
+                  // Not while the page scrolls and the glass rides along (`carried`), or while only local
+                  // hover/press/droplet/pulse springs animate over a stationary page (`animating && !scrollBehind`):
+                  // nothing behind it changes then, and a picture every 120 ms causes hitches. Overlapping
+                  // external scroll (`scrollBehind`) still refreshes every 120 ms.
                   const aged = now - page.at > (live ? 12 : 120)
-                  const carried = rides && byScroll
-                  const again = !!page.ctx && (page.stale || recoloured || (!holds && ((moved && !rides) || (aged && !carried))))
+                  const carried = rides && !scrollBehind && (byScroll || animating)
+                  const again = !!page.ctx && (page.stale || recoloured || (aged && scrollBehind) ||
+                    (!holds && ((moved && !rides) || (aged && !carried))))
                   clearTimeout(page.timer)
                   page.timer = 0
                   if (page.ctx && again) {
                     page.stale = false
+                    page.scrollBehind = false
                     page.key = key
                     page.at = now
                     page.size = `${target.width}:${target.height}`
@@ -1138,7 +1151,9 @@ export function GlassLayer({
                   // where it rests. One glass at a time (SETTLE). A scroll is no reason for glass with
                   // room in its picture (the page is still by its own word); other glass that a scroll
                   // carried along takes one picture after it.
-                  if (kept ? !rides || (!byScroll && now - page.at > SETTLE.after) : carried && aged && !again) {
+                  // An overlapping scroll can end inside the 120 ms window. Schedule the last
+                  // frame even with no spring running and room left in the cached picture.
+                  if (page.scrollBehind || (kept ? !rides || (!byScroll && now - page.at > SETTLE.after) : carried && aged && !again)) {
                     whenSettled(
                       (timer) => (page.timer = timer),
                       () => {
@@ -1276,6 +1291,7 @@ export function GlassLayer({
         const a = box.getBoundingClientRect()
         const b = canvas.getBoundingClientRect()
         if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return
+        page.scrollBehind = true
       }
       view.repaint = true
       engine.wake()

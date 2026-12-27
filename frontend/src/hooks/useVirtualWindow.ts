@@ -38,6 +38,8 @@ export interface VirtualWindowResult {
   paddingTop: number
   paddingBottom: number
   totalHeight: number
+  /** Measured or estimated offset for an extra mounted span, e.g. a text selection. */
+  getItemOffset: (index: number) => number
   /** Callback ref to bind the scroll container (handles conditional mount/unmount). */
   scrollRef: (el: HTMLElement | null) => void
   /** Stable per-key callback ref registrar backed by a shared ResizeObserver. */
@@ -897,8 +899,9 @@ export function useVirtualWindow({
     if ((!shrank && !restore) || !isVirtualized || pendingLayoutLocateRef.current || pendingScrollResetRef.current) return
     const el = scrollEl ?? externalScrollRef?.current
     if (!el) return
-    // An earlier group cannot clamp a reader in a later group to its own end.
-    if (!restore && externalScrollRef && !resetScroll) return
+    // A list with resetScroll=false shares a scroll container with siblings and
+    // must never clamp the shared scroller to its own end when it shrinks.
+    if (!restore && !resetScroll) return
     const limit = Math.max(0, listOffsetRef.current + totalHeight - effectiveViewport)
     const target = Math.min(scrollTopRef.current, limit)
     if (restore || el.scrollTop > limit) el.scrollTop = target
@@ -945,7 +948,8 @@ export function useVirtualWindow({
     }
   }, [locateKey, locateIndex, scrollEl, externalScrollRef, measureListOffset, getItemOffset, getItemSize, effectiveViewport, computeRange])
 
-  // Sync live scrollTop on false -> true virtualization transitions if element wasn't ready during render
+  // A shared reader keeps its scrollTop on data replacement, even when
+  // the new document has the same number of rows and the same list offset.
   useLayoutEffect(() => {
     if (!isVirtualized || pendingLayoutLocateRef.current !== null || pendingScrollResetRef.current) return
     const el = scrollEl ?? externalScrollRef?.current ?? null
@@ -960,7 +964,7 @@ export function useVirtualWindow({
         setRange([nextS, nextE])
       }
     }
-  }, [isVirtualized, scrollEl, externalScrollRef, measureListOffset, computeRange, effectiveViewport])
+  }, [isVirtualized, resetKey, scrollEl, externalScrollRef, measureListOffset, computeRange, effectiveViewport])
 
   // Flush upward-scroll anchoring delta synchronously before paint
   useLayoutEffect(() => {
@@ -1060,8 +1064,9 @@ export function useVirtualWindow({
     if (parent && !scrollElRef.current) setScrollContainerRef(parent)
   }, [externalScrollRef, setScrollContainerRef])
 
-  // Attach passive scroll listener (re-binds cleanly when conditional container mounts/unmounts)
-  useEffect(() => {
+  // Parent layout effects may restore a reading position as soon as results
+  // mount in an existing scroller. Catch that first scroll before paint.
+  useLayoutEffect(() => {
     const el = scrollEl ?? externalScrollRef?.current ?? null
     if (!el || !isVirtualized) return
     const onScroll = () => {
@@ -1161,6 +1166,7 @@ export function useVirtualWindow({
     paddingTop,
     paddingBottom,
     totalHeight,
+    getItemOffset,
     scrollRef: setScrollContainerRef,
     getItemRef,
     measureItem,
