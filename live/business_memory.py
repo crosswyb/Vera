@@ -2269,8 +2269,10 @@ class BusinessMemory:
                     job.update(epoch=config["epoch"], status="queued" if resume else "paused", lease="", dispatched=False)
                     self.store._put(db, _JOB, key, job)
             view = self._view(db, project, recipient_id) if include_view else None
-        if hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work("learning")
+            if hasattr(self.wb, "_notify_work"):
+                # The settings API can own an outer transaction. A worker on another
+                # connection must see the new consent before consuming its one wake.
+                self.store.notify_after_commit(db, lambda: self.wb._notify_work("learning"))
         return view
 
     def exclude(self, principal, meeting_id, excluded):

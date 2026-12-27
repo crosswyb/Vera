@@ -1693,6 +1693,7 @@ class WorkbenchRuntime:
         self.worker_tasks = {}
         self._claimed_research_leases = set()
         self.lock = FileLock(str(workbench.store.path) + ".workbench-runtime.lock")
+        self._throttle_lock = threading.Lock()
         self.wake_event = threading.Event()
         self.thread = None
         self.last_success_at = None
@@ -1703,19 +1704,28 @@ class WorkbenchRuntime:
             workbench.on_work_available = self.notify
 
     def notify(self, *, reset_throttles=False, scopes=()):
-        if reset_throttles:
-            self.next_audio_check = 0
-            self.next_reading_check = 0
-            self.next_learning_check = 0
-        elif scopes:
+        if reset_throttles or scopes:
             scope_set = (scopes,) if isinstance(scopes, str) else scopes
-            if "audio" in scope_set:
-                self.next_audio_check = 0
-            if "reading" in scope_set:
-                self.next_reading_check = 0
-            if "learning" in scope_set:
-                self.next_learning_check = 0
+            with self._throttle_lock:
+                if reset_throttles or "audio" in scope_set:
+                    self.next_audio_check = 0
+                if reset_throttles or "reading" in scope_set:
+                    self.next_reading_check = 0
+                if reset_throttles or "learning" in scope_set:
+                    self.next_learning_check = 0
         self.wake_event.set()
+
+    def _back_off_learning(self):
+        # A zero deadline while a worker is active means a newer explicit wake
+        # arrived. Its completion callback will wake the loop to consume it.
+        with self._throttle_lock:
+            if self.next_learning_check:
+                self.next_learning_check = max(self.next_learning_check, time.monotonic() + 1)
+
+    def _back_off_audio(self):
+        with self._throttle_lock:
+            if self.next_audio_check:
+                self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
 
     @classmethod
     def configured(cls, wb):
@@ -1851,15 +1861,26 @@ class WorkbenchRuntime:
         if advanced is True:
             self.next_learning_check = 0
         else:
-            self.next_learning_check = max(self.next_learning_check, time.monotonic() + 1)
+            self._back_off_learning()
         return advanced
 
     def _tick_learning(self):
         if (self.stop_event.is_set() or not isinstance(self.model, TextModel)
-                or not hasattr(self.wb, "meeting_ask") or time.monotonic() < self.next_learning_check
-                or self.learning_job is not None and not self.learning_job.done()):
+                or not hasattr(self.wb, "meeting_ask")):
             return
-        self.next_learning_check = time.monotonic() + 1
+        job = self.learning_job
+        if job is not None:
+            if not job.done():
+                return
+            # The worker may have failed just after this tick's reap. Preserve the
+            # wake until the next tick has recorded the uncertain local outcome.
+            if job in self.worker_tasks and (job.cancelled() or job.exception() is not None):
+                return
+        with self._throttle_lock:
+            now = time.monotonic()
+            if now < self.next_learning_check:
+                return
+            self.next_learning_check = now + 1
         with self.wb.provider_settings.lock:
             service = self.model
             if not isinstance(service, TextModel) or not (recipient := self._recipient_for(service)):
@@ -2137,7 +2158,7 @@ class WorkbenchRuntime:
         if ok is not False:
             self.next_audio_check = 0
         else:
-            self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+            self._back_off_audio()
         return ok
 
     def _run_audio_merge(self, _actor, work, _service):
@@ -2145,7 +2166,7 @@ class WorkbenchRuntime:
         if ok is not False:
             self.next_audio_check = 0
         else:
-            self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+            self._back_off_audio()
         return ok
 
     def _tick(self):
@@ -2156,8 +2177,12 @@ class WorkbenchRuntime:
             (self.audio_job is not None and not self.audio_job.done())
             or any(kind in {"audio_archive", "audio_merge"} for kind, *_ in self.worker_tasks.values())
         )
-        if time.monotonic() >= self.next_audio_check and not has_pending_audio:
-            self.next_audio_check = time.monotonic() + 3
+        with self._throttle_lock:
+            now = time.monotonic()
+            check_audio = not has_pending_audio and now >= self.next_audio_check
+            if check_audio:
+                self.next_audio_check = now + 3
+        if check_audio:
             track = self.wb.next_audio_archive()
             if track:
                 self.audio_job = self._submit_worker(
@@ -2279,9 +2304,9 @@ class WorkbenchRuntime:
             reaped = True
             if future.cancelled() or future.exception() is not None:
                 if kind == "learning":
-                    self.next_learning_check = max(self.next_learning_check, time.monotonic() + 1)
+                    self._back_off_learning()
                 elif kind in {"audio_archive", "audio_merge"}:
-                    self.next_audio_check = max(self.next_audio_check, time.monotonic() + 3)
+                    self._back_off_audio()
                 elif kind == "refiner":
                     self._back_off_refiner()
                 # Never replay a paid operation whose final persistence failed.
