@@ -74,6 +74,33 @@ private final class CountingKeyProvider: SpeakerMasterKeyProvider, @unchecked Se
     }
 }
 
+/// Hardware cadence with a deliberately held consumer. No device is opened.
+private final class DelayedSystemTap: TimestampedAudioSource {
+    var onAudio: ((AVAudioPCMBuffer) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, AudioCaptureTiming) -> Void)?
+    var onRateChange: (() -> Void)?
+    var onFailure: ((String) -> Void)?
+    var alignsToWallClock: Bool { true }
+    var hasPendingAudio: Bool { ring.hasPendingAudio }
+    lazy var ring = SystemAudioTapRing(
+        monoFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!,
+        autoStartConsumer: false,
+        onBuffer: { [weak self] buffer, timing in
+            guard let self else { return }
+            precondition(self.hasPendingAudio, "Watchdog must see packets during delivery")
+            self.deliver(buffer, timing: timing)
+        }, onFailure: { preconditionFailure($0) })
+
+    func start() throws { _ = ring }
+    func stop() { ring.stopAndWait() }
+    func push(_ packet: Int, timed: Bool) {
+        let pcm = [Float](repeating: Float(packet) / 128, count: 480)
+        let host = AudioGetCurrentHostTime() - AudioConvertNanosToHostTime(10_000_000)
+        precondition(ring.pushFromRT(left: pcm, right: nil, channelCount: 1, frames: 480,
+                                     hasHostTime: timed, hostTime: host))
+    }
+}
+
 @main
 struct NativePerfR7TapVaultOutboxSmoke {
     static func verifySystemAudioTapRing() throws {
@@ -89,9 +116,9 @@ struct NativePerfR7TapVaultOutboxSmoke {
             sampleCapacity: 4_096,
             packetCapacity: 64,
             autoStartConsumer: false,
-            onBuffer: { buf, hostTime in
+            onBuffer: { buf, timing in
                 let ptr = buf.floatChannelData![0]
-                delivered.append((Array(UnsafeBufferPointer(start: ptr, count: Int(buf.frameLength))), hostTime))
+                delivered.append((Array(UnsafeBufferPointer(start: ptr, count: Int(buf.frameLength))), timing.firstSampleHostTime))
             },
             onFailure: { preconditionFailure("Unexpected tap ring failure: \($0)") }
         )
@@ -219,8 +246,10 @@ struct NativePerfR7TapVaultOutboxSmoke {
             precondition(!ovfRing.pushFromRT(left: p.baseAddress!, right: p.baseAddress!, channelCount: 2, frames: 256, hasHostTime: false, hostTime: 0))
         }
         precondition(ovfRing.droppedPacketCount == 2 && ovfRing.droppedFrameCount == 768)
+        precondition(ovfRing.hasPendingAudio)
         ovfRing.stopAndWait()
         ovfRing.stopAndWait()
+        precondition(!ovfRing.hasPendingAudio)
         precondition(drainedFrames == 1_024 && pressureErrors == 1, "Stop must deliver the accepted prefix and signal overflow once")
 
         for cycle in 0..<30 {
@@ -246,6 +275,70 @@ struct NativePerfR7TapVaultOutboxSmoke {
             precondition(lock.withLock { seen } == snap, "Callback fired after stopAndWait")
         }
         print("SystemAudioTapRing smoke PASS: frames=\(totalFrames) maxAbsErr=0.00e+00 hostTimeErr=0 rtHeapAllocs=0 aliasWrap=105x ramBytes=\(defaultRing.estimatedMemoryBytes)")
+    }
+
+    @MainActor static func verifyDelayedSystemTap() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (epoch, packets) in [("leading", 20), ("watchdog", 46), ("gap", 0)] {
+            let tap = DelayedSystemTap()
+            let core = AudioCore(makeSource: { _, _ in tap })
+            var receipt: AudioEvent?
+            core.onEvent = { if $0.type == "audio.recording" { receipt = $0 } }
+            try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                       recordingDirectory: dir, captureEpoch: epoch))
+            let prime = epoch == "leading" ? 0 : 1
+            if prime == 1 {
+                tap.push(1, timed: true)
+                precondition(tap.ring.drainAvailable() == 1 && !tap.hasPendingAudio)
+            }
+            let start = ContinuousClock.now
+            for index in 0..<packets {
+                try await Task.sleep(until: start.advanced(by: .milliseconds((index + 1) * 10)), clock: .continuous)
+                tap.push(prime + index + 1, timed: epoch != "watchdog")
+            }
+            if epoch == "gap" {
+                try await Task.sleep(for: .milliseconds(460))
+                tap.push(2, timed: true)
+            }
+            precondition(tap.hasPendingAudio)
+            if epoch == "leading" { precondition(tap.ring.drainAvailable() == packets) }
+            await core.stop()
+            let path = try CaptureRecording.fileURL(directory: dir, epoch: epoch, source: .system)
+            let file = try AVAudioFile(forReading: path)
+            precondition(!tap.hasPendingAudio && receipt?.state == "saved" && receipt?.framesReceived == UInt64(file.length))
+            let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 480)!
+            func check(_ frame: Int64, _ packet: Int) throws {
+                file.framePosition = frame
+                try file.read(into: pcm, frameCount: 480)
+                let values = UnsafeBufferPointer(start: pcm.floatChannelData![0], count: Int(pcm.frameLength))
+                precondition(values.count == 480 && values.allSatisfy { $0 == Float(packet) / 128 },
+                             "\(epoch) wrong PCM at frame \(frame)")
+            }
+            for index in 0..<(prime + packets) { try check(Int64(index * 480), index + 1) }
+            if epoch == "gap" {
+                precondition(file.length > 16_000)
+                try check(480, 0)
+                try check(file.length - 480, 2)
+            }
+        }
+        // The synchronous stop drain can exceed AsyncStream's 128-packet
+        // budget. A waiting iterator can accept one more packet directly.
+        let tap = DelayedSystemTap()
+        let core = AudioCore(makeSource: { _, _ in tap })
+        var errors = [String](), receipt: AudioEvent?
+        core.onEvent = {
+            if $0.type == "audio.error" { errors.append($0.code ?? "") }
+            if $0.type == "audio.recording" { receipt = $0 }
+        }
+        try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                   recordingDirectory: dir, captureEpoch: "overflow"))
+        for index in 1...140 { tap.push(index, timed: false) }
+        await core.stop()
+        precondition(errors == ["capture_overflow"] && receipt?.state == "partial" && !tap.hasPendingAudio)
+        precondition([128, 129].contains { receipt?.framesReceived == UInt64($0 * 480) })
+        print("System tap timing PASS, delayed first packet, watchdog, missing device time, stop tail, real gap and overflow.")
     }
 
     static func verifySpeakerVaultAndTemplateCache() async throws {
@@ -442,6 +535,7 @@ struct NativePerfR7TapVaultOutboxSmoke {
 
     static func main() async throws {
         try verifySystemAudioTapRing()
+        try await verifyDelayedSystemTap()
         try await verifySpeakerVaultAndTemplateCache()
         verifyOutboxPlannerAndProgressThrottle()
     }

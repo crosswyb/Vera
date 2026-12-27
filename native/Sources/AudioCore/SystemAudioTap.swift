@@ -16,14 +16,14 @@ import Synchronization
 ///
 /// Memory invariant:
 /// - Total pre-allocated RAM stays bounded (default ~1.08 MB <= 2 MB):
-///   262,144 mono Float32 samples (1.0 MB, 5.46s @ 48 kHz) + 512 packet slots (12 KB)
+///   262,144 mono Float32 samples (1.0 MB, 5.46s @ 48 kHz) + 512 packet slots (16 KB)
 ///   + 8,192 stereo scratch frames (64 KB).
 /// - Ownership invariant: the off-RT consumer copies every packet out of ring storage into a
 ///   freshly allocated, independently owned `AVAudioPCMBuffer` BEFORE advancing read cursors,
 ///   guaranteeing zero buffer aliasing with long-lived downstream retainers (`LiveCaptureRecognition.tail`).
 internal final class SystemAudioTapRing: @unchecked Sendable {
     static let defaultSampleCapacity = 262_144 // 2^18 floats = 1.0 MB (5.46s @ 48 kHz)
-    static let defaultPacketCapacity = 512     // 2^9 packets = 12 KB
+    static let defaultPacketCapacity = 512     // 2^9 packets = 16 KB
     static let defaultScratchCapacity: UInt32 = 8_192 // 8,192 stereo frames = 64 KB
     private static let oversizedFrameSentinel: Int32 = -10874
     private static let overflowSentinel: Int32 = Int32.min
@@ -35,6 +35,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
         var _pad0: UInt8 = 0
         var _pad1: UInt16 = 0
         var hostTime: UInt64 = 0
+        var callbackHostTime: UInt64 = 0
     }
 
     let sampleCapacity: Int
@@ -58,6 +59,9 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
     private let sampleReadCursor = Atomic<UInt64>(0)
     private let packetWriteCursor = Atomic<UInt64>(0)
     private let packetReadCursor = Atomic<UInt64>(0)
+    // Reading frees storage before delivery. Retain a separate completion
+    // cursor so the watchdog also sees a packet inside onBuffer.
+    private let deliveredPacketCursor = Atomic<UInt64>(0)
     private let consumerSignaled = Atomic<UInt32>(0)
     private let droppedPackets = Atomic<UInt64>(0)
     private let droppedFrames = Atomic<UInt64>(0)
@@ -70,11 +74,15 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
     private let consumerQueueKey = DispatchSpecificKey<UInt8>()
     private let consumerQueue: DispatchQueue
     private let wakeSource: (any DispatchSourceUserDataAdd)?
-    private let onBuffer: (AVAudioPCMBuffer, UInt64?) -> Void
+    private let onBuffer: (AVAudioPCMBuffer, AudioCaptureTiming) -> Void
     private let onFailure: (String) -> Void
 
     var droppedPacketCount: UInt64 { droppedPackets.load(ordering: .relaxed) }
     var droppedFrameCount: UInt64 { droppedFrames.load(ordering: .relaxed) }
+    var hasPendingAudio: Bool {
+        let delivered = deliveredPacketCursor.load(ordering: .acquiring)
+        return packetWriteCursor.load(ordering: .acquiring) != delivered
+    }
 
     var estimatedMemoryBytes: Int {
         sampleCapacity * MemoryLayout<Float>.stride
@@ -90,7 +98,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
         packetCapacity: Int = defaultPacketCapacity,
         scratchCapacity: UInt32 = defaultScratchCapacity,
         autoStartConsumer: Bool = true,
-        onBuffer: @escaping (AVAudioPCMBuffer, UInt64?) -> Void,
+        onBuffer: @escaping (AVAudioPCMBuffer, AudioCaptureTiming) -> Void,
         onFailure: @escaping (String) -> Void
     ) {
         precondition(sampleCapacity > 0 && (sampleCapacity & (sampleCapacity - 1)) == 0,
@@ -229,7 +237,8 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
         channelCount: UInt32,
         frames: UInt32,
         hasHostTime: Bool,
-        hostTime: UInt64
+        hostTime: UInt64,
+        callbackHostTime: UInt64 = mach_absolute_time()
     ) -> Bool {
         guard frames > 0 else { return true }
         guard stopped.load(ordering: .relaxed) == 0 else { return false }
@@ -270,7 +279,8 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
             sampleStart: sampW,
             frameCount: frames,
             hasHostTime: hasHostTime ? 1 : 0,
-            hostTime: hasHostTime ? hostTime : 0
+            hostTime: hasHostTime ? hostTime : 0,
+            callbackHostTime: callbackHostTime
         )
 
         sampleWriteCursor.store(sampW &+ n, ordering: .relaxed)
@@ -339,9 +349,10 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
             packetReadCursor.store(pktR, ordering: .releasing)
 
             let hostTime: UInt64? = m.hasHostTime != 0 ? m.hostTime : nil
-            onBuffer(mono, hostTime)
+            onBuffer(mono, .init(firstSampleHostTime: hostTime, callbackHostTime: m.callbackHostTime))
             delivered += 1
         }
+        deliveredPacketCursor.store(packetReadCursor.load(ordering: .relaxed), ordering: .releasing)
         // Surface pressure off the render thread, after the accepted prefix.
         let failCode = pendingFailureCode.load(ordering: .acquiring)
         if failCode != 0 && !reportedFailure {
@@ -383,7 +394,7 @@ final class SystemAudioTap: TimestampedAudioSource {
     var includedProcessID: pid_t?
     /// Called on the ring's serial consumer queue.
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
-    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, AudioCaptureTiming) -> Void)?
     /// Called on the main queue when the output device changes its sample rate. A Bluetooth headset
     /// drops to 16 or 24 kHz when a meeting opens its mic: the tap's format no longer matches and it
     /// hears nothing, so it must start again.
@@ -391,6 +402,7 @@ final class SystemAudioTap: TimestampedAudioSource {
     var onFailure: ((String) -> Void)?
     var onDiagnostic: ((String) -> Void)?
     var alignsToWallClock: Bool { true }
+    var hasPendingAudio: Bool { ring?.hasPendingAudio ?? false }
     private var rateListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
     private var outputListener: AudioObjectPropertyListenerBlock?
     private static let outputAddress = AudioObjectPropertyAddress(
@@ -597,8 +609,8 @@ final class SystemAudioTap: TimestampedAudioSource {
             monoFormat: monoFormat,
             channelCount: asbd.mChannelsPerFrame,
             scratchCapacity: scratchCap,
-            onBuffer: { [weak self] buffer, hostTime in
-                self?.deliver(buffer, hostTime: hostTime)
+            onBuffer: { [weak self] buffer, timing in
+                self?.deliver(buffer, timing: timing)
             },
             onFailure: { [weak self] message in
                 self?.onFailure?(message)
