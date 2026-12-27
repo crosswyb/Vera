@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 
 class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
     def server_bind(self):
         # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
         socketserver.TCPServer.server_bind(self)

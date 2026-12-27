@@ -222,8 +222,10 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
                     elif scenario == "already_claimed":
                         with wb.store.transaction() as db:
                             m = wb.store._get(db, "wb_meeting", s_mid)
-                            m["capture_epochs"][f"ep-{scenario}"]["lease_until"] = time.time() + 30
+                            lease = time.time() + 30
+                            m["capture_epochs"][f"ep-{scenario}"]["lease_until"] = lease
                             wb._save(db, m)
+                        return lease
 
                 def hooked_sync(_self_sync, *_args):
                     entered.set()
@@ -243,13 +245,15 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
                             wb.speech_session(agent, s_mid, req, renew=False)
                         self.assertEqual(caught.exception.status, 409)
                 # A worker failure cannot satisfy an expected speech_session exception.
-                mutation.result()
+                competing_lease = mutation.result()
 
-                # Verify DB state remains clean (no lease written except when already_claimed simulated it)
+                # A rejected session must leave the competing claim intact.
                 with wb.store.read_transaction() as db:
                     m_after = wb.store._get(db, "wb_meeting", s_mid)
                     ep = m_after["capture_epochs"][f"ep-{scenario}"]
-                    if scenario != "already_claimed":
+                    if scenario == "already_claimed":
+                        self.assertEqual(ep.get("lease_until"), competing_lease)
+                    else:
                         self.assertNotIn("lease_until", ep)
 
     def test_speech_claim_never_sends_another_accounts_terms_after_preflight(self):

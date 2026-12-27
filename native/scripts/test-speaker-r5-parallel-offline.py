@@ -24,6 +24,8 @@ PROFILE = "b" * 32
 
 
 class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         self.server_name = "127.0.0.1"
