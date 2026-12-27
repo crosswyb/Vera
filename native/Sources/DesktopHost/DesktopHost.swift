@@ -216,6 +216,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var speechTestID: String?
     private var speechTestError: String?
     private var speechLeaseTask: Task<Void, Never>?
+    private var recheckSpeechLease: (() -> Void)?
     private var fileLease: SpeechLease?
     private var captureInputsStopped = false
     private var activeRecordingDirectory: URL?
@@ -2216,7 +2217,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 openExternal(page ?? VeraRelease.releasesPage)
             }
         case "installUpdate": Task { await promptToInstallUpdate() }
-        case "refreshSpeechSettings": Task { try? await refreshSpeechConfiguration() }
+        case "refreshSpeechSettings":
+            // A completed settings save wakes the lease check immediately.
+            // Only the backend can decide whether this particular task changed.
+            recheckSpeechLease?()
+            Task { try? await refreshSpeechConfiguration() }
         case "speechTest":
             guard let test = body["testId"] as? String, validMeetingID(test) else { return }
             startSpeechProbe(test)
@@ -3162,6 +3167,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw DesktopError(message: "会议服务响应无效。") }
         guard (200...299).contains(http.statusCode) else {
+            // Renewal must distinguish a denied lease from a transient failure.
+            if speech && path.hasSuffix("/speech-session/lease") {
+                throw HTTPFailure(status: http.statusCode)
+            }
             if owner || speech, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let message = error["error"] as? String { throw DesktopError(message: message) }
             throw HTTPFailure(status: http.statusCode, body: data)
@@ -3294,10 +3303,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     private func renewSpeechLease(meeting: String, epoch: String, kind: String, sources: [AudioSourceKind]) {
         speechLeaseTask?.cancel()
+        recheckSpeechLease = { [weak self] in
+            guard let self, self.activeMeeting == meeting, self.activeEpoch == epoch, !self.closing else { return }
+            self.renewSpeechLease(meeting: meeting, epoch: epoch, kind: kind, sources: sources)
+        }
         speechLeaseTask = Task { [weak self] in
             var consecutiveFailures = 0
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, self.activeMeeting == meeting, self.activeEpoch == epoch else { return }
                 let issuedAt = ContinuousClock.now
                 do {
@@ -3314,19 +3326,24 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                     } else { self.fileLease?.renew(seconds: remaining) }
                 } catch {
                     guard !Task.isCancelled, self.activeEpoch == epoch else { return }
+                    if let failure = error as? HTTPFailure, [401, 403, 404, 409].contains(failure.status) {
+                        self.revokeSpeech()
+                        return
+                    }
                     consecutiveFailures += 1
                     if consecutiveFailures >= 3 {
                         self.revokeSpeech()
                         return
                     }
                     // A transient local-server or network delay must not abort a long import.
-                    continue
                 }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
     }
 
     private func revokeSpeech() {
+        recheckSpeechLease = nil
         speechLeaseTask?.cancel(); speechLeaseTask = nil
         if let activeEpoch, activeInput == "live" {
             sendHelper(["command": "speech_revoke", "capture_epoch": activeEpoch])

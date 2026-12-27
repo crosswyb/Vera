@@ -2461,6 +2461,13 @@ private final class FixtureBatchOutboxProtocol: URLProtocol, @unchecked Sendable
             return Self.mode
         }
 
+        if path.hasSuffix("/speech-session/lease"), case .legacyStatus(let code) = curMode {
+            let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"error":"fixture lease ended"}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         if path.hasSuffix("/audio-events/batch") {
             let parsed = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any]
             let events = (parsed?["events"] as? [[String: Any]]) ?? []
@@ -2668,6 +2675,20 @@ extension DesktopController {
             }
             return manifest
         }
+
+        // A settings conflict is terminal on the first reply, even with a JSON error body.
+        let speechHost = makeHost()
+        speechHost.activeMeeting = "m-lease"
+        speechHost.activeEpoch = "epoch"
+        speechHost.activeInput = "audio_file"
+        let lease = SpeechLease(seconds: 30)
+        speechHost.fileLease = lease
+        FixtureBatchOutboxProtocol.reset(.legacyStatus(409))
+        speechHost.renewSpeechLease(meeting: "m-lease", epoch: "epoch", kind: "file", sources: [.file])
+        speechHost.recheckSpeechLease?()
+        await speechHost.speechLeaseTask?.value
+        precondition(!lease.isValid && speechHost.recheckSpeechLease == nil)
+        precondition(FixtureBatchOutboxProtocol.snapshot().paths == ["/live/v2/meetings/m-lease/speech-session/lease"])
 
         // 1. 200-event batch replay collapses 200 RTTs into 4 batch RTTs (64+64+64+8)
         let dir200 = root.appendingPathComponent("batch-200", isDirectory: true)
