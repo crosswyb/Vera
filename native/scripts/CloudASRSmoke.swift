@@ -186,7 +186,11 @@ struct CloudASRSmoke {
     private static func unevenPCMBlocks() throws {
         let lengths = [6413, 341, 6658, 1108, 8192, 12, 799, 1, 341]
         let total = lengths.reduce(0, +)
-        let signal = (0..<total).map { Int16(($0 * 937 + 751) % 60000 - 30000) }
+        var signal = [Int16](repeating: 0, count: total)
+        for index in signal.indices {
+            let phase = (index * 937 + 751) % 60_000
+            signal[index] = Int16(phase - 30_000)
+        }
         for rate in [16_000, 8_000, 22_050, 44_100, 48_000, 96_000] {
             let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
             let pcm = SpeechPCM()
