@@ -48,6 +48,10 @@ enum QwenTempWAV {
     }
 
     static func withTempWAV<T>(_ samples: [Int16], body: (URL) async throws -> T) async throws -> T {
+        try await withTempWAVs([samples]) { urls in try await body(urls[0]) }
+    }
+
+    static func withTempWAVs<T>(_ sampleChunks: [[Int16]], body: ([URL]) async throws -> T) async throws -> T {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(
             "zsjh-qwen-slices-\(ProcessInfo.processInfo.processIdentifier)",
@@ -57,11 +61,22 @@ enum QwenTempWAV {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         _ = Darwin.chmod(dir.path, 0o700)
-        let fileURL = dir.appendingPathComponent("slice-\(UUID().uuidString).wav", isDirectory: false)
-        let wavData = SpeechPCM.wav(samples)
-        try writeExclusive0600(wavData, to: fileURL)
-        defer { try? fm.removeItem(at: fileURL) }
-        return try await body(fileURL)
+        var createdURLs: [URL] = []
+        createdURLs.reserveCapacity(sampleChunks.count)
+        defer {
+            for url in createdURLs {
+                try? fm.removeItem(at: url)
+            }
+        }
+        for samples in sampleChunks {
+            try Task.checkCancellation()
+            let fileURL = dir.appendingPathComponent("slice-\(UUID().uuidString).wav", isDirectory: false)
+            let wavData = SpeechPCM.wav(samples)
+            try writeExclusive0600(wavData, to: fileURL)
+            createdURLs.append(fileURL)
+        }
+        try Task.checkCancellation()
+        return try await body(createdURLs)
     }
 }
 
@@ -311,8 +326,11 @@ public final class FileTranscription {
     private var analyzer: SpeechAnalyzer?
     private var cloud: CloudFileRecognition?
     private var qwenTask: Task<QwenTranscribeResponse, Error>?
+    private var qwenBatchTask: Task<[QwenTranscribeResponse], Error>?
     private let qwenClient: QwenASRClient
     private let qwenInstalledOverride: Bool?
+    private let qwenBatchSizeOverride: Int?
+    private let qwenBatchOverride: (([QwenTranscribeRequest], Int) async throws -> [QwenTranscribeResponse])?
     private let decoderOpener: DecoderOpener
     private var running = false
     private var cancelled = false
@@ -320,6 +338,8 @@ public final class FileTranscription {
     private var cloudRetryDelay: (@Sendable (Int) -> Duration)?
     internal private(set) var lastResumeUsedTimeRange = false
     internal private(set) var lastResumeFellBackToFullDecode = false
+    internal private(set) var lastQwenBatchCallCount = 0
+    internal private(set) var lastQwenBatchFallbackCount = 0
 
     private static func defaultDecoderOpener(_ asset: AVURLAsset, _ format: AVAudioFormat?, _ range: CMTimeRange?) async throws -> FileAudioDecoder {
         try await FileAudioDecoder.open(asset, format: format, range: range)
@@ -328,6 +348,8 @@ public final class FileTranscription {
     public init() {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
+        self.qwenBatchSizeOverride = nil
+        self.qwenBatchOverride = nil
         self.decoderOpener = Self.defaultDecoderOpener
     }
 
@@ -336,6 +358,8 @@ public final class FileTranscription {
          decoderOpener: DecoderOpener? = nil) {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
+        self.qwenBatchSizeOverride = nil
+        self.qwenBatchOverride = nil
         self.decoderOpener = decoderOpener ?? Self.defaultDecoderOpener
         self.cloudTransport = cloudTransport
         self.cloudRetryDelay = cloudRetryDelay
@@ -343,15 +367,20 @@ public final class FileTranscription {
 
     init(qwenClient: QwenASRClient,
          qwenInstalledOverride: Bool? = nil,
-         decoderOpener: DecoderOpener? = nil) {
+         decoderOpener: DecoderOpener? = nil,
+         qwenBatchSizeOverride: Int? = nil,
+         qwenBatchOverride: (([QwenTranscribeRequest], Int) async throws -> [QwenTranscribeResponse])? = nil) {
         self.qwenClient = qwenClient
         self.qwenInstalledOverride = qwenInstalledOverride
+        self.qwenBatchSizeOverride = qwenBatchSizeOverride
+        self.qwenBatchOverride = qwenBatchOverride
         self.decoderOpener = decoderOpener ?? Self.defaultDecoderOpener
     }
 
     public func cancel() async {
         cancelled = true
         qwenTask?.cancel()
+        qwenBatchTask?.cancel()
         cloud?.cancel()
         await analyzer?.cancelAndFinishNow()
     }
@@ -366,6 +395,28 @@ public final class FileTranscription {
         qwenTask = task
         defer {
             if qwenTask == task { qwenTask = nil }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func transcribeBatchWithQwen(_ requests: [QwenTranscribeRequest], batchSize: Int) async throws -> [QwenTranscribeResponse] {
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        let client = qwenClient
+        let overrideFn = qwenBatchOverride
+        let task = Task {
+            if let overrideFn {
+                return try await overrideFn(requests, batchSize)
+            }
+            return try await client.transcribeBatch(requests, batchSize: batchSize)
+        }
+        qwenBatchTask = task
+        defer {
+            if qwenBatchTask == task { qwenBatchTask = nil }
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -807,6 +858,8 @@ public final class FileTranscription {
             var remaining = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
             var count = 0
             while !remaining.isEmpty {
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
                 let part = String(remaining.prefix(4500))
                 remaining.removeFirst(part.count)
                 count += 1
@@ -818,6 +871,8 @@ public final class FileTranscription {
                 result.audioEndMS = window.upperBound
                 try await onEvent?(result)
             }
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
             var progress = event("import.progress")
             progress.audioEndMS = window.upperBound
             try await onEvent?(progress)
@@ -830,42 +885,40 @@ public final class FileTranscription {
         let durationFrames = Int((Double(info.durationMS) * Double(SpeechPCM.rate) / 1000).rounded())
         let expectedFrames = max(0, durationFrames - startFrame)
         var publishedMS = requestedStartMS
-        var emittedAnyChunk = false
+        var startedQwenWork = false
+        lastQwenBatchCallCount = 0
+        lastQwenBatchFallbackCount = 0
+
+        let batchSize = max(
+            1,
+            min(
+                qwenBatchSizeOverride ?? QwenASRClient.resolvedOfflineBatchSize(),
+                QwenASRClient.maxOfflineBatchSize
+            )
+        )
+
+        struct PendingQwenChunk {
+            let samples: [Int16]
+            let startMS: Int
+            let endMS: Int
+            let isSilent: Bool
+        }
+        var pendingBatch: [PendingQwenChunk] = []
+        pendingBatch.reserveCapacity(batchSize)
 
         func publishProgress(_ offset: Int) async throws {
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
             var progress = event("import.progress")
             progress.audioEndMS = offset
             try await onEvent?(progress)
             publishedMS = offset
         }
 
-        func processChunk(_ samples: [Int16], endFrame: Int, isLast: Bool) async throws {
+        func emitChunkOutput(_ item: PendingQwenChunk, rawText: String) async throws {
             try Task.checkCancellation()
             guard !cancelled else { throw CancellationError() }
-            let absoluteEndFrame = startFrame + endFrame
-            guard Self.milliseconds(absoluteEndFrame) <= info.durationMS + 250 else {
-                throw CloudSpeechError.invalidAudio
-            }
-            emittedAnyChunk = true
-            let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
-            let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
-            let isSilent = samples.allSatisfy { abs(Int($0)) < 24 }
-            let rawText: String
-            if isSilent {
-                rawText = ""
-            } else {
-                rawText = try await QwenTempWAV.withTempWAV(samples) { wavURL in
-                    let req = QwenTranscribeRequest(
-                        audioURL: wavURL,
-                        hotwords: config.hotwords,
-                        priority: .fileChunk,
-                        timeoutSeconds: 90.0
-                    )
-                    return try await self.transcribeWithQwen(req).text
-                }
-            }
-            try Task.checkCancellation()
-            guard !cancelled else { throw CancellationError() }
+            startedQwenWork = true
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 for index in stride(from: 0, to: trimmed.unicodeScalars.count, by: 4500) {
@@ -873,16 +926,112 @@ public final class FileTranscription {
                     guard !cancelled else { throw CancellationError() }
                     let part = trimmed.unicodeScalars.dropFirst(index).prefix(4500)
                     var result = event("transcript.final")
-                    result.segmentID = "chunk-\(start)-\(index / 4500)"
+                    result.segmentID = "chunk-\(item.startMS)-\(index / 4500)"
                     result.revision = max(1, revision)
                     result.text = String(String.UnicodeScalarView(part))
-                    result.audioStartMS = start
-                    result.audioEndMS = max(start, end)
+                    result.audioStartMS = item.startMS
+                    result.audioEndMS = max(item.startMS, item.endMS)
                     try await onEvent?(result)
                 }
             }
-            if end < info.durationMS {
-                try await publishProgress(end)
+            if item.endMS < info.durationMS {
+                try await publishProgress(item.endMS)
+            }
+        }
+
+        func flushPendingBatch() async throws {
+            guard !pendingBatch.isEmpty else { return }
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            // A worker or filesystem failure is not a seek failure. Never replay
+            // the entire file after an attempted batch, even before its first event.
+            startedQwenWork = true
+            let batch = pendingBatch
+            pendingBatch.removeAll(keepingCapacity: true)
+
+            let speechIndices = batch.indices.filter { !batch[$0].isSilent }
+            var texts = Array(repeating: "", count: batch.count)
+
+            if speechIndices.count == 1 || batchSize <= 1 {
+                for idx in speechIndices {
+                    try Task.checkCancellation()
+                    guard !cancelled else { throw CancellationError() }
+                    texts[idx] = try await QwenTempWAV.withTempWAV(batch[idx].samples) { wavURL in
+                        let req = QwenTranscribeRequest(
+                            audioURL: wavURL,
+                            hotwords: config.hotwords,
+                            priority: .fileChunk,
+                            timeoutSeconds: 90.0
+                        )
+                        return try await self.transcribeWithQwen(req).text
+                    }
+                }
+            } else if speechIndices.count >= 2 {
+                let speechChunks = speechIndices.map { batch[$0].samples }
+                try await QwenTempWAV.withTempWAVs(speechChunks) { wavURLs in
+                    let requests = wavURLs.map { wavURL in
+                        QwenTranscribeRequest(
+                            audioURL: wavURL,
+                            hotwords: config.hotwords,
+                            priority: .fileChunk,
+                            timeoutSeconds: 90.0
+                        )
+                    }
+                    do {
+                        lastQwenBatchCallCount += 1
+                        let responses = try await self.transcribeBatchWithQwen(requests, batchSize: batchSize)
+                        guard responses.count == speechIndices.count else {
+                            throw QwenASRError.invalidProtocolResponse
+                        }
+                        for (pos, idx) in speechIndices.enumerated() {
+                            texts[idx] = responses[pos].text
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let error as QwenASRError where !error.permitsSingleFallback {
+                        throw error
+                    } catch {
+                        try Task.checkCancellation()
+                        guard !cancelled else { throw CancellationError() }
+                        // The client owns production fallback, including malformed batch responses.
+                        // Retrying its final error would replay an already attempted single.
+                        guard qwenBatchOverride != nil else { throw error }
+                        lastQwenBatchFallbackCount += 1
+                        for (pos, idx) in speechIndices.enumerated() {
+                            try Task.checkCancellation()
+                            guard !cancelled else { throw CancellationError() }
+                            texts[idx] = try await self.transcribeWithQwen(requests[pos]).text
+                        }
+                    }
+                }
+            }
+
+            // Emit transcripts and progress checkpoints in strict chunk index order.
+            for (i, item) in batch.enumerated() {
+                try await emitChunkOutput(item, rawText: texts[i])
+            }
+        }
+
+        func enqueueChunk(_ samples: [Int16], endFrame: Int, isLast: Bool) async throws {
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            let absoluteEndFrame = startFrame + endFrame
+            guard Self.milliseconds(absoluteEndFrame) <= info.durationMS + 250 else {
+                throw CloudSpeechError.invalidAudio
+            }
+            let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
+            let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
+            let isSilent = samples.allSatisfy { abs(Int($0)) < 24 }
+            let item = PendingQwenChunk(samples: samples, startMS: start, endMS: end, isSilent: isSilent)
+
+            if isSilent && pendingBatch.isEmpty {
+                try await emitChunkOutput(item, rawText: "")
+                return
+            }
+            pendingBatch.append(item)
+            let pendingSpeechCount = pendingBatch.reduce(0) { $0 + ($1.isSilent ? 0 : 1) }
+            if pendingSpeechCount >= batchSize || pendingBatch.count >= batchSize * 2 {
+                try await flushPendingBatch()
             }
         }
 
@@ -905,7 +1054,7 @@ public final class FileTranscription {
                 }
                 chunker.append(input)
                 while let chunk = chunker.popChunkIfReady(expectedTotalFrames: expectedFrames) {
-                    try await processChunk(chunk, endFrame: chunker.sentFrames, isLast: false)
+                    try await enqueueChunk(chunk, endFrame: chunker.sentFrames, isLast: false)
                 }
             }
 
@@ -939,9 +1088,10 @@ public final class FileTranscription {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if emittedAnyChunk || cancelled || Task.isCancelled {
+                if startedQwenWork || cancelled || Task.isCancelled || error is QwenASRError {
                     throw error
                 }
+                pendingBatch.removeAll(keepingCapacity: true)
                 lastResumeUsedTimeRange = false
                 lastResumeFellBackToFullDecode = true
                 let fallback = try await decoderOpener(asset, nil, nil)
@@ -960,8 +1110,9 @@ public final class FileTranscription {
             let isLast = idx == qwenPass.tailChunks.count - 1
             let remainingAfter = qwenPass.tailChunks.dropFirst(idx + 1).reduce(0) { $0 + $1.count }
             let chunkEndFrame = qwenPass.sentFrames - remainingAfter
-            try await processChunk(chunk, endFrame: chunkEndFrame, isLast: isLast)
+            try await enqueueChunk(chunk, endFrame: chunkEndFrame, isLast: isLast)
         }
+        try await flushPendingBatch()
         try Task.checkCancellation()
         guard !cancelled else { throw CancellationError() }
         if publishedMS < info.durationMS {

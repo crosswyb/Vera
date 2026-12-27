@@ -2,6 +2,20 @@ import Darwin
 import Foundation
 import MLX
 
+struct WorkerBatchItemRequest: Decodable {
+    let audioPath: String
+    let startMS: Int?
+    let endMS: Int?
+    let language: String?
+
+    enum CodingKeys: String, CodingKey {
+        case audioPath = "audio_path"
+        case startMS = "start_ms"
+        case endMS = "end_ms"
+        case language
+    }
+}
+
 struct WorkerRequest: Decodable {
     let id: String?
     let op: String
@@ -9,10 +23,23 @@ struct WorkerRequest: Decodable {
     let audioPath: String?
     let startMS: Int?
     let endMS: Int?
+    let items: [WorkerBatchItemRequest]?
+    let batchSize: Int?
     let hotwords: [String]?
     let language: String?
     let chunkDuration: Float?
     let maxTokens: Int?
+
+    var resolvedChunkDuration: Float { max(10, min(chunkDuration ?? 30, 35)) }
+    var resolvedMaxTokens: Int { max(32, min(maxTokens ?? 1024, 4096)) }
+    var resolvedHotwords: [String] { Array((hotwords ?? []).prefix(40)) }
+    var resolvedLanguage: String? { Self.resolveLanguage(language) }
+
+    static func resolveLanguage(_ language: String?) -> String? {
+        guard let value = language?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty, value.lowercased() != "auto" else { return nil }
+        return value
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -21,10 +48,24 @@ struct WorkerRequest: Decodable {
         case audioPath = "audio_path"
         case startMS = "start_ms"
         case endMS = "end_ms"
+        case items
+        case batchSize = "batch_size"
         case hotwords
         case language
         case chunkDuration = "chunk_duration"
         case maxTokens = "max_tokens"
+    }
+}
+
+struct WorkerBatchItemResponse: Encodable {
+    let text: String
+    let language: String?
+    let audioMS: Int
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case language
+        case audioMS = "audio_ms"
     }
 }
 
@@ -33,6 +74,7 @@ struct WorkerResponse: Encodable {
     let ok: Bool
     var text: String? = nil
     var language: String? = nil
+    var results: [WorkerBatchItemResponse]? = nil
     var status: String? = nil
     var loaded: Bool? = nil
     var elapsedMS: Int? = nil
@@ -42,7 +84,7 @@ struct WorkerResponse: Encodable {
     var error: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, ok, text, language, status, loaded, error
+        case id, ok, text, language, results, status, loaded, error
         case elapsedMS = "elapsed_ms"
         case audioMS = "audio_ms"
         case peakMemoryMB = "peak_memory_mb"
@@ -56,6 +98,12 @@ final class QwenASRWorker {
     /// Minimum RMS + peak gate to avoid LLM hallucination on pure digital silence.
     private static let silenceRMSFloor: Float = 0.00035
     private static let silencePeakFloor: Float = 0.0025
+    /// Hard cap on IPC batch item count so oversized requests cannot load unbounded audio into RAM.
+    private static let maxBatchItems = Qwen3ASRModel.maxOfflineBatchSize
+
+    private static func isSilent(_ slice: LoadedAudioSlice) -> Bool {
+        slice.samples.isEmpty || (slice.rms < silenceRMSFloor && slice.peak < silencePeakFloor)
+    }
 
     func handle(_ request: WorkerRequest) async -> (response: WorkerResponse, shouldExit: Bool) {
         let started = ContinuousClock.now
@@ -114,7 +162,7 @@ final class QwenASRWorker {
                     startMS: request.startMS,
                     endMS: request.endMS
                 )
-                if slice.samples.isEmpty || (slice.rms < Self.silenceRMSFloor && slice.peak < Self.silencePeakFloor) {
+                if Self.isSilent(slice) {
                     return (
                         WorkerResponse(
                             id: request.id,
@@ -128,22 +176,12 @@ final class QwenASRWorker {
                         false
                     )
                 }
-                let chunkSec = max(10.0, min(request.chunkDuration ?? 30.0, 35.0))
-                let maxTokens = max(32, min(request.maxTokens ?? 1024, 4096))
-                let hotwords = Array((request.hotwords ?? []).prefix(40))
-                let language: String? = {
-                    guard let lang = request.language?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !lang.isEmpty, lang.lowercased() != "auto" else {
-                        return nil
-                    }
-                    return lang
-                }()
                 let output = model.transcribe(
                     samples: slice.samples,
-                    hotwords: hotwords,
-                    language: language,
-                    chunkDuration: chunkSec,
-                    maxTokensPerChunk: maxTokens
+                    hotwords: request.resolvedHotwords,
+                    language: request.resolvedLanguage,
+                    chunkDuration: request.resolvedChunkDuration,
+                    maxTokensPerChunk: request.resolvedMaxTokens
                 )
                 // Keep the bounded (<=256 MB) Metal buffer pool warm across short live
                 // utterances; flush only after long offline file chunks (>20s).
@@ -165,6 +203,108 @@ final class QwenASRWorker {
             } catch {
                 Memory.clearCache()
                 return (Self.fail(id: request.id, code: "transcribe_failed", message: error.localizedDescription), false)
+            }
+
+        case "transcribe_batch":
+            guard let rawDir = request.modelDir ?? loadedModelPath, !rawDir.isEmpty else {
+                return (Self.fail(id: request.id, code: "missing_model_dir", message: "model_dir is required."), false)
+            }
+            guard let items = request.items, !items.isEmpty else {
+                return (Self.fail(id: request.id, code: "missing_items", message: "items is required."), false)
+            }
+            guard items.count <= Self.maxBatchItems else {
+                return (Self.fail(
+                    id: request.id,
+                    code: "batch_too_large",
+                    message: "Batch item count \(items.count) exceeds maximum allowed \(Self.maxBatchItems)."
+                ), false)
+            }
+            do {
+                defer { Memory.clearCache() }
+                let model = try ensureLoaded(modelDir: rawDir)
+                let chunkSec = request.resolvedChunkDuration
+                let maxTokens = request.resolvedMaxTokens
+                let hotwords = request.resolvedHotwords
+                let language = request.resolvedLanguage
+                let effectiveBatch = max(1, min(
+                    request.batchSize ?? Qwen3ASRModel.resolveOfflineBatchSize(),
+                    Qwen3ASRModel.maxOfflineBatchSize
+                ))
+                var outputs = Array<WorkerBatchItemResponse?>(repeating: nil, count: items.count)
+                var totalAudioMS = 0
+
+                // Bound decoded PCM even for IPC callers that submit more than one batch.
+                for start in stride(from: 0, to: items.count, by: effectiveBatch) {
+                    var pending: [(index: Int, slice: LoadedAudioSlice)] = []
+                    for idx in start..<min(start + effectiveBatch, items.count) {
+                        let item = items[idx]
+                        guard !item.audioPath.isEmpty else {
+                            return (Self.fail(id: request.id, code: "missing_audio_path", message: "audio_path is required for batch item \(idx)."), false)
+                        }
+                        let slice = try await AudioLoader.loadMono16k(
+                            url: URL(fileURLWithPath: item.audioPath),
+                            startMS: item.startMS,
+                            endMS: item.endMS
+                        )
+                        totalAudioMS += slice.durationMS
+                        let rawLanguage = item.language ?? request.language
+                        let itemLanguage = WorkerRequest.resolveLanguage(rawLanguage)
+                        if Self.isSilent(slice) {
+                            // The single-item API echoes the original spelling on silence.
+                            outputs[idx] = WorkerBatchItemResponse(
+                                text: "", language: rawLanguage ?? "Chinese", audioMS: slice.durationMS
+                            )
+                        } else if Float(slice.samples.count) / Float(model.sampleRate) > chunkSec ||
+                            (itemLanguage != language && model.normalizeLanguageName(itemLanguage) != model.normalizeLanguageName(language)) {
+                            // Release long recordings promptly and preserve case-sensitive
+                            // unknown language names that cannot share a forced prompt.
+                            let output = model.transcribe(
+                                samples: slice.samples, hotwords: hotwords, language: itemLanguage,
+                                chunkDuration: chunkSec, maxTokensPerChunk: maxTokens
+                            )
+                            outputs[idx] = WorkerBatchItemResponse(
+                                text: output.text, language: output.language, audioMS: slice.durationMS
+                            )
+                            Memory.clearCache()
+                        } else {
+                            pending.append((idx, slice))
+                        }
+                    }
+                    guard !pending.isEmpty else { continue }
+                    let batchResults = model.transcribeBatch(
+                        chunks: pending.map { $0.slice.samples },
+                        hotwords: hotwords,
+                        language: language,
+                        chunkDuration: chunkSec,
+                        maxTokensPerChunk: maxTokens,
+                        maxBatchSize: effectiveBatch
+                    )
+                    guard batchResults.count == pending.count else {
+                        return (Self.fail(id: request.id, code: "batch_count_mismatch", message: "Batch output count mismatch."), false)
+                    }
+                    for (item, result) in zip(pending, batchResults) {
+                        outputs[item.index] = WorkerBatchItemResponse(
+                            text: result.text, language: result.language, audioMS: item.slice.durationMS
+                        )
+                    }
+                }
+                let resolved = outputs.compactMap { $0 }
+                guard resolved.count == items.count else {
+                    return (Self.fail(id: request.id, code: "batch_incomplete", message: "Incomplete batch outputs."), false)
+                }
+                return (
+                    WorkerResponse(
+                        id: request.id,
+                        ok: true,
+                        results: resolved,
+                        elapsedMS: Self.elapsedMS(since: started),
+                        audioMS: totalAudioMS,
+                        peakMemoryMB: Self.peakMemoryMB()
+                    ),
+                    false
+                )
+            } catch {
+                return (Self.fail(id: request.id, code: "transcribe_batch_failed", message: error.localizedDescription), false)
             }
 
         case "shutdown":

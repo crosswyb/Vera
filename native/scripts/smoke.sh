@@ -17,6 +17,10 @@ vera_build_cached_bin "NativePerfR4QwenMLXSmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/NativePerfR4QwenMLXSmoke.swift"
 "$VERA_CACHED_BIN"
 
+vera_build_cached_bin "NativePerfR7QwenBatchSmoke" 1 "" "" \
+  --compile "$task_native_dir/scripts/NativePerfR7QwenBatchSmoke.swift"
+"$VERA_CACHED_BIN"
+
 vera_build_cached_bin "NativePerfR4SpeakerSmoke" 1 "" "" \
   --compile "$task_native_dir/scripts/NativePerfR4SpeakerSmoke.swift"
 "$VERA_CACHED_BIN"

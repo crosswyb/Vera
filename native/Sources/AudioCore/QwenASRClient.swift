@@ -22,6 +22,15 @@ public enum QwenASRError: LocalizedError, Equatable, Sendable {
     case workerError(code: String, message: String)
     case invalidProtocolResponse
 
+    var permitsSingleFallback: Bool {
+        switch self {
+        case .timedOut, .processExited, .workerError, .invalidProtocolResponse:
+            return true
+        case .binaryNotFound, .modelNotInstalled, .skippedBackpressure, .cancelled, .memoryPressureDegraded:
+            return false
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .binaryNotFound:
@@ -81,6 +90,19 @@ public struct QwenTranscribeRequest: Sendable {
         self.priority = priority
         self.timeoutSeconds = timeoutSeconds
     }
+
+    private var batchLanguage: String? {
+        language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Inference options must agree. Each row keeps its original language
+    /// spelling for silence, and reference text is applied locally.
+    fileprivate func canShareBatch(with other: Self) -> Bool {
+        priority != .liveRefinement && priority == other.priority &&
+            batchLanguage == other.batchLanguage && hotwords.prefix(40) == other.hotwords.prefix(40) &&
+            chunkDuration == other.chunkDuration && maxTokens == other.maxTokens &&
+            timeoutSeconds == other.timeoutSeconds
+    }
 }
 
 public struct QwenTranscribeResponse: Sendable, Equatable {
@@ -99,6 +121,13 @@ public struct QwenTranscribeResponse: Sendable, Equatable {
     }
 }
 
+private struct QwenIPCBatchItem: Encodable {
+    let audio_path: String
+    let start_ms: Int?
+    let end_ms: Int?
+    let language: String?
+}
+
 private struct QwenIPCRequest: Encodable {
     let id: String
     let op: String
@@ -106,10 +135,18 @@ private struct QwenIPCRequest: Encodable {
     var audio_path: String?
     var start_ms: Int?
     var end_ms: Int?
+    var items: [QwenIPCBatchItem]?
+    var batch_size: Int?
     var hotwords: [String]?
     var language: String?
     var chunk_duration: Float?
     var max_tokens: Int?
+}
+
+private struct QwenIPCBatchItemResponse: Decodable, Sendable {
+    let text: String
+    let language: String?
+    let audio_ms: Int?
 }
 
 private struct QwenIPCResponse: Decodable, Sendable {
@@ -117,6 +154,7 @@ private struct QwenIPCResponse: Decodable, Sendable {
     let ok: Bool
     let text: String?
     let language: String?
+    let results: [QwenIPCBatchItemResponse]?
     let status: String?
     let loaded: Bool?
     let elapsed_ms: Int?
@@ -128,13 +166,47 @@ private struct QwenIPCResponse: Decodable, Sendable {
 
 public actor QwenASRClient {
     public static let shared = QwenASRClient()
+    public static let defaultOfflineBatchSize = 4
+    public static let maxOfflineBatchSize = 4
+
+    public nonisolated static func resolvedOfflineBatchSize(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        guard let raw = environment["VERA_QWEN_BATCH_SIZE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw) else {
+            return defaultOfflineBatchSize
+        }
+        return max(1, min(parsed, maxOfflineBatchSize))
+    }
+
+    private enum QueuedPayload {
+        case single(
+            request: QwenTranscribeRequest,
+            continuation: CheckedContinuation<QwenTranscribeResponse, Error>
+        )
+        case batch(
+            requests: [QwenTranscribeRequest],
+            batchSize: Int,
+            continuation: CheckedContinuation<[QwenTranscribeResponse], Error>
+        )
+    }
 
     private struct QueuedJob {
         let id: UUID
         let sequence: UInt64
-        let request: QwenTranscribeRequest
+        let priority: QwenTaskPriority
         let modelDirectory: URL?
-        let continuation: CheckedContinuation<QwenTranscribeResponse, Error>
+        let payload: QueuedPayload
+
+        func fail(with error: Error) {
+            switch payload {
+            case let .single(_, continuation):
+                continuation.resume(throwing: error)
+            case let .batch(_, _, continuation):
+                continuation.resume(throwing: error)
+            }
+        }
     }
 
     private final class ActiveProcess: @unchecked Sendable {
@@ -142,6 +214,7 @@ public actor QwenASRClient {
         let stdinHandle: FileHandle
         let stdoutHandle: FileHandle
         var warmedModelPath: String?
+        var supportsBatch = true
         var readCarryover = Data()
 
         init(process: Process, stdinHandle: FileHandle, stdoutHandle: FileHandle) {
@@ -179,7 +252,7 @@ public actor QwenASRClient {
     private var nextSequence: UInt64 = 0
     private var isProcessing = false
     private var activeJobID: UUID?
-    private var activeJobCancelled = false
+    private var activeJobFailure: QwenASRError?
     private var activeProcess: ActiveProcess?
     private var idleTimerTask: Task<Void, Never>?
     private var keepAliveLeases: Set<UUID> = []
@@ -197,7 +270,7 @@ public actor QwenASRClient {
     }
 
     public var pendingLiveCount: Int {
-        queue.filter { $0.request.priority == .liveRefinement }.count
+        queue.filter { $0.priority == .liveRefinement }.count
     }
 
     public var queuedJobCount: Int {
@@ -280,10 +353,10 @@ public actor QwenASRClient {
                     return
                 }
                 if request.priority == .liveRefinement {
-                    let liveQueued = queue.enumerated().filter { $0.element.request.priority == .liveRefinement }
+                    let liveQueued = queue.enumerated().filter { $0.element.priority == .liveRefinement }
                     if liveQueued.count >= maxLiveBacklog, let oldest = liveQueued.first {
                         let evicted = queue.remove(at: oldest.offset)
-                        evicted.continuation.resume(throwing: QwenASRError.skippedBackpressure)
+                        evicted.fail(with: QwenASRError.skippedBackpressure)
                     }
                 }
                 nextSequence &+= 1
@@ -291,14 +364,104 @@ public actor QwenASRClient {
                 let job = QueuedJob(
                     id: jobID,
                     sequence: seq,
-                    request: request,
+                    priority: request.priority,
                     modelDirectory: modelDirectory,
-                    continuation: continuation
+                    payload: .single(request: request, continuation: continuation)
                 )
                 queue.append(job)
                 queue.sort { a, b in
-                    if a.request.priority != b.request.priority {
-                        return a.request.priority > b.request.priority
+                    if a.priority != b.priority {
+                        return a.priority > b.priority
+                    }
+                    return a.sequence < b.sequence
+                }
+                Task { await self.processNextIfNeeded() }
+            }
+        } onCancel: {
+            Task { await self.cancelQueuedJob(id: jobID) }
+        }
+    }
+
+    /// Submit bounded runs of compatible offline requests in order. Only the failed
+    /// group is retried as singles when a worker cannot handle a batch.
+    public func transcribeBatch(
+        _ requests: [QwenTranscribeRequest],
+        modelDirectory: URL? = nil,
+        batchSize: Int? = nil
+    ) async throws -> [QwenTranscribeResponse] {
+        guard !requests.isEmpty else { return [] }
+        let effectiveBatchSize = max(
+            1,
+            min(batchSize ?? Self.resolvedOfflineBatchSize(), Self.maxOfflineBatchSize)
+        )
+        var results: [QwenTranscribeResponse] = []
+        results.reserveCapacity(requests.count)
+        while results.count < requests.count {
+            try Task.checkCancellation()
+            let start = results.count
+            var end = start + 1
+            while end < requests.count, end - start < effectiveBatchSize,
+                  requests[start].canShareBatch(with: requests[end]) {
+                end += 1
+            }
+            if end - start > 1 && activeProcess?.supportsBatch != false {
+                do {
+                    let group = try await transcribeBatchOnce(
+                        Array(requests[start..<end]), batchSize: effectiveBatchSize, modelDirectory: modelDirectory
+                    )
+                    results.append(contentsOf: group)
+                    continue
+                } catch is CancellationError {
+                    throw QwenASRError.cancelled
+                } catch let error as QwenASRError where !error.permitsSingleFallback {
+                    throw error
+                } catch {
+                    try Task.checkCancellation()
+                }
+            }
+            for request in requests[start..<end] {
+                try Task.checkCancellation()
+                results.append(try await transcribe(request, modelDirectory: modelDirectory))
+            }
+        }
+        return results
+    }
+
+    /// A single IPC attempt. Parity checks must never silently switch to singles.
+    func transcribeBatchOnce(
+        _ requests: [QwenTranscribeRequest],
+        batchSize: Int,
+        modelDirectory: URL? = nil
+    ) async throws -> [QwenTranscribeResponse] {
+        guard let first = requests.first, requests.count >= 2,
+              requests.count <= batchSize, batchSize <= Self.maxOfflineBatchSize,
+              requests.dropFirst().allSatisfy({ first.canShareBatch(with: $0) }) else {
+            throw QwenASRError.invalidProtocolResponse
+        }
+        idleTimerTask?.cancel()
+        idleTimerTask = nil
+
+        let jobID = UUID()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[QwenTranscribeResponse], Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: QwenASRError.cancelled)
+                    return
+                }
+                nextSequence &+= 1
+                let seq = nextSequence
+                let job = QueuedJob(
+                    id: jobID,
+                    sequence: seq,
+                    priority: first.priority,
+                    modelDirectory: modelDirectory,
+                    payload: .batch(requests: requests, batchSize: batchSize, continuation: continuation)
+                )
+                queue.append(job)
+                queue.sort { a, b in
+                    if a.priority != b.priority {
+                        return a.priority > b.priority
                     }
                     return a.sequence < b.sequence
                 }
@@ -312,14 +475,14 @@ public actor QwenASRClient {
     /// Keep at most `maxTailItems` newest live refinement items so stopping a meeting finishes promptly.
     func trimLiveRefinements(maxTailItems: Int, before deadline: ContinuousClock.Instant? = nil) {
         guard !Task.isCancelled, deadline.map({ ContinuousClock.now < $0 }) ?? true else { return }
-        let liveItems = queue.filter { $0.request.priority == .liveRefinement }.sorted { $0.sequence < $1.sequence }
+        let liveItems = queue.filter { $0.priority == .liveRefinement }.sorted { $0.sequence < $1.sequence }
         if liveItems.count > maxTailItems {
             let dropCount = liveItems.count - maxTailItems
             let dropIDs = Set(liveItems.prefix(dropCount).map(\.id))
             var remaining: [QueuedJob] = []
             for job in queue {
                 if dropIDs.contains(job.id) {
-                    job.continuation.resume(throwing: QwenASRError.skippedBackpressure)
+                    job.fail(with: QwenASRError.skippedBackpressure)
                 } else {
                     remaining.append(job)
                 }
@@ -332,7 +495,7 @@ public actor QwenASRClient {
         trimLiveRefinements(maxTailItems: maxTailItems)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(max(0.2, timeoutSeconds) * 1000)))
         while !Task.isCancelled, ContinuousClock.now < deadline {
-            let hasLivePending = queue.contains { $0.request.priority == .liveRefinement }
+            let hasLivePending = queue.contains { $0.priority == .liveRefinement }
             if !hasLivePending && !isProcessing {
                 return
             }
@@ -349,10 +512,13 @@ public actor QwenASRClient {
     public func terminateImmediatelyForMemoryPressure() {
         idleTimerTask?.cancel()
         idleTimerTask = nil
+        if activeJobID != nil {
+            activeJobFailure = .memoryPressureDegraded
+        }
         let pending = queue
         queue.removeAll()
         for job in pending {
-            job.continuation.resume(throwing: QwenASRError.memoryPressureDegraded)
+            job.fail(with: QwenASRError.memoryPressureDegraded)
         }
         forceKillProcess()
     }
@@ -383,10 +549,10 @@ public actor QwenASRClient {
         let pending = queue
         queue.removeAll()
         for job in pending {
-            job.continuation.resume(throwing: QwenASRError.cancelled)
+            job.fail(with: QwenASRError.cancelled)
         }
-        if activeJobID != nil {
-            activeJobCancelled = true
+        if activeJobID != nil, activeJobFailure == nil {
+            activeJobFailure = .cancelled
         }
         guard let active = activeProcess else { return }
         activeProcess = nil
@@ -436,11 +602,11 @@ public actor QwenASRClient {
     private func cancelQueuedJob(id: UUID) {
         if let idx = queue.firstIndex(where: { $0.id == id }) {
             let job = queue.remove(at: idx)
-            job.continuation.resume(throwing: QwenASRError.cancelled)
+            job.fail(with: QwenASRError.cancelled)
             return
         }
-        if activeJobID == id {
-            activeJobCancelled = true
+        if activeJobID == id, activeJobFailure == nil {
+            activeJobFailure = .cancelled
             if keepAliveLeases.isEmpty && queue.isEmpty {
                 forceKillProcess()
             }
@@ -456,10 +622,10 @@ public actor QwenASRClient {
         isProcessing = true
         let job = queue.removeFirst()
         activeJobID = job.id
-        activeJobCancelled = false
+        activeJobFailure = nil
         defer {
             activeJobID = nil
-            activeJobCancelled = false
+            activeJobFailure = nil
             isProcessing = false
             if queue.isEmpty {
                 scheduleIdleTimerIfNeeded()
@@ -470,47 +636,107 @@ public actor QwenASRClient {
 
         do {
             let modelDir = try await resolveVerifiedModelDirectory(explicit: job.modelDirectory)
-            guard !activeJobCancelled else { throw QwenASRError.cancelled }
-            let ipcReq = QwenIPCRequest(
-                id: job.id.uuidString,
-                op: "transcribe",
-                model_dir: modelDir.path,
-                audio_path: job.request.audioURL.path,
-                start_ms: job.request.startMS,
-                end_ms: job.request.endMS,
-                hotwords: job.request.hotwords.isEmpty ? nil : Array(job.request.hotwords.prefix(40)),
-                language: job.request.language,
-                chunk_duration: job.request.chunkDuration,
-                max_tokens: job.request.maxTokens
-            )
-            let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: job.request.timeoutSeconds)
-            if activeJobCancelled {
-                throw QwenASRError.cancelled
-            }
-            guard resp.ok else {
-                throw QwenASRError.workerError(
-                    code: resp.error_code ?? "transcribe_failed",
-                    message: resp.error ?? "转写子进程返回错误"
+            if let activeJobFailure { throw activeJobFailure }
+            switch job.payload {
+            case let .single(request, continuation):
+                let ipcReq = QwenIPCRequest(
+                    id: job.id.uuidString,
+                    op: "transcribe",
+                    model_dir: modelDir.path,
+                    audio_path: request.audioURL.path,
+                    start_ms: request.startMS,
+                    end_ms: request.endMS,
+                    hotwords: request.hotwords.isEmpty ? nil : Array(request.hotwords.prefix(40)),
+                    language: request.language,
+                    chunk_duration: request.chunkDuration,
+                    max_tokens: request.maxTokens
                 )
+                let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: request.timeoutSeconds)
+                if let activeJobFailure { throw activeJobFailure }
+                guard resp.ok else {
+                    throw QwenASRError.workerError(
+                        code: resp.error_code ?? "transcribe_failed",
+                        message: resp.error ?? "转写子进程返回错误"
+                    )
+                }
+                guard let text = resp.text else { throw QwenASRError.invalidProtocolResponse }
+                activeProcess?.warmedModelPath = modelDir.path
+                let normalizedText = Self.normalizeTranscript(
+                    text,
+                    hotwords: request.hotwords,
+                    referenceText: request.referenceText
+                )
+                continuation.resume(returning: QwenTranscribeResponse(
+                    text: normalizedText,
+                    language: resp.language,
+                    elapsedMS: resp.elapsed_ms ?? 0,
+                    audioMS: resp.audio_ms ?? 0,
+                    peakMemoryMB: resp.peak_memory_mb ?? 0
+                ))
+
+            case let .batch(requests, batchSize, continuation):
+                guard let first = requests.first else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let batchItems = requests.map {
+                    QwenIPCBatchItem(
+                        audio_path: $0.audioURL.path,
+                        start_ms: $0.startMS,
+                        end_ms: $0.endMS,
+                        language: $0.language == first.language ? nil : $0.language
+                    )
+                }
+                let batchTimeout = max(
+                    first.timeoutSeconds,
+                    requests.reduce(0.0) { max($0, $1.timeoutSeconds) } * Double(requests.count)
+                )
+                let ipcReq = QwenIPCRequest(
+                    id: job.id.uuidString,
+                    op: "transcribe_batch",
+                    model_dir: modelDir.path,
+                    items: batchItems,
+                    batch_size: batchSize,
+                    hotwords: first.hotwords.isEmpty ? nil : Array(first.hotwords.prefix(40)),
+                    language: first.language,
+                    chunk_duration: first.chunkDuration,
+                    max_tokens: first.maxTokens
+                )
+                let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: batchTimeout)
+                if let activeJobFailure { throw activeJobFailure }
+                if !resp.ok && resp.error_code == "unknown_op" {
+                    // Cache the legacy worker's limitation only for this process.
+                    activeProcess?.supportsBatch = false
+                }
+                guard resp.ok, let rawResults = resp.results, rawResults.count == requests.count else {
+                    throw QwenASRError.workerError(
+                        code: resp.error_code ?? "transcribe_batch_failed",
+                        message: resp.error ?? "批量转写子进程返回错误"
+                    )
+                }
+                activeProcess?.warmedModelPath = modelDir.path
+                let elapsedMS = resp.elapsed_ms ?? 0
+                let peakMB = resp.peak_memory_mb ?? 0
+                let normalizedResponses = zip(requests, rawResults).map { req, item in
+                    QwenTranscribeResponse(
+                        text: Self.normalizeTranscript(
+                            item.text,
+                            hotwords: req.hotwords,
+                            referenceText: req.referenceText
+                        ),
+                        language: item.language,
+                        elapsedMS: elapsedMS,
+                        audioMS: item.audio_ms ?? 0,
+                        peakMemoryMB: peakMB
+                    )
+                }
+                continuation.resume(returning: normalizedResponses)
             }
-            activeProcess?.warmedModelPath = modelDir.path
-            let normalizedText = Self.normalizeTranscript(
-                resp.text ?? "",
-                hotwords: job.request.hotwords,
-                referenceText: job.request.referenceText
-            )
-            job.continuation.resume(returning: QwenTranscribeResponse(
-                text: normalizedText,
-                language: resp.language,
-                elapsedMS: resp.elapsed_ms ?? 0,
-                audioMS: resp.audio_ms ?? 0,
-                peakMemoryMB: resp.peak_memory_mb ?? 0
-            ))
         } catch {
-            if activeJobCancelled {
-                job.continuation.resume(throwing: QwenASRError.cancelled)
+            if let activeJobFailure {
+                job.fail(with: activeJobFailure)
             } else {
-                job.continuation.resume(throwing: error)
+                job.fail(with: error)
             }
         }
     }
@@ -592,7 +818,7 @@ public actor QwenASRClient {
     ) -> [String: String] {
         let allowedKeys: Set<String> = [
             "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
-            "__CF_USER_TEXT_ENCODING", "ZSJH_MLX_SHADERS_JSON",
+            "__CF_USER_TEXT_ENCODING", "ZSJH_MLX_SHADERS_JSON", "VERA_QWEN_BATCH_SIZE",
         ]
         var values = hostEnvironment.filter { allowedKeys.contains($0.key) }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -674,7 +900,10 @@ public actor QwenASRClient {
         let proc = active.process
         let initialCarryover = active.readCarryover
         active.readCarryover = Data()
-        let timeoutMS = max(250, Int(timeoutSeconds * 1000))
+        // Batch budgets can exceed poll's Int32 milliseconds even for finite inputs.
+        let timeoutMS = timeoutSeconds.isFinite
+            ? Int(min(Double(Int32.max), max(250, timeoutSeconds * 1000)))
+            : 250
 
         let lineResult: Result<ReadLinePayload, QwenASRError> = await Task.detached {
             var buffer = initialCarryover
