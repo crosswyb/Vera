@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingLearning } from '../components/meeting/MeetingLearning'
@@ -821,6 +821,126 @@ describe('本机片段回放', () => {
     view.rerender(<TranscriptSourceDialog {...props} segmentId="b" />)
     expect(await screen.findByText('无法定位这段录音。')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '听这一段' })).not.toBeInTheDocument()
+  })
+})
+
+describe('片段回听请求生命周期', () => {
+  const postMessage = vi.fn()
+  const bridge = { messageHandlers: { workbench: { postMessage } } }
+  const detail = { text: '合成原话', revision: 1, recording_id: 'r1', can_correct: true }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    postMessage.mockClear()
+    vi.stubGlobal('webkit', bridge)
+  })
+  afterEach(() => {
+    try {
+      cleanup()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  async function openSource() {
+    const api = vi.fn().mockResolvedValue(detail)
+    const props = {
+      open: true, onOpenChange: vi.fn(), meetingId: 'm1', segmentId: 's1',
+      isOwner: true, nativeAvailable: true, api, onLocate: vi.fn(), onCorrected: vi.fn(),
+    }
+    const view = render(<TranscriptSourceDialog {...props} />)
+    await act(async () => {})
+    return { props, view }
+  }
+
+  function play() {
+    fireEvent.click(screen.getByRole('button', { name: '听这一段' }))
+    return postMessage.mock.lastCall?.[0].requestId
+  }
+
+  it('重复点击从头回听，关闭时只停止最近一次请求', async () => {
+    const { view, props } = await openSource()
+    const first = play()
+    const second = play()
+    const source = { action: 'playTranscriptSource', meetingId: 'm1', segmentId: 's1', revision: 1 }
+    expect(first).toMatch(/^[A-Za-z0-9_.-]{1,128}$/)
+    expect(second).toMatch(/^[A-Za-z0-9_.-]{1,128}$/)
+    expect(second).not.toBe(first)
+    fireEvent.click(screen.getByText('关闭'))
+    expect(props.onOpenChange).toHaveBeenCalledWith(false)
+    view.rerender(<TranscriptSourceDialog {...props} open={false} />)
+    view.unmount()
+    expect(postMessage.mock.calls).toEqual([
+      [{ ...source, requestId: first }], [{ ...source, requestId: second }],
+      [{ action: 'stopTranscriptSource', requestId: second }],
+    ])
+  })
+
+  it('没有回听或原生桥未收到播放请求时不发送停止', async () => {
+    const { view, props } = await openSource()
+    await act(async () => view.rerender(<TranscriptSourceDialog {...props} segmentId="s2" />))
+    vi.stubGlobal('webkit', undefined)
+    play()
+    vi.stubGlobal('webkit', bridge)
+    view.unmount()
+    expect(postMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { meetingId: 'm2' }, { segmentId: 's2' }, { expectedRevision: 2 },
+  ])('切换原话或引用修订失效时停止旧请求 %j', async (change) => {
+    const { view, props } = await openSource()
+    const previous = play()
+    await act(async () => view.rerender(<TranscriptSourceDialog {...props} {...change} />))
+    expect(postMessage).toHaveBeenNthCalledWith(2, { action: 'stopTranscriptSource', requestId: previous })
+    if ('expectedRevision' in change) {
+      expect(screen.getByText(/原话已更正/)).toBeVisible()
+      expect(screen.queryByText('听这一段')).toBeNull()
+      view.unmount()
+      expect(postMessage).toHaveBeenCalledTimes(2)
+    } else {
+      const current = play()
+      expect(current).not.toBe(previous)
+      view.unmount()
+      expect(postMessage).toHaveBeenNthCalledWith(4, { action: 'stopTranscriptSource', requestId: current })
+    }
+  })
+
+  it('保存更正后停止旧版本，定位转写时释放新版本', async () => {
+    const { view, props } = await openSource()
+    const first = play()
+    fireEvent.click(screen.getByText('更正原话'))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '合成修正' } })
+    props.api.mockResolvedValueOnce({ ...detail, text: '合成修正', revision: 2 })
+    await act(async () => { fireEvent.click(screen.getByText('保存更正')) })
+    expect(props.onCorrected).toHaveBeenCalledOnce()
+    expect(postMessage).toHaveBeenNthCalledWith(2, { action: 'stopTranscriptSource', requestId: first })
+    const second = play()
+    expect(postMessage).toHaveBeenNthCalledWith(3, {
+      action: 'playTranscriptSource', meetingId: 'm1', segmentId: 's1', revision: 2, requestId: second,
+    })
+    fireEvent.click(screen.getByText('定位转写'))
+    expect(props.onLocate).toHaveBeenCalledWith('s1')
+    expect(props.onOpenChange).toHaveBeenCalledWith(false)
+    view.unmount()
+    expect(postMessage).toHaveBeenNthCalledWith(4, { action: 'stopTranscriptSource', requestId: second })
+  })
+
+  it('旧原话的更正迟到时不覆盖或停止新条目的回听', async () => {
+    const { view, props } = await openSource()
+    let finish!: (value: typeof detail) => void
+    props.api.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    fireEvent.click(screen.getByText('更正原话'))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '上条更正' } })
+    fireEvent.click(screen.getByText('保存更正'))
+    await act(async () => view.rerender(<TranscriptSourceDialog {...props} segmentId="s2" />))
+    const current = play()
+    await act(async () => finish({ ...detail, text: '上条更正', revision: 2 }))
+    expect(screen.getByRole('textbox')).toHaveValue('合成原话')
+    expect(postMessage).toHaveBeenCalledTimes(1)
+    view.unmount()
+    expect(postMessage).toHaveBeenNthCalledWith(2, { action: 'stopTranscriptSource', requestId: current })
   })
 })
 

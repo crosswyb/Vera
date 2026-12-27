@@ -722,12 +722,22 @@ function TranscriptSourceDialogInner({
   onCorrected: () => void
 }) {
   const [detail, setDetail] = useState<TranscriptSourceDetail | null>(null)
+  const playbackRequest = React.useRef<string | null>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('')
   const focusRef = useQuietDialogFocus(open)
+
+  // Replaying replaces the previous native request. Only retire the latest
+  // request sent by this dialog when its audio or revision becomes unavailable.
+  React.useLayoutEffect(() => () => {
+    const requestId = playbackRequest.current
+    if (!requestId) return
+    playbackRequest.current = null
+    postNative({ action: 'stopTranscriptSource', requestId })
+  }, [detail?.revision, detail?.recording_id, detail?.audio_unavailable_reason, nativeAvailable])
 
   useEffect(() => {
     if (!open || !meetingId || !segmentId) return
@@ -830,14 +840,12 @@ function TranscriptSourceDialogInner({
                 <button
                   type="button"
                   title={detail.playback_via === 'merged_audio' ? '从完整会议录音播放此片段' : undefined}
-                  onClick={() =>
-                    postNative({
-                      action: 'playTranscriptSource',
-                      meetingId,
-                      segmentId,
-                      revision: detail.revision,
-                    })
-                  }
+                  onClick={() => {
+                    const requestId = crypto.randomUUID()
+                    if (postNative({
+                      action: 'playTranscriptSource', meetingId, segmentId, revision: detail.revision, requestId,
+                    })) playbackRequest.current = requestId
+                  }}
                   className="mac-btn-secondary"
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -892,7 +900,10 @@ function TranscriptSourceDialogInner({
 
 /* 5. Question Add / Edit Dialog */
 export function TranscriptSourceDialog(props: React.ComponentProps<typeof TranscriptSourceDialogInner>) {
-  return props.open ? <TranscriptSourceDialogInner {...props} /> : null
+  if (!props.open) return null
+  // A late correction from the previous source must not replace the new one's audio.
+  const key = JSON.stringify([props.meetingId, props.segmentId, props.expectedRevision])
+  return <TranscriptSourceDialogInner key={key} {...props} />
 }
 
 function QuestionDialogInner({

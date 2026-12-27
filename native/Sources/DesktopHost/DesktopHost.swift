@@ -129,7 +129,7 @@ private func deliverToMain(_ action: @MainActor @escaping () -> Void) {
 }
 
 @MainActor
-private final class DesktopController: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+private final class DesktopController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private let startupView = NSView()
@@ -343,7 +343,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let digest: String
     }
     private var transcriptPlayer: AVAudioPlayer?
-    private var transcriptPlayback: Task<Void, Never>?
+    private var transcriptPlayback: (requestID: String?, task: Task<Void, Never>)?
     private var relistenTimer: Timer?
     private var relistenTask: Task<Void, Never>?
     private var relistenWorker: FileTranscription?
@@ -812,6 +812,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         window.title = speakerQA == nil ? "真实交互" :
             speakerQA?.cleanupOnly == true ? "Vera · 处理已关闭，只清理" : "Vera · 隔离验收（仅合成资料）"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.minSize = NSSize(width: 980, height: 680)
         let root = NSView()
         window.contentView = root
@@ -1234,6 +1235,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func showStartupFailure(_ message: String) {
         guard !closing else { return }
+        stopTranscriptPlayback()
         workbenchConnectionTimeout?.cancel()
         startupFailed = true
         recoveryMessage = message
@@ -1329,6 +1331,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func reconnectHost() {
         guard canReconnectBackend else { return }
+        stopTranscriptPlayback()
         if let url = webView?.url, isWorkbench(url) {
             recoveryFragment = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedFragment
         }
@@ -2020,6 +2023,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        stopTranscriptPlayback()
         workbenchConnectionTimeout?.cancel()
         workbenchConnected = false
         pageLoaded = false; publishNativeState()
@@ -2154,7 +2158,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "openObsidianArtifact":
             allowedKeys = ["action", "vaultId", "fileId", "blockId"]
         case "playTranscriptSource":
-            allowedKeys = ["action", "meetingId", "segmentId", "revision"]
+            allowedKeys = ["action", "meetingId", "segmentId", "revision", "requestId"]
+        case "stopTranscriptSource":
+            allowedKeys = ["action", "requestId"]
         case "syncLiveSpeakerSession":
             allowedKeys = ["action", "meetingId", "enabled"]
         case "chooseAudioFile", "discardAudioSelection":
@@ -2190,7 +2196,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if speakerQA != nil && !["requestState","workbenchConnected","workbenchConnectionFailed","reloadWorkbench"].contains(action) {
             return
         }
-        guard !updates.installing || action == "requestState" else { return }
+        guard !updates.installing || action == "requestState" || action == "stopTranscriptSource" else { return }
         switch action {
         case "requestState": publishNativeState()
         case "workbenchConnected":
@@ -2278,10 +2284,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                   let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
             beginFileImport(meeting: id, fileID: fileID, replacing: true)
         case "playTranscriptSource":
-            guard let id = body["meetingId"] as? String, validMeetingID(id),
+            guard window.isVisible, pageLoaded, !startupFailed, !closing, !quitting,
+                  let id = body["meetingId"] as? String, validMeetingID(id),
                   let segment = body["segmentId"] as? String,
                   let revision = body["revision"] as? Int else { return }
-            playTranscriptSource(meeting: id, segmentID: segment, revision: revision)
+            playTranscriptSource(meeting: id, segmentID: segment, revision: revision, requestID: requestID)
+        case "stopTranscriptSource":
+            guard let requestID else { return }
+            stopTranscriptPlayback(requestID: requestID)
         case "startCapture", "stopCapture":
             guard let id = body["meetingId"] as? String, validMeetingID(id), pageLoaded else { return }
             if action == "startCapture" {
@@ -3569,16 +3579,43 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return max(0, Double(start) / 1000 - 2)..<min(duration, Double(end) / 1000 + 2)
     }
 
-    private func playTranscriptSource(meeting: String, segmentID: String, revision: Int) {
+    private func stopTranscriptPlayback(requestID: String? = nil) {
+        // The owner of a retired dialog must not interrupt a newer clip.
+        if let requestID, requestID != transcriptPlayback?.requestID { return }
+        transcriptPlayback?.task.cancel()
+        transcriptPlayback = nil
+        transcriptPlayer?.stop()
+        transcriptPlayer = nil
+    }
+
+    private func playTranscriptClip(_ player: AVAudioPlayer, range: Range<TimeInterval>) async throws {
+        try Task.checkCancellation()
+        transcriptPlayer = player
+        defer {
+            if transcriptPlayer === player {
+                player.stop()
+                transcriptPlayer = nil
+            }
+        }
+        player.currentTime = range.lowerBound
+        guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
+        try await Task.sleep(for: .seconds(range.upperBound - range.lowerBound))
+    }
+
+    private func playTranscriptSource(meeting: String, segmentID: String, revision: Int, requestID: String? = nil) {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ":_-"))
         guard segmentID.count <= 400, let key = segmentID.addingPercentEncoding(withAllowedCharacters: allowed) else { return }
-        transcriptPlayback?.cancel()
-        transcriptPlayer?.stop()
-        transcriptPlayback = Task {
+        stopTranscriptPlayback()
+        let task = Task {
+            defer {
+                if !Task.isCancelled { transcriptPlayback = nil }
+            }
             do {
                 // A single refresh lets a concurrently archived track resolve through the same checks.
                 for attempt in 0...1 {
+                    try Task.checkCancellation()
                     let data = try await request("/live/v2/meetings/\(meeting)/transcript/\(key)", owner: true)
+                    try Task.checkCancellation()
                     let snapshot = try await meetingSnapshot(meeting)
                     try Task.checkCancellation()
                     guard let source = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -3599,11 +3636,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         }
                     } catch where attempt == 0 { continue }
                     let range = try Self.playbackRange(start: start, end: end, duration: player.duration)
-                    transcriptPlayer = player
-                    player.currentTime = range.lowerBound
-                    guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
-                    defer { player.stop() }
-                    try await Task.sleep(for: .seconds(range.upperBound - range.lowerBound))
+                    try await playTranscriptClip(player, range: range)
                     return
                 }
             } catch is CancellationError {
@@ -3612,6 +3645,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 if !Task.isCancelled { showNativeError((error as? DesktopError)?.message ?? "无法打开本机录音，请重新查看出处。") }
             }
         }
+        transcriptPlayback = (requestID, task)
     }
 
     private var canRelisten: Bool {
@@ -5459,6 +5493,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if !pageLoaded, !initialStartupInProgress { showStartupFailure(message) }
     }
 
+    func windowWillClose(_ notification: Notification) {
+        stopTranscriptPlayback()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -5550,6 +5588,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopTranscriptPlayback()
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
         completeReady(CancellationError())
         teardownSpeakerLocalCoordinator()

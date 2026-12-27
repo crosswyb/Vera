@@ -348,6 +348,15 @@ describe('DesktopHost native bridge, preferences, updates, and auth fencing', ()
     })
   })
 
+  it('only forwards the playback identity on stop and keeps a scoped play within five keys', () => {
+    const source = { meetingId: 'm1', segmentId: 's1', revision: 2, requestId: 'source_1.2-3' }
+    const extra = { fileId: 'unrelated', content: '合成文字', testId: 'another-operation' }
+    expect(sanitizeNativePayload({ action: 'playTranscriptSource', ...source, ...extra }))
+      .toEqual({ action: 'playTranscriptSource', ...source })
+    expect(sanitizeNativePayload({ action: 'stopTranscriptSource', ...source, ...extra }))
+      .toEqual({ action: 'stopTranscriptSource', requestId: source.requestId })
+  })
+
   it('consumes and deletes desktop bootstrap token once', () => {
     window.__ZSJH_WORKBENCH_ACCESS__ = 'desktop-secret-token'
     const first = consumeDesktopBootstrapAccess()

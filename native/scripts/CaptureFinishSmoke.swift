@@ -1,5 +1,13 @@
 // Appended to the real DesktopHost source by test-capture-finish.sh. No window,
 // recording device, backend, or real meeting is started by this executable.
+private final class FixtureTranscriptPlayer: AVAudioPlayer {
+    var starts = 0
+    var stops = 0
+    var canPlay = true
+    override func play() -> Bool { starts += 1; return canPlay }
+    override func stop() { stops += 1 }
+}
+
 private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var received: [String] = []
@@ -436,7 +444,7 @@ extension DesktopController {
         print("Cancelled live classification drain preserved its successor.")
     }
 
-    @MainActor static func verifyTranscriptAudio() throws {
+    @MainActor static func verifyTranscriptAudio() async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("meeting")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -476,6 +484,66 @@ extension DesktopController {
         precondition((try? Self.playbackRange(start: 100, end: 2052, duration: duration)) == nil)
         precondition((try? Self.playbackRange(start: 2001, end: 2040, duration: duration)) == nil)
         print("transcript audio identity, bounds and localized decode failure passed")
+
+        // Exercise the production lifetime without ever opening an audio output.
+        host.activeMeeting = "background-fixture"
+        host.activeEpoch = "capture-epoch"
+        host.captureState = "listening"
+        defer { host.activeMeeting = nil }
+        let clip = try FixtureTranscriptPlayer(contentsOf: caf)
+        try await host.playTranscriptClip(clip, range: 0..<0)
+        precondition(clip.starts == 1 && clip.stops == 1 && host.transcriptPlayer == nil)
+        clip.canPlay = false
+        do {
+            try await host.playTranscriptClip(clip, range: valid)
+            preconditionFailure("Rejected playback reported success")
+        } catch let error as DesktopError {
+            precondition(error.message.contains("无法播放"))
+        }
+        precondition(clip.stops == 2 && host.transcriptPlayer == nil)
+
+        let first = try FixtureTranscriptPlayer(contentsOf: caf)
+        let playing = Task { @MainActor in
+            do {
+                try await host.playTranscriptClip(first, range: 0..<60)
+                preconditionFailure("Dismissed playback ran to completion")
+            } catch is CancellationError {
+                // Expected when the source dialog closes.
+            } catch { preconditionFailure("Unexpected playback error") }
+        }
+        host.transcriptPlayback = ("first", playing)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while first.starts == 0 && ContinuousClock.now < deadline { await Task.yield() }
+        precondition(first.starts == 1)
+        host.stopTranscriptPlayback(requestID: "stale")
+        precondition(!playing.isCancelled && host.transcriptPlayer === first && first.stops == 0)
+        host.stopTranscriptPlayback(requestID: "first")
+        precondition(playing.isCancelled && first.stops == 1 && host.transcriptPlayback == nil && host.transcriptPlayer == nil)
+        let next = try FixtureTranscriptPlayer(contentsOf: caf)
+        host.transcriptPlayer = next
+        await playing.value
+        precondition(host.transcriptPlayer === next && next.stops == 0)
+        host.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        precondition(host.transcriptPlayer == nil && next.stops == 1)
+
+        // A close before the first suspension must cancel even a legacy request.
+        host.playTranscriptSource(meeting: "synthetic", segmentID: "clip", revision: 1)
+        let pending = host.transcriptPlayback!.task
+        host.stopTranscriptPlayback(requestID: "stale")
+        precondition(!pending.isCancelled)
+        host.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        precondition(pending.isCancelled && host.transcriptPlayback == nil)
+        // A reopened window can already own another task when the old one unwinds.
+        let successor = Task { @MainActor in }
+        host.transcriptPlayback = ("new-window", successor)
+        await pending.value
+        host.stopTranscriptPlayback(requestID: "stale")
+        precondition(host.transcriptPlayback?.task == successor && host.transcriptPlayer == nil)
+        host.stopTranscriptPlayback(requestID: "new-window")
+        precondition(host.transcriptPlayback == nil)
+        precondition(host.activeMeeting == "background-fixture" && host.activeEpoch == "capture-epoch")
+        precondition(host.captureState == "listening" && !host.captureInputsStopped)
+        print("Transcript playback released on finish, rejection, dismissal, replacement and window close.")
     }
 
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
@@ -2790,7 +2858,7 @@ struct CaptureFinishSmokeMain {
         try await DesktopController.verifySpeechSelectionIsolation()
         try await DesktopController.verifyAudioSelectionIsolation()
         try await DesktopController.verifyHostAuditContracts()
-        try DesktopController.verifyTranscriptAudio()
+        try await DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()
         try await verifyCaptureBoundaries()
         try verifyConsentGatedSpeakerRelay()
