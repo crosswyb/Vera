@@ -601,9 +601,13 @@ final class LiveCaptureRecognition {
                 let samples16k = try qwenPCM.samples(buffer)
                 if !samples16k.isEmpty { qwenRing.append(samples16k) }
             }
-            guard let audio = applePCM.convert(buffer, to: apple.format) else { throw AudioCoreError.conversionFailed }
-            try apple.append(audio)
-            scheduleAppleFinalize(apple, length: Double(audio.frameLength) / audio.format.sampleRate, voiced: input.voiced)
+            guard let audio = applePCM.convert(buffer, to: apple.format, allowEmpty: true) else {
+                throw AudioCoreError.conversionFailed
+            }
+            if audio.frameLength > 0 {
+                try apple.append(audio)
+                scheduleAppleFinalize(apple, length: Double(audio.frameLength) / audio.format.sampleRate, voiced: input.voiced)
+            }
         } else if qwenStandaloneVAD, !qwenDegraded, let qwenPCM {
             let samples16k = try qwenPCM.samples(buffer)
             if !samples16k.isEmpty {
@@ -903,6 +907,18 @@ final class LiveCaptureRecognition {
         dispatchStandaloneVADUtterance(startSample: startSample, endSample: endSample)
     }
 
+    private func drainQwenInput() throws {
+        guard !qwenDegraded, let qwenPCM else { return }
+        let tail = try qwenPCM.drain()
+        guard !tail.isEmpty else { return }
+        qwenRing.append(tail)
+        // At stop the resampler can still hold the end of a short utterance.
+        // Count voiced samples, but do not age out an already eligible tail.
+        if qwenStandaloneVAD, vadVoicedSamples < 2_400 {
+            observeStandaloneVAD(tail, hardwareVoiced: false)
+        }
+    }
+
     private func flushStandaloneVADIfNeeded() {
         guard qwenStandaloneVAD, !qwenDegraded, let startSample = vadSpeechStartSample, vadVoicedSamples >= 2_400 else {
             vadSpeechStartSample = nil
@@ -1149,23 +1165,26 @@ final class LiveCaptureRecognition {
                     completed = true
                 } catch { failureCode = CloudSpeechError.openNetwork(error).code }
             } else if let apple {
-                if qwenDualPassActive, !qwenDegraded, let qwenPCM, let tail16k = try? qwenPCM.drain(), !tail16k.isEmpty {
-                    qwenRing.append(tail16k)
+                if qwenDualPassActive {
+                    do { try drainQwenInput() }
+                    catch { failureCode = "speech_finalization_incomplete" }
                 }
-                completed = await finishApple(apple, deadline: deadline) && open.isEmpty && pausedCode == nil
-                if !completed { failureCode = pausedCode ?? "speech_finalization_incomplete" }
+                do { try applePCM.drain { try apple.append($0) } }
+                catch { failureCode = "speech_input_failed" }
+                // Finalize the audio already accepted even if the last append failed.
+                completed = await finishApple(apple, deadline: deadline) && open.isEmpty && pausedCode == nil && failureCode == nil
+                if !completed { failureCode = pausedCode ?? failureCode ?? "speech_finalization_incomplete" }
                 if isQwenRequested && !qwenDegraded {
                     await drainQwenTasks(until: deadline)
                 }
             } else if qwenStandaloneVAD {
-                if let qwenPCM, let tail16k = try? qwenPCM.drain(), !tail16k.isEmpty {
-                    qwenRing.append(tail16k)
-                }
+                do { try drainQwenInput() }
+                catch { failureCode = "speech_finalization_incomplete" }
                 flushStandaloneVADIfNeeded()
                 if !qwenDegraded {
                     await drainQwenTasks(until: deadline)
                 }
-                completed = (pausedCode == nil)
+                completed = pausedCode == nil && failureCode == nil
             }
         }
         if !completed {

@@ -94,6 +94,32 @@ enum RealtimeASREnhancementSmoke {
         }
     }
 
+    // At 48 kHz, the converter holds the very end of this 150 ms utterance
+    // until drain. Only a voiced, gracefully stopped utterance qualifies.
+    private static func qwenResampledStop() async throws {
+        for (frames, amplitude, graceful, expected) in [
+            (7200, Float(0.2), true, 1), (7197, 0.2, true, 0),
+            (7200, 0, true, 0), (7200, 0.2, false, 0)
+        ] {
+            var lengths: [AVAudioFramePosition] = []
+            var finals: [String] = []
+            let recognition = LiveCaptureRecognition(
+                config: .init(meetingID: "fixture", sources: [.system]), speech: .localQwen(), lease: nil, makeSocket: nil,
+                transcribeQwen: { request in
+                    lengths.append(try AVAudioFile(forReading: request.audioURL).length)
+                    return "末句测试"
+                },
+                onEvent: { _, _, _, _, _, _ in },
+                onChange: { change, _ in if change.type == "transcript.final" { finals.append(change.text) } }
+            )
+            recognition.beginStandaloneQwen()
+            recognition.receive(makeSineBuffer(amplitude: amplitude, sampleRate: 48_000, frames: frames), voiced: false)
+            await recognition.finish(graceful: graceful, deadline: ContinuousClock.now.advanced(by: .seconds(2)))
+            precondition(lengths == (expected == 1 ? [2_400] : []), "Unexpected resampled tail at \(frames): \(lengths)")
+            precondition(finals == (expected == 1 ? ["末句测试"] : []))
+        }
+    }
+
     static func main() async throws {
         // 1. AdaptiveSpeechVAD rejects low ambient hum and detects speech-band signal.
         let vad = AdaptiveSpeechVAD(source: .microphone)
@@ -139,6 +165,7 @@ enum RealtimeASREnhancementSmoke {
         assert((socket.lastRunTaskParameters?["vocabulary_id"] as? String) == "vocab-custom-123", "Expected vocabulary_id in run-task parameters")
         recog.cancel()
 
+        try await qwenResampledStop()
         try await qwenStopReceipt(delayed: false)
         try await qwenStopReceipt(delayed: true)
         print("Qwen stop passed: timely tail retained, unanswered local tail marked once and late result ignored.")

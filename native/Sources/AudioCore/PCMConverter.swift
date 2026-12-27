@@ -5,14 +5,21 @@ import AVFoundation
 /// Confined to one stream consumer. No conversion work happens on the audio callback.
 final class PCMConverter {
     private var converter: AVAudioConverter?
+    private var pendingFrames: Double = 0
 
     func convert(_ input: AVAudioPCMBuffer, to format: AVAudioFormat, allowEmpty: Bool = false) -> AVAudioPCMBuffer? {
         if input.format == format { return input }
         if converter == nil || converter!.inputFormat != input.format || converter!.outputFormat != format {
             converter = AVAudioConverter(from: input.format, to: format)
+            pendingFrames = 0
         }
         guard let converter else { return nil }
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * format.sampleRate / input.format.sampleRate)) + 64
+        // Include audio retained from earlier calls. A short next buffer can
+        // otherwise fill the whole destination from buffered audio alone,
+        // without ever requesting this input from the callback.
+        let due = pendingFrames + Double(input.frameLength) * format.sampleRate / input.format.sampleRate
+        guard due.isFinite, due >= 0, due <= Double(AVAudioFrameCount.max - 64) else { return nil }
+        let capacity = AVAudioFrameCount(ceil(due)) + 64
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var consumed = false
         var error: NSError?
@@ -21,13 +28,16 @@ final class PCMConverter {
             consumed = true; state.pointee = .haveData
             return input
         }
-        return status == .error || (!allowEmpty && output.frameLength == 0) ? nil : output
+        guard status != .error, consumed || input.frameLength == 0 else { return nil }
+        pendingFrames = max(0, due - Double(output.frameLength))
+        return allowEmpty || output.frameLength > 0 ? output : nil
     }
 
     /// A streaming resampler can retain valid audio until it sees end-of-stream.
-    func drain(_ receive: (AVAudioPCMBuffer) -> Void) throws {
+    func drain(_ receive: (AVAudioPCMBuffer) throws -> Void) throws {
         guard let converter else { return }
         self.converter = nil
+        pendingFrames = 0
         while true {
             guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 4096) else {
                 throw AudioCoreError.conversionFailed
@@ -38,7 +48,7 @@ final class PCMConverter {
                 return nil
             }
             guard status != .error else { throw AudioCoreError.conversionFailed }
-            if output.frameLength > 0 { receive(output) }
+            if output.frameLength > 0 { try receive(output) }
             if status == .endOfStream || output.frameLength == 0 { return }
         }
     }

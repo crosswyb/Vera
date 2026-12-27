@@ -180,7 +180,43 @@ struct CloudASRSmoke {
         try config("dashscope", "wss://dashscope.aliyuncs.com/api-ws/v1/inference")
     }
 
+    // A converter can satisfy a short request entirely from the preceding
+    // block. Neither a nonempty result nor a successful drain proves the
+    // short input (including a final syllable) was actually requested.
+    private static func unevenPCMBlocks() throws {
+        let lengths = [6413, 341, 6658, 1108, 8192, 12, 799, 1, 341]
+        let total = lengths.reduce(0, +)
+        let signal = (0..<total).map { Int16(($0 * 937 + 751) % 60000 - 30000) }
+        for rate in [16_000, 8_000, 22_050, 44_100, 48_000, 96_000] {
+            let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)!
+            let pcm = SpeechPCM()
+            func render(_ blocks: [Int]) throws -> [Int16] {
+                var result: [Int16] = []
+                var offset = 0
+                for count in blocks {
+                    let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
+                    input.frameLength = input.frameCapacity
+                    let samples = input.floatChannelData![0]
+                    for i in 0..<count { samples[i] = Float(signal[offset + i]) / 32768 }
+                    result += try pcm.samples(input)
+                    offset += count
+                }
+                result += try pcm.drain()
+                try require(try pcm.drain().isEmpty, "Repeated drain emitted duplicate samples")
+                return result
+            }
+            let reference = try render([total])
+            let actual = try render(lengths)
+            try require(!reference.isEmpty && actual == reference,
+                        "Uneven PCM at \(rate) Hz delivered \(actual.count) frames, expected \(reference.count) with identical samples")
+            if rate == SpeechPCM.rate {
+                try require(actual == signal, "16 kHz PCM changed or lost input samples")
+            }
+        }
+    }
+
     static func main() async throws {
+        try unevenPCMBlocks()
         try await realtimeProtocol()
         try await sealFailureRecovery()
         try await missingTail()
