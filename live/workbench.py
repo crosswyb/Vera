@@ -2970,7 +2970,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def validate_search_request(self, principal, work):
         with self.store.read_transaction() as db:
             q, meeting = self._valid_work(db, principal, work)
-            require(self.meeting_model_allowed(db, meeting, work["meeting"])
+            require(q.get("public_query_origin") == "owner"
+                    and q.get("public_query") == work["question"].get("public_query")
+                    and self.meeting_model_allowed(db, meeting, work["meeting"])
                     and self.meeting_search_allowed(db, meeting, work["meeting"])
                     and not self.blocked_reason(meeting, q, db=db),
                     "搜索接收方或本场授权已变更，请重新确认", 403)

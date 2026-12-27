@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from live.model_budget import ModelBudget
-from live.source_reader import Researcher
+from live.source_reader import PublicQueryRequired, Researcher
 from live.store import LiveError
 from live.workbench_contracts import (
     AudioEvent, Decisions, EditQuestion, MeetingPermissions, NewMeeting, NewQuestion,
@@ -240,7 +240,7 @@ class DailyUseTest(unittest.TestCase):
         with self.assertRaises(LiveError):
             self.wb.stage(self.agent, old_work, "synthesizing")
 
-    def test_automatic_public_query_reaches_markdown_without_per_question_approval(self):
+    def test_coordinator_query_reaches_markdown_only_after_approval(self):
         self.wb.utterance(self.owner, self.mid, Utterance(text="请调研一下现在主流的智能体框架，给出来源。"))
         work = self.wb.coordinator_work(self.agent)
         segment = work["segments"][-1]
@@ -259,7 +259,16 @@ class DailyUseTest(unittest.TestCase):
             def answer(_, meeting, question, sources):
                 return {"answer": "合成参考资料，等待参会者判断。", "claims": [{"text": "合成验证。",
                     "source_id": sources[0]["id"], "quote": quote}], "uncertainty": ["这是离线测试。"], "evidence_status": "supported"}
-        result = Researcher(Search(), Model()).run(claimed["meeting"], claimed["question"], lambda value: None)
+        researcher = Researcher(Search(), Model())
+        with self.assertRaises(PublicQueryRequired):
+            researcher.run(claimed["meeting"], claimed["question"], lambda value: None)
+        self.assertEqual(queries, [])
+        q = self.wb.require_public_query(self.agent, claimed)
+        self.wb.action(self.owner, q["id"], QuestionAction(
+            expected_version=q["version"], action="approve", public_query=q["public_query"],
+            web_search_requested=True))
+        claimed = self.wb.claim(self.agent)
+        result = researcher.run(claimed["meeting"], claimed["question"], lambda value: None)
         self.wb.finish(self.agent, claimed, result)
         snapshot = self.wb.snapshot(self.owner, self.mid)
         self.assertEqual(queries, ["开源 智能体 框架 官方文档"])

@@ -39,6 +39,29 @@ def probe_permissions(request, endpoint, *, search=True):
     return grant
 
 
+def confirm_fixture_queries(request, endpoint, mid, snapshot, expected):
+    """Act as the owner only for this probe's predefined synthetic questions."""
+    pending = [q for q in snapshot["questions"] if q["state"] == "needs_query"]
+    if not pending:
+        return 0
+    meeting = snapshot["meeting"]
+    if meeting["id"] != mid or meeting["data_scope"] != "synthetic":
+        raise AssertionError("unexpected probe meeting")
+    recipient = probe_permissions(request, endpoint)["search_recipient"]
+    if meeting["permissions"].get("search_recipient") != recipient:
+        raise AssertionError("unexpected probe recipient")
+    for question in pending:
+        query = expected.get(question["title"])
+        if (not query or question["meeting_id"] != mid or question["origin"] != "coordinator"
+                or question.get("public_query_origin") != "model" or question["public_query"] != query):
+            raise AssertionError("unexpected synthetic query proposal")
+        request(f"/live/v2/questions/{question['id']}/actions", {
+            "action": "approve", "expected_version": question["version"],
+            "public_query": query, "web_search_requested": True,
+        })
+    return len(pending)
+
+
 def configure_services(request, services):
     settings = request("/live/v2/settings")
     model = {k: v for k, v in settings["model"].items() if k != "api_key_configured"}

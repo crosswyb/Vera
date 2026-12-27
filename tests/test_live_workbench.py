@@ -284,7 +284,8 @@ class WorkbenchTest(unittest.TestCase):
         class Model:
             def answer(self, *args):
                 raise AssertionError("must not synthesize snippets")
-        result = Researcher(Search(), Model()).run(self.m, {"title": "问题", "public_query": "合成公开文档"}, lambda s: None)
+        result = Researcher(Search(), Model()).run(self.m, {
+            "title": "问题", "public_query": "合成公开文档", "public_query_origin": "owner"}, lambda s: None)
         self.assertEqual(result["evidence_status"], "insufficient")
         self.assertFalse(result["claims"])
 

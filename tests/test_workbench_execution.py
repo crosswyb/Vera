@@ -207,14 +207,52 @@ class ExecutionTest(unittest.TestCase):
             self.wb.commit_decisions(self.agent, work, Decisions.model_validate({"actions": actions}))
         self.assertEqual(self.wb.snapshot(self.owner, self.mid)["questions"], [])
 
+    def test_probe_confirms_only_its_known_synthetic_draft_and_recipient(self):
+        from tools.probe_research_progress import confirm_fixture_queries
+
+        endpoint = "http://127.0.0.1:12345"
+        meeting = {"id": "m", "data_scope": "synthetic", "permissions": {"search_recipient": "fixture"}}
+        question = {"id": "q", "meeting_id": "m", "state": "needs_query", "version": 2,
+                    "origin": "coordinator", "public_query_origin": "model",
+                    "title": "合成请求0", "public_query": "synthetic request 0"}
+        writes = []
+
+        def request(path, body=None):
+            if path == "/live/v2/home":
+                return {"capabilities": {
+                    "model_consent": {"base_url": endpoint, "recipient_id": "model"},
+                    "search_consent": {"base_url": endpoint + "/search", "recipient_id": "fixture"},
+                }}
+            writes.append((path, body))
+
+        def confirm(m, q):
+            snapshot = {"meeting": m, "questions": [q]}
+            return confirm_fixture_queries(request, endpoint, "m", snapshot, {"合成请求0": "synthetic request 0"})
+
+        for m, q in [
+            ({**meeting, "data_scope": "real"}, question),
+            ({**meeting, "permissions": {"search_recipient": "other"}}, question),
+            (meeting, {**question, "meeting_id": "other"}),
+            (meeting, {**question, "title": "合成请求1"}),
+            (meeting, {**question, "public_query": "unrecognized draft"}),
+        ]:
+            with self.subTest(meeting=m, question=q), self.assertRaises(AssertionError):
+                confirm(m, q)
+        self.assertEqual(writes, [])
+        self.assertEqual(confirm(meeting, question), 1)
+        self.assertEqual(writes, [("/live/v2/questions/q/actions", {
+            "action": "approve", "expected_version": 2, "public_query": "synthetic request 0",
+            "web_search_requested": True,
+        })])
+
     def test_frozen_probe_checks_claim_order_even_when_searches_arrive_out_of_order(self):
         from tools.probe_workbench_execution import verify_research_order
 
         queries = [f"synthetic request {n}" for n in range(41)] + ["synthetic manual"]
         questions = [{"id": str(n), "public_query": query} for n, query in enumerate(queries)]
         running = {"0", "1"}
-        claims = [0, 1, 41, 40, *range(2, 40)]
-        arrivals = [queries[n] for n in (0, 1, 40, 2, 41, *range(3, 40))]
+        claims = [0, 1, 0, 1, 41, 40, *range(2, 40), *range(2, 41)]
+        arrivals = [queries[n] for n in (1, 0, 41, 2, 40, *range(3, 40))]
 
         def check(order, searches):
             mid = self.wb.create(self.owner, NewMeeting(title="合成领取顺序", data_scope="synthetic"))["id"]
@@ -225,13 +263,13 @@ class ExecutionTest(unittest.TestCase):
                 self.wb._save(db, meeting)
             return verify_research_order(self.wb.store.path, mid, questions, running, searches)
 
-        self.assertEqual(check(claims, arrivals), [queries[n] for n in claims])
-        for index in (2, 3):
+        self.assertEqual(check(claims, arrivals), [queries[n] for n in dict.fromkeys(claims)])
+        for index in (4, 5):
             late = claims.copy()
-            late[index], late[4] = late[4], late[index]
+            late[index], late[6] = late[6], late[index]
             with self.subTest(index=index), self.assertRaisesRegex(AssertionError, "claim order"):
-                check(late, [queries[n] for n in claims])
-        with self.assertRaisesRegex(AssertionError, "claimed exactly once"):
+                check(late, arrivals)
+        with self.assertRaisesRegex(AssertionError, "one claim per draft"):
             check([*claims[:-1], claims[-2]], arrivals)
         with self.assertRaisesRegex(AssertionError, "search exactly once"):
             check(claims, [*arrivals[:-1], arrivals[-2]])

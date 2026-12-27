@@ -98,7 +98,8 @@ class M1PipelineSpeedTest(unittest.TestCase):
             model.quick_answer = Mock(side_effect=AssertionError("quick_answer should be skipped for TextModel"))
             result = Researcher(search, model).run(
                 {"id": "m1", "data_scope": "real", "state": "active", "input_kind": "live"},
-                {"title": "Caching 怎么计费", "public_query": "Context Caching pricing", "evidence_need": "public"},
+                {"title": "Caching 怎么计费", "public_query": "Context Caching pricing", "evidence_need": "public",
+                 "public_query_origin": "owner"},
                 Mock(),
             )
             self.assertEqual(result["evidence_status"], "supported")

@@ -69,7 +69,7 @@ def main():
         deadline = time.monotonic() + 110
         while time.monotonic() < deadline:
             snapshot = api(f"/live/v2/meetings/{mid}/snapshot")
-            if snapshot["documents"] or any(q["state"] in {"failed", "outcome_unknown", "needs_review"} for q in snapshot["questions"]):
+            if snapshot["documents"] or any(q["state"] in {"failed", "outcome_unknown", "needs_review", "needs_query"} for q in snapshot["questions"]):
                 break
             time.sleep(.5)
         summary.update(elapsed_seconds=round(time.monotonic() - started, 3),
@@ -78,6 +78,8 @@ def main():
                        documents=[{k: d[k] for k in ("id", "path", "state")} for d in snapshot["documents"]],
                        output_directory=snapshot["output_directory"])
         summary["passed"] = bool(snapshot["documents"] and all(d["state"] == "saved" for d in snapshot["documents"]))
+        if any(q["state"] == "needs_query" for q in snapshot["questions"]):
+            summary.update(passed=False, reason="请先在工作台逐条确认检索词。探针不会代为授权。")
     (evidence / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2))
     (evidence / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
     print(json.dumps({**summary, "evidence": str(evidence)}, ensure_ascii=False, indent=2), flush=True)

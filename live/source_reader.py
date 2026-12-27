@@ -7,8 +7,6 @@ Result URLs are data and are never fetched by this process.
 import hashlib
 import math
 import re
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -26,7 +24,7 @@ from live.workbench_contracts import ResearchAnswer
 
 
 class PublicQueryRequired(ValueError):
-    """Raised when a safe public query cannot be produced automatically."""
+    """Pause research until a user supplies or approves the exact query."""
 
 
 PERPLEXITY_EXTRACT = "perplexity_search_returned_extract"
@@ -398,16 +396,6 @@ def build_search_queries(question, target, primary_query):
     return queries[:3]
 
 
-def _broadened_fallback_query(primary_query):
-    tokens = re.findall(r"[A-Za-z0-9._-]+|[\u4e00-\u9fff]{2,}", primary_query or "")
-    if len(tokens) <= 2:
-        return ""
-    candidate = " ".join(tokens[:3])
-    if candidate != primary_query and not restrict_public_query(candidate):
-        return candidate
-    return ""
-
-
 def relevance_terms(text):
     words = re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+|[\u4e00-\u9fff]+", text.lower())
     return {term for word in words for term in (
@@ -620,40 +608,9 @@ class Researcher:
     def __init__(self, search, model, *, choose_search=None):
         self.search, self.model = search, model
         self.choose_search = choose_search
-        self._pool_lock = threading.Lock()
-        self._search_pool = None
-        self._retired = False
-
-    def _parallel_queries(self, call, queries):
-        with self._pool_lock:
-            # An already pinned task may finish after an unrelated settings
-            # save. Do not create a new long-lived pool on a retired researcher.
-            if self._retired:
-                pending = None
-            else:
-                if self._search_pool is None:
-                    self._search_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="vera-search")
-                pending = [self._search_pool.submit(call, query) for query in queries]
-        if pending is None:
-            return [call(query) for query in queries]
-        try:
-            return [f.result() for f in pending]
-        finally:
-            for future in pending:
-                future.cancel()
 
     def close(self):
-        with self._pool_lock:
-            self._retired = True
-            pool, self._search_pool = self._search_pool, None
-        if pool is not None:
-            pool.shutdown(wait=False)
-
-    def __del__(self):
-        try:
-            self.close()
-        except Exception:
-            pass
+        """Retain the runtime lifecycle hook. The caller owns both clients."""
 
     def run(self, meeting, question, stage, *, synthesis_memory=None, search_dispatch=None):
         if has_local_material(question):
@@ -701,49 +658,40 @@ class Researcher:
                 draft = self.model.generate_public_query(meeting, question, **model_progress)
                 candidate = (getattr(draft, "public_query", "") or "").strip()
                 if candidate and not restrict_public_query(candidate):
-                    query = candidate
                     if progress:
-                        progress("generated_public_query", {"query": query})
+                        progress("generated_public_query", {"query": candidate})
+                    raise PublicQueryRequired("请确认允许发送到搜索服务的公开检索词")
                 else:
                     raise PublicQueryRequired("未能自动生成允许外发的公开检索词，请手动补充后查证")
             else:
                 raise PublicQueryRequired("未生成公开检索词，请补充后查证")
+        # A model may draft a query but cannot authorize a second recipient.
+        # Old queued work must pass this same check before any search or fetch.
+        if (question.get("public_query_origin") == "model"
+                or (meeting.get("data_scope") and question.get("public_query_origin") != "owner")):
+            if (progress and query and question.get("public_query_origin") == "model"
+                    and query != question.get("public_query")):
+                progress("generated_public_query", {"query": query})
+            raise PublicQueryRequired("请确认允许发送到搜索服务的公开检索词")
         if not query.strip():
             raise ValueError('缺少获准外发的公开检索词')
         if progress:
             progress("search_query", {"query": query})
         fast_search = (meeting.get("state") == "active" and meeting.get("input_kind", "live") != "audio_file" and not target)
-        multi_search = (meeting.get("data_scope") == "real"
-                        and (isinstance(self.search, SearchHTTP) or getattr(self.search, "supports_multi_query", False) is True))
 
         deferred = getattr(self.search, "supports_deferred_fetch", False) is True
         search_guard = search_dispatch or guard
         options = {"before_dispatch": search_guard} if search_guard and isinstance(self.search, SearchHTTP) else {}
 
-        def call_search(q_str, *, fast=fast_search):
-            if search_guard:
-                search_guard()
-            kwargs = dict(options)
-            if getattr(self.search, "supports_fast_mode", False) is True:
-                kwargs["fast"] = fast
-            lookup = self.search.search_candidates if deferred else self.search.search
-            return lookup(q_str, **kwargs)
-
-        # An explicitly approved owner query is not permission to send words
-        # from a private title, nor to expand the query or incur another search.
-        expand = multi_search and not (question.get("web_search_requested") or question.get("public_query_origin") == "owner")
-        if expand:
-            public_context = {"title": query, "public_query": query}
-            queries = build_search_queries(public_context, target_for(public_context), query)
-        else:
-            queries = [query]
-        if not queries:
-            raise PublicQueryRequired("请核对并填写允许公开发送的检索词")
-        if len(queries) > 1:
-            batches = self._parallel_queries(call_search, queries)
-            results = [item for batch in batches for item in (batch or [])]
-        else:
-            results = call_search(queries[0])
+        # Approval covers one literal query, including when no results are
+        # returned. Never expand it with the title or send a shortened retry.
+        if search_guard:
+            search_guard()
+        lookup_options = dict(options)
+        if getattr(self.search, "supports_fast_mode", False) is True:
+            lookup_options["fast"] = fast_search
+        lookup = self.search.search_candidates if deferred else self.search.search
+        results = lookup(query, **lookup_options)
         if deferred:
             # Only a transient ranking copy sees the snippet. Drop it before
             # passing URL/title/date to the content request or to persistence.
@@ -763,13 +711,6 @@ class Researcher:
             results = self.search.fetch_pages(candidates, **options)
         stage("reading")
         sources = read_sources(results, include_metadata=bool(target))
-        if expand and not deferred and not any(s.get("read_status") == "read" for s in sources):
-            fallback_q = _broadened_fallback_query(query)
-            if fallback_q and fallback_q not in queries:
-                # Only a *successful*, empty round can broaden the query.
-                # Denied/unknown/over-budget is terminal, including on fallback.
-                extra = call_search(fallback_q, fast=False)
-                sources = read_sources([*results, *extra], include_metadata=bool(target))
         if len(sources) > 1:
             scored_sources = [(authority_score(s, question, target), idx, s) for idx, s in enumerate(sources)]
             scored_sources.sort(key=lambda item: (item[0], -item[1]), reverse=True)

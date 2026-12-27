@@ -555,6 +555,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             },
             "uncertainty": [],
         }))
+        q_unnamed["public_query_origin"] = "owner"
         raw_res = Researcher(search, model).run({"data_scope": "real"}, q_unnamed, lambda _: None)
         model.answer.assert_called_once()
         pub_res = with_original_evidence(q_unnamed, raw_res)
@@ -617,6 +618,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             },
             "uncertainty": [],
         }))
+        q["public_query_origin"] = "owner"
         res = Researcher(search, model).run({"data_scope": "real"}, q, lambda _: None)
         urls = [s["url"] for s in res["sources"]]
         arxiv_mirrors = [u for u in urls if "2401.12345" in u]
@@ -904,6 +906,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             },
             "uncertainty": [],
         }))
+        q["public_query_origin"] = "owner"
         res = Researcher(search, model).run({"data_scope": "real"}, q, lambda _: None)
         urls = [s["url"] for s in res["sources"]]
         self.assertEqual(len([u for u in urls if "create-response" in u]), 1)
@@ -1492,6 +1495,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             },
             "uncertainty": [],
         }))
+        q_unnamed["public_query_origin"] = "owner"
         raw_res = Researcher(search, model).run({"data_scope": "real"}, q_unnamed, lambda _: None)
         model.answer.assert_called_once()
         self.assertEqual(raw_res["evidence_status"], "mixed")

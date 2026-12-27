@@ -116,6 +116,9 @@ class MeetingModelConsent(unittest.TestCase):
             public_query="public fixture", web_search_requested=True))
         valid = self.wb.claim(self.agent)
         self.wb.validate_search_request(self.agent, valid)
+        changed = {**valid, "question": {**valid["question"], "public_query": "different fixture"}}
+        with self.assertRaises(LiveError):
+            self.wb.validate_search_request(self.agent, changed)
         self.assertEqual(self.client.post(f"/live/v2/meetings/{self.mid}/permissions", headers=self.headers,
             json={"model": True, "model_recipient": self.original, "search": False}).status_code, 200)
         self.assertTrue(self.snapshot()["permissions"]["model"])

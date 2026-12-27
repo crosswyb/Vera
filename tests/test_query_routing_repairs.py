@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from live.source_reader import Researcher, requires_web_evidence
+from live.source_reader import PublicQueryRequired, Researcher, requires_web_evidence
 
 
 class QueryRoutingRepairsTest(unittest.TestCase):
@@ -32,7 +32,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
     def test_explicit_search_overrides_internal_or_explanation_and_sends_only_approved_query(self):
         for need in ('internal', 'explanation', None):
             q = {'web_search_requested': True, 'evidence_need': need, 'title': '我们项目最新进展是什么？',
-                 'grounding_quote': '私有客户名', 'public_query': '行业公开资料'}
+                 'grounding_quote': '私有客户名', 'public_query': '行业公开资料', 'public_query_origin': 'owner'}
             with self.subTest(need=need):
                 self.engine.run(self.meeting, q, lambda _: None)
                 self.search.search.assert_called_once_with('行业公开资料')
@@ -43,6 +43,16 @@ class QueryRoutingRepairsTest(unittest.TestCase):
         self.model.choose_search.assert_not_called()
         self.model.explain.assert_not_called()
 
+    def test_old_queries_without_explicit_origin_wait_for_confirmation(self):
+        for scope in ("real", "synthetic"):
+            for origin in (None, "", "model"):
+                q = {"title": "合成问题", "public_query": "合成建议", "web_search_requested": True}
+                if origin is not None:
+                    q["public_query_origin"] = origin
+                with self.subTest(scope=scope, origin=origin), self.assertRaises(PublicQueryRequired):
+                    self.engine.run({**self.meeting, "data_scope": scope}, q, lambda _: None)
+        self.search.search.assert_not_called()
+
     def test_public_evidence_cannot_verify_internal_status(self):
         quote = '公开文档只说明软件的通用能力，具体项目是否已经完成上线需要另行核对。'
         self.search.search.return_value = [{'url': 'https://fixture.invalid/doc', 'content': quote * 5}]
@@ -50,7 +60,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
                                                                       'quote': quote}], 'uncertainty': [],
                                           'evidence_status': 'supported'}
         question = {'title': '我们内部系统目前支持哪些审批？', 'public_query': '公开审批软件功能',
-                    'evidence_need': 'internal', 'web_search_requested': True}
+                    'evidence_need': 'internal', 'web_search_requested': True, 'public_query_origin': 'owner'}
         result = self.engine.run(self.meeting, question, lambda _: None)
         self.assertEqual(result['evidence_status'], 'insufficient')
         self.assertIn('内部原始记录', result['uncertainty'][0])
@@ -63,9 +73,11 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             q = {'title': '今年行业认证趋势', 'public_query': code + ' 2025年 认证', 'public_query_origin': 'model',
                  'evidence_need': 'public', 'discussion_context': [{'is_basis': True, 'text': '今年认证趋势如何？'}]}
             with self.subTest(code=code):
-                self.engine.run(self.meeting, q, lambda _: None)
-                self.search.search.assert_called_once_with(code + ' 认证')
-                self.search.search.reset_mock()
+                stage = Mock()
+                with self.assertRaises(PublicQueryRequired):
+                    self.engine.run(self.meeting, q, stage)
+                stage.progress.assert_called_once_with("generated_public_query", {"query": code + ' 认证'})
+                self.search.search.assert_not_called()
 
     def test_generated_search_terms_with_transaction_amount_or_restricted_context_are_held(self):
         base = {'title': '公开技术资料', 'evidence_need': 'public', 'public_query_origin': 'model'}

@@ -15,7 +15,7 @@ from tests.loopback_http import LoopbackThreadingHTTPServer
 from live.provider_settings import ModelService
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, Decisions, MeetingPermissions, NewMeeting, Utterance
+from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, Decisions, MeetingPermissions, NewMeeting, QuestionAction, Utterance
 from live.workbench_runtime import TextModel, WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
@@ -203,6 +203,9 @@ class DetectionStrategiesTest(unittest.TestCase):
         self.wb.commit_decisions(self.agent, detector, Decisions.model_validate({"actions": [{
             "kind": "create_question", "title": "会后新增的工作流定义查证", "public_query": "synthetic workflow definition",
             "source_refs": [{"segment_id": segment["id"], "revision": segment["revision"]}]}]}))
+        question, = self.wb.snapshot(self.owner, mid)["questions"]
+        self.wb.action(self.owner, question["id"], QuestionAction(
+            expected_version=question["version"], action="approve", public_query="synthetic workflow definition"))
         work = self.wb.claim(self.agent)
         self.assertIsNotNone(work)
         self.assertEqual(work["meeting"]["state"], "ended")

@@ -66,7 +66,7 @@ class M4AnswerQualityTest(unittest.TestCase):
         ranked = sorted(sources, key=lambda s: authority_score(s, q), reverse=True)
         self.assertEqual(ranked[0]["url"], "https://api-docs.deepseek.com/guides/kv_cache")
 
-    def test_multi_query_and_second_hop_recovery_rescue_empty_first_hop(self):
+    def test_empty_search_needs_a_second_approved_query_before_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             budget = ModelBudget(root / "search.sqlite3", limit="10")
@@ -100,13 +100,16 @@ class M4AnswerQualityTest(unittest.TestCase):
                 "evidence_status": "supported",
             }
             with patch("requests.Session.send", side_effect=fake_send):
-                result = Researcher(search, model).run(
-                    {"id": "m1", "data_scope": "real", "state": "active"},
-                    {"title": "冷门长尾词 A B C D", "public_query": "冷门长尾词 A B C D", "evidence_need": "public"},
-                    Mock(),
-                )
+                engine = Researcher(search, model)
+                meeting = {"id": "m1", "data_scope": "real", "state": "active"}
+                question = {"title": "冷门长尾词 A B C D", "public_query": "冷门长尾词 A B C D",
+                            "public_query_origin": "owner", "evidence_need": "public"}
+                first = engine.run(meeting, question, Mock())
+                self.assertEqual(first["evidence_status"], "insufficient")
+                self.assertEqual(calls, ["冷门长尾词 A B C D"])
+                result = engine.run(meeting, {**question, "public_query": "Fun-ASR vocabulary_id"}, Mock())
             self.assertEqual(result["evidence_status"], "supported")
-            self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(calls, ["冷门长尾词 A B C D", "Fun-ASR vocabulary_id"])
             self.assertEqual(result["brief"]["follow_up_questions"], ["目前线上是否已创建定制热词表？"])
 
 

@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from live.output_validation import OutputValidationError
 from live.source_reader import Researcher
-from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, Utterance
+from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from tests.workbench_search_fixture import create_app
 
 
@@ -54,6 +54,9 @@ class OriginalEvidenceTest(unittest.TestCase):
             self.wb.commit_decisions(self.agent, work, Decisions.model_validate({"actions": [{
                 "kind": "create_question", "title": title, "public_query": query, "source_refs": refs,
                 "original_target": {"kind": "standard", "identifier": "GB/T 98765-2024", "section": "3.2"}}]}))
+            question, = self.wb.snapshot(self.owner, mid)["questions"]
+            self.wb.action(self.owner, question["id"], QuestionAction(
+                expected_version=question["version"], action="approve", public_query=query))
         else:
             self.wb.question(self.owner, mid, NewQuestion(title=title, public_query=query))
         work = self.wb.claim(self.agent)
