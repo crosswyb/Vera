@@ -360,6 +360,35 @@ describe('50WH R7-2: SpeakerReadingDialog virtualization & deferred search', () 
     expect(onClose).toHaveBeenCalledWith(140)
   })
 
+  it('restores a measured paragraph when earlier rows change height between opens', () => {
+    const doc = buildSyntheticNamedDoc(500)
+    const close = vi.fn()
+    const first = render(<SpeakerReadingDialog doc={doc} startAt={0} close={close} unavailable={vi.fn()} />)
+    const region = screen.getByRole('region', { name: '实名稿正文' })
+    fireEvent.scroll(region, { target: { scrollTop: 88 * 250 } })
+    const line = region.querySelector<HTMLElement>('[data-reading-line="251"]')!
+    vi.spyOn(region, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 600, 500))
+    vi.spyOn(line, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 77, 600, 120))
+    fireEvent.click(screen.getByRole('button', { name: '关闭实名稿' }))
+    expect(close).toHaveBeenCalledWith(88 * 250, { ordinal: 251, top: -23 })
+    first.unmount()
+
+    // Fresh estimates put the saved pixel at another paragraph. Locate by
+    // ordinal before refining from the real, newly measured line height.
+    const anchor = close.mock.calls[0][1]
+    const original = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.readingLine === '251') return new DOMRect(0, 12, 600, 120)
+      return original.call(this)
+    })
+    render(<SpeakerReadingDialog doc={doc} startAt={88 * 330} startAnchor={anchor} close={close} unavailable={vi.fn()} />)
+    const reopened = screen.getByRole('region', { name: '实名稿正文' })
+    expect(reopened.querySelector('[data-reading-line="251"]')).not.toBeNull()
+    expect(reopened.scrollTop).toBe(88 * 250 + 35)
+    fireEvent.scroll(reopened, { target: { scrollTop: 88 * 420 } })
+    expect(reopened.querySelector('[data-reading-line="421"]')).not.toBeNull()
+  })
+
   it('falls back to full render when scroll container is non-scrollable (overflow-y: visible)', () => {
     const doc = buildSyntheticNamedDoc(120)
     const origGetComputedStyle = window.getComputedStyle

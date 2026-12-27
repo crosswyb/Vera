@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import {SpeakerReadingDialog,type NamedDoc as Doc} from './SpeakerReadingDialog'
+import {SpeakerReadingDialog,type NamedDoc as Doc,type ReadingAnchor} from './SpeakerReadingDialog'
 import type { LocalApi } from './LocalMeetingMaterials'
 
 type Props = { api: LocalApi; route: string; version: number; current: () => boolean }
@@ -25,7 +25,7 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
   const pending=useRef<AbortController|null>(null)
   const last=useRef<Doc|null>(null)
   const active=useRef(true)
-  const previous=useRef<{sha:string;offset:number}|null>(null), originRoute=useRef('')
+  const previous=useRef<{sha:string;offset:number;anchor?:ReadingAnchor}|null>(null), originRoute=useRef('')
   const trigger=useRef<HTMLButtonElement>(null)
   const generation=useRef(0)
   const scope=useRef(current); scope.current=current
@@ -73,12 +73,13 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
     const timer=window.setInterval(()=>{void read(true)},700)
     return ()=>window.clearInterval(timer)
   },[doc,route,version])
+  const saved = previous.current?.sha === doc?.sha256 ? previous.current : null
   return <div className="space-y-2">
     <button ref={trigger} className={button} disabled={loading||version<=0} onClick={()=>void read()}>{loading?'正在核对…':'在本机阅读实名稿'}</button>
     {doc&&doc.authorization_version===version&&originRoute.current===route&&scope.current()&&
-      <SpeakerReadingDialog key={doc.sha256} doc={doc} startAt={previous.current?.sha===doc.sha256?previous.current.offset:0}
+      <SpeakerReadingDialog key={doc.sha256} doc={doc} startAt={saved?.offset ?? 0} startAnchor={saved?.anchor}
         unavailable={()=>clear('当前环境无法安全打开阅读窗口。')}
-        close={offset=>{previous.current={sha:doc.sha256,offset};clear('',true);trigger.current?.focus({preventScroll:true})}}/>}
+        close={(offset,anchor)=>{previous.current={sha:doc.sha256,offset,anchor};clear('',true);trigger.current?.focus({preventScroll:true})}}/>}
     {notice&& <p role="status" className="text-[var(--muted)]">{notice}</p>}
   </div>
 }

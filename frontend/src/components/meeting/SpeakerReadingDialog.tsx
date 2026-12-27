@@ -9,14 +9,45 @@ const secondary='mac-btn-secondary !h-8 !px-3 text-xs'
 const fold=(text:string)=>text.normalize('NFKC').toLowerCase()
 function label(b:ReadingBlock){return b.kind==='speech'?(b.name||'未署名'):(b.label||(b.kind==='note'?'文字补充':'待核对'))}
 
-// All names, search text and matches live only in this mounted, authorized native dialog.
-// Only an in-memory scroll offset goes back to the caller. No navigation, HTML reader or external search.
-export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedDoc;startAt:number;close:(position:number)=>void;unavailable:()=>void}) {
+export type ReadingAnchor = { ordinal: number; top: number }
+
+// Keep only numeric coordinates outside the authorized dialog. Pixel offsets
+// alone drift when the virtual window measures rows above the current page.
+function visibleAnchor(area: HTMLDivElement | null): ReadingAnchor | undefined {
+  if (!area?.scrollTop) return
+  const view = area.getBoundingClientRect()
+  for (const line of area.querySelectorAll<HTMLElement>('[data-reading-line]')) {
+    const rect = line.getBoundingClientRect()
+    if (rect.height > 0 && rect.bottom > view.top && rect.top < view.bottom) {
+      return { ordinal: Number(line.dataset.readingLine), top: rect.top - view.top }
+    }
+  }
+}
+
+function alignAnchor(area: HTMLDivElement, anchor: ReadingAnchor) {
+  const line = area.querySelector<HTMLElement>(`[data-reading-line="${anchor.ordinal}"]`)
+  if (!line) return
+  const rect = line.getBoundingClientRect()
+  if (rect.height > 0) {
+    // After a width change, a previously long paragraph can be shorter.
+    const top = Math.max(1 - rect.height, anchor.top)
+    area.scrollTop += rect.top - area.getBoundingClientRect().top - top
+  }
+}
+
+export function SpeakerReadingDialog({ doc, startAt, startAnchor, close, unavailable }: {
+  doc: NamedDoc
+  startAt: number
+  startAnchor?: ReadingAnchor
+  close: (position: number, anchor?: ReadingAnchor) => void
+  unavailable: () => void
+}) {
   const dialog=useRef<HTMLDialogElement>(null), area=useRef<HTMLDivElement>(null), listRef=useRef<HTMLDivElement>(null), search=useRef<HTMLInputElement>(null)
   const [input,setInput]=useState(''),[index,setIndex]=useState(0)
   const [canScroll,setCanScroll]=useState(true)
   const deferredInput=useDeferredValue(input)
-  const origin=useRef(0)
+  const origin = useRef<{ offset: number; anchor?: ReadingAnchor }>({ offset: 0 })
+  const [restore, setRestore] = useState(startAnchor)
 
   const {rows,ordinalToIndex}=useMemo(()=>{
     const flat:FlatRow[]=[]
@@ -60,8 +91,9 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
   const matches=useMemo(()=>searchReady?new Set(hits):new Set<number>(),[searchReady,hits])
   const safeIndex=hits.length?Math.min(index,hits.length-1):0
   const active=searchReady?hits[safeIndex]:undefined
-  const locateIndex=active!==undefined?(ordinalToIndex.get(active)??null):null
-  const locateKey=active!==undefined?`${deferredWords}:${safeIndex}:${active}`:null
+  const targetLine = active ?? restore?.ordinal
+  const locateIndex = targetLine === undefined ? null : ordinalToIndex.get(targetLine) ?? null
+  const locateKey=active!==undefined?`${deferredWords}:${safeIndex}:${active}`:restore ? `restore:${restore.ordinal}` : null
 
   const getItemKey=useCallback((i:number)=>String(rows[i]?.ordinal??i),[rows])
   const virtual=useVirtualWindow({
@@ -77,7 +109,7 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
     getItemKey,
     locateIndex,
     locateKey,
-    locateAlign:'center',
+    locateAlign: restore ? 'start' : 'center',
   })
   const isVirtualized=canScroll&&virtual.isVirtualized
   const rowClass = (index: number) => rows[index].isBlockEnd ? 'flow-root pb-5' : 'flow-root'
@@ -116,13 +148,25 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
         const oy=window.getComputedStyle(el).overflowY
         if(oy==='visible'||oy==='clip')setCanScroll(false)
       }
-      if(startAt>0){
+      if(!startAnchor && startAt>0){
         el.scrollTop=startAt
         el.dispatchEvent(new Event('scroll'))
       }
     }
     return ()=>{if(d.open)d.close()}
   },[])
+  useLayoutEffect(()=>{
+    if (restore && area.current) alignAnchor(area.current, restore)
+  }, [restore, virtual.totalHeight])
+  function releaseAnchor() {
+    if (!restore) return
+    // A browser can adjust scrollTop as spacers change while keeping the
+    // text stationary. Only release when the reader moves away from that text.
+    const current = visibleAnchor(area.current)
+    if (current?.ordinal !== restore.ordinal || Math.abs(current.top - restore.top) > 1) {
+      setRestore(undefined)
+    }
+  }
   useLayoutEffect(()=>{
     if(isVirtualized||!active||!area.current)return
     const el=area.current.querySelector<HTMLElement>('[data-reading-line="'+active+'"]')
@@ -174,15 +218,27 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
     }
   },[locateKey,locateIndex,active,isVirtualized])
   function change(v:string){
-    if(!words&&v.trim())origin.current=area.current?.scrollTop||0
-    if(words&&!v.trim()&&area.current){
-      area.current.scrollTop=origin.current
-      area.current.dispatchEvent(new Event('scroll'))
+    if (!words && v.trim()) {
+      origin.current = { offset: area.current?.scrollTop ?? 0, anchor: visibleAnchor(area.current) }
+      setRestore(undefined)
+    }
+    if (words && !v.trim() && area.current) {
+      const { offset, anchor } = origin.current
+      setRestore(anchor)
+      if (!anchor) {
+        area.current.scrollTop = offset
+        area.current.dispatchEvent(new Event('scroll'))
+      }
     }
     setInput(v);setIndex(0)
   }
   function jump(delta:number){if(searchPending||!hits.length)return;setIndex(i=>(i+delta+hits.length)%hits.length)}
-  const leave=()=>close(area.current?.scrollTop||0)
+  const leave = () => {
+    const offset = area.current?.scrollTop ?? 0
+    const anchor = visibleAnchor(area.current)
+    if (anchor) close(offset, anchor)
+    else close(offset)
+  }
   return <dialog ref={dialog} className="vera-named-reader" aria-label="本场实名稿阅读窗口"
     onCancel={e=>{e.preventDefault();leave()}} onKeyDown={e=>{
       if(e.nativeEvent.isComposing)return
@@ -207,7 +263,7 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
             <button type="button" className={secondary} disabled={searchPending||hits.length<2} onClick={()=>jump(1)}>下一段</button></>}
         </div>
       </header>
-      <div ref={virtual.scrollRef} role="region" aria-label="实名稿正文" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div ref={virtual.scrollRef} onScroll={restore ? releaseAnchor : undefined} role="region" aria-label="实名稿正文" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="mx-auto max-w-[45rem] px-5 py-5 sm:px-8">
           <p className="mb-6 border-l-2 border-[var(--accent)] pl-3 text-sm leading-6 text-[var(--muted)]">{doc.notice}</p>
           <div ref={listRef}>
