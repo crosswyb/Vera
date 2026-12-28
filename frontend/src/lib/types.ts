@@ -1012,7 +1012,24 @@ export interface SpeakerLocalNamedExportResponse {
   content: string
 }
 
+export interface ReadinessProbe {
+  requestId: string
+  status: 'running' | 'recognizing' | 'signal' | 'silent' | 'noFrames' | 'denied' | 'restricted'
+    | 'passed' | 'noText' | 'failed' | 'cancelled'
+  level?: number
+  text?: string
+  reason?: string
+}
+
 export interface NativeState {
+  readinessProbe?: ReadinessProbe | null
+  readinessBusy?: boolean
+  systemAudioGeneration?: number
+  inputDevice?: string
+  outputDevice?: string
+  inputDeviceID?: string
+  outputDeviceID?: string
+  microphonePermission?: 'authorized' | 'notDetermined' | 'denied' | 'restricted'
   speakerLiveQA?: {enabled: boolean; availableMeetingId: string}
   ready?: boolean
   captureState?: 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'importing' | 'error' | string

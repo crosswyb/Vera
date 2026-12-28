@@ -215,6 +215,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var qwenLastProgressPublish: ContinuousClock.Instant = .now
     private var speechTestID: String?
     private var speechTestError: String?
+    private var readinessDevices: [String: String] = [:]
+    private var readinessProbe: [String: Any]?
+    private var readinessToken: String?
+    private var systemAudioGeneration = 0
+    private var readinessTimeout: Task<Void, Never>?
+    private var readinessFileTask: Task<Void, Never>?
     private var speechLeaseTask: Task<Void, Never>?
     private var recheckSpeechLease: (() -> Void)?
     private var fileLease: SpeechLease?
@@ -617,6 +623,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         bundleValue: (String) -> String? = { Bundle.main.object(forInfoDictionaryKey: $0) as? String }
     ) throws -> [String: String] {
         var backendEnvironment = baseEnvironment
+        for key in ["VERA_FIRST_RUN_ENABLED", "VERA_READINESS_ENABLED"] {
+            if let flag = hostEnvironment[key], flag == "0" || flag == "1" {
+                backendEnvironment[key] = flag
+            }
+        }
         // Only recognized opt-outs go to the local backend, never to the audio helper.
         for key in ["VERA_DISABLE_SUMMARY_REGENERATION", "VERA_DISABLE_SUMMARY_DIAGNOSTICS"]
             where hostEnvironment[key] == "1" {
@@ -663,6 +674,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.raiseFileDescriptorLimit()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(workspaceDidActivate(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
         buildWindow()
         Task {
             await performInitialStartup()
@@ -1049,8 +1064,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    @objc private func workspaceDidActivate(_ notification: Notification) {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        invalidateSystemTrialIfNeeded(app?.bundleIdentifier)
+    }
+
+    private func invalidateSystemTrialIfNeeded(_ bundleID: String?) {
+        // Core Audio taps have no reliable permission preflight. Recheck after
+        // visiting System Settings, but keep the trial when stopping test playback.
+        guard !readinessDevices.isEmpty, bundleID == "com.apple.systempreferences" else { return }
+        systemAudioGeneration &+= 1
+        if readinessProbe?["audioSource"] as? String == "system" {
+            cancelReadiness(reason: "deviceChanged")
+        }
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         guard speakerQA == nil, pageLoaded, !closing else { return }
+        if !readinessDevices.isEmpty {
+            sendHelper(["command": "readiness_devices"])
+        }
         Task { await updates.check(automatically: true) }
     }
 
@@ -1076,6 +1109,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var updateInstallBlockedReason: String {
+        if readinessToken != nil { return "请先结束试音或本机转写检查。" }
         if activeMeeting != nil || beginningCapture || fileTask != nil || activeOutbox != nil {
             return "录音、导入或保存尚未完成，请完成后再安装更新。"
         }
@@ -1294,7 +1328,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var canReconnectBackend: Bool {
-        guard speakerQA == nil, !closing, !quitting, !initialStartupInProgress,
+        guard speakerQA == nil, readinessToken == nil, !closing, !quitting, !initialStartupInProgress,
               !recoveryInProgress, !beginningCapture, !updates.installing else { return false }
         if activeMeeting == nil, activeOutbox == nil { return true }
         guard activeOutbox != nil, activeInput == "live" else { return false }
@@ -1915,7 +1949,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     private var canPrepareSpeech: Bool {
         speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
-            && !qwenVerifyRunning && !qwenMutatingModel
+            && !qwenVerifyRunning && !qwenMutatingModel && readinessToken == nil
     }
 
     private var canStart: Bool {
@@ -1967,6 +2001,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         modelItem.isEnabled = speakerQA == nil && hostReady
         updateItem.isEnabled = speakerQA == nil && updateItem.isEnabled
         installItem.isEnabled = speakerQA == nil && hostReady && activeMeeting == nil && !beginningCapture
+            && readinessToken == nil
             && ![modelState, fileModelState].contains("downloading")
             && [modelState, fileModelState].contains(where: { ["downloadable", "unknown"].contains($0) })
         updateRecordingStatus()
@@ -1998,6 +2033,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),
             "speechTestError": speechTestError as Any? ?? NSNull(),
+            "readinessProbe": readinessProbe as Any? ?? NSNull(),
+            "readinessBusy": readinessToken != nil,
+            "systemAudioGeneration": systemAudioGeneration,
             "transcription": transcription,
             "canStart": canStart, "canStop": canStop,
             "backgroundRecording": backgroundMeeting.map { ["meetingId": $0, "captureState": captureState, "status": status,
@@ -2012,6 +2050,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             "audioFile": selectedAudio.map { ["id": $0.id, "name": $0.info.name,
                 "durationMS": $0.info.durationMS, "bytes": $0.info.bytes, "digest": $0.digest] as [String: Any] } as Any? ?? NSNull(),
         ]
+        for (key, value) in readinessDevices { payload[key] = value }
         if let audioSelectionRequestID { payload["audioSelectionRequestId"] = audioSelectionRequestID }
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQALiveToken != nil,speakerQALiveVault != nil,let mid=speakerQALiveMeetingID() {
@@ -2024,6 +2063,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        cancelReadiness()
         stopTranscriptPlayback()
         workbenchConnectionTimeout?.cancel()
         workbenchConnected = false
@@ -2139,6 +2179,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        cancelReadiness()
         pageLoaded = false; publishNativeState()
         showStartupFailure("应用页面进程已退出。")
     }
@@ -2154,6 +2195,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         guard body.count <= 5 else { return }
         let allowedKeys: Set<String>
         switch action {
+        case "startReadinessProbe":
+            allowedKeys = ["action", "requestId", "audioSource", "expectedSpeechProvider", "speechPurpose"]
+        case "cancelReadinessProbe", "clearReadinessResult":
+            allowedKeys = ["action", "requestId"]
+        case "refreshReadiness", "openSoundSettings":
+            allowedKeys = ["action"]
         case "chooseObsidianVault":
             allowedKeys = ["action"]
         case "openObsidianArtifact":
@@ -2198,7 +2245,25 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             return
         }
         guard !updates.installing || action == "requestState" || action == "stopTranscriptSource" else { return }
+        if readinessToken != nil, ["speechTest", "installQwenModel", "importCachedQwenModel", "verifyQwenModel",
+                                  "removeQwenModel", "installSpeakerModels", "importCachedSpeakerModels",
+                                  "removeSpeakerModels", "wakeSpeakerLocal"].contains(action) { return }
         switch action {
+        case "startReadinessProbe":
+            if let requestID, UUID(uuidString: requestID) != nil { startReadiness(id: requestID, body: body) }
+        case "cancelReadinessProbe":
+            if let requestID, requestID == readinessProbe?["requestId"] as? String { cancelReadiness() }
+        case "clearReadinessResult":
+            if readinessToken == nil, let requestID, requestID == readinessProbe?["requestId"] as? String {
+                readinessProbe = nil
+                publishNativeState()
+            }
+        case "refreshReadiness":
+            sendHelper(["command": "readiness_devices"])
+        case "openSoundSettings":
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
         case "requestState": publishNativeState()
         case "workbenchConnected":
             workbenchConnected = true
@@ -3224,6 +3289,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             throw DesktopError(message: "无法读取语音设置，请重新确认转写服务后重试。")
         }
         guard revision >= speechRevision else { return }
+        if let purpose = readinessProbe?["speechPurpose"] as? String,
+           readinessProbe?["expectedSpeechProvider"] != nil,
+           (purpose == "file" ? speechFileProvider : speechLiveProvider)
+            != (value[purpose == "file" ? "file_provider" : "live_provider"] as? String ?? "apple_local") {
+            cancelReadiness()
+        }
         speechRevision = revision
         speechLiveProvider = value["live_provider"] as? String ?? "apple_local"
         speechFileProvider = value["file_provider"] as? String ?? "apple_local"
@@ -3231,6 +3302,161 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         let statuses = value["verification"] as? [String: [String: [String: Any]]] ?? [:]
         speechLiveReady = statuses[speechLiveProvider]?["live"]?["status"] as? String == "passed"
         speechFileReady = statuses[speechFileProvider]?["file"]?["status"] as? String == "passed"
+        publishNativeState()
+    }
+
+    private func startReadiness(id: String, body: [String: Any]) {
+        func reject(_ reason: String) {
+            readinessProbe = ["requestId": id, "status": "failed", "reason": reason]
+            publishNativeState()
+        }
+        if readinessToken != nil {
+            // A second click cannot replace the snapshot that owns a running trial.
+            if readinessProbe?["requestId"] as? String == id { publishNativeState() }
+            else {
+                let current = readinessProbe
+                reject("busy")
+                readinessProbe = current
+            }
+            return
+        }
+        let track = (body["audioSource"] as? String).flatMap(AudioSourceKind.init(rawValue:))
+        let provider = body["expectedSpeechProvider"] as? String
+        let purpose = body["speechPurpose"] as? String ?? "live"
+        guard (body["audioSource"] == nil || track == .microphone || track == .system),
+              (body["speechPurpose"] == nil || body["speechPurpose"] is String),
+              purpose == "live" || (purpose == "file" && track == nil)
+                || (purpose == "speaker" && track == nil && body["expectedSpeechProvider"] == nil),
+              provider == nil || provider == "apple_local" || provider == "qwen_local",
+              track != nil || provider != nil || purpose == "speaker" else { reject("invalid"); return }
+        if purpose == "speaker" && (!isSpeakerModelsInstalled || speakerLocalCoordinator == nil) {
+            reject("unavailable")
+            return
+        }
+        guard hostReady, pageLoaded, !bridgeFailed, !quitting else { reject("unavailable"); return }
+        guard canPrepareSpeech, !recoveryInProgress, !speakerMutatingModel, activeOutbox == nil,
+              fileTask == nil, speechTestID == nil, relistenWorker == nil,
+              ![modelState, fileModelState].contains("downloading") else { reject("busy"); return }
+        if provider == "qwen_local" && !isQwenInstalled ||
+            provider == "apple_local" && (purpose == "file" ? fileModelState : modelState) != "installed" {
+            reject("unavailable")
+            return
+        }
+
+        // A separate, native generation keeps late WebKit or helper replies out of a reused page ID.
+        let token = UUID().uuidString
+        var state: [String: Any] = ["requestId": id, "speechPurpose": purpose,
+                                    "status": track == nil ? "recognizing" : "running"]
+        state["audioSource"] = track?.rawValue
+        state["expectedSpeechProvider"] = provider
+        readinessToken = token
+        readinessProbe = state
+        interruptRelisten()
+        publishNativeState()
+        readinessTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(55)) } catch { return }
+            guard let self, self.readinessToken == token else { return }
+            self.cancelReadiness(reason: "timeout")
+        }
+        if purpose == "speaker" {
+            let sample = resolveProbeSampleURL()
+            readinessFileTask = Task { @MainActor [weak self] in
+                let passed: Bool
+                if let sample, let coordinator = self?.speakerLocalCoordinator {
+                    passed = (try? await coordinator.checkSyntheticVoices(sample: sample)) == true
+                } else {
+                    passed = false
+                }
+                self?.receiveReadiness(token: token, result: ["status": passed ? "passed" : "failed"])
+            }
+        } else if purpose == "file" {
+            // Apple tracks installed assets by application identity. Exercise the process
+            // that actually performs file recognition, using only the packaged sample.
+            let sample = resolveProbeSampleURL()
+            readinessFileTask = Task { @MainActor [weak self] in
+                let result = await ReadinessProbe.run(source: nil, provider: provider, sample: sample) { _ in }
+                self?.receiveReadiness(token: token, result: result)
+            }
+        } else {
+            var command: [String: Any] = ["command": "readiness_probe", "test_id": token]
+            command["source"] = track?.rawValue
+            command["localProvider"] = provider
+            sendHelper(command)
+        }
+    }
+
+    private func updateReadinessDevices(_ devices: [String: String]) {
+        let previous = readinessDevices
+        readinessDevices = devices
+        let source = readinessProbe?["audioSource"] as? String
+        if !previous.isEmpty, let source {
+            let mic = source == "microphone"
+            let device = mic ? "inputDeviceID" : "outputDeviceID"
+            let revoked = mic && previous["microphonePermission"] == "authorized"
+                && devices["microphonePermission"] != "authorized"
+            if previous[device] != devices[device] || revoked {
+                cancelReadiness(reason: "deviceChanged")
+                return
+            }
+        }
+        publishNativeState()
+    }
+
+    private func receiveReadiness(token: String, result: [String: Any]) {
+        guard token == readinessToken, let status = result["status"] as? String else { return }
+        if status != "running" && status != "recognizing" {
+            readinessToken = nil
+            readinessFileTask = nil
+            readinessTimeout?.cancel()
+            readinessTimeout = nil
+        }
+        // Cancellation clears the UI immediately but reserves the devices until
+        // the helper acknowledges teardown. Late progress/text cannot restore it.
+        guard let current = readinessProbe?["status"] as? String, ["running", "recognizing"].contains(current) else {
+            publishNativeState()
+            return
+        }
+        guard activeMeeting == nil, !beginningCapture, hostReady, pageLoaded else {
+            cancelReadiness(reason: "unavailable")
+            return
+        }
+        readinessProbe?["status"] = status
+        readinessProbe?["text"] = status == "passed" ? result["text"] as? String : nil
+        readinessProbe?["reason"] = result["reason"] as? String
+        readinessProbe?["level"] = result["level"] as? Double
+        publishNativeState()
+    }
+
+    private func cancelReadiness(reason: String? = nil) {
+        guard let request = readinessProbe?["requestId"] as? String else { return }
+        let token = readinessToken
+        readinessTimeout?.cancel()
+        readinessTimeout = nil
+        readinessProbe = ["requestId": request, "status": reason == nil ? "cancelled" : "failed"]
+        readinessProbe?["reason"] = reason
+        if let task = readinessFileTask {
+            task.cancel()
+            readinessFileTask = nil
+        } else if let token, !bridgeFailed {
+            sendHelper(["command": "cancel_readiness_probe", "test_id": token])
+        }
+        if bridgeFailed {
+            readinessToken = nil
+        } else if let token {
+            // Preserve exclusion until capture teardown is acknowledged. If the
+            // worker hangs, fail closed and offer the idle host recovery path.
+            readinessTimeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                self?.readinessTeardownExpired(token: token)
+            }
+        }
+        publishNativeState()
+    }
+
+    private func readinessTeardownExpired(token: String) {
+        guard readinessToken == token, !closing, !quitting,
+              activeMeeting == nil, activeOutbox == nil, !beginningCapture else { return }
+        failBridge("音频检查未能正常结束。请重连本机服务后再试。")
         publishNativeState()
     }
 
@@ -3666,7 +3892,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var canRelisten: Bool {
-        hostReady && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
+        hostReady && readinessToken == nil && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
             fileTask == nil && speechTestID == nil && !qwenVerifyRunning && !qwenMutatingModel &&
             (fileModelState == "installed" || isQwenInstalled)
     }
@@ -3876,7 +4102,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false,
                                  expectedSpeech: ExpectedSpeech? = nil) {
-        guard activeMeeting == nil, !beginningCapture else {
+        guard activeMeeting == nil, !beginningCapture, readinessToken == nil else {
             selectedAudioError = "请先停止当前收听或导入。"; publishNativeState(); return
         }
         guard let selection = selectedAudio, selection.id == fileID,
@@ -4086,6 +4312,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func selectInput(_ input: LiveAudioInput) {
+        if liveInput.input != input { cancelReadiness() }
         liveInput.select(input)
         publishNativeState()
     }
@@ -4917,6 +5144,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private func audioLine(_ data: Data) {
         guard !closing, let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String else { return }
+        if type == "readiness.devices" {
+            if let devices = event["devices"] as? [String: String] { updateReadinessDevices(devices) }
+            return
+        }
+        if type == "readiness.probe" {
+            if let token = event["test_id"] as? String, let result = event["result"] as? [String: Any] {
+                receiveReadiness(token: token, result: result)
+            }
+            return
+        }
         if type == "speech.probe" { finishSpeechProbe(event); return }
         if type == "speaker.armed" || type == "speaker.attached" {
             guard let sid = event["speaker_session_id"] as? String, sid == activeSpeakerSessionID,
@@ -5480,6 +5717,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         recoveryMessage = message
         diagnosticsCopied = false
         bridgeFailed = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        cancelReadiness(reason: "unavailable")
         cancelSpeakerAttachment()
         if let coord = speakerLocalCoordinator, let sid = activeSpeakerSessionID {
             activeSpeakerSessionID = nil
@@ -5511,6 +5749,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func windowWillClose(_ notification: Notification) {
+        cancelReadiness()
         stopTranscriptPlayback()
     }
 
@@ -5605,6 +5844,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelReadiness()
         stopTranscriptPlayback()
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
         completeReady(CancellationError())

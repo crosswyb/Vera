@@ -1,6 +1,7 @@
 #if canImport(AudioCore)
 import AudioCore
 #endif
+import AVFoundation
 import CryptoKit
 import Darwin
 import Foundation
@@ -1571,6 +1572,67 @@ actor SpeakerLocalCoordinator {
 
     // MARK: - Subprocess Invocation (Offline Embed & Analyze)
 
+    // Only the packaged synthetic phrase is used. Render two different pitches
+    // locally and discard the worker response, including all group embeddings.
+    func checkSyntheticVoices(sample: URL) async throws -> Bool {
+        guard await SpeakerModelManager.shared.isInstalled(), !Task.isCancelled, !stopped,
+              liveSessionID == nil, activeAnalysisTask == nil, enrollmentTask == nil, !testingVoices else { return false }
+        testingVoices = true
+        defer { testingVoices = false }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent("sample.wav")
+        let segments = try Self.renderSyntheticVoices(sample, to: output)
+        let response = try await runWorkerSync(payload: [
+            "mode": "analyze_file", "audio_path": output.path, "segments": segments,
+            "model_dir": SpeakerModelManager.shared.modelDirectoryURL.path, "omit_segment_embeddings": true,
+        ], timeoutSeconds: 45, trackBox: ActiveWorkerBox())
+        try Task.checkCancellation()
+        return !stopped && Self.distinctSyntheticVoices(response)
+    }
+
+    private var testingVoices = false
+
+    nonisolated static func distinctSyntheticVoices(_ response: [String: Any]) -> Bool {
+        guard response["ok"] as? Bool == true, let rows = response["segments"] as? [[String: Any]],
+              rows.count == 2, Set(rows.compactMap { $0["segment_id"] as? String }) == ["low", "high"],
+              rows.allSatisfy({ $0["quality"] as? String == "speech" }) else { return false }
+        let groups = rows.compactMap { $0["group"] as? String }.filter { !$0.isEmpty }
+        return Set(groups).count == 2
+    }
+
+    nonisolated static func renderSyntheticVoices(_ sample: URL, to output: URL) throws -> [[String: Any]] {
+        let source = try AVAudioFile(forReading: sample)
+        let format = source.processingFormat
+        guard format.sampleRate == 16000, format.channelCount == 1, (1...160000).contains(source.length),
+              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(source.length)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: input.frameCapacity * 3 + 16000)
+        else { throw WorkerInvocationError.unavailable }
+        try source.read(into: input)
+        guard let pcm = input.floatChannelData?[0], let out = buffer.floatChannelData?[0],
+              input.frameLength == input.frameCapacity else { throw WorkerInvocationError.unavailable }
+        var offset = 0
+        var segments: [[String: Any]] = []
+        for (id, speed) in [("low", 0.8), ("high", 1.25)] {
+            if offset > 0 {
+                for _ in 0..<16000 { out[offset] = 0; offset += 1 }
+            }
+            let start = offset
+            for i in 0..<Int(Double(input.frameLength) / speed) {
+                out[offset] = pcm[Int(Double(i) * speed)]
+                offset += 1
+            }
+            segments.append(["segment_id": id, "start_ms": start / 16, "end_ms": offset / 16])
+        }
+        buffer.frameLength = AVAudioFrameCount(offset)
+        let file = try AVAudioFile(forWriting: output, settings: source.fileFormat.settings)
+        try file.write(from: buffer)
+        file.close()
+        return segments
+    }
+
     private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double, trackBox: ActiveWorkerBox) async throws -> [String: Any] {
         guard !Task.isCancelled, !trackBox.wasCancelled else { throw WorkerInvocationError.cancelled }
         guard let workerURL = resolveSpeakerWorkerURL() else {
@@ -1967,7 +2029,7 @@ actor SpeakerLocalCoordinator {
             || vaultHealthRetryNeeded
         updatePollInterval(hasActiveWork: hasActiveWork, featureEnabled: enabled)
         guard enabled, !wakePending, polledModelGeneration == modelRemovalGeneration,
-              await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled,
+              await SpeakerModelManager.shared.isInstalled(), !testingVoices, !stopped, !Task.isCancelled,
               !wakePending, polledModelGeneration == modelRemovalGeneration else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
         if enrollmentTask == nil, polledEnrollment == nil {

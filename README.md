@@ -18,7 +18,7 @@ Today, Vera is a macOS app. It listens and transcribes live meetings, or imports
 
 The installer supports **Apple Silicon Macs running macOS 26 or later**. Download the `Vera-` DMG from the repository **Releases**, drag `真实交互.app` into **Applications**, and open it. The app bundles its runtime—no separate Python, Node.js, or Cicada installation is required. See [Installation & First-Time Setup](native/DISTRIBUTION.md).
 
-1. **Choose a transcription engine.** Open **Settings → Speech Transcription** (`设置 → 语音转写`). For your first run, stick with the default **Apple Chinese Recognition**, click **Check Model** (`检查模型`), install the model if needed, and wait until file transcription is ready. If you only want to test recording and local transcription, you can start importing right after this step.
+1. **Prepare local transcription.** Try the offline example or choose your audio source or file. Follow the guide to check the engine and save location. You can skip model and search credentials, resume under **Settings → First Use** (`设置 → 首次使用`), or open **Run Checks** (`运行检查`) for help.
 2. **Enable verification.** Open **Settings → Models & Search** (`设置 → 模型与搜索`), select a text model provider, and enter the Base URL, model name, and API key. To search the web, choose a search provider and enter its key. Test each connection, then click **Save Model & Search Settings** (`保存模型与搜索设置`).
 3. **Import a short recording with a clear question.** Click **Import Audio** (`导入音频`) and pick a clip that includes a concrete question (for example, "Please check how this term was originally defined," ideally naming the term in the preceding sentence). Confirm permission to send the transcript to the text model and to search public sources. Supported formats: WAV, M4A, MP3, AIFF, CAF, FLAC (up to 2 GB and 6 hours per file).
 4. **Inspect the first result.** Once the transcript appears, open **Verification Questions** (`查证问题`), select a question to read the answer, and open the sources to verify them. If a short clip does not trigger automatic detection, click **Add Verification Question** (`添加查证问题`) to test the same question manually. You can continue verifying after file transcription finishes; clicking **End Meeting** (`结束会议`) pauses unfinished verifications, which can be resumed or retried afterward.
@@ -38,6 +38,7 @@ Live meetings and imported audio can use different transcription engines—for e
 | Speech Recognition | Live Meetings | Audio Import | How to Enable |
 | --- | --- | --- | --- |
 | Apple Chinese Recognition | Supported | Supported | Uses macOS `SpeechTranscriber`. Check and install the Chinese model inside the app. Audio stays on-device; no API key required. |
+| Qwen3-ASR | Supported | Supported | Download the model or import a local cache in speech settings. On-device, no API key required. |
 | Alibaba Cloud Bailian (DashScope) | Supported | Supported | Enter your Bailian Base URL and speech API key. Defaults: `fun-asr-realtime` (live) and `qwen-audio-3.1-asr-flash` (files). Test each with the built-in sample before setting it as default. |
 | DeepSeek Official ASR | Not supported | Supported | Enter your DeepSeek API key in Speech Transcription settings; available for file transcription once the test passes. |
 

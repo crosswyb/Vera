@@ -23,6 +23,7 @@ import type {
 } from '../../lib/types'
 
 export interface SettingsViewProps {
+  readinessActions?: React.ReactNode
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   speakerProfiles?: {scope:number; current:()=>boolean}
   speakerCleanup?: {scope:number; current:()=>boolean}
@@ -105,8 +106,8 @@ export function SettingsView(props: SettingsViewProps) {
         : settings?.speech?.verification?.[liveProv]?.live?.status === 'passed'
   const audioStateText = audioReady
     ? liveProv === 'qwen_local'
-      ? 'Qwen3-ASR 已就绪'
-      : '已就绪'
+      ? 'Qwen3-ASR 已安装'
+      : liveProv === 'apple_local' ? '已安装' : '样本已通过'
     : '待检查'
   const modelConfigured = Boolean(settings?.capabilities?.model_enabled ?? (settings?.model?.enabled && settings?.model?.api_key_configured))
   const searchConfigured = Boolean(
@@ -190,6 +191,7 @@ export function SettingsView(props: SettingsViewProps) {
             ]}
           />
           {reloadError && <p className="text-[12.5px] text-[var(--danger)]">{reloadError}</p>}
+          {props.readinessActions}
         </header>
 
         {effectiveTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}

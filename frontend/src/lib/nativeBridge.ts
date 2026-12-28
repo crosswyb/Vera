@@ -7,6 +7,11 @@ import type {
 } from './types'
 
 export type NativeAction =
+  | 'startReadinessProbe'
+  | 'cancelReadinessProbe'
+  | 'clearReadinessResult'
+  | 'refreshReadiness'
+  | 'openSoundSettings'
   | 'requestState'
   | 'workbenchConnected'
   | 'workbenchConnectionFailed'
@@ -75,6 +80,7 @@ export interface NativeCommandPayload {
   revision?: number
   requestId?: string
   expectedSpeechProvider?: string
+  speechPurpose?: 'live' | 'file' | 'speaker'
   expectedSpeechRevision?: number
   filename?: string
   content?: string
@@ -97,6 +103,7 @@ const DELETED_ORIGINAL_KEYS = new Set(['action', 'meetingId'])
 const SAVE_MARKDOWN_KEYS = new Set(['action', 'requestId', 'meetingId', 'filename', 'content'])
 const SYNC_SPEAKER_KEYS = new Set(['action', 'meetingId', 'enabled'])
 const REQUEST_ID_KEYS = new Set(['action', 'requestId'])
+const PROBE_KEYS = new Set(['action', 'requestId', 'audioSource', 'expectedSpeechProvider', 'speechPurpose'])
 const MEETING_AUDIO_KEYS = new Set(['action', 'meetingId', 'fileId', 'requestId'])
 const SPEECH_KEYS = ['action', 'meetingId', 'expectedSpeechProvider', 'expectedSpeechRevision']
 const IMPORT_AUDIO_KEYS = new Set([...SPEECH_KEYS, 'fileId'])
@@ -130,7 +137,8 @@ export function isNativeAvailable(): boolean {
 export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
   const allowed = payload.action === 'chooseObsidianVault' ? new Set(['action'])
     : payload.action === 'openObsidianArtifact' ? new Set(['action', 'vaultId', 'fileId', 'blockId'])
-    : payload.action === 'chooseAudioFile' || payload.action === 'discardAudioSelection' ? REQUEST_ID_KEYS
+    : payload.action === 'startReadinessProbe' ? PROBE_KEYS
+    : ['chooseAudioFile', 'discardAudioSelection', 'cancelReadinessProbe', 'clearReadinessResult'].includes(payload.action) ? REQUEST_ID_KEYS
     : payload.action === 'useMeetingAudio' ? MEETING_AUDIO_KEYS
     : payload.action === 'importAudioFile' ? IMPORT_AUDIO_KEYS
     : payload.action === 'startCapture' ? START_CAPTURE_KEYS

@@ -133,6 +133,7 @@ private struct QwenIPCRequest: Encodable {
     let op: String
     var model_dir: String?
     var audio_path: String?
+    var pcm16le_mono_16k: Data?
     var start_ms: Int?
     var end_ms: Int?
     var items: [QwenIPCBatchItem]?
@@ -181,6 +182,7 @@ public actor QwenASRClient {
     }
 
     private enum QueuedPayload {
+        case readiness(Data, CheckedContinuation<String, Error>)
         case single(
             request: QwenTranscribeRequest,
             continuation: CheckedContinuation<QwenTranscribeResponse, Error>
@@ -201,6 +203,8 @@ public actor QwenASRClient {
 
         func fail(with error: Error) {
             switch payload {
+            case let .readiness(_, continuation):
+                continuation.resume(throwing: error)
             case let .single(_, continuation):
                 continuation.resume(throwing: error)
             case let .batch(_, _, continuation):
@@ -340,19 +344,38 @@ public actor QwenASRClient {
         return resp
     }
 
+    /// No file fallback. Only bounded, mono, little-endian 16 kHz input crosses the private pipe.
+    func probePCM(_ samples: [Int16]) async throws -> String {
+        guard !samples.isEmpty, samples.count <= SpeechPCM.rate * 5 else {
+            throw AudioCoreError.invalidConfig("Invalid probe length.")
+        }
+        return try await enqueueSingle(priority: .relisten, modelDirectory: nil) {
+            .readiness(SpeechPCM.bytes(samples), $0)
+        }
+    }
+
     public func transcribe(_ request: QwenTranscribeRequest, modelDirectory: URL? = nil) async throws -> QwenTranscribeResponse {
+        try await enqueueSingle(priority: request.priority, modelDirectory: modelDirectory) {
+            .single(request: request, continuation: $0)
+        }
+    }
+
+    private func enqueueSingle<Value: Sendable>(
+        priority: QwenTaskPriority, modelDirectory: URL?,
+        payload: (CheckedContinuation<Value, Error>) -> QueuedPayload
+    ) async throws -> Value {
         idleTimerTask?.cancel()
         idleTimerTask = nil
 
         let jobID = UUID()
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<QwenTranscribeResponse, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
                 if Task.isCancelled {
                     continuation.resume(throwing: QwenASRError.cancelled)
                     return
                 }
-                if request.priority == .liveRefinement {
+                if priority == .liveRefinement {
                     let liveQueued = queue.enumerated().filter { $0.element.priority == .liveRefinement }
                     if liveQueued.count >= maxLiveBacklog, let oldest = liveQueued.first {
                         let evicted = queue.remove(at: oldest.offset)
@@ -364,9 +387,9 @@ public actor QwenASRClient {
                 let job = QueuedJob(
                     id: jobID,
                     sequence: seq,
-                    priority: request.priority,
+                    priority: priority,
                     modelDirectory: modelDirectory,
-                    payload: .single(request: request, continuation: continuation)
+                    payload: payload(continuation)
                 )
                 queue.append(job)
                 queue.sort { a, b in
@@ -638,6 +661,14 @@ public actor QwenASRClient {
             let modelDir = try await resolveVerifiedModelDirectory(explicit: job.modelDirectory)
             if let activeJobFailure { throw activeJobFailure }
             switch job.payload {
+            case let .readiness(pcm, continuation):
+                let request = QwenIPCRequest(id: job.id.uuidString, op: "probe_pcm",
+                                             model_dir: modelDir.path, pcm16le_mono_16k: pcm, max_tokens: 256)
+                let response = try await sendIPCRequest(request, timeoutSeconds: 35)
+                if let activeJobFailure { throw activeJobFailure }
+                guard response.ok, let text = response.text else { throw QwenASRError.invalidProtocolResponse }
+                continuation.resume(returning: Self.normalizeTranscript(text, hotwords: [], referenceText: nil))
+
             case let .single(request, continuation):
                 let ipcReq = QwenIPCRequest(
                     id: job.id.uuidString,
@@ -879,6 +910,35 @@ public actor QwenASRClient {
         let carryover: Data
     }
 
+    /// The base64 envelope can exceed a pipe buffer. Keep the actor available
+    /// for cancellation even if the worker never starts reading its stdin.
+    private func writeProbe(_ payload: Data, to active: ActiveProcess) async throws {
+        let fd = active.stdinHandle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw QwenASRError.invalidProtocolResponse
+        }
+        defer {
+            if activeProcess === active { _ = fcntl(fd, F_SETFL, flags) }
+        }
+        var sent = 0
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while sent < payload.count {
+            guard activeProcess === active else { throw QwenASRError.cancelled }
+            guard ContinuousClock.now < deadline else { throw QwenASRError.timedOut }
+            let count = payload.withUnsafeBytes {
+                Darwin.write(fd, $0.baseAddress!.advanced(by: sent), $0.count - sent)
+            }
+            if count > 0 {
+                sent += count
+            } else if errno == EAGAIN || errno == EINTR {
+                try await Task.sleep(for: .milliseconds(5))
+            } else {
+                throw QwenASRError.invalidProtocolResponse
+            }
+        }
+    }
+
     private func sendIPCRequest(_ request: QwenIPCRequest, timeoutSeconds: Double) async throws -> QwenIPCResponse {
         let active = try ensureWorkerProcess()
         defer {
@@ -890,9 +950,14 @@ public actor QwenASRClient {
         payload.append(0x0A)
 
         do {
-            try active.stdinHandle.write(contentsOf: payload)
+            if request.pcm16le_mono_16k != nil {
+                try await writeProbe(payload, to: active)
+            } else {
+                try active.stdinHandle.write(contentsOf: payload)
+            }
         } catch {
             forceKillProcess()
+            if let failure = error as? QwenASRError { throw failure }
             throw QwenASRError.processExited(status: active.process.isRunning ? -1 : active.process.terminationStatus)
         }
 

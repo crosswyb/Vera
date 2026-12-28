@@ -14,6 +14,16 @@ struct LoadedAudioSlice {
 enum AudioLoader {
     static let targetSampleRate: Double = 16_000
 
+    static func probePCM(_ data: Data) -> LoadedAudioSlice? {
+        guard !data.isEmpty, data.count <= 160_000, data.count.isMultiple(of: 2) else { return nil }
+        let samples = data.withUnsafeBytes { bytes in
+            stride(from: 0, to: bytes.count, by: 2).map { offset -> Int16 in
+                Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self))
+            }
+        }
+        return mono16kSlice(samples)
+    }
+
     private static func preadExact(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int, offset: Int64) -> Bool {
         var total = 0
         while total < count {
@@ -164,7 +174,11 @@ enum AudioLoader {
             }
         }
         guard readSucceeded else { return nil }
+        return mono16kSlice(pcm16)
+    }
 
+    private static func mono16kSlice(_ pcm16: [Int16]) -> LoadedAudioSlice? {
+        let frameCount = pcm16.count
         var rms: Float = 0
         var peak: Float = 0
         var invScale: Float = 1.0 / 32768.0

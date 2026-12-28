@@ -176,6 +176,7 @@ function StartMeetingDialogInner({
   nativeState,
   defaultAudioSource,
   syntheticSpeaker=false,
+  readinessAction,
   onCreate,
 }: {
   open: boolean
@@ -190,6 +191,7 @@ function StartMeetingDialogInner({
   created?: boolean
   inputVersion?: number
   syntheticSpeaker?:boolean
+  readinessAction?: (source: AudioSourceKind) => ReactNode
   onCreate: (opts: {
     title: string
     dataScope: 'real' | 'synthetic'
@@ -298,7 +300,7 @@ function StartMeetingDialogInner({
         optics={DIALOG_GLASS_OPTICS}
         className="max-w-[472px] !rounded-[22px] !p-6"
       >
-        <div ref={focusRef} tabIndex={-1} className="outline-none">
+        <div ref={focusRef} tabIndex={-1} className="min-h-0 overflow-y-auto vera-scroll p-1 outline-none">
           <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
@@ -395,6 +397,7 @@ function StartMeetingDialogInner({
                   </div>
                 ))}
 
+              {scope === 'real' && !created && readinessAction?.(audioSource)}
               <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -470,6 +473,7 @@ function ImportAudioDialogInner({
   expectedAudioDigest,
   retranscribeMeetingId,
   retranscribeMeetingTitle,
+  readinessAction,
   onImport,
 }: {
   open: boolean
@@ -486,6 +490,7 @@ function ImportAudioDialogInner({
   expectedAudioDigest?: string
   retranscribeMeetingId?: string | null
   retranscribeMeetingTitle?: string
+  readinessAction?: ReactNode
   onImport: (opts: {
     title: string
     fileId: string
@@ -648,7 +653,7 @@ function ImportAudioDialogInner({
         optics={DIALOG_GLASS_OPTICS}
         className="max-w-[472px] !rounded-[22px] !p-6"
       >
-        <div ref={focusRef} tabIndex={-1} className="outline-none">
+        <div ref={focusRef} tabIndex={-1} className="min-h-0 overflow-y-auto vera-scroll p-1 outline-none">
           <form id="import-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<FileAudio2 className="w-5 h-5" strokeWidth={1.75} />}
@@ -735,6 +740,7 @@ function ImportAudioDialogInner({
                 </div>
               )}
 
+              {!busy && !isRetranscribe && readinessAction}
               {!isRetranscribe && <div className="space-y-2.5 pt-0.5 text-[12.5px] text-[var(--body-ink)]">
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input

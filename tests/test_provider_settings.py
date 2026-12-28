@@ -708,12 +708,15 @@ class ProviderSettingsTest(unittest.TestCase):
     def test_search_probe_uses_public_fixed_query_and_does_not_save(self):
         draft = self.draft()
         draft["search"].update(provider="tavily", base_url="https://api.tavily.com", api_key="fixture", use_model_key=False)
-        with patch("requests.Session.send", return_value=Response({"results": []})) as post:
-            result = self.client.post("/live/v2/settings/test/search", json=draft, headers=self.headers).get_json()
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["source_count"], 0)
-        self.assertIn("未取得可引用", result["warning"])
-        self.assertEqual(json.loads(post.call_args.args[0].body)["query"], "Python official documentation")
+        snippet = {"title": "Synthetic result", "url": "https://example.org/info", "content": "Short snippet"}
+        for results in ([], [snippet]):
+            with patch("requests.Session.send", return_value=Response({"results": results})) as post:
+                result = self.client.post("/live/v2/settings/test/search", json=draft, headers=self.headers).get_json()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["result_count"], len(results))
+            self.assertEqual(result["source_count"], 0)
+            self.assertIn("未取得可引用", result["warning"])
+            self.assertEqual(json.loads(post.call_args.args[0].body)["query"], "Python official documentation")
         self.assertFalse(self.path.exists())
 
 

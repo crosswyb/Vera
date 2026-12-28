@@ -26,6 +26,7 @@ import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../l
 export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
 export interface MeetingsViewProps {
+  welcome?: React.ReactNode
   meetings: MeetingRecord[]
   deletionStatus?: MeetingRecord[]
   isOwner: boolean
@@ -92,6 +93,7 @@ const MeetingRowDuration = memo(function MeetingRowDuration({
 })
 
 export const MeetingsView = memo(function MeetingsView({
+  welcome,
   meetings,
   deletionStatus = [],
   isOwner,
@@ -210,14 +212,14 @@ export const MeetingsView = memo(function MeetingsView({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <button
+          {!welcome && <button
             type="button"
             onClick={onTryDemo}
             className="mac-btn-secondary"
           >
             <Play className="w-3.5 h-3.5" />
             <span>体验示例会议</span>
-          </button>
+          </button>}
           <button
             type="button"
             onClick={onOpenImportAudio}
@@ -337,7 +339,7 @@ export const MeetingsView = memo(function MeetingsView({
       </div>
 
       {/* Table or Empty state */}
-      {meetings.length === 0 ? (
+      {meetings.length === 0 && welcome ? welcome : meetings.length === 0 ? (
         <div className="rounded-[16px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] py-16 px-6 text-center space-y-3">
           <h2 className="text-[16px] font-semibold text-[var(--text)]">还没有会议</h2>
           <p className="text-[13px] text-[var(--muted)]">

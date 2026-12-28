@@ -405,6 +405,10 @@ def _entry_words(entry):
     return [entry["subject"], entry["key"], *entry["aliases"]]
 
 
+def _index_prefixes(entry):
+    return {_canonical(word)[:2] for word in _entry_words(entry) if len(_canonical(word)) >= 2}
+
+
 def _has(word, text):
     return bool(word and (_mentions_fast(folded(text), word) or
                           not word.isascii() and not re.search(r"[<>≤≥=+%\d]", word)
@@ -1733,6 +1737,29 @@ class BusinessMemory:
             "enabled": False, "recipient_id": "", "epoch": "", "enabled_since": 0,
             "realtime": False, "history": False, "memory_revision": "", "learning_paused": False,
         }
+
+    def index_status(self, db, project):
+        """Bounded local evidence only. Never reindex or refresh a recipient grant here."""
+        try:
+            if not self._config(db, project)["enabled"]:
+                return "disabled"
+            indexed = db.execute("""SELECT entry_id FROM wb_business_memory_terms INDEXED BY idx_bm_terms_entry
+                                    WHERE project=? LIMIT 1""", (project,)).fetchone()
+            if indexed and not self._read_entries(db, project, [indexed[0]]):
+                return "unavailable"
+            latest = db.execute("""SELECT data FROM records INDEXED BY idx_bm_entry_active_updated
+                WHERE kind='wb_business_memory_entry' AND json_extract(data,'$.status')='active'
+                  AND substr(id, 1, instr(id, ':') - 1)=? AND NOT coalesce(json_extract(data,'$.quality_only'), 0)
+                ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT 1""", (project,)).fetchone()
+            if latest:
+                entry = json.loads(latest[0])
+                actual = db.execute("SELECT prefix FROM wb_business_memory_terms WHERE project=? AND entry_id=?",
+                                    (project, entry["id"]))
+                if {row[0] for row in actual} != _index_prefixes(entry):
+                    return "unavailable"
+            return "available"
+        except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+            return "unavailable"
 
     @staticmethod
     def _permission(meeting):
@@ -4328,7 +4355,7 @@ class BusinessMemory:
         self._sync_seg_ref(db, project, entry["id"], entry)
         db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?", (project, entry["id"]))
         if not entry.get("quality_only") and entry["status"] not in {"disabled", "forgotten", "unavailable"}:
-            prefixes = {_canonical(word)[:2] for word in _entry_words(entry) if len(_canonical(word)) >= 2}
+            prefixes = _index_prefixes(entry)
             db.executemany("INSERT INTO wb_business_memory_terms VALUES (?,?,?)",
                            [(project, prefix, entry["id"]) for prefix in prefixes])
         self._bump_memory(db, project)

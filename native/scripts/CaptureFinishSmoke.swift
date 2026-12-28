@@ -339,6 +339,91 @@ extension DesktopController {
         print("Audio selection isolation passed (picker cancel, meeting lookup, late callbacks and matched discard).")
     }
 
+    @MainActor static func verifyReadinessIsolation() throws {
+        let env = try makeBackendEnvironment(
+            hostEnvironment: ["VERA_FIRST_RUN_ENABLED": "0", "VERA_READINESS_ENABLED": "1"],
+            baseEnvironment: [:])
+        precondition(env["VERA_FIRST_RUN_ENABLED"] == "0" && env["VERA_READINESS_ENABLED"] == "1")
+        let host = DesktopController()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/cat")
+        let input = Pipe()
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        defer { try? input.fileHandleForWriting.close(); process.waitUntilExit() }
+        host.helper = process
+        host.backend = process
+        host.helperInput = input.fileHandleForWriting
+        host.pageLoaded = true
+        host.port = 1
+        let request = UUID().uuidString
+        let trial = ["audioSource": "microphone"]
+        host.updateReadinessDevices(["inputDeviceID": "1", "microphonePermission": "notDetermined"])
+        host.invalidateSystemTrialIfNeeded("org.example.playback")
+        precondition(host.systemAudioGeneration == 0)
+        host.invalidateSystemTrialIfNeeded("com.apple.systempreferences")
+        precondition(host.systemAudioGeneration == 1)
+        host.startReadiness(id: request, body: ["audioSource": "system", "expectedSpeechProvider": "cloud"])
+        precondition(host.readinessProbe?["reason"] as? String == "invalid" && host.readinessToken == nil)
+        host.startReadiness(id: request, body: ["audioSource": "system", "speechPurpose": "file"])
+        precondition(host.readinessProbe?["reason"] as? String == "invalid" && host.readinessToken == nil)
+        host.startReadiness(id: request, body: ["audioSource": "system", "speechPurpose": "speaker"])
+        precondition(host.readinessProbe?["reason"] as? String == "invalid" && host.readinessToken == nil)
+        let low = ["segment_id": "low", "quality": "speech", "group": "one"]
+        var high = ["segment_id": "high", "quality": "speech", "group": "one"]
+        precondition(!SpeakerLocalCoordinator.distinctSyntheticVoices(["ok": true, "segments": [low, high]]))
+        high["group"] = "two"
+        precondition(SpeakerLocalCoordinator.distinctSyntheticVoices(["ok": true, "segments": [low, high]]))
+        high["quality"] = "overlap"
+        precondition(!SpeakerLocalCoordinator.distinctSyntheticVoices(["ok": true, "segments": [low, high]]))
+        let phrase = URL(fileURLWithPath: "native/Sources/AudioCore/Resources/speech-probe-zh-CN.wav")
+        if FileManager.default.fileExists(atPath: phrase.path) {
+            let clip = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: clip) }
+            let ranges = try SpeakerLocalCoordinator.renderSyntheticVoices(phrase, to: clip)
+            let audio = try AVAudioFile(forReading: clip)
+            precondition(ranges.count == 2 && Int(audio.length / 16) == ranges[1]["end_ms"] as? Int)
+        }
+        host.activeMeeting = "synthetic-recording"
+        host.startReadiness(id: request, body: trial)
+        precondition(host.readinessProbe?["reason"] as? String == "busy" && host.readinessToken == nil)
+        host.activeMeeting = nil
+        host.beginningCapture = true
+        host.startReadiness(id: request, body: trial)
+        precondition(host.readinessProbe?["reason"] as? String == "busy" && host.readinessToken == nil)
+        host.beginningCapture = false
+        host.startReadiness(id: request, body: trial)
+        let first = host.readinessToken!
+        host.startReadiness(id: request, body: trial)
+        precondition(host.readinessToken == first && !host.canPrepareSpeech)
+        host.updateReadinessDevices(["inputDeviceID": "1", "microphonePermission": "authorized"])
+        precondition(host.readinessProbe?["status"] as? String == "running")
+        host.updateReadinessDevices(["inputDeviceID": "2", "microphonePermission": "authorized"])
+        precondition(host.readinessProbe?["reason"] as? String == "deviceChanged" && !host.canPrepareSpeech)
+        let late = ["status": "passed", "text": "迟到的合成文字"]
+        host.receiveReadiness(token: first, result: late)
+        precondition(host.readinessProbe?["text"] == nil && host.canPrepareSpeech)
+        host.startReadiness(id: request, body: trial)
+        let second = host.readinessToken!
+        host.receiveReadiness(token: first, result: late)
+        precondition(host.readinessToken == second && host.readinessProbe?["text"] == nil)
+        host.receiveReadiness(token: second, result: ["status": "signal"])
+        precondition(host.readinessProbe?["status"] as? String == "signal" && host.canPrepareSpeech)
+        host.cancelReadiness()
+        precondition(host.readinessProbe?["text"] == nil)
+        host.startReadiness(id: request, body: trial)
+        let stuck = host.readinessToken!
+        host.cancelReadiness()
+        host.readinessTeardownExpired(token: first)
+        precondition(host.readinessToken == stuck && !host.canReconnectBackend)
+        host.readinessTeardownExpired(token: stuck)
+        precondition(host.readinessToken == nil && host.canReconnectBackend && !host.canPrepareSpeech)
+        host.receiveReadiness(token: stuck, result: late)
+        precondition(host.readinessProbe?["text"] == nil)
+        print("Readiness isolation passed (busy, local-only, route change, cancellation and late replies).")
+    }
+
     @MainActor static func verifySpeakerReceipts() async throws {
         let sid = "ls_9_23456789abcd"
         let active: [String: Any] = ["capture_epoch": "e", "speaker_live": ["enabled": true, "live_session_id": sid]]
@@ -2873,6 +2958,8 @@ struct CaptureFinishSmokeMain {
         signal(SIGPIPE, SIG_IGN)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        try DesktopController.verifyReadinessIsolation()
+        if CommandLine.arguments.contains("--readiness-only") { return }
         try verifyOriginalSaveStaging()
         DesktopController.verifyWorkspacePreferences()
         try DesktopController.verifyLiveInputSelection()

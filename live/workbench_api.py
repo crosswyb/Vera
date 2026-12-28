@@ -18,6 +18,7 @@ from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
 from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
+from live.readiness import register_readiness
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
 from live.store import LiveError, encode, match_if_none_match, require
@@ -180,7 +181,8 @@ def register_workbench(app, store):
     @app.get("/live/v2/settings")
     def workbench_settings():
         settings_owner()
-        return jsonify(settings.public())
+        with settings.lock:
+            return jsonify(**settings.public(), capabilities=settings.current.capabilities())
 
     @app.post("/live/v2/settings/speech/tests")
     def workbench_start_speech_test():
@@ -220,7 +222,7 @@ def register_workbench(app, store):
             candidate = speech_tests.save(settings.current, body(SpeechSettingsUpdate), g.member['id'])
             settings.commit(candidate)
             caps.update(candidate.capabilities())
-            return jsonify(settings.public())
+            return jsonify(**settings.public(), capabilities=candidate.capabilities())
 
     @app.put("/live/v2/settings/archive")
     def workbench_save_archive():
@@ -293,7 +295,8 @@ def register_workbench(app, store):
             sources = read_sources(results)
             warning = "" if sources else "已连通搜索接口，但未取得可引用原文；请检查服务商状态、额度或内容覆盖。"
             return jsonify(ok=True, message=warning or f"搜索已连接，返回 {len(results)} 条结果、{len(sources)} 份可引用资料。",
-                           warning=warning, source_count=len(sources), elapsed_ms=round((time.monotonic() - started) * 1000))
+                           warning=warning, result_count=len(results), source_count=len(sources),
+                           elapsed_ms=round((time.monotonic() - started) * 1000))
         except LiveError:
             raise
         except Exception as exc:
@@ -332,6 +335,7 @@ def register_workbench(app, store):
         if not isinstance(data, dict):
             raise LiveError("请求必须是 JSON 对象", **invalid_body_details)
         return contract.model_validate(data)
+    register_readiness(app, wb, body)
     register_speaker_attribution(app, wb, body)
     from live.speaker_cleanup import register_speaker_cleanup
     from live.speaker_local import register_speaker_local

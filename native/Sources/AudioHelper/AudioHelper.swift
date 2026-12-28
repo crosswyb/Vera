@@ -1,5 +1,7 @@
 import AppKit
 import AudioCore
+import AVFoundation
+import CoreAudio
 import CryptoKit
 import Foundation
 
@@ -20,11 +22,12 @@ private struct Command: Decodable {
     var testID: String?
     var sampleVersion: String?
     var kind: String?
+    var localProvider: String?
     var speakerTracks: [SpeakerLiveTrackTarget]?
     var speakerPrebufferEnabled: Bool?
     var speakerSessionID: String?
     enum CodingKeys: String, CodingKey {
-        case command, source, sources, locale, seconds, outbox, speech, kind
+        case command, source, sources, locale, seconds, outbox, speech, kind, localProvider
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
         case sampleVersion = "sample_version"
         case meetingID = "meeting_id", allowDownload = "allow_download"
@@ -95,6 +98,66 @@ private final class JSONLWriter: @unchecked Sendable {
     func flush() async { await withCheckedContinuation { continuation in queue.async { continuation.resume() } } }
 }
 
+/// Query permission in the same helper identity that will actually capture.
+@MainActor
+final class ReadinessDevices {
+    private let listener: AudioObjectPropertyListenerBlock
+    nonisolated private static let input = kAudioHardwarePropertyDefaultInputDevice
+    nonisolated private static let output = kAudioHardwarePropertyDefaultOutputDevice
+
+    init(changed: @escaping @MainActor () -> Void) {
+        listener = { _, _ in Task { @MainActor in changed() } }
+        for selector in [Self.input, Self.output] {
+            var address = Self.address(selector)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+    }
+
+    deinit {
+        for selector in [Self.input, Self.output] {
+            var address = Self.address(selector)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+    }
+
+    nonisolated private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private func device(_ selector: AudioObjectPropertySelector) -> (id: String, name: String) {
+        var id = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = Self.address(selector)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return ("", "") }
+        var name = "" as CFString
+        address = Self.address(kAudioObjectPropertyName)
+        size = UInt32(MemoryLayout<CFString>.size)
+        let status = withUnsafeMutablePointer(to: &name) {
+            AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0)
+        }
+        return (String(id), status == noErr ? name as String : "")
+    }
+
+    func snapshot() -> [String: String] {
+        let input = device(Self.input)
+        let output = device(Self.output)
+        let permission: String
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: permission = "authorized"
+        case .notDetermined: permission = "notDetermined"
+        case .denied: permission = "denied"
+        default: permission = "restricted"
+        }
+        return [
+            "inputDeviceID": input.id, "inputDevice": input.name,
+            "outputDeviceID": output.id, "outputDevice": output.name,
+            "microphonePermission": permission,
+        ]
+    }
+}
+
 private func sampleURL() throws -> URL {
     guard let sample = Bundle.main.url(forResource: "speech-probe-zh-CN", withExtension: "wav"),
           FileManager.default.isReadableFile(atPath: sample.path) else {
@@ -114,6 +177,9 @@ private final class Host {
     private var probe: Task<Void, Never>?
     private var currentEpoch: String?
     private var probeID: String?
+    private var readiness: Task<Void, Never>?
+    private var readinessID: String?
+    private lazy var devices = ReadinessDevices { [weak self] in self?.reportDevices() }
     private var sealingTask: Task<Void, Never>?
 
     init() {
@@ -147,7 +213,7 @@ private final class Host {
     }
 
     private func startProbe(_ command: Command) {
-        guard probe == nil, let id = command.testID, let kind = command.kind,
+        guard probe == nil, readiness == nil, let id = command.testID, let kind = command.kind,
               let config = command.speech, ["live", "file"].contains(kind) else { return }
         probeID = id
         probe = Task { @MainActor [weak self] in
@@ -177,6 +243,31 @@ private final class Host {
         }
     }
 
+    private func reportDevices() {
+        writer.write(["type": "readiness.devices", "devices": devices.snapshot()])
+    }
+
+    private func startReadiness(_ command: Command) {
+        guard let id = command.testID, UUID(uuidString: id) != nil else { return }
+        func publish(_ result: [String: Any]) {
+            writer.write(["type": "readiness.probe", "test_id": id, "result": result])
+        }
+        guard readiness == nil, probe == nil, core.state == "idle" || core.state == "stopped" else {
+            publish(["status": "failed", "reason": "busy"])
+            return
+        }
+        readinessID = id
+        readiness = Task { @MainActor [self] in
+            defer { readinessID = nil; readiness = nil }
+            reportDevices()
+            let result = await ReadinessProbe.run(source: command.source, provider: command.localProvider,
+                                                  sample: command.source == nil ? try? sampleURL() : nil,
+                                                  progress: publish)
+            reportDevices()
+            publish(Task.isCancelled ? ["status": "cancelled"] : result)
+        }
+    }
+
     private func remainingLease(_ command: Command) -> Double {
         max(0, (command.leaseExpiresUptime ?? 0) - ProcessInfo.processInfo.systemUptime)
     }
@@ -189,7 +280,12 @@ private final class Host {
         do {
             let command = try JSONDecoder().decode(Command.self, from: data)
             switch command.command {
+            case "readiness_devices": reportDevices()
+            case "readiness_probe": startReadiness(command)
+            case "cancel_readiness_probe":
+                if command.testID == readinessID { readiness?.cancel() }
             case "capture_probe":
+                guard readiness == nil else { return }
                 guard let meeting = command.meetingID, let processID = command.processID,
                       processID > 0, let seconds = command.seconds, (1...30).contains(seconds) else {
                     core.reportError(code: "invalid_command", detail: "capture_probe requires meeting_id, synthetic process_id, and seconds:1...30."); return
@@ -207,7 +303,7 @@ private final class Host {
                 }
             case "start":
                 // Keep the active epoch, journal, lease and startup task intact.
-                guard core.state == "idle" || core.state == "stopped" else {
+                guard readiness == nil, core.state == "idle" || core.state == "stopped" else {
                     core.reportError(code: "start_rejected", detail: AudioCoreError.alreadyRunning.localizedDescription)
                     return
                 }
@@ -320,6 +416,8 @@ private final class Host {
     private func finish() async {
         lease?.revoke()
         probe?.cancel()
+        readiness?.cancel()
+        await readiness?.value
         await core.stop()
         await QwenASRClient.shared.shutdown()
         await sealingTask?.value

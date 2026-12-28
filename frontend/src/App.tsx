@@ -8,6 +8,9 @@ import { TopBar } from './components/layout/TopBar'
 import { NativeRecoveryBanner } from './components/common/NativeRecoveryBanner'
 import { LoginView } from './components/views/LoginView'
 import { MeetingsView } from './components/views/MeetingsView'
+import { useWorkspaceReadiness } from './hooks/useReadiness'
+import { isOccupied, preparationKey, speechState, transcriptionInterrupted, type Entry, type Mode, type PreparedChecks } from './lib/readiness'
+import './components/settings/readiness.css'
 import { AlertTriangle } from 'lucide-react'
 import {
   countOtherActiveSummaryTermCorrections,
@@ -32,6 +35,7 @@ const VeraChatView = lazy(() =>
 const GuideView = lazy(() =>
   import('./components/views/GuideView').then((m) => ({ default: m.GuideView })),
 )
+const ReadinessDialog = lazy(() => import('./components/settings/ReadinessDialog'))
 const SettingsView = lazy(() =>
   import('./components/settings/SettingsView').then((m) => ({ default: m.SettingsView })),
 )
@@ -874,6 +878,9 @@ export function App() {
 
   // Dialog states
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
+  const [preparation, setPreparation] = useState<Entry | null>(null)
+  const [handoff, setHandoff] = useState<{mode:Mode; key:string; checks?:PreparedChecks} | null>(null)
+  const firstTranscript = useRef<string | null>(null)
   const [meetingCreated, setMeetingCreated] = useState(false)
   const newMeetingAttempt = useRef<{
     creating?: boolean
@@ -1482,8 +1489,9 @@ export function App() {
   }, [api, syncServerClock, dropDeletedMeetingView])
 
   const loadSettings = useCallback(async () => {
+    const generation = authGenRef.current
     const data = await api<ServiceSettingsResponse>('/live/v2/settings')
-    setServiceSettings(data)
+    if (generation === authGenRef.current) setServiceSettings(old => old && old.revision > data.revision ? old : data)
     return data
   }, [api])
 
@@ -2511,6 +2519,7 @@ export function App() {
   }, [])
 
   const handleOpenNewMeeting = useCallback(() => {
+    setHandoff(null)
     liveStartGeneration.current++
     newMeetingAttempt.current = {}
     setMeetingCreated(false)
@@ -2568,7 +2577,8 @@ export function App() {
     }
   }, [notify])
 
-  const openImportDialog = useCallback((target?: ImportSession['target']) => {
+  const openImportDialog = useCallback((target?: ImportSession['target'], preparedSelection?: string) => {
+    setHandoff(null)
     cancelPendingResume()
     const prior = importAttemptRef.current
     if (prior) cancelImport(prior.session)
@@ -2581,7 +2591,7 @@ export function App() {
       ? previous : undefined
     if (retry) dispatchedImportRef.current = null
     const session = {
-      requestId: newAudioRequestId(), authGeneration: authGenRef.current, target, retry,
+      requestId: preparedSelection ?? newAudioRequestId(), authGeneration: authGenRef.current, target, retry,
       route: routeRef.current, originMeetingId: activeMeetingIdRef.current,
     }
     importAttemptRef.current = { session }
@@ -2633,6 +2643,19 @@ export function App() {
     }
   }
 
+  async function verifyPrepared(mode: Mode) {
+    if (!handoff) return
+    const [current, config] = await Promise.all([
+      readiness.refresh(),
+      api<ServiceSettingsResponse>('/live/v2/settings', {fresh:true}),
+    ])
+    const state = nativeStateRef.current
+    if (!current || !state?.ready || isOccupied(state) || current.storage_status !== 'unchecked' ||
+        preparationKey(mode, state, config, current.output_root) !== handoff.key) {
+      throw new Error('准备条件已变化，请重新检查声音、转写引擎和保存位置。')
+    }
+  }
+
   const handleStartMeeting = async (opts: {
     speakerMode?:NewSpeakerMode
     title: string
@@ -2653,6 +2676,7 @@ export function App() {
       if (opts.dataScope === 'real' && nativeAvailable) checkSpeechSettings(scope)
       return true
     }
+    if (opts.dataScope === 'real' && handoff) await verifyPrepared(opts.audioSource)
     if (!isCurrent()) return
     if (!attempt.meeting) {
       attempt.creating = true
@@ -2712,6 +2736,7 @@ export function App() {
     if (newMeetingOpen) newMeetingAttempt.current = {}
     commitMeetingSelection(created.id)
     if (opts.dataScope === 'real' && nativeAvailable) {
+      if (handoff) firstTranscript.current = created.id
       if (opts.speechScope) {
         renewedGrants.current.live.add(created.id)
         confirmedNewSource.current = opts.audioSource === (nativeStateRef.current?.audioSource || 'system')
@@ -2752,6 +2777,7 @@ export function App() {
       }
       return true
     }
+    if (handoff) await verifyPrepared('file')
     if (!isCurrent()) return
     let targetId = opts.retranscribeMeetingId || bindImportTarget?.meetingId || attempt.created?.id
     const permissions = {
@@ -2831,6 +2857,7 @@ export function App() {
       ...(!opts.retranscribeMeetingId && expectedSpeech(serviceSettings, scope)),
     })
     if (dispatched && !opts.retranscribeMeetingId) {
+      if (handoff) firstTranscript.current = targetId
       dispatchedImportRef.current = { meetingId: targetId, requestId: selectionId, fileId: opts.fileId, digest: opts.audioDigest }
     }
     if (opts.retranscribeMeetingId) {
@@ -3019,6 +3046,15 @@ export function App() {
   }
 
   const isOwner = home?.member?.role === 'owner'
+  const readiness = useWorkspaceReadiness(api, authed && isOwner && nativeAvailable ? authGeneration : null, storageRefreshSeq)
+  const setup = readiness.data
+  useLayoutEffect(() => {
+    setPreparation(null)
+    setHandoff(null)
+  }, [authGeneration, route, activeMeetingId, isOwner])
+  useEffect(() => {
+    firstTranscript.current = null
+  }, [authGeneration])
   const appVersion = nativeState?.updates?.currentVersion
     ? nativeState.updates.currentBuild
       ? `${nativeState.updates.currentVersion} build ${nativeState.updates.currentBuild}`
@@ -3051,6 +3087,15 @@ export function App() {
     activeSnapshot?.transcript_page?.revision_epoch,
     activeOlderPage,
   ])
+
+  useEffect(() => {
+    if (firstTranscript.current === activeMeetingId && activeSnapshot?.meeting.id === activeMeetingId &&
+      visibleSegments.some(item => !isInterimSegment(item) && !item.retracted &&
+        ['system','microphone','file'].includes(item.source) && item.text?.trim())) {
+      firstTranscript.current = null
+      notify('收到了第一段转写。结束后可从全部会议重新打开，核对原文。')
+    }
+  }, [activeMeetingId, activeSnapshot?.meeting.id, visibleSegments, notify])
 
   const evidenceCurrent = useCallback(
     (mid: string, generation: number) =>
@@ -3869,6 +3914,40 @@ export function App() {
   const detectionPending = !!activeSnapshot && (!evidenceReady || pendingControls.has(activeMeetingId))
 
   const knownMeetings = home?.meetings ?? EMPTY_MEETINGS
+  const wizard = setup?.wizard_enabled && nativeState
+  const checks = setup?.checks_enabled && nativeState
+  const captureIssue = checks && (checks.captureProblem || checks.captureFinish === 'failed')
+  const interrupted = checks && transcriptionInterrupted(checks)
+  const openGuide = (page: Entry['page']) => {
+    if (!setup) return
+    setPreparation({page, mode:page === 'checks' ? nativeState?.audioSource ?? setup.progress.mode : setup.progress.mode})
+  }
+  const demo = wizard ? () => openGuide('example') : isOwner && nativeAvailable && !setup
+    ? () => { void readiness.refresh().then(result => {
+      if (result?.wizard_enabled) setPreparation({page:'example',mode:result.progress.mode})
+      else notify('首次使用状态暂不可用，请稍后重试。')
+    }) } : stableActions.tryDemo
+  const showWelcome = wizard && setup.new_workspace && !setup.progress.deferred && !homeRefreshFailed
+  const prepareAction = (mode: Mode) => {
+    if ((!checks && !(wizard && handoff)) || !setup || !nativeState) return null
+    const engine = speechState(mode, nativeState, serviceSettings)
+    const changed = handoff && preparationKey(mode, nativeState, serviceSettings, setup.output_root) !== handoff.key
+    const issue = readiness.failed ? '无法确认当前准备状态' : isOccupied(nativeState) ? '请先停止收听或导入' : !engine.installed ? engine.name + ' 未就绪'
+      : setup.storage_status !== 'unchecked' ? '请核对保存位置' : changed ? '选择已变化，请重新检查' : ''
+    return <div className="prep-between text-[12.5px]">
+      <span>{issue || (handoff ? '已完成会前检查' : '检查声音、转写和保存位置')}</span>
+      <button type="button" className="prep-link" onClick={() => {
+        setPreparation({
+          page: checks ? 'checks' : 'source', mode, source: mode === 'file' ? 'import' : 'start',
+          selection: mode === 'file' ? importSession?.requestId : undefined,
+          previous: issue ? undefined : handoff?.checks,
+        })
+        // A new inspection supersedes the previous result, even if cancelled.
+        if (handoff) setHandoff({mode:handoff.mode, key:''})
+      }}>
+        {issue ? '处理' : checks ? '运行检查' : '重新准备'}</button>
+    </div>
+  }
   const knownMaterials = home?.materials ?? EMPTY_MATERIALS
 
   const permissionsDialogOpen = Boolean(activeSnapshot && permissionTarget === activeMeetingId)
@@ -3942,6 +4021,16 @@ export function App() {
         />
 
         <NativeRecoveryBanner nativeState={nativeState} />
+        {checks && route === 'meeting' && (captureIssue || interrupted) &&
+          (checks.meetingId || checks.captureFinishMeetingId || checks.lastMeetingId) === activeMeetingId && (
+          <section role="alert" className="prep-between mx-5 mt-2 px-4 py-2 rounded-xl bg-[var(--danger-bg)] text-[var(--danger)] text-[13px]">
+            <span>{captureIssue ? '收听或保存异常，请核对最后一段转写和录音状态。' : '实时文字暂停。请先确认录音保存状态，结束后可用已保存的音频补转。'}</span>
+            <button type="button" className="prep-link" onClick={() => setPreparation({
+              page:'checks', mode:checks.inputKind === 'audio_file' ? 'file' : checks.audioSource ?? 'microphone',
+              detail:captureIssue ? 'recording' : 'speech',
+            })}>运行检查</button>
+          </section>
+        )}
 
         {feishuConfirmation && !(route === 'settings' && settingsTab === 'feishu') && (
           <div
@@ -3982,6 +4071,16 @@ export function App() {
         <main id="main" className="flex-1 min-h-0 overflow-hidden">
           {route === 'meetings' && (
             <MeetingsView
+              welcome={showWelcome && <section className="prep-welcome">
+                <img src="/static/vera-icon.png" width="54" height="54" alt="Vera"/>
+                <h2>会议结束了，记忆还在。</h2>
+                <p>用两段示例原话核对预算变化。无需权限、模型或密钥。</p>
+                <div className="prep-actions">
+                  <button className="mac-btn-primary" onClick={demo}>体验示例会议</button>
+                  <button className="mac-btn-secondary" onClick={() => openGuide('source')}>直接准备会议</button>
+                  <button className="prep-link" onClick={() => readiness.save({...setup.progress,deferred:true})}>稍后</button>
+                </div>
+              </section>}
               meetings={knownMeetings}
               deletionStatus={home?.deletion_status}
               isOwner={isOwner}
@@ -3993,8 +4092,8 @@ export function App() {
               onOpenMeeting={handleOpenMeeting}
               onOpenNewMeeting={handleOpenNewMeeting}
               onOpenImportAudio={openFreshImportDialog}
-              onTryDemo={stableActions.tryDemo}
-              onOpenFirstSetup={handleOpenFirstSetup}
+              onTryDemo={demo}
+              onOpenFirstSetup={wizard ? () => openGuide(setup.progress.step) : handleOpenFirstSetup}
               onRenameMeeting={setRenameTarget}
               onDeleteMeeting={setDeleteTarget}
               onSaveDeletedOriginal={handleSaveDeletedOriginal}
@@ -4174,7 +4273,7 @@ export function App() {
                 onOpenFirstSetup={() => navigateTo('settings', 'start')}
                 onStartMeeting={handleOpenNewMeeting}
                 onImportAudio={openFreshImportDialog}
-                onTryDemo={() => void handleTryDemo()}
+                onTryDemo={demo}
               />
             </Suspense>
           )}
@@ -4182,6 +4281,20 @@ export function App() {
           {route === 'settings' && (
             <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
               <SettingsView
+                readinessActions={(wizard || checks || readiness.failed) && <div className="prep-actions">
+                  {wizard && settingsTab === 'start' && <>
+                    <button className="mac-btn-primary" onClick={() => openGuide(setup.progress.step)}>
+                      {setup.progress.step === 'welcome' ? '开始首次引导' : '继续准备会议'}</button>
+                    <button className="mac-btn-secondary" onClick={demo}>体验示例会议</button>
+                    {setup.progress.step !== 'welcome' && <button className="prep-link" onClick={() => {
+                      readiness.save({version:1, mode:'microphone',step:'welcome',deferred:false,seen_example:false})
+                      setPreparation({page:'welcome',mode:'microphone'})
+                    }}>重置引导进度</button>}
+                  </>}
+                  {checks && <button className="mac-btn-secondary" onClick={() => openGuide('checks')}>运行检查</button>}
+                  {readiness.failed && <button className="prep-link" onClick={() => void readiness.refresh()}>重新读取准备状态</button>}
+                  {readiness.saveFailed && <span role="alert">引导进度未保存</span>}
+                </div>}
                 api={api}
                 speakerCleanup={home?.capabilities?.speaker_cleanup_available===true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration,current:()=>authGenRef.current===authGeneration&&routeRef.current==='settings'}:undefined}
                 speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
@@ -4227,6 +4340,7 @@ export function App() {
       {/* All 15 Dialogs — mounted only when open to avoid idle root-render overhead */}
       {newMeetingOpen && (
         <StartMeetingDialog
+          readinessAction={prepareAction}
           syntheticSpeaker={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.speaker_live_match_create===true}
           open={newMeetingOpen}
           created={meetingCreated}
@@ -4250,13 +4364,14 @@ export function App() {
           settings={serviceSettings}
           nativeAvailable={nativeAvailable}
           nativeState={nativeState}
-          defaultAudioSource={nativeState?.audioSource || 'system'}
+          defaultAudioSource={handoff && handoff.mode !== 'file' ? handoff.mode : nativeState?.audioSource || 'system'}
           onCreate={handleStartMeeting}
         />
       )}
 
       {importSession && (
         <ImportAudioDialog
+          readinessAction={prepareAction('file')}
           key={importSession.requestId}
           open
           selectionRequestId={importSession.requestId}
@@ -4283,6 +4398,32 @@ export function App() {
           onImport={handleImportAudio}
         />
       )}
+
+      {preparation && setup && nativeState && <Suspense fallback={<div role="status">正在读取准备状态…</div>}>
+        <ReadinessDialog key={authGeneration} entry={preparation} api={api} data={setup}
+          native={nativeState} settings={serviceSettings} dark={effectiveTheme === 'dark'}
+          save={readiness.save} saveFailed={readiness.saveFailed} unavailable={readiness.failed}
+          refresh={readiness.refresh}
+          speakerAvailable={home?.capabilities?.speaker_local_available === true && !homeRefreshFailed}
+          speakerEnabled={home?.capabilities?.speaker_local_enabled === true}
+          reloadSettings={async () => { await loadSettings() }}
+          updated={value => {
+            if (authGeneration !== authGenRef.current) return
+            setServiceSettings(value)
+            void loadHome().catch(() => setHomeRefreshFailed(true))
+          }}
+          close={() => setPreparation(null)}
+          openSettings={tab => { setPreparation(null); navigateTo('settings',tab) }}
+          ready={(mode,key,selection,checks) => {
+            setPreparation(null)
+            if (!preparation.source) {
+              if (mode === 'file') openImportDialog(undefined,selection)
+              else handleOpenNewMeeting()
+            }
+            setHandoff({mode,key,checks})
+          }}
+        />
+      </Suspense>}
 
       {speechConsentState.open && (
         <SpeechConsentDialog

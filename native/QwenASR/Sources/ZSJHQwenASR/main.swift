@@ -21,6 +21,7 @@ struct WorkerRequest: Decodable {
     let op: String
     let modelDir: String?
     let audioPath: String?
+    let probePCM: Data?
     let startMS: Int?
     let endMS: Int?
     let items: [WorkerBatchItemRequest]?
@@ -45,6 +46,7 @@ struct WorkerRequest: Decodable {
         case id
         case op
         case modelDir = "model_dir"
+        case probePCM = "pcm16le_mono_16k"
         case audioPath = "audio_path"
         case startMS = "start_ms"
         case endMS = "end_ms"
@@ -148,20 +150,29 @@ final class QwenASRWorker {
                 return (Self.fail(id: request.id, code: "warmup_failed", message: error.localizedDescription), false)
             }
 
-        case "transcribe":
+        case "transcribe", "probe_pcm":
             guard let rawDir = request.modelDir ?? loadedModelPath, !rawDir.isEmpty else {
                 return (Self.fail(id: request.id, code: "missing_model_dir", message: "model_dir is required."), false)
             }
-            guard let audioPath = request.audioPath, !audioPath.isEmpty else {
-                return (Self.fail(id: request.id, code: "missing_audio_path", message: "audio_path is required."), false)
-            }
             do {
-                let model = try ensureLoaded(modelDir: rawDir)
-                let slice = try await AudioLoader.loadMono16k(
-                    url: URL(fileURLWithPath: audioPath),
-                    startMS: request.startMS,
-                    endMS: request.endMS
-                )
+                let slice: LoadedAudioSlice
+                let model: Qwen3ASRModel
+                if request.op == "probe_pcm" {
+                    guard request.audioPath == nil, request.items == nil, request.startMS == nil, request.endMS == nil,
+                          let data = request.probePCM, let decoded = AudioLoader.probePCM(data) else {
+                        return (Self.fail(id: request.id, code: "invalid_pcm", message: "Invalid probe input."), false)
+                    }
+                    slice = decoded
+                    model = try ensureLoaded(modelDir: rawDir)
+                } else {
+                    guard request.probePCM == nil, let audioPath = request.audioPath, !audioPath.isEmpty else {
+                        return (Self.fail(id: request.id, code: "missing_audio_path", message: "audio_path is required."), false)
+                    }
+                    model = try ensureLoaded(modelDir: rawDir)
+                    slice = try await AudioLoader.loadMono16k(
+                        url: URL(fileURLWithPath: audioPath), startMS: request.startMS, endMS: request.endMS
+                    )
+                }
                 if Self.isSilent(slice) {
                     return (
                         WorkerResponse(
