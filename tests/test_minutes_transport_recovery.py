@@ -102,13 +102,19 @@ class MinutesTransportTests(TestCase):
         self.assertNotIn("private-fixture", json.dumps([self.usage, self.summary]))
 
     def test_readable_markdown_without_json_is_metered_once_without_creating_facts(self):
+        self._assert_plain_draft("## 会议决定\n- 保留合成方案。")
+
+    def test_plain_draft_may_begin_with_a_conclusion_before_headings(self):
+        self._assert_plain_draft("先试用，暂缓公开上线。\n\n## 后续工作\n- 收集反馈。")
+
+    def _assert_plain_draft(self, markdown):
         self.launch()
         self.work["draft_only"] = True
         def send(index, data):
             self.assertEqual({"transcript"}, set(data))
             res = response()
             value = res.json()
-            value["choices"][0]["message"]["content"] = "## 会议决定\n- 保留合成方案。"
+            value["choices"][0]["message"]["content"] = markdown
             res._content = json.dumps(value).encode()
             return res
         self.exercise(send)

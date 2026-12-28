@@ -402,6 +402,7 @@ def _budget_estimate_stats(wb, db, m):
             m["id"],
             disk_sig,
             _recordings_sig(m),
+            m.get("summary", {}).get("minutes_mode"),
         )
         hit = cache.get("budget_stats", key)
         if hit is not None:
@@ -2179,6 +2180,12 @@ def draft_file(wb, db, m, owner):
     draft = read_draft(wb, db, m, owner)
     if not draft:
         return None
+    if draft["stale"] and not draft["manual"] and head(db, m):
+        # Both file endpoints should serve a current verified version before
+        # obsolete generated prose. Never displace the owner's manual version.
+        verified = make_projection(wb, db, m, owner, allow_edits=True, include_local_speakers=False)
+        if verified["complete"] and not verified["basis_stale"]:
+            return None
     lines = ["# " + text(m["title"]) + " · 会议纪要", "", "> 本机修订稿" if draft["manual"] else "> 自动整理，未经逐条核对"]
     if draft["stale"]:
         lines.append("> 转写已更新，以下为之前的版本。")

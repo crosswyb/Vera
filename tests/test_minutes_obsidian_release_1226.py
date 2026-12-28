@@ -1001,6 +1001,27 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
                                   json={**req, "mode": "publish", "receipt": fresh["receipt"]})
         self.assertEqual(200, actual.status_code, actual.json)
         self.assertEqual(fresh["items"][0]["content"], (self.vault / actual.json["items"][0]["path"]).read_text())
+        self._configure_vault(shared=True, ack_local_visibility=True)
+        self.assertEqual(403, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+        self._configure_vault(shared=False, ack_local_visibility=True)
+        with self.wb.store.transaction() as db:
+            db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (mid,))
+        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+
+        # A later review writes its own series, leaving the manual page alone.
+        self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
+        review = self.wb.summary_work(self.agent)
+        def no_claims(system, data, contract, validate, **kw):
+            return validate(contract.model_validate({"coverage": [1], "claims": []}))
+
+        self.wb.finish_summary(self.agent, review, generate(no_claims, review))
+        verified = self.wb.obsidian.export(
+            self.owner, mid, {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        original = self.vault / actual.json["items"][0]["path"]
+        self.assertNotEqual(original, self.vault / verified["path"])
+        self.assertEqual(fresh["items"][0]["content"], original.read_text())
+        self.assertNotIn("修订后的合成结论", (self.vault / verified["path"]).read_text())
 
     def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
         mid = self.wb.create(

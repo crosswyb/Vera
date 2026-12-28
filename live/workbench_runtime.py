@@ -1068,7 +1068,8 @@ class TextModel:
                     # Compatible providers may answer in Markdown despite JSON
                     # mode. Accept a document, never a broken JSON envelope.
                     doc = exc.doc.strip()
-                    if re.match(r"^#{1,3}\s+[^\n]+\n", doc):
+                    if (not doc.startswith(("{", "[", '"', "```"))
+                            and re.search(r"^#{1,3}[ \t]+[^\n]+\n", doc, re.MULTILINE)):
                         try:
                             return contract.model_validate({"markdown": doc})
                         except ValidationError:

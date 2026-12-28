@@ -7,6 +7,37 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 const ready = {enabled:true,complete:true,revision:2,run:'r2',section:'focus',total:1,
   state:'complete',coverage:{},next_cursor:null,items:[{id:'f1',kind:'decision',text:'仅限甲区，三例均须现场通过。',fields:{},roles:{},status:'decided',source_refs:[{segment_id:'s12',revision:2,quote:'只限甲区',start_ms:6000}]}]}
 describe('会议事实阅读', () => {
+  it.each(['draft', 'verify'])('保留正文时也能看到进度并停止当前任务 %s', async mode => {
+    vi.useFakeTimers()
+    try {
+      const draft = { markdown: '人工修订仍可阅读', manual: true, revision: 2 }
+      let stopped = false
+      const api = vi.fn(async (path: string) => {
+        if (path.endsWith('/cancel')) {
+          stopped = true
+          return { state: 'cancelled' }
+        }
+        return {
+          enabled: true, complete: false, revision: 0, items: [], draft, mode,
+          state: stopped ? 'cancelled' : 'running',
+          progress: stopped ? undefined : { generation: 8, requests: 2, phase: mode === 'draft' ? 'overview' : 'extract' },
+        }
+      })
+      await act(async () => {
+        render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={vi.fn()} />)
+      })
+      expect(screen.getByText(mode === 'verify' ? '正在核对原话' : '正在生成新稿')).toBeVisible()
+      expect(screen.getByText(/2 次请求/)).toBeVisible()
+      expect(screen.getByText('人工修订仍可阅读')).toBeVisible()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '停止整理' })) })
+      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs/cancel', { method: 'POST', body: { generation: 8 } })
+      expect(screen.queryByRole('button', { name: '停止整理' })).toBeNull()
+      expect(screen.getByText('人工修订仍可阅读')).toBeVisible()
+      expect(screen.getByText(/正文已保留/)).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('旧会议首次核对出错时直接定位原话，允许生成正文', async () => {
     vi.useFakeTimers()
     try {

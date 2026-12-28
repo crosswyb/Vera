@@ -1088,7 +1088,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       ? syncedArtifact
       : null
 
-  const statusText = showDraft
+  const statusText = showDraft && submitting
+    ? page?.mode === 'verify' ? '正在核对原话' : '正在生成新稿'
+    : showDraft
     ? page?.draft?.manual ? '已手动修订' : '未经逐条核对'
     : page?.mode === 'draft' && !page.run && pageState === 'failed'
     ? '正文未生成'

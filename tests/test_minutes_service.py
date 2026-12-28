@@ -170,6 +170,19 @@ class MinutesServiceTests(unittest.TestCase):
         self.assertFalse(latest["stale"])
         self.assertIsNone(latest["suggestion"])
 
+    def test_verified_file_takes_precedence_over_stale_automatic_draft_only(self):
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "过时正文"})
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
+        self.build()
+        for manual in (0, 1):
+            with self.wb.store.transaction() as db:
+                db.execute("UPDATE wb_minutes_draft SET input='older', manual=? WHERE mid=?", (manual, self.mid))
+            local = self.wb.meeting_file(self.owner, self.mid, "summary")
+            remote = self.get("/files/summary")
+            self.assertEqual(local["content"], remote["content"])
+            self.assertEqual(bool(manual), "过时正文" in local["content"])
+            self.assertEqual(bool(manual), local["basis_stale"])
+
     def test_stop_leaves_non_utf8_status_file_intact(self):
         work = self.wb.summary_work(self.agent)
         meeting = work["meeting"]

@@ -152,7 +152,16 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
       <textarea aria-label="编辑纪要正文" value={edit.value} disabled={busy || readOnly}
         onChange={e => setEdit({ ...edit, value: e.target.value })}
         className="w-full min-h-72 p-3 text-[14px] leading-7 border rounded-lg bg-[var(--panel)] border-[var(--line)]" />
-      {changed && <p role="alert">保存版本已变化。请保留输入，再核对新版本。</p>}
+      {changed && <p role="alert">保存版本已变化。请保留输入，再核对新版本。
+        <button className={button} onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(edit.value)
+            setStatus('已复制当前修改。')
+          } catch {
+            setStatus('请选中编辑框中的内容手动复制。')
+          }
+        }}>复制当前修改</button>
+      </p>}
       <div className="flex gap-2">
         <button className={button} disabled={busy} onClick={() => setEdit(null)}>取消</button>
         <button className="mac-btn-primary !h-[30px]" disabled={busy || readOnly || !!changed || !edit.value.trim() || (!draft.stale && edit.value === draft.markdown)}
