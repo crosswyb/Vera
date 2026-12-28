@@ -411,6 +411,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const pendingLocateSeqRef = useRef(0)
   const summaryScrollRef = useRef<HTMLDivElement | null>(null)
   const [readingVisible, setReadingVisible] = useState(false)
+  const [draftVisible, setDraftVisible] = useState(false)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -1099,6 +1100,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   // Keep an existing legacy draft on its own path until a V2 run is requested.
   const useMinutes = snapshot.capabilities?.minutes_v2 &&
     (meeting.summary?.minutes_v2_revision || meeting.summary?.minutes_v2_requested || !meeting.summary?.has_result)
+  const sliceIssueInWorkspace = isEnded && isOwner && useMinutes && props.localApi && !props.snapshotFailed &&
+    meeting.summary?.error_details?.code === 'minutes_incomplete_slice' && summary.action !== 'settings' && summary.action !== 'authorize'
   const regenerateSummary = useMinutes
     ? (regenerate: boolean) => props.onRegenerateSummary(regenerate, {
         meetingId: meeting.id, confirmResend: summary.confirmationKey !== null,
@@ -1106,6 +1109,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     : props.onRegenerateSummary
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
+  const expandReading = layout === 'a' && effectiveTab === 'summary' && readingVisible && !selectedQuestion && !fullSearchOpen
 
   const handleDetectionAction = async (taskId: string, action: 'retry' | 'dismiss') => {
     setDetectionBusy(`${taskId}:${action}`)
@@ -2103,7 +2107,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           {activeSummarySubTab === 'claim_audit' ? '风险审校' : '会议纪要'}
                         </h2>
                         <p className="text-[12px] text-[var(--muted)] mt-0.5 truncate">
-                          {activeSummarySubTab === 'claim_audit' ? auditSubtitle : summary.label}
+                          {activeSummarySubTab === 'claim_audit' ? auditSubtitle : draftVisible ? '本机已保存' : summary.label}
                         </p>
                       </div>
                       {showClaimAuditSwitch && props.onSummarySubTabChange && (
@@ -2150,13 +2154,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                       <div className="flex items-center gap-2">
                         {isOwner && (
                           <>
-                            <button
+                            {!draftVisible && <button
                               type="button"
                               onClick={props.onOpenSummaryRevisionDialog}
                               className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
                             >
                               修订纪要
-                            </button>
+                            </button>}
                             <button
                               type="button"
                               onClick={props.onOpenSummaryFeedbackDialog}
@@ -2166,7 +2170,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                             </button>
                           </>
                         )}
-                        {isOwner && (
+                        {isOwner && (!draftVisible || summary.action === 'authorize' || summary.action === 'settings') && (
                           <SummaryAction
                             key={summary.confirmationKey ?? meeting.id}
                             action={summary.action}
@@ -2206,6 +2210,10 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           forceReadOnly={!snapshot.capabilities?.minutes_v2}
                           onGenerationChanged={props.onRetrySnapshot}
                           onReadingVisibleChange={setReadingVisible}
+                          onDraftVisibleChange={setDraftVisible}
+                          onDraftSaved={props.onRetrySummaryLoad}
+                          modelUnavailable={summary.action === 'settings' || summary.action === 'authorize'}
+                          onTranscript={() => props.onMeetingTabChange('transcript')}
                           generation={meeting.summary?.generation}
                           key={meeting.id + ':' + props.authGeneration}
                           api={props.localApi}
@@ -2216,12 +2224,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
-                      {summary.message && (
+                      {summary.message && !draftVisible && !sliceIssueInWorkspace && (
                         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
                           {summary.message}
                         </div>
                       )}
-                      {props.summaryLoadError && summaryContent && (
+                      {!draftVisible && props.summaryLoadError && summaryContent && (
                         <div
                           role="alert"
                           className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
@@ -2242,7 +2250,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           )}
                         </div>
                       )}
-                      {summaryLoading && !summaryContent ? (
+                      {draftVisible ? null : summaryLoading && !summaryContent ? (
                         <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
                       ) : summaryContent ? (
                         readingVisible ? (
@@ -2381,7 +2389,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         )}
 
         {/* Right pane: Evidence Dossier */}
-        <div
+        {!expandReading && <div
           className={`min-w-0 min-h-0 ${
             layout === 'b' ? 'flex-1' : 'w-[42%] max-w-[520px] min-w-[340px]'
           }`}
@@ -2412,7 +2420,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             onSetPublicQuery={props.onOpenPublicQueryDialog}
             onMemoryEntryAction={props.onMemoryEntryAction}
           />
-        </div>
+        </div>}
       </div>
     </section>
   )

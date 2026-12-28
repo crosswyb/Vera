@@ -3675,7 +3675,7 @@ export function App() {
         const base = `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}`
         await api(base + (minutes ? '/minutes/runs' : '/summary'), {
           method: 'POST',
-          body: minutes ? { confirm_resend: minutes.confirmResend } : { regenerate },
+          body: minutes ? { confirm_resend: minutes.confirmResend, mode: 'draft' } : { regenerate },
         })
         if (!stillHere()) return
         // V2 shows live progress. A separate toast would outlive a quick stop.

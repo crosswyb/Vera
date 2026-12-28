@@ -66,6 +66,8 @@ class MinutesTransportTests(TestCase):
         wb.control(self.owner, self.mid, "end")
         self.work = wb.summary_work(self.agent)
         self.assertTrue(self.work["minutes_v2_requested"])
+        # These tests exercise the parallel evidence review transport.
+        self.work["draft_only"] = False
         self.work.update(max_workers=2, rate_limit_base_delay=0)
         self.budget = ModelBudget(root / "requests.sqlite3", limit=limit)
         self.addCleanup(self.budget.close)
@@ -98,6 +100,28 @@ class MinutesTransportTests(TestCase):
                 "SELECT count(*) FROM wb_minutes_page WHERE mid=?", (self.mid,)).fetchone()[0]
         self.attempt = self.summary["attempt"]
         self.assertNotIn("private-fixture", json.dumps([self.usage, self.summary]))
+
+    def test_readable_markdown_without_json_is_metered_once_without_creating_facts(self):
+        self._assert_plain_draft("## 会议决定\n- 保留合成方案。")
+
+    def test_plain_draft_may_begin_with_a_conclusion_before_headings(self):
+        self._assert_plain_draft("先试用，暂缓公开上线。\n\n## 后续工作\n- 收集反馈。")
+
+    def _assert_plain_draft(self, markdown):
+        self.launch()
+        self.work["draft_only"] = True
+        def send(index, data):
+            self.assertEqual({"transcript"}, set(data))
+            res = response()
+            value = res.json()
+            value["choices"][0]["message"]["content"] = markdown
+            res._content = json.dumps(value).encode()
+            return res
+        self.exercise(send)
+        self.assertEqual("completed", self.summary["state"])
+        self.assertEqual({"metered": 1}, self.charges)
+        self.assertEqual(1, len(self.calls))
+        self.assertNotIn("minutes_v2_revision", self.summary)
 
     def test_stop_during_transport_settles_the_received_usage_without_sending_again(self):
         self.launch()

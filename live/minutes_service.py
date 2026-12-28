@@ -34,6 +34,9 @@ from live import minutes_budget as fees
 
 TABLES = {
     **fees.TABLES,
+    "draft": """project TEXT, mid TEXT, owner TEXT, rev INTEGER NOT NULL, input TEXT NOT NULL,
+          body TEXT NOT NULL, manual INTEGER NOT NULL, suggestion TEXT, suggestion_input TEXT,
+          PRIMARY KEY(project,mid,owner)""",
     "run": """project TEXT, mid TEXT, run TEXT, input TEXT NOT NULL, coverage TEXT NOT NULL, created REAL,
           PRIMARY KEY(project,mid,run)""",
     "head": """project TEXT, mid TEXT, run TEXT, rev INTEGER NOT NULL, PRIMARY KEY(project,mid)""",
@@ -399,6 +402,7 @@ def _budget_estimate_stats(wb, db, m):
             m["id"],
             disk_sig,
             _recordings_sig(m),
+            m.get("summary", {}).get("minutes_mode"),
         )
         hit = cache.get("budget_stats", key)
         if hit is not None:
@@ -419,9 +423,10 @@ def _budget_estimate_stats(wb, db, m):
     ):
         stats = (0, 0)
     else:
-        stats = fees.segment_estimate_stats(
-            final_segments(wb, db, m, include_disputed=True)
-        )
+        segments = final_segments(wb, db, m, include_disputed=True)
+        stats = (fees.segment_estimate_stats(segments, draft=True)
+                 if m.get("summary", {}).get("minutes_mode") == "draft"
+                 else fees.segment_estimate_stats(segments))
     if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
         cache.put("budget_stats", key, stats)
     return stats
@@ -2155,6 +2160,42 @@ def render(projection):
     return "\n".join(text)
 
 
+def read_draft(wb, db, m, owner):
+    check_current(wb.store, db)
+    row = db.execute(
+        "SELECT rev,input,body,manual,suggestion,suggestion_input FROM wb_minutes_draft "
+        "WHERE project=? AND mid=? AND owner=?", (m["project_id"], m["id"], owner),
+    ).fetchone()
+    if not row:
+        return None
+    current = transcript_digest(wb, db, m)
+    return {"revision": row[0], "stale": current != row[1], "markdown": row[2],
+            "manual": bool(row[3]), "suggestion": row[4] if row[5] == current else None}
+
+
+def draft_file(wb, db, m, owner):
+    from live.obsidian_render import draft_body, text
+    from live.transcript_reading_archive import _coverage_incomplete
+
+    draft = read_draft(wb, db, m, owner)
+    if not draft:
+        return None
+    if draft["stale"] and not draft["manual"] and head(db, m):
+        # Both file endpoints should serve a current verified version before
+        # obsolete generated prose. Never displace the owner's manual version.
+        verified = make_projection(wb, db, m, owner, allow_edits=True, include_local_speakers=False)
+        if verified["complete"] and not verified["basis_stale"]:
+            return None
+    lines = ["# " + text(m["title"]) + " · 会议纪要", "", "> 本机修订稿" if draft["manual"] else "> 自动整理，未经逐条核对"]
+    if draft["stale"]:
+        lines.append("> 转写已更新，以下为之前的版本。")
+    if _coverage_incomplete(m):
+        lines.append("> 转写有缺失，仅覆盖已保存的发言。")
+    lines += ["", draft_body(draft["markdown"]), ""]
+    return {"content": "\n".join(lines), "state": "local_only", "basis_stale": draft["stale"],
+            "filename": "03-会议纪要-正文.md"}
+
+
 def register_minutes(app, wb):
     def local_only():
         require(
@@ -2297,8 +2338,29 @@ def register_minutes(app, wb):
             )
             if desired:
                 require(desired == obj["run"], "纪要已有新版，请重新查看", 409)
-            if s == "focus" and not cursor and obj["run"] and principal["role"] == "owner":
-                obj["reading"] = reading_payload(obj["sections"])
+            if s == "focus" and not cursor and principal["role"] == "owner":
+                if obj["run"]:
+                    obj["reading"] = reading_payload(obj["sections"])
+                if draft := read_draft(wb, db, m, principal["id"]):
+                    obj["draft"] = draft
+                summary = m.get("summary") or {}
+                obj["mode"] = summary.get("minutes_mode", "verify" if obj["run"] else "draft")
+                if obj["mode"] == "draft" and obj["state"] in ("running", "failed", "outcome_unknown", "cancelled"):
+                    scope = page_scope(wb, m, transcript_digest(wb, db, m), principal["id"])
+                    obj["draft_parts"] = [
+                        {"index": ix, "markdown": json.loads(data)["markdown"]}
+                        for ix, data in db.execute(
+                            "SELECT ix,data FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? "
+                            "AND pass='reading-v1' ORDER BY ix", (m["project_id"], mid, scope))
+                    ]
+                issue = obj["generation_issue"]
+                if issue.get("code") == "minutes_incomplete_slice":
+                    from live.minutes_pipeline import catalog
+                    spans = catalog(final_segments(wb, db, m, include_disputed=True))
+                    first, last = spans.get(issue.get("first_span")), spans.get(issue.get("last_span"))
+                    if first and last and summary.get("attempt", {}).get("input_epoch") == m.get("transcript_revision_epoch", 0):
+                        issue.update(segment_id=first["segment_id"], revision=first["revision"],
+                                     start_ms=first["start_ms"], end_ms=last["end_ms"])
             arr = obj.pop("sections")[s]
             locator_keys = []
             if s == "materials" and principal["role"] == "owner":
@@ -2473,6 +2535,32 @@ def register_minutes(app, wb):
         local_only()
         return jsonify(project(g.member, mid))
 
+    @app.put("/live/v2/meetings/<mid>/minutes/draft")
+    def edit_draft(mid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True)
+        require(isinstance(body, dict) and set(body) <= {"revision", "markdown", "from_suggestion"}
+                and type(body.get("from_suggestion", False)) is bool
+                and type(body.get("revision")) is int and isinstance(body.get("markdown"), str)
+                and 0 < len(body["markdown"].strip()) <= 200000 and "\x00" not in body["markdown"],
+                "请填写纪要正文，最多 20 万字。", 400)
+        with wb.store.transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            current = read_draft(wb, db, m, g.member["id"])
+            require(current and current["revision"] == body["revision"], "纪要已更新，未覆盖新版本。", 409)
+            # A new suggestion bumps rev and is only returned for the current
+            # transcript. Its editor may already contain the owner's changes.
+            latest = current["suggestion"] is not None and (
+                body.get("from_suggestion") or current["suggestion"] == body["markdown"])
+            require(not current["stale"] or latest, "转写已更新，请先重新生成并核对新稿。", 409)
+            db.execute(
+                "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=?,suggestion=NULL,suggestion_input=NULL "
+                "WHERE project=? AND mid=? AND owner=?",
+                (body["markdown"].strip(), transcript_digest(wb, db, m), m["project_id"], mid, g.member["id"]),
+            )
+        return jsonify(revision=body["revision"] + 1)
+
     @app.post("/live/v2/meetings/<mid>/minutes/runs")
     def minutes_run(mid):
         local_only()
@@ -2480,14 +2568,16 @@ def register_minutes(app, wb):
         body = request.get_json(silent=True)
         require(
             isinstance(body, dict)
-            and set(body) <= {"confirm_resend"}
+            and set(body) <= {"confirm_resend", "mode"}
+            and body.get("mode", "verify") in ("draft", "verify")
             and type(body.get("confirm_resend", False)) is bool,
             "生成选项无效",
             400,
         )
         with wb.store.read_transaction(fenced=True) as db:
             select_meeting(wb, db, g.member, mid, True)
-        wb.retry_summary(g.member, mid, regenerate=True, v2=True, confirm_resend=body.get("confirm_resend", False))
+        wb.retry_summary(g.member, mid, regenerate=True, v2=True, confirm_resend=body.get("confirm_resend", False),
+                         draft_only=body.get("mode") == "draft")
         return jsonify(state="pending"), 202
 
     @app.post("/live/v2/meetings/<mid>/minutes/runs/cancel")
@@ -2837,23 +2927,28 @@ def register_minutes(app, wb):
     return project
 
 
-def page_callbacks(wb, actor, work):
+def page_scope(wb, m, transcript, owner, *, version=None):
     from live.minutes_pipeline import PROMPT_VERSION
 
-    m = work["meeting"]
-    p, mid = m["project_id"], m["id"]
     # Reuse only authorized source, model and prompt. Regenerating from a
     # different transcript, recipient or permission epoch cannot hit the cache.
-    scope = stable(
+    return stable(
         [
-            PROMPT_VERSION,
-            work["minutes_transcript"],
+            version or PROMPT_VERSION,
+            transcript,
             m.get("permissions"),
             m.get("title"),
             wb.capabilities.get("settings_revision"),
-            work.get("minutes_owner"),
+            owner,
         ]
     )
+
+
+def page_callbacks(wb, actor, work):
+    from live.minutes_pipeline import PROMPT_VERSION
+    m = work["meeting"]
+    p, mid = m["project_id"], m["id"]
+    scope = page_scope(wb, m, work["minutes_transcript"], work.get("minutes_owner"))
 
     def operation(db, phase, ix):
         now = wb._meeting(db, actor, mid, True)
@@ -2862,6 +2957,7 @@ def page_callbacks(wb, actor, work):
         require(
             wb.capabilities.get("minutes_v2")
             and wb._grant_current(db, now, m)
+            and scope == page_scope(wb, now, work["minutes_transcript"], work.get("minutes_owner"), version=PROMPT_VERSION)
             and now["state"] == "ended"
             and summary.get("lease_id") == work["lease_id"]
             and summary.get("state") == "running"
@@ -2907,13 +3003,35 @@ def finish(wb, actor, work, result):
             "会议或授权已变化，忽略旧结果",
             409,
         )
+        owner_id = work.get("minutes_owner")
+        if owner_id:
+            owner = wb.store._acl(db, {"id": owner_id}, m["project_id"], {"owner"})
+        if "draft" in result:
+            require(work.get("draft_only") and owner and isinstance(result["draft"], str)
+                    and result["draft"].strip() and transcript_digest(wb, db, m) == work["minutes_transcript"],
+                    "纪要内容或依据已变更", 409)
+            # The active manual version wins even if the edit happened after
+            # dispatch. A generated alternative must be explicitly adopted.
+            db.execute(
+                """INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual)
+                   VALUES(?,?,?,1,?,?,0) ON CONFLICT(project,mid,owner) DO UPDATE SET
+                   rev=rev+1, input=CASE WHEN manual THEN input ELSE excluded.input END,
+                   body=CASE WHEN manual THEN body ELSE excluded.body END,
+                   suggestion=CASE WHEN manual THEN excluded.body END,
+                   suggestion_input=CASE WHEN manual THEN excluded.input END""",
+                (m["project_id"], m["id"], owner_id, work["minutes_transcript"], result["draft"]),
+            )
+            summary.setdefault("attempt", {}).update(file_state="local_only", accepted=True)
+            summary["minutes_v2_requested"] = True
+            wb._end_attempt(db, m, "completed")
+            wb._save(db, m)
+            db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=? AND pass='reading-v1'",
+                       (m["project_id"], m["id"]))
+            return None  # No automatic vault export, learning or shared facts.
         source, cards, input_digest = snapshot(wb, db, m)
         original_digest = _basis_digest(source, []) if cards else input_digest
         require(original_digest == work["minutes_transcript"], "会议原始依据已变更", 409)
         require(result.get("minutes_v2") is True, "不能将旧版结果写为新版事实", 409)
-        owner_id = work.get("minutes_owner")
-        if owner_id:
-            owner = wb.store._acl(db, {"id": owner_id}, m["project_id"], {"owner"})
         # A public answer may finish or be withdrawn during the model passes.
         # Persist only the cards and matching digest from this same transaction.
         result = {**result, "facts": [*result["facts"], *cards]}
@@ -2929,15 +3047,18 @@ def finish(wb, actor, work, result):
         summary["minutes_v2_requested"] = True
         wb._end_attempt(db, m, "completed")
         wb._save(db, m)
-        wb.business_memory.refresh_learning_sources(db, m)
+        draft = read_draft(wb, db, m, owner_id)
+        if not draft or not draft["manual"]:
+            wb.business_memory.refresh_learning_sources(db, m)
         db.execute(
-            "DELETE FROM wb_minutes_page WHERE project=? AND mid=?",
+            "DELETE FROM wb_minutes_page WHERE project=? AND mid=? AND pass!='reading-v1'",
             (m["project_id"], m["id"]),
         )
     wb.publish_index(m["id"])
     if hasattr(wb, "_notify_work"):
         wb._notify_work("learning")
-    return owner  # Caller releases the provider lock before optional local archive I/O.
+    # Never auto-sync a transcript-derived assignment over a manual draft.
+    return None if draft and draft["manual"] else owner
 
 
 def original_hints(wb, db, meeting):

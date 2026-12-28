@@ -265,7 +265,10 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
                 )
             wb_lim.control(owner, mid_long, "end")
             claimed = wb_lim.summary_work(agent)
-            self.assertIsNone(claimed)
+            self.assertTrue(claimed["draft_only"])
+            wb_lim.cancel_minutes(owner, mid_long, claimed["meeting"]["summary"]["generation"])
+            wb_lim.retry_summary(owner, mid_long, regenerate=True, v2=True)
+            self.assertIsNone(wb_lim.summary_work(agent))
             c_lim = app_lim.test_client()
             lim_page = c_lim.get(
                 f"/live/v2/meetings/{mid_long}/minutes?section=focus", headers=h
@@ -296,6 +299,10 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
                     seg["transcript_disputed"] = True
                     wb_lim.store._put(db, "wb_segment", key, seg)
             wb_lim.control(owner, mid_disp, "end")
+            claimed = wb_lim.summary_work(agent)
+            self.assertTrue(claimed["draft_only"])
+            wb_lim.cancel_minutes(owner, mid_disp, claimed["meeting"]["summary"]["generation"])
+            wb_lim.retry_summary(owner, mid_disp, regenerate=True, v2=True)
             self.assertIsNone(wb_lim.summary_work(agent))
             disp_page = c_lim.get(
                 f"/live/v2/meetings/{mid_disp}/minutes?section=focus", headers=h
@@ -967,6 +974,54 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         item5 = p5["items"][0]
         self.assertEqual(item5["fields"]["due"], "下周一")
         self.assertEqual(item5["field_revisions"]["due"]["original_value"], "周五")
+
+    def test_draft_export_is_manual_private_inert_and_bound_to_preview(self):
+        mid = self.wb.create(self.owner, NewMeeting(title="合成评审", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="待确认", segment_id="s1"))
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+        self._configure_vault(enabled=True, outputs=["minutes"], ack_local_visibility=True)
+        raw = "## 后续工作\n- [ ] 待确认\n![[嵌入]]\n![外部](https://example.invalid/img)\n<img src=x>"
+        self.assertIsNone(self.wb.finish_summary(self.agent, work, {"draft": raw}))
+        base = f"/live/v2/meetings/{mid}"
+        req = {"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"], "draft_revision": 1}
+        preview = self.client.post(base + "/exports", headers=self.h, json=req)
+        self.assertEqual(200, preview.status_code, preview.json)
+        content = preview.json["items"][0]["content"]
+        self.assertIn("未经逐条核对", content)
+        for marker in ("- [ ]", "![[", "![", "<img"):
+            self.assertNotIn(marker, content)
+        publish = {**req, "mode": "publish", "receipt": preview.json["receipt"]}
+        self.assertEqual(200, self.client.put(base + "/minutes/draft", headers=self.h,
+                         json={"revision": 1, "markdown": "修订后的合成结论"}).status_code)
+        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=publish).status_code)
+        req["draft_revision"] = 2
+        fresh = self.client.post(base + "/exports", headers=self.h, json=req).json
+        actual = self.client.post(base + "/exports", headers=self.h,
+                                  json={**req, "mode": "publish", "receipt": fresh["receipt"]})
+        self.assertEqual(200, actual.status_code, actual.json)
+        self.assertEqual(fresh["items"][0]["content"], (self.vault / actual.json["items"][0]["path"]).read_text())
+        self._configure_vault(shared=True, ack_local_visibility=True)
+        self.assertEqual(403, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+        self._configure_vault(shared=False, ack_local_visibility=True)
+        with self.wb.store.transaction() as db:
+            db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (mid,))
+        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+
+        # A later review writes its own series, leaving the manual page alone.
+        self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
+        review = self.wb.summary_work(self.agent)
+        def no_claims(system, data, contract, validate, **kw):
+            return validate(contract.model_validate({"coverage": [1], "claims": []}))
+
+        self.wb.finish_summary(self.agent, review, generate(no_claims, review))
+        verified = self.wb.obsidian.export(
+            self.owner, mid, {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        original = self.vault / actual.json["items"][0]["path"]
+        self.assertNotEqual(original, self.vault / verified["path"])
+        self.assertEqual(fresh["items"][0]["content"], original.read_text())
+        self.assertNotIn("修订后的合成结论", (self.vault / verified["path"]).read_text())
 
     def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
         mid = self.wb.create(
