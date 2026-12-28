@@ -7,6 +7,37 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 const ready = {enabled:true,complete:true,revision:2,run:'r2',section:'focus',total:1,
   state:'complete',coverage:{},next_cursor:null,items:[{id:'f1',kind:'decision',text:'仅限甲区，三例均须现场通过。',fields:{},roles:{},status:'decided',source_refs:[{segment_id:'s12',revision:2,quote:'只限甲区',start_ms:6000}]}]}
 describe('会议事实阅读', () => {
+  it('核对失败保留可编辑正文，定位原话并只续核对', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValue({
+        enabled: true, complete: false, state: 'failed', mode: 'verify', items: [], revision: 0,
+        draft: { markdown: '## 后续工作\n- 复核合成方案。\n![外部](https://example.invalid)', revision: 1 },
+        generation_issue: { code: 'minutes_incomplete_slice', segment_id: 's1', revision: 2, start_ms: 12000 },
+      })
+      const locate = vi.fn()
+      const view = render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={locate} />)
+      await act(async () => {})
+      expect(screen.getByText(/复核合成方案/)).toBeVisible()
+      expect(view.container.querySelector('img')).toBeNull()
+      expect(screen.queryByText(/尚无可展示/)).toBeNull()
+      fireEvent.click(screen.getByText(/查看待核原话/))
+      expect(locate).toHaveBeenCalledWith('s1', 2)
+      fireEvent.click(screen.getByText('编辑正文'))
+      const editor = screen.getByRole('textbox', { name: '编辑纪要正文' })
+      expect((editor as HTMLTextAreaElement).value).toContain('复核合成方案')
+      fireEvent.change(editor, { target: { value: '保留我的修改' } })
+      api.mockRejectedValueOnce(new Error('版本冲突'))
+      await act(async () => { fireEvent.click(screen.getByText('保存修订')) })
+      expect(editor).toHaveValue('保留我的修改')
+      fireEvent.click(screen.getByText('取消'))
+      api.mockResolvedValueOnce({ state: 'pending' })
+      await act(async () => { fireEvent.click(screen.getByText('继续核对未完成部分')) })
+      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs', { method: 'POST', body: { mode: 'verify' } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('页头启动新一轮后重新读取进度，保留上一版正文', async () => {
     vi.useFakeTimers()
     try {

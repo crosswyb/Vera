@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinutesReading, type Reading } from './MinutesReading'
+import { MinutesDraft, type Draft } from './MinutesDraft'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
 import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
@@ -201,6 +202,7 @@ export interface MinuteItem {
 }
 
 const progressLabels = {
+  overview: '正在整理正文',
   extract: '1/4 提取发言',
   review: '2/4 复读查漏',
   audit: '3/4 逐项核对',
@@ -208,6 +210,9 @@ const progressLabels = {
 }
 
 interface Page {
+  mode?: 'draft' | 'verify'
+  draft?: Draft
+  draft_parts?: { index: number; markdown: string }[]
   title?: string
   reading?: Reading
   progress?: {
@@ -226,6 +231,10 @@ interface Page {
     phase?: string
     first_span?: number
     last_span?: number
+    segment_id?: string
+    revision?: number
+    start_ms?: number
+    end_ms?: number
   }
   read_only?: boolean
   transcript_gaps?: boolean
@@ -249,6 +258,7 @@ interface Note {
 }
 
 interface ExportArtifact {
+  draft?: boolean
   reading_version?: number
   id?: string
   vault_id?: string
@@ -368,6 +378,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   forceReadOnly = false,
   onGenerationChanged,
   onReadingVisibleChange,
+  onDraftVisibleChange,
+  onTranscript,
   generation,
   onOpenObsidianSettings,
   consumeBootPrefetch,
@@ -379,6 +391,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   native: boolean
   onGenerationChanged?: () => void
   onReadingVisibleChange?: (visible: boolean) => void
+  onDraftVisibleChange?: (visible: boolean) => void
+  onTranscript?: () => void
   generation?: number
   onOpenObsidianSettings?: () => void
   consumeBootPrefetch?: (path: string) => Promise<unknown> | null
@@ -386,6 +400,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const [section, setSection] = useState<Section>('focus')
   const [showFacts, setShowFacts] = useState(false)
+  const [showReview, setShowReview] = useState(false)
   const [filter, setFilter] = useState('all')
   const [role, setRole] = useState('')
   const [reload, setReload] = useState(0)
@@ -454,6 +469,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     ++hydrateSeqRef.current
     ++syncActionSeqRef.current
     setShowFacts(false)
+    setShowReview(false)
     setSection('focus')
     preserveErrorNextReloadRef.current = false
     setSyncBusy(false)
@@ -578,6 +594,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         const candidates = (exportRes.items ?? []).filter(
           (item) =>
             item.kind === 'minutes' &&
+            !item.draft &&
             Boolean(item.id) &&
             (!item.vault_id || item.vault_id === activeVault.id) &&
             ['written', 'unchanged', 'saved'].includes(item.state),
@@ -683,13 +700,19 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }, [meetingId, pageState, readOnly, submitting, onGenerationChanged])
 
-  const showReading = Boolean(page?.enabled && page.reading && section === 'focus' &&
+  const showDraft = !!page?.draft && !showReview && !showFacts && section === 'focus'
+  useLayoutEffect(() => {
+    if (!showDraft || !onDraftVisibleChange) return
+    onDraftVisibleChange(true)
+    return () => onDraftVisibleChange(false)
+  }, [showDraft, onDraftVisibleChange])
+  const showReading = Boolean(!showDraft && page?.enabled && page.reading && section === 'focus' &&
     !showFacts && !page.basis_stale && pageState !== 'stale')
   useLayoutEffect(() => {
-    if (!showReading || !onReadingVisibleChange) return
+    if ((!showReading && !showDraft) || !onReadingVisibleChange) return
     onReadingVisibleChange(true)
     return () => onReadingVisibleChange(false)
-  }, [showReading, onReadingVisibleChange])
+  }, [showReading, showDraft, onReadingVisibleChange])
 
   if (page?.enabled === false) return null
   if (!page && !error) {
@@ -792,7 +815,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }
 
-  async function generate() {
+  async function generate(mode = page?.mode) {
     if (dispatch.current || busy || checking || readOnly || submitting) return
     dispatch.current = true
     setBusy(true)
@@ -801,14 +824,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     try {
       const r = await api<{ state?: string }>(base + '/minutes/runs', {
         method: 'POST',
-        body: hasUnknown ? { confirm_resend: true } : {},
+        body: { ...(mode ? { mode } : {}), ...(hasUnknown ? { confirm_resend: true } : {}) },
       })
       if (!r || !['pending', 'queued', 'running'].includes(r.state ?? '')) {
         throw Error('未取得可核对的排队回执。')
       }
       if (active.current && thisView === seq.current) {
         clearPollTimer()
-        setPage((prev) => (prev ? { ...prev, state: r.state, stopped: false, progress: undefined, generation_issue: undefined } : prev))
+        setPage((prev) => (prev ? { ...prev, mode, state: r.state, stopped: false, progress: undefined, generation_issue: undefined } : prev))
         forceFreshNextRef.current = true
         setReload((n) => n + 1)
       }
@@ -1061,7 +1084,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       ? syncedArtifact
       : null
 
-  const statusText = stopped
+  const statusText = showDraft
+    ? page?.draft?.manual ? '已手动修订' : '未经逐条核对'
+    : page?.mode === 'draft' && !page.run && pageState === 'failed'
+    ? '正文未生成'
+    : stopped
     ? (page?.complete ? '已停止整理，展示上一版' : '已停止整理')
     : hasUnknown
     ? '本次送达未确认'
@@ -1103,11 +1130,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium border ${statusTone}`}
           >
             {statusText}
-            {page && page.revision > 0 ? ' · 第 ' + page.revision + ' 版' : ''}
+            {!showDraft && page && page.revision > 0 ? ' · 第 ' + page.revision + ' 版' : ''}
           </span>
         </div>
 
-        {!readOnly && native && page?.complete && (
+        {!showDraft && !readOnly && native && page?.complete && (
           <div className="flex items-center gap-2 shrink-0">
             {vaultHydrated && !connectedVault ? (
               <button
@@ -1282,8 +1309,46 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
 
       {page && (
         <>
-          {/* Alerts & generation controls */}
-          {(readOnly ||
+          {page.draft && !showDraft && (
+            <button className="m-3 mac-btn-secondary !h-7" onClick={() => {
+              setShowFacts(false)
+              setShowReview(false)
+              setSection('focus')
+            }}>返回纪要正文</button>
+          )}
+          {showDraft && page.draft && <>
+            <MinutesDraft key={base} api={api} base={base} draft={page.draft} native={native}
+              readOnly={readOnly} onChange={handleCardChange} onSettings={openObsidianSettings} />
+            <div className="px-5 py-3 border-t border-[var(--line)] text-[13px] space-y-2 text-[var(--body-ink)]">
+              {page.transcript_gaps && <p className="text-[var(--warning)]">转写有缺失，仅覆盖已保存的发言。</p>}
+              {hasUnknown ? <p>上次送达未确认，再次请求可能重复计费。当前正文已保留。</p>
+                : stopped ? <p>已停止本次整理，正文已保留。</p>
+                : pageState === 'failed' && <p role="status" className="text-[var(--warning)]">
+                  {page.mode === 'verify' ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}
+                  {issue?.code !== 'minutes_incomplete_slice' && issue?.message}
+                </p>}
+              <div className="flex items-center flex-wrap gap-3 text-[var(--accent-ink)]">
+                {issue?.segment_id ? <button onClick={() => onLocate(issue.segment_id!, issue.revision)}>
+                  查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
+                </button> : onTranscript && <button onClick={onTranscript}>查看原话</button>}
+                {page.run && <button onClick={() => setShowReview(true)}>查看核对结果{basisStale ? '（旧版）' : ''}</button>}
+                {!readOnly && !submitting && (hasUnknown ?
+                  <button disabled={busy || checking} onClick={() => void generate()}>确认可能重复计费，继续{page.mode === 'verify' ? '核对' : '生成'}</button>
+                  : <>
+                    <button disabled={busy || checking} onClick={() => void generate('verify')}>
+                      {page.mode === 'verify' && (pageState === 'failed' || stopped) ? '继续核对未完成部分' : '逐条核对原话'}
+                    </button>
+                    <button disabled={busy || checking} onClick={() => void generate('draft')}>重新生成正文</button>
+                  </>)}
+              </div>
+              {!readOnly && !submitting && <p className="text-[12px] text-[var(--muted)]">逐条核对会使用本场已授权的文字模型，可能产生额外费用。核对结果单独保存。</p>}
+            </div>
+          </>}
+          {!!page.draft_parts?.length && <details className="px-5 py-3 text-[13px]">
+            <summary className="cursor-pointer">查看已整理的 {page.draft_parts.length} 段 · 后续发言可能改变结论</summary>
+            {page.draft_parts.map(part => <p className="mt-3 whitespace-pre-wrap break-words" key={part.index}>第 {part.index} 段{'\n'}{part.markdown}</p>)}
+          </details>}
+          {!showDraft && (readOnly ||
             stopped ||
             page.transcript_gaps ||
             (page.complete &&
@@ -1336,7 +1401,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   ) : (
                     !issue && !stopped && !progress && (
                       <p className="text-[var(--body-ink)]">
-                        {priorFailed
+                        {page.mode === 'draft' && !page.run && pageState === 'failed'
+                          ? '正文暂未生成。可以先查看已保存的发言。'
+                          : priorFailed
                           ? '这一轮没有生成新纪要，下面保留上次完整版本。'
                           : submitting
                             ? '正在整理本场发言，完成前不作为完整纪要。'
@@ -1346,6 +1413,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                       </p>
                     )
                   )}
+                  {!page.run && onTranscript && <button className="mac-btn-secondary !h-[30px] mr-2" onClick={onTranscript}>查看原话</button>}
                   {!readOnly && !progress && (
                     <button
                       type="button"
@@ -1355,6 +1423,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                     >
                       {hasUnknown
                         ? '确认可能重复计费，重新生成'
+                        : page.mode === 'draft' ? '生成纪要正文'
                         : issue || priorFailed || stopped
                           ? '核对后继续生成'
                           : '生成新版纪要'}
@@ -1365,7 +1434,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
             </div>
           )}
 
-          {showReading && page.reading ? (
+          {showDraft || (page.mode === 'draft' && !page.run && !showFacts && section === 'focus') ? null : showReading && page.reading ? (
             <MinutesReading
               key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
               reading={page.reading}

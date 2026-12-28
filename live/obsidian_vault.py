@@ -1122,6 +1122,17 @@ class VaultService:
         return self.minutes(principal, mid)
 
     def _current(self, p, mid, kind, item, v=None):
+        if kind == "minutes" and item == "draft":
+            from live.minutes_service import read_draft, select_meeting
+            from live.transcript_reading_archive import _coverage_incomplete
+            require(v and not v.get("shared") and self.wb.capabilities.get("minutes_v2"),
+                    "纪要正文仅可手动写入私人库。", 403)
+            with self.store.read_transaction(fenced=True) as db:
+                m = select_meeting(self.wb, db, p, mid, True)
+                draft = read_draft(self.wb, db, m, p["id"])
+                require(draft and not draft["stale"], "没有可导出的当前正文。", 409)
+                return {"title": m["title"], "revision": draft["revision"], "draft": draft["markdown"],
+                        "transcript_gaps": bool(_coverage_incomplete(m)), "complete": True, "sections": {}}
         return (
             self._special(p, mid, kind, item)
             if kind in ("note", "transcript")
@@ -1180,6 +1191,7 @@ class VaultService:
                         "vault_id": vid,
                         "epoch": result.pop("_epoch"),
                         "kinds": req.get("kinds"),
+                        "draft_revision": req.get("draft_revision"),
                         "frozen": frozen,
                         "clock": now,
                         "until": time.time() + 300,
@@ -1215,6 +1227,7 @@ class VaultService:
                     grant["epoch"],
                     req.get("kinds"),
                 )
+                and prev.get("draft_revision") == req.get("draft_revision")
                 and time.time() < prev["until"],
                 "预览已过期或授权范围已改变",
                 409,
@@ -1245,7 +1258,7 @@ class VaultService:
     ):
         require(
             isinstance(value, dict)
-            and not value.keys() - {"vault_id", "mode", "kinds"},
+            and not value.keys() - {"vault_id", "mode", "kinds", "draft_revision"},
             "导出请求无效",
             400,
         )
@@ -1265,7 +1278,13 @@ class VaultService:
         require(bool(kinds), "未选择导出类别", 400)
         # A saved private note or finalized transcript needs no model output. Resolve only selected classes.
         projection = None
-        if set(kinds) - {"note", "transcript", "audio"}:
+        draft = "draft_revision" in value
+        if draft:
+            require(not automatic and set(kinds) == {"minutes"} and type(value["draft_revision"]) is int
+                    and (mode == "preview" or required is not None), "请单独预览纪要正文。", 409)
+            projection = self._current(principal, mid, "minutes", "draft", v)
+            require(projection["revision"] == value["draft_revision"], "正文已变化，请重新预览。", 409)
+        elif set(kinds) - {"note", "transcript", "audio"}:
             projection = self._project_minutes(principal, mid, v)
             require(
                 projection.get("complete") is True
@@ -1357,6 +1376,8 @@ class VaultService:
                     items.append(one)
                 continue
             ids = self._special(principal, mid, "note") if kind == "note" else [None]
+            if draft:
+                ids = ["draft"]
             if kind == "note" and not ids:
                 items.append(
                     {
@@ -1836,6 +1857,8 @@ class VaultService:
             )
             if kind == "note":
                 targetsecs = [note["body"], note.get("offset_ms")]
+            if kind == "minutes" and item == "draft":
+                targetsecs = [note["draft"], note["revision"]]
             if kind == "transcript":
                 targetsecs = note["revision"]
             if kind == "knowledge":
@@ -1968,6 +1991,7 @@ class VaultService:
                 "hash": fingerprint(data),
                 "semantic": semantic,
                 "anchors": newanchors,
+                **({"draft": True} if kind == "minutes" and item == "draft" else {}),
                 "sources": links,
                 **({"reading_version": READING_VERSION} if kind in ("minutes", "transcript") else {}),
                 "meeting_token": opaque(vid, mid, "meeting"),

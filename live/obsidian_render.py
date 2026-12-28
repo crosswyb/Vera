@@ -202,6 +202,20 @@ def text(value):
     return escaped
 
 
+def draft_body(value):
+    """Only headings and bullet lists from unverified prose may create markup."""
+    lines = []
+    for line in value.splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            lines.append("## " + text(line.lstrip("# ")))
+        elif line.startswith(("- ", "* ")):
+            lines.append("- " + text(line[2:]))
+        else:
+            lines.append(text(line))
+    return "\n".join(lines)
+
+
 def note_body(value):
     raw_lines = str(value or "").splitlines()
     if not raw_lines:
@@ -330,7 +344,9 @@ def render(
     ]
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))
-    if kind == "minutes":
+    if kind == "minutes" and note.get("draft"):
+        lines.append("> 纪要正文，未经逐条核对。工作安排请以原话为准。")
+    elif kind == "minutes":
         lines.append("> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。")
     if edited:
         lines.append("> 上版有库内编辑，保留在原页，未自动合入。")
@@ -338,6 +354,8 @@ def render(
         lines.append("> 转写或录音存在缺口，本页只涵盖已保存的发言。")
     lines.append("")
     new_anchors, deep_links = {}, {}
+    if kind == "minutes" and note.get("draft"):
+        return "\n".join([*lines, draft_body(note["draft"]), ""]), {}, {}
     if kind == "note":
         lines += [note_body(note.get("body")), ""]
         if note.get("offset_ms") is not None:

@@ -113,6 +113,43 @@ class MinutesServiceTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.data)
         return resp.json
 
+    def test_first_reading_survives_verification_failure_and_concurrent_manual_edit(self):
+        work = self.wb.summary_work(self.agent)
+        model = TextModel(None, ModelService())
+        runtime = WorkbenchRuntime(self.wb, model=model)
+        self.addCleanup(runtime.close)
+        body = "## 会议结论\n- 下周提交方案。"
+        with patch.object(model, "call", return_value={"markdown": body}) as send:
+            runtime._summarize(self.agent, work)
+        self.assertEqual(1, send.call_count)
+        page = self.get("/minutes")
+        self.assertEqual(body, page["draft"]["markdown"])
+        self.assertFalse(page["complete"])
+        self.assertNotIn("draft", self.client.get(self.base+"/minutes", headers=self.mh).json)
+        self.assertIn("下周提交方案", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
+        verify = self.wb.summary_work(self.agent)
+        self.assertFalse(verify["draft_only"])
+        edit = {"revision": page["draft"]["revision"], "markdown": "人工修订，时间待定。"}
+        url = self.base + "/minutes/draft"
+        self.assertEqual(200, self.client.put(url, headers=self.h, json=edit).status_code)
+        self.assertEqual(409, self.client.put(url, headers=self.h, json=edit).status_code)
+        with patch.object(model, "summarize", side_effect=IncompleteSlice("extract", [1])):
+            runtime._summarize(self.agent, verify)
+        failed = self.get("/minutes")
+        self.assertEqual(edit["markdown"], failed["draft"]["markdown"])
+        self.assertEqual("minutes_incomplete_slice", failed["generation_issue"]["code"])
+        self.assertEqual(202, self.client.post(self.base+"/minutes/runs", headers=self.h,
+                                             json={"mode": "draft"}).status_code)
+        with patch.object(model, "call", return_value={"markdown": "新生成的合成建议。"}):
+            runtime._summarize(self.agent, self.wb.summary_work(self.agent))
+        after = self.get("/minutes")["draft"]
+        self.assertEqual(edit["markdown"], after["markdown"])
+        self.assertEqual("新生成的合成建议。", after["suggestion"])
+        self.wb.delete_meeting(self.owner, self.mid, self.mid)
+        with self.wb.store.read_transaction(fenced=True) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM wb_minutes_draft").fetchone())
+
     def test_stop_leaves_non_utf8_status_file_intact(self):
         work = self.wb.summary_work(self.agent)
         meeting = work["meeting"]
@@ -188,6 +225,7 @@ class MinutesServiceTests(unittest.TestCase):
 
     def test_slice_correction_excludes_prior_response_and_preflight_does_not_split(self):
         work = self.wb.summary_work(self.agent)
+        work["draft_only"] = False
         model = TextModel(None, ModelService())
         self.addCleanup(model.close)
         prompts = []
@@ -418,6 +456,9 @@ class MinutesServiceTests(unittest.TestCase):
 
     def test_revoke_before_commit_does_not_publish(self):
         w = self.wb.summary_work(self.agent)
+        pages = page_callbacks(self.wb, self.agent, w)
+        pages["save_page"]("reading-v1", 1, {"markdown": "已完成的第一段"})
+        self.assertTrue(self.get("/minutes")["draft_parts"])
         self.assertTrue(w)
         self.wb.permissions(
             self.owner,
@@ -426,6 +467,11 @@ class MinutesServiceTests(unittest.TestCase):
                 "live.workbench_contracts", fromlist=["MeetingPermissions"]
             ).MeetingPermissions(),
         )
+        with self.assertRaises(LiveError):
+            pages["save_page"]("reading-v1", 2, {"markdown": "迟到的第二段"})
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, w, {"draft": "迟到的正文"})
+        self.assertNotIn("draft", self.get("/minutes"))
         with self.assertRaises(LiveError):
             self.wb.finish_summary(
                 self.agent,

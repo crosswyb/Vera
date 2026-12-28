@@ -116,8 +116,12 @@ def output_cap(model):
     return payload[model.output_token_parameter]
 
 
-def segment_estimate_stats(segments):
-    from live.minutes_pipeline import batches, catalog
+def segment_estimate_stats(segments, *, draft=False):
+    from live.minutes_pipeline import batches, catalog, draft_pages
+
+    if draft:
+        lengths = [len(body.encode()) for body in draft_pages(segments)]
+        return len(lengths), sum(lengths)
 
     spans = catalog(segments)
     pages = len(list(batches(spans)))
@@ -127,12 +131,13 @@ def segment_estimate_stats(segments):
     return pages, raw
 
 
-def estimate_from_stats(pages, raw, model, rate):
+def estimate_from_stats(pages, raw, model, rate, *, draft=False):
     if rate is None or None in rate or not pages:
         return None
     # Queue planning only. The exact request (including schema/correction prompt) is
     # serialized again at transport handoff. Reconciliation can require extra calls.
-    return amount(2 * (raw + pages * 2048), 2 * pages * output_cap(model), rate)
+    passes = 1 if draft else 2
+    return amount(passes * (raw + pages * 2048), passes * pages * output_cap(model), rate)
 
 
 def estimate(segments, model, rate):
@@ -143,6 +148,7 @@ def estimate(segments, model, rate):
 
 
 def status(db, m, model, segments=(), *, estimate_stats=None):
+    draft = m.get("summary", {}).get("minutes_mode") == "draft"
     p, mid = m["project_id"], m["id"]
     (rev, curr, cap), rate = config(db, p, mid, identity(model))
     metered, held, unpriced, n = totals(db, p, mid)
@@ -150,10 +156,10 @@ def status(db, m, model, segments=(), *, estimate_stats=None):
         est = None
     elif estimate_stats is not None:
         pages, raw = estimate_stats() if callable(estimate_stats) else estimate_stats
-        est = estimate_from_stats(pages, raw, model, rate)
+        est = estimate_from_stats(pages, raw, model, rate, draft=draft)
     else:
         segs = segments() if callable(segments) else segments
-        est = estimate(segs, model, rate)
+        est = estimate_from_stats(*segment_estimate_stats(segs, draft=draft), model, rate, draft=draft)
     reason = None
     if cap is not None:
         if not rate or None in rate:

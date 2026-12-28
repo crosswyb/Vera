@@ -77,6 +77,8 @@ def register_obsidian(app, wb, project_minutes):
         }
         if r["kind"] == "minutes":
             out["reading_version"] = r.get("reading_version", 0)
+            if r.get("draft"):
+                out["draft"] = True
         out["blocks"] = [
             entry["block"]
             for entry in r.get("anchors", {}).values()
@@ -132,7 +134,7 @@ def register_obsidian(app, wb, project_minutes):
     def publish(mid):
         return jsonify(
             service.export_request(
-                g.member, mid, data(["vault_id", "mode"], ["kinds", "receipt"])
+                g.member, mid, data(["vault_id", "mode"], ["kinds", "receipt", "draft_revision"])
             )
         )
 

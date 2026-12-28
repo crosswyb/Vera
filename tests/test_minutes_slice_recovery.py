@@ -128,6 +128,55 @@ class MinutesSliceRecoveryTests(TestCase):
         with patch.object(self.model, "call", side_effect=reply):
             return self.model.summarize(self.work)
 
+    def test_failed_leaf_retries_without_resending_parent_or_completed_sibling(self):
+        saved = {}
+        self.work.update(segments=[{"id": str(i), "revision": 1, "text": "发言"} for i in range(32)],
+                         load_page=lambda phase, index: saved.get((phase, index)),
+                         save_page=lambda phase, index, value: saved.update({(phase, index): value}))
+        seen = []
+        def reject(system, data, **kwargs):
+            ids = [row["span"] for row in data["segments"]]
+            seen.append(ids)
+            return page(coverage=[] if 10 in ids else ids)
+        for _ in range(2):
+            seen.clear()
+            with self.assertRaises(IncompleteSlice):
+                self.run_model(reject)
+        self.assertEqual([list(range(9, 17))] * 2, seen)
+
+    def test_reading_resumes_only_unfinished_segments_and_does_not_send_saved_prose(self):
+        saved = {}
+        self.work.update(draft_only=True, segments=[{"text": "甲" * 18000}, {"text": "乙" * 18000}],
+                         load_page=lambda phase, index: saved.get((phase, index)),
+                         save_page=lambda phase, index, value: saved.update({(phase, index): value}))
+        calls = []
+        def reply(_system, data, **kwargs):
+            calls.append(data["transcript"][0])
+            if len(calls) == 2:
+                raise RequestOutcomeUnknown()
+            self.assertNotIn("初段提议", str(data))
+            return {"markdown": "初段提议" if len(calls) == 1 else "后段撤回"}
+        with self.assertRaises(RequestOutcomeUnknown):
+            self.run_model(reply)
+        result = self.run_model(reply)
+        self.assertEqual(["甲", "乙", "乙"], calls)
+        self.assertIn("初段提议", result["draft"])
+        self.assertIn("后段撤回", result["draft"])
+        self.assertNotIn("facts", result)
+
+    def test_truncated_draft_has_one_shorter_correction_only_after_receipt(self):
+        self.work.update(draft_only=True, on_response=lambda: None)
+        calls = []
+        def reply(_system, data, **kwargs):
+            calls.append(data)
+            kwargs["on_response"]()
+            raise OutputValidationError([{"field": "response", "code": "output_token_limit"}],
+                                        terminal=True, response={"finish_reason": "length"})
+        with self.assertRaises(OutputValidationError):
+            self.run_model(reply)
+        self.assertEqual(2, len(calls))
+        self.assertIn("400", calls[1]["correction_instruction"])
+
     def test_numbered_repair_binds_the_chosen_occurrence_before_independent_audit(self):
         narrow, seen = [], []
 

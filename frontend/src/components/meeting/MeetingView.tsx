@@ -411,6 +411,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const pendingLocateSeqRef = useRef(0)
   const summaryScrollRef = useRef<HTMLDivElement | null>(null)
   const [readingVisible, setReadingVisible] = useState(false)
+  const [draftVisible, setDraftVisible] = useState(false)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -2103,7 +2104,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           {activeSummarySubTab === 'claim_audit' ? '风险审校' : '会议纪要'}
                         </h2>
                         <p className="text-[12px] text-[var(--muted)] mt-0.5 truncate">
-                          {activeSummarySubTab === 'claim_audit' ? auditSubtitle : summary.label}
+                          {activeSummarySubTab === 'claim_audit' ? auditSubtitle : draftVisible ? '本机已保存' : summary.label}
                         </p>
                       </div>
                       {showClaimAuditSwitch && props.onSummarySubTabChange && (
@@ -2148,7 +2149,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                     </div>
                     {!snapIsDemo && activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
                       <div className="flex items-center gap-2">
-                        {isOwner && (
+                        {isOwner && !draftVisible && (
                           <>
                             <button
                               type="button"
@@ -2166,7 +2167,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                             </button>
                           </>
                         )}
-                        {isOwner && (
+                        {isOwner && (!draftVisible || summary.action === 'authorize' || summary.action === 'settings') && (
                           <SummaryAction
                             key={summary.confirmationKey ?? meeting.id}
                             action={summary.action}
@@ -2206,6 +2207,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           forceReadOnly={!snapshot.capabilities?.minutes_v2}
                           onGenerationChanged={props.onRetrySnapshot}
                           onReadingVisibleChange={setReadingVisible}
+                          onDraftVisibleChange={setDraftVisible}
+                          onTranscript={() => props.onMeetingTabChange('transcript')}
                           generation={meeting.summary?.generation}
                           key={meeting.id + ':' + props.authGeneration}
                           api={props.localApi}
@@ -2216,7 +2219,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
-                      {summary.message && (
+                      {summary.message && (!draftVisible || summary.action === 'authorize' || summary.action === 'settings') && (
                         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
                           {summary.message}
                         </div>

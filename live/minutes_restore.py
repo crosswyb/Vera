@@ -251,7 +251,8 @@ class MinutesFence(SpeakerRestoreFence):
                 vault = db.execute(
                     "SELECT 1 FROM records WHERE kind GLOB 'wb_obsidian_*' LIMIT 1"
                 ).fetchone()
-                if populated or vault:
+                drafts = db.execute("SELECT 1 FROM sqlite_master WHERE name='wb_minutes_draft'").fetchone()
+                if populated or vault or (drafts and db.execute("SELECT 1 FROM wb_minutes_draft LIMIT 1").fetchone()):
                     raise LiveError(_DENY, 409)
                 install_tables(db)
                 db.execute(
@@ -285,7 +286,7 @@ class MinutesFence(SpeakerRestoreFence):
 
     @staticmethod
     def budget_guards(db):
-        for table in ("budget", "charge", "price"):
+        for table in ("budget", "charge", "price", "draft"):
             for ev in ("insert", "update", "delete"):
                 db.execute(
                     f"CREATE TRIGGER IF NOT EXISTS wm_guard_{table}_{ev} AFTER {ev} ON wb_minutes_{table} BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
@@ -297,7 +298,7 @@ class MinutesFence(SpeakerRestoreFence):
             f"CREATE TABLE IF NOT EXISTS {_SEQ_MARK}(singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL)"
         )
         db.execute(f"INSERT OR IGNORE INTO {_SEQ_MARK} VALUES(1,0)")
-        for table in ("head", "page", "edit", "note", "fact", "run", "budget", "charge", "price"):
+        for table in ("head", "page", "edit", "note", "fact", "run", "budget", "charge", "price", "draft"):
             for ev in ("insert", "update", "delete"):
                 db.execute(
                     f"CREATE TRIGGER IF NOT EXISTS wm_guard_pseq_{table}_{ev} AFTER {ev} ON wb_minutes_{table}"

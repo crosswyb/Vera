@@ -620,6 +620,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
 
     def _queue_summary(self, db, meeting, fingerprint, owner=None):
         summary = meeting["summary"]
+        if not owner and self.capabilities.get("minutes_v2"):
+            summary.update(minutes_v2_requested=True, minutes_mode="draft")
         summary.update(state="pending", error=None, error_details=None, target=fingerprint,
                        latest_fingerprint=fingerprint, grant_version=_grant_version(meeting),
                        requested_by=owner or meeting.get("permissions", {}).get("actor_id"), attempt={
@@ -1535,10 +1537,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         continue
                     limit = self.capabilities.get("model_request_limit")
                     if isinstance(limit, int) and not isinstance(limit, bool):
-                        from live.minutes_pipeline import batches, catalog
-                        catalogue = catalog(v2_segments)
-                        min_calls = 2 * len(list(batches(catalogue))) + 1
-                        if catalogue and min_calls > limit:
+                        from live.minutes_pipeline import batches, catalog, draft_pages
+                        if summary.get("minutes_mode") == "draft":
+                            min_calls = len(list(draft_pages(v2_segments)))
+                        else:
+                            min_calls = 2 * len(list(batches(catalog(v2_segments)))) + 1
+                        if v2_segments and min_calls > limit:
                             self._end_attempt(db, m, "failed", "budget_exhausted", {
                                 "category": "request",
                                 "stage": "summarizing",
@@ -1565,6 +1569,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     from live.minutes_service import transcript_snapshot
                     work["segments"], work["minutes_transcript"] = transcript_snapshot(self, db, m)
                     work["minutes_v2_requested"] = True
+                    work["draft_only"] = summary.get("minutes_mode") == "draft"
                     work["minutes_owner"] = summary.get("requested_by") or m.get("permissions", {}).get("actor_id")
                 elif summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
                     current_terms = self._summary_term_corrections(db, m, segments)
@@ -1714,7 +1719,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid)
         return state
 
-    def retry_summary(self, principal, mid, *, regenerate=False, v2=False, confirm_resend=False):
+    def retry_summary(self, principal, mid, *, regenerate=False, v2=False, confirm_resend=False, draft_only=False):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
@@ -1755,6 +1760,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             old["generation"] = old.get("generation", 0) + 1
             old["latest_fingerprint"] = fingerprint
             old["minutes_v2_requested"] = bool(v2)
+            if v2:
+                old["minutes_mode"] = "draft" if draft_only else "verify"
+            else:
+                old.pop("minutes_mode", None)
             if not v2 and self.capabilities.get("minutes_v2"):
                 from live.minutes_service import head
                 require(not head(db, m), "新版纪要已启用，请从新版入口继续", 409)
@@ -2025,7 +2034,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     continue
                 record = m.get("base_files", {}).get(kind)
                 if kind == "summary" and getattr(self.store,"_minutes_restore_fence",None):
-                    from live.minutes_service import head, make_projection, render
+                    from live.minutes_service import head, make_projection, render, draft_file
+                    if self.store._acl(db, principal, m["project_id"])["role"] == "owner":
+                        if draft := draft_file(self, db, m, principal["id"]):
+                            return draft
                     if head(db, m):
                         owner = self.store._acl(db, principal, m["project_id"])["role"] == "owner"
                         projection = make_projection(self, db, m, principal["id"], allow_edits=owner, include_local_speakers=False)
@@ -2061,7 +2073,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
 
             if fence is not None:
                 from live.minutes_restore import check_current
-                from live.minutes_service import head, make_projection, render
+                from live.minutes_service import head, make_projection, render, draft_file
+
+                if owner and (draft := draft_file(self, db, m, principal["id"])):
+                    return draft, None, False
 
                 h = head(db, m)
                 if h:

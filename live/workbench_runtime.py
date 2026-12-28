@@ -1006,7 +1006,8 @@ class TextModel:
                     audit=False, correction_instruction=None, request_runner=None):
         system += "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n" + _contract_json_schema_text(contract)
         prompt = content
-        slice_request = bool(correction_instruction and usage_stage in {"summary_extract", "summary_review"})
+        draft_request = bool(correction_instruction and usage_stage == "summary_overview")
+        slice_request = draft_request or bool(correction_instruction and usage_stage in {"summary_extract", "summary_review"})
         for attempt in range(2):
             received = False
             dispatch = before_dispatch
@@ -1048,7 +1049,11 @@ class TextModel:
                 received = True
                 if progress:
                     progress("model_validating", {})
-                if contract is MeetingSummaryDraft:
+                if draft_request and isinstance(raw, dict):
+                    # Metadata must neither invalidate readable text nor create
+                    # facts, citations or other actions outside this contract.
+                    candidate_raw = {"markdown": raw.get("markdown")}
+                elif contract is MeetingSummaryDraft:
                     candidate_raw = _normalize_summary_draft(raw)
                 elif issubclass(contract, MeetingReply):
                     candidate_raw = _normalize_meeting_reply(raw, contract)
@@ -1059,11 +1064,22 @@ class TextModel:
                 value = parse(candidate_raw) if parse else contract.model_validate(candidate_raw)
                 return validate(value) if validate else value
             except (ValueError, ValidationError) as exc:
+                if draft_request and received and isinstance(exc, json.JSONDecodeError):
+                    # Compatible providers may answer in Markdown despite JSON
+                    # mode. Accept a document, never a broken JSON envelope.
+                    doc = exc.doc.strip()
+                    if re.match(r"^#{1,3}\s+[^\n]+\n", doc):
+                        try:
+                            return contract.model_validate({"markdown": doc})
+                        except ValidationError:
+                            pass
                 if slice_request and not received:
                     # A local configuration, permission or encoding failure
                     # is not rejected model output. Do not split or resend.
                     raise LiveError("纪要请求未通过本机检查，未收到可核对的结果。", 409) from None
-                if isinstance(exc, OutputValidationError) and exc.terminal:
+                if isinstance(exc, OutputValidationError) and exc.terminal and not (
+                    draft_request and not attempt and exc.response and exc.response.get("finish_reason") == "length"
+                ):
                     exc.corrections = attempt
                     raise
                 issues = issues_for(exc)
@@ -1693,11 +1709,13 @@ class TextModel:
 
     def summarize(self, work):
         if work.get("minutes_v2_requested"):
-            from live.minutes_pipeline import generate
+            from live.minutes_pipeline import generate, generate_draft
             def structured(system, content, contract, validate, **kwargs):
                 return self._structured(SUMMARY_ROLE + system, content, contract, validate, **kwargs)
             from live.minutes_budget import use as use_minutes_meter
             with use_minutes_meter(work.get("minutes_cost_guard")):
+                if work.get("draft_only"):
+                    return generate_draft(structured, work)
                 return generate(structured, work, per_request=True)
         cancel_event = threading.Event()
         external_cancel = work.get("cancel_event")
