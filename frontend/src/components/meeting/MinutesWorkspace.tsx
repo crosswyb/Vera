@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
+import { MinutesReading, type Reading } from './MinutesReading'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
 import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
@@ -172,6 +173,7 @@ export interface FieldRevisionRecord {
 }
 
 export interface MinuteItem {
+  topic?: string
   basis_stale?: boolean
   field_revisions?: Record<string, FieldRevisionRecord>
   requires_rebind?: boolean
@@ -206,6 +208,8 @@ const progressLabels = {
 }
 
 interface Page {
+  title?: string
+  reading?: Reading
   progress?: {
     generation: number
     phase?: keyof typeof progressLabels | null
@@ -245,6 +249,7 @@ interface Note {
 }
 
 interface ExportArtifact {
+  reading_version?: number
   id?: string
   vault_id?: string
   kind: string
@@ -270,6 +275,7 @@ function isHandEditedPreviewItem(item: ExportArtifact): boolean {
 }
 
 interface SyncedArtifactState {
+  needsReadingUpgrade?: boolean
   meetingId: string
   revision: number
   vaultId: string
@@ -361,6 +367,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   native,
   forceReadOnly = false,
   onGenerationChanged,
+  onReadingVisibleChange,
   generation,
   onOpenObsidianSettings,
   consumeBootPrefetch,
@@ -371,12 +378,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onLocate: (id: string, revision?: number) => void
   native: boolean
   onGenerationChanged?: () => void
+  onReadingVisibleChange?: (visible: boolean) => void
   generation?: number
   onOpenObsidianSettings?: () => void
   consumeBootPrefetch?: (path: string) => Promise<unknown> | null
 }) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const [section, setSection] = useState<Section>('focus')
+  const [showFacts, setShowFacts] = useState(false)
   const [filter, setFilter] = useState('all')
   const [role, setRole] = useState('')
   const [reload, setReload] = useState(0)
@@ -444,6 +453,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   useEffect(() => {
     ++hydrateSeqRef.current
     ++syncActionSeqRef.current
+    setShowFacts(false)
+    setSection('focus')
     preserveErrorNextReloadRef.current = false
     setSyncBusy(false)
     setSyncedArtifact(null)
@@ -576,6 +587,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         if (latest?.id && typeof exportedRev === 'number') {
           setSyncedArtifact({
             meetingId: currentMid,
+            needsReadingUpgrade: latest.reading_version === 0,
             revision: exportedRev,
             vaultId: activeVault.id,
             artifactId: latest.id,
@@ -671,6 +683,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }, [meetingId, pageState, readOnly, submitting, onGenerationChanged])
 
+  const showReading = Boolean(page?.enabled && page.reading && section === 'focus' &&
+    !showFacts && !page.basis_stale && pageState !== 'stale')
+  useLayoutEffect(() => {
+    if (!showReading || !onReadingVisibleChange) return
+    onReadingVisibleChange(true)
+    return () => onReadingVisibleChange(false)
+  }, [showReading, onReadingVisibleChange])
+
   if (page?.enabled === false) return null
   if (!page && !error) {
     return (
@@ -723,7 +743,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         (prev.basis_digest === undefined ||
           next.basis_digest === undefined ||
           prev.basis_digest === next.basis_digest)
-          ? { ...next, items: [...(prev.items ?? []), ...(next.items ?? [])] }
+          ? { ...next, reading: prev.reading, items: [...(prev.items ?? []), ...(next.items ?? [])] }
           : prev,
       )
     }, false)
@@ -848,9 +868,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       }
       ++hydrateSeqRef.current
       setPendingConflict(null)
-      const primary =
-        published.items.find((i) => i.kind === 'minutes' && i.id) ??
-        published.items.find((i) => i.id)
+      const primary = published.items.find(
+        (i) => i.kind === 'minutes' && i.id && ['written', 'unchanged', 'saved'].includes(i.state),
+      )
       if (primary?.id) {
         setSyncedArtifact({
           meetingId: opts.targetMid,
@@ -860,7 +880,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           path: primary.path ?? '',
         })
       }
-      if (published.complete === false) {
+      if (published.complete === false || !primary) {
         setSyncBanner({
           tone: 'warn',
           text: '部分文件未写入；已写入的文件不会重复覆盖，请稍后重试。',
@@ -933,7 +953,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       const allowed = (vault.outputs ?? []).filter((k) =>
         ['minutes', 'personal', 'verification', 'note', 'transcript', 'audio'].includes(k),
       )
-      const kinds = allowed.length > 0 ? allowed : ['minutes']
+      if (!allowed.includes('minutes')) {
+        setSyncBanner({
+          tone: 'warn', text: '目标库尚未启用会议纪要，请在 Obsidian 设置中勾选后再同步。', needsSetup: true,
+        })
+        return
+      }
+      const kinds = allowed
       const preview = await api<{ items: ExportArtifact[]; receipt?: string }>(base + '/exports', {
         method: 'POST',
         body: { vault_id: vault.id, mode: 'preview', kinds },
@@ -961,9 +987,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         preview.items.every((i) => i.state === 'unchanged' || i.state === 'empty')
       ) {
         ++hydrateSeqRef.current
-        const unchanged =
-          preview.items.find((i) => i.kind === 'minutes' && i.state === 'unchanged' && i.id) ??
-          preview.items.find((i) => i.state === 'unchanged' && i.id)
+        const unchanged = preview.items.find(
+          (i) => i.kind === 'minutes' && i.state === 'unchanged' && i.id,
+        )
         if (unchanged?.id) {
           setSyncedArtifact({
             meetingId: targetMid,
@@ -1050,11 +1076,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           : basisStale
             ? '原文已变更'
             : page?.complete
-              ? '本版完整'
+              ? (page.transcript_gaps ? '已整理 · 转写有缺失' : '本版完整')
               : states[pageState] ?? '覆盖待核'
 
   const statusTone =
-    hasUnknown || issue || priorFailed || basisStale
+    hasUnknown || issue || priorFailed || basisStale || page?.transcript_gaps
       ? 'bg-[var(--warning-bg)] text-[var(--warning)] border-[var(--warning-line)]'
       : page?.complete && !submitting && !stopped
         ? 'bg-[var(--success-bg)] text-[var(--success)] border-[var(--success-line)]'
@@ -1091,7 +1117,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
               >
                 连接 Obsidian
               </button>
-            ) : currentSynced && currentSynced.revision === page.revision ? (
+            ) : currentSynced && currentSynced.revision === page.revision && !currentSynced.needsReadingUpgrade ? (
               <button
                 type="button"
                 className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
@@ -1107,7 +1133,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                 已同步 · 在 Obsidian 打开
                 <ExternalLink className="w-3.5 h-3.5 text-[var(--muted)]" />
               </button>
-            ) : currentSynced && currentSynced.revision !== page.revision ? (
+            ) : currentSynced ? (
               <button
                 type="button"
                 disabled={syncBusy}
@@ -1339,12 +1365,45 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
             </div>
           )}
 
+          {showReading && page.reading ? (
+            <MinutesReading
+              key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
+              reading={page.reading}
+              title={page.title}
+              api={api}
+              base={base}
+              vault={canUseObsidian ? connectedVault : null}
+              revision={page.revision}
+              readOnly={readOnly || !page.complete || submitting || syncBusy}
+              onLocate={onLocate}
+              onChange={handleCardChange}
+              onDetails={(target) => {
+                setShowFacts(true)
+                setSection(target)
+                setExtra(null)
+              }}
+            />
+          ) : (
+            <>
           {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
           <div
             aria-label="纪要分区"
             className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2"
           >
             <div className="flex flex-wrap items-center gap-1">
+              {showFacts && (
+                <button
+                  type="button"
+                  className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+                  onClick={() => {
+                    setShowFacts(false)
+                    setSection('focus')
+                    setExtra(null)
+                  }}
+                >
+                  返回一页纪要
+                </button>
+              )}
               {Object.entries(primarySections).map(([key, name]) => (
                 <button
                   key={key}
@@ -1507,6 +1566,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
               )}
             </div>
           ) : null}
+
+            </>
+          )}
 
           {/* Footer toolbar + collapsed advanced disclosures */}
           <div className="px-5 py-3 border-t border-[var(--line)] bg-[var(--panel)]/45 space-y-3">

@@ -410,6 +410,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const [pendingLocate, setPendingLocate] = useState<{ segmentId: string; seq: number } | null>(null)
   const pendingLocateSeqRef = useRef(0)
   const summaryScrollRef = useRef<HTMLDivElement | null>(null)
+  const [readingVisible, setReadingVisible] = useState(false)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -2066,6 +2067,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           ) : effectiveTab === 'summary' ? (
             (() => {
               const showClaimAuditSwitch = isOwner && isEnded && !snapIsDemo
+              const showMinutesFile = () => (
+                <MarkdownView
+                  content={summaryContent ?? ''}
+                  scrollContainerRef={summaryScrollRef}
+                  generatedHeading={{
+                    titles: [meeting.title, meeting.summary?.visible_title], suffix: ' · 会议纪要',
+                  }}
+                />
+              )
               const activeSummarySubTab =
                 showClaimAuditSwitch && props.summarySubTab === 'claim_audit' ? 'claim_audit' : 'summary'
               const unresolvedP0 =
@@ -2195,6 +2205,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         <MinutesWorkspace
                           forceReadOnly={!snapshot.capabilities?.minutes_v2}
                           onGenerationChanged={props.onRetrySnapshot}
+                          onReadingVisibleChange={setReadingVisible}
                           generation={meeting.summary?.generation}
                           key={meeting.id + ':' + props.authGeneration}
                           api={props.localApi}
@@ -2234,13 +2245,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                       {summaryLoading && !summaryContent ? (
                         <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
                       ) : summaryContent ? (
-                        <MarkdownView
-                          content={summaryContent}
-                          scrollContainerRef={summaryScrollRef}
-                          generatedHeading={{
-                            titles: [meeting.title, meeting.summary?.visible_title], suffix: ' · 会议纪要',
-                          }}
-                        />
+                        readingVisible ? (
+                          <LazyDetails
+                            key={meeting.id}
+                            summary="查看纪要文件"
+                            summaryClassName="cursor-pointer text-[13px] text-[var(--accent-ink)] mb-3"
+                          >
+                            {showMinutesFile}
+                          </LazyDetails>
+                        ) : showMinutesFile()
                       ) : props.summaryLoadError ? (
                         <div
                           id="summary-load-error"

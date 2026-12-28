@@ -75,6 +75,8 @@ def register_obsidian(app, wb, project_minutes):
                 "source_revision",
             )
         }
+        if r["kind"] == "minutes":
+            out["reading_version"] = r.get("reading_version", 0)
         out["blocks"] = [
             entry["block"]
             for entry in r.get("anchors", {}).values()

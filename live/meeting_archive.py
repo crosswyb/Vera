@@ -590,6 +590,30 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             payload["request_phase"] = attempt["request_phase"]
         if isinstance(attempt.get("is_correction"), bool):
             payload["is_correction"] = attempt["is_correction"]
+        if stage in {"failed", "outcome_unknown"}:
+            # Keep the failure category across retries, never the provider payload.
+            from live.failure_diagnostics import REASONS, SLICE_REASONS
+
+            details = summary.get("error_details")
+            if not isinstance(details, dict):
+                details = {}
+            code = details.get("code") or summary.get("error")
+            if isinstance(code, str) and (code in REASONS or code in {
+                "http_error", "minutes_incomplete_slice", "minutes_cost_paused",
+                "minutes_scan_limit", "minutes_call_limit_insufficient",
+                "summary_reference_changed", "permission_revoked", "context_invalid",
+                "context_changed", "save_failed", "model_contract_invalid",
+                "request_failed", "outcome_unknown", "generation_paused",
+            }):
+                payload["failure_code"] = code
+            if code == "http_error" and type(details.get("http_status")) is int and 100 <= details["http_status"] <= 599:
+                payload["http_status"] = details["http_status"]
+            reason = details.get("error_code")
+            if isinstance(reason, str) and reason in SLICE_REASONS:
+                payload["failure_reason"] = reason
+            phase = details.get("phase")
+            if isinstance(phase, str) and phase in _SUMMARY_REQUEST_PHASES:
+                payload["failure_phase"] = phase
         payload.update(stage=stage, generation=summary.get("generation"),
                        visible_generation=summary.get("visible_generation"), runtime=runtime_identity())
         self._event(db, meeting, "summary.attempt", payload)

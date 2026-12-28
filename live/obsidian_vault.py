@@ -66,6 +66,7 @@ OUTPUTS = (
     "audio",
 )
 AUTO_OUTPUTS = ("minutes", "personal", "verification", "transcript", "note", "audio")
+READING_VERSION = 1
 
 
 def scoped(db, kind, principal, vault=None, *, meeting_id=None):
@@ -1071,6 +1072,7 @@ class VaultService:
             self.owner(db, p)
             if kind == "transcript":
                 from live.meeting_archive import final_segments, transcript_fingerprint
+                from live.transcript_reading_archive import _coverage_incomplete
 
                 rows = final_segments(self.wb, db, m, include_disputed=True)
                 require(bool(rows), "没有可导出的定稿原话", 409)
@@ -1078,6 +1080,7 @@ class VaultService:
                     "complete": True,
                     "title": m["title"],
                     "transcript": rows,
+                    "transcript_gaps": bool(_coverage_incomplete(m)),
                     "revision": int(transcript_fingerprint(rows)[:13], 16),
                     "sections": {},
                 }
@@ -1285,7 +1288,14 @@ class VaultService:
         items = []
         frozen = {}
         temporary_anchors = {}
-        for kind in [k for k in AUTO_OUTPUTS if k in kinds]:
+        # Process the transcript first. Its sealed preview can then be used in
+        # the minutes preview, but publication must verify the actual file.
+        output_order = [k for k in AUTO_OUTPUTS if k in kinds]
+        if "transcript" in kinds and "minutes" in kinds:
+            output_order.remove("transcript")
+            output_order.insert(0, "transcript")
+        transcript_preview = None
+        for kind in output_order:
             try:
                 with self.store.read_transaction(fenced=True) as db:
                     self._scope(db, principal, mid, vid, kind, automatic)
@@ -1406,6 +1416,7 @@ class VaultService:
                         overlay=temporary_anchors if mode == "preview" else None,
                         expected=expected_seal,
                         expected_epoch=epoch,
+                        transcript_preview=transcript_preview if kind == "minutes" else None,
                     )
                 except (LiveError, OSError) as exc:
                     defer_if_busy(kind,item,exc)
@@ -1434,6 +1445,9 @@ class VaultService:
                 finished(kind,item)
                 frozen[key] = one.pop("_seal")
                 items.append(one)
+                if kind == "transcript" and one["state"] == "preview":
+                    transcript_preview = one
+        items.sort(key=lambda x: AUTO_OUTPUTS.index(x["kind"]))
         out = {
             "items": items,
             "local_only": True,
@@ -1545,6 +1559,34 @@ class VaultService:
             out.append(json.loads(raw))
         return out
 
+    def _transcript_target(self, p, mid, v, rows, preview):
+        if "transcript" not in v["outputs"]:
+            return None
+        target = preview or max(
+            (r for r in rows if r["kind"] == "transcript" and r["state"] == "written"
+             and r["series"] == opaque(v["id"], mid, "transcript", None)),
+            key=lambda r: r["rev"], default=None,
+        )
+        if not target:
+            return None
+        try:
+            doc = self._special(p, mid, "transcript")
+            if target["source_revision"] != doc["revision"]:
+                return None
+            if preview:
+                sources = {
+                    opaque(v["id"], mid, s["id"], s["revision"], "source")
+                    for s in doc["transcript"]
+                }
+                return {"path": target["path"], "sources": sources}
+            # Only untouched, receipt-matched transcript blocks are trustworthy.
+            # A moved/edited page must not prevent a minutes-only export.
+            if not self._file_state(v, target)[0]:
+                return target
+        except (LiveError, OSError):
+            pass
+        return None
+
     def _export_one(
         self,
         p,
@@ -1560,6 +1602,7 @@ class VaultService:
         overlay=None,
         expected=None,
         expected_epoch=None,
+        transcript_preview=None,
     ):
         operation = (
             self.store.transaction
@@ -1591,12 +1634,26 @@ class VaultService:
                 rows = self._export_knowledge_rows(db, p, vid, mid, series)
             else:
                 rows = scoped(db, ART, p, vid, meeting_id=mid)
+            transcript_target = (
+                self._transcript_target(p, mid, v, rows, transcript_preview if mode == "preview" else None)
+                if kind == "minutes" else None
+            )
             same = sorted(
                 (r for r in rows if r["series"] == series), key=lambda r: r["rev"]
             )
             latest = next((r for r in reversed(same) if r["state"] == "written"), None)
             pending = next(
                 (r for r in reversed(same) if r["state"] in ("intent", "blocked")), None
+            )
+            # Changing the renderer alone must not publish a new copy of a
+            # user's historical meeting in the background.
+            legacy_layout = (
+                latest and kind in ("minutes", "transcript")
+                and latest.get("reading_version", 0) < READING_VERSION
+            )
+            defer_upgrade = (
+                automatic and legacy_layout and not pending
+                and latest["source_revision"] == note["revision"]
             )
             edited = None
             if latest and kind == "knowledge" and "group_id" in note:
@@ -1820,7 +1877,13 @@ class VaultService:
                 missing = [tid for tid, target in anchors.items() if target.get("missing")]
                 if migrated or missing:
                     semantic = fingerprint(json.dumps([semantic, sorted(migrated), sorted(missing)]).encode())
-            if latest and not pending and latest["semantic"] == semantic:
+            if not defer_upgrade and (transcript_target or note.get("transcript_gaps")):
+                semantic = fingerprint(json.dumps([
+                    semantic, bool(note.get("transcript_gaps")),
+                    transcript_target["path"] if transcript_target else None,
+                ]).encode())
+            upgrade = legacy_layout and kind == "minutes" and not automatic
+            if latest and not pending and not upgrade and latest["semantic"] == semantic:
                 seal = opaque(
                     "unchanged", latest["id"], semantic, latest["hash"], edited
                 )
@@ -1854,6 +1917,7 @@ class VaultService:
                 sections_order=v["template_sections"],
                 only_fact=item,
                 bindings=bindings,
+                transcript_target=transcript_target,
             )
             transfers = {}
             for tid in newanchors.keys() & plain.keys():
@@ -1905,6 +1969,7 @@ class VaultService:
                 "semantic": semantic,
                 "anchors": newanchors,
                 "sources": links,
+                **({"reading_version": READING_VERSION} if kind in ("minutes", "transcript") else {}),
                 "meeting_token": opaque(vid, mid, "meeting"),
                 "stage": ".vera-" + secrets.token_hex(12) + ".tmp",
             }
@@ -2064,6 +2129,13 @@ class VaultService:
             if r["state"] == "written":
                 return saved(r)
             require(r["phase"] == "publishing", "发布状态需要人工核对", 409)
+            if transcript_target:
+                require(
+                    self.store._get(db, ART, transcript_target["id"]) == transcript_target
+                    and not self._file_state(v, transcript_target)[0]
+                    and self._special(p, mid, "transcript")["revision"] == transcript_target["source_revision"],
+                    "转写页已变化，请重新预览", 409,
+                )
             # Relinquish only the proven plain block in the transaction that
             # verifies the new file. Failed writes retain the original receipt.
             if transfers:

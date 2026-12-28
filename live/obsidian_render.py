@@ -6,6 +6,7 @@ import re
 import unicodedata
 
 from live.minutes_pipeline import PUBLISHABLE_FIELD_LABELS, ROLE_KEYS
+from live.minutes_reading import fold_pending, metric_cells, reading_sections, task_eligible
 from live.store import require
 
 
@@ -245,6 +246,14 @@ def taskid(vault, mid, fid):
     return "t-" + opaque(vault, mid, fid)[:16]
 
 
+def _reference_label(ref):
+    at = ref.get("start_ms")
+    if type(at) is not int or at < 0:
+        return "原话"
+    minutes, seconds = divmod(at // 1000, 60)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}:{seconds:02d}" if minutes >= 60 else f"{minutes:02d}:{seconds:02d}"
+
+
 def render(
     note,
     *,
@@ -263,6 +272,7 @@ def render(
     sections_order=None,
     only_fact=None,
     bindings=None,
+    transcript_target=None,
 ):
     require(kind in OUTPUT_NAMES, "文件种类无效", 400)
     require(
@@ -271,6 +281,17 @@ def render(
         409,
     )
     var = note.get("sections", {})
+    actionable = set()
+    if kind in ("minutes", "personal"):
+        reading = reading_sections(var)
+        # The personal template keeps its detail, but cannot mint a checkbox
+        # for a claim routed to review or merged into a different task.
+        actionable = {
+            row.get("id") for row in reading["actions"]
+            if task_eligible(row) or ("kind" not in row and "status" not in row)
+        }
+        if kind == "minutes":
+            var = reading
     title = str(note.get("title") or "未命名会议")
     meeting_token = opaque(vault["id"], mid, "meeting")
     current = "vera://open/" + meeting_token + "/current"
@@ -309,8 +330,12 @@ def render(
     ]
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))
+    if kind == "minutes":
+        lines.append("> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。")
     if edited:
         lines.append("> 上版有库内编辑，保留在原页，未自动合入。")
+    if kind in ("minutes", "personal", "verification", "transcript") and note.get("transcript_gaps"):
+        lines.append("> 转写或录音存在缺口，本页只涵盖已保存的发言。")
     lines.append("")
     new_anchors, deep_links = {}, {}
     if kind == "note":
@@ -387,6 +412,36 @@ def render(
                 + "）"
             )
         return "\n".join(lines), new_anchors, deep_links
+    shown_quotes = set()
+
+    def citations(row, *, in_table=False):
+        links, seen = [], set()
+        for ref in row.get("source_refs") or []:
+            if not isinstance(ref, dict) or not ref.get("segment_id"):
+                continue
+            sid, revision = str(ref["segment_id"]), ref.get("revision")
+            tok = opaque(vault["id"], mid, sid, revision, "source")
+            if tok in seen:
+                continue
+            seen.add(tok)
+            deep_links[tok] = {"segment_id": sid, "revision": revision}
+            label = _reference_label(ref)
+            if transcript_target and tok in transcript_target["sources"]:
+                link = safe_wikilink(transcript_target["path"], "s-" + tok, label)
+                if in_table:
+                    link = link.replace("|", r"\|")
+            else:
+                link = "[" + label + "](vera://open/" + meeting_token + "/" + tok + ")"
+            if vault.get("quotes") and isinstance(ref.get("quote"), str):
+                quote = text(ref["quote"])
+                if quote and quote not in shown_quotes and quote != text(row.get("text")):
+                    shown_quotes.add(quote)
+                    link += " " + quote
+            links.append(link)
+            if kind == "minutes" and len(links) == 3:
+                break
+        return " · ".join(links)
+
     order = list(sections_order or dict(TEMPLATES)[vault["template"]][1])
     order += [
         k
@@ -395,17 +450,43 @@ def render(
     ]
     if kind == "minutes":
         order = [s for s in order if s != "personal"]
+        order.insert(order.index("focus") + 1, "metrics")
+        order.extend(sec for sec in ("definition", "principle", "method") if sec not in order)
     if kind == "verification":
         order = ["verification"]
     for sec in order:
         items = var.get(sec) or []
-        if sec in ("definition", "method", "principle") and not items:
+        if sec == "metrics":
+            if items:
+                data = [(row, metric_cells(row)) for row in items]
+                compare = any(cells[1] != "—" for _, cells in data)
+                lines += ["## 关键数据", ""]
+                if compare:
+                    lines += ["| 指标 | 原值 | 记录值 | 变化 | 原话 |", "| --- | ---: | ---: | ---: | --- |"]
+                else:
+                    lines += ["| 指标 | 记录值 | 原话 |", "| --- | ---: | --- |"]
+                for row, values in data:
+                    cells = [text(cell) for cell in (values if compare else values[::2])]
+                    cells.append(citations(row, in_table=True))
+                    lines.append("| " + " | ".join(cells) + " |")
+                lines.append("")
+            continue
+        if kind != "minutes" and sec in ("definition", "method", "principle") and not items:
             items = [i for i in var.get("focus", []) if i.get("kind") == sec]
-        lines += ["## " + LABELS[sec], ""]
+        if not items and kind == "minutes":
+            continue
+        label = LABELS[sec]
+        if kind == "minutes":
+            label = {"questions": "待确认", "actions": "后续工作"}.get(sec, label)
+        lines += ["## " + label, ""]
         if not items:
             lines += ["尚无有据条目。", ""]
             continue
-        for row in items:
+        fold = kind == "minutes" and sec == "questions" and not only_fact and len(items) > 6
+        for index, row in enumerate(items):
+            if fold and index == 6:
+                lines.append("")
+                fold_start = len(lines)
             if not isinstance(row, dict) or (
                 only_fact and str(row.get("id")) != only_fact
             ):
@@ -420,7 +501,7 @@ def render(
             if not description:
                 continue
             line = "- " + description
-            if sec in {"actions", "personal"} and fid:
+            if (sec in {"actions", "personal"} or row.get("kind") == "action") and fid:
                 tid = taskid(vault["id"], mid, fid)
                 anchor = (task_anchors or {}).get(tid) or new_anchors.get(tid)
                 parent_fid = row.get("task_anchor_fid")
@@ -443,7 +524,7 @@ def render(
                         line += " · " + safe_wikilink(
                             anchor["path"], anchor["block"], "原任务位置（关系待确认）"
                         )
-                elif allow_new_tasks and sec == "actions" and anchor is None:
+                elif allow_new_tasks and sec == "actions" and anchor is None and row["id"] in actionable:
                     if layout.get("tasks", "checkbox") == "checkbox":
                         new_anchors[tid] = {"path": path, "block": tid}
                         line = "- [ ] " + description + " ^" + tid
@@ -455,7 +536,7 @@ def render(
                     line += " · " + safe_wikilink(
                         anchor["path"], anchor["block"], "首次任务位置"
                     )
-                else:
+                elif not allow_new_tasks or sec == "personal":
                     # Do not add extra checkboxes when this output does not own them.
                     line += " · [在 Vera 查看](" + current + ")"
             lines.append(line)
@@ -467,22 +548,14 @@ def render(
                     if orig_text
                     else "  - 表述来源：会后修订"
                 )
-            for ref in row.get("source_refs") or []:
-                if not isinstance(ref, dict):
-                    continue
-                sid = str(ref.get("segment_id") or "")
-                if not sid:
-                    continue
-                revision = ref.get("revision")
-                at = "原话"
-                tok = opaque(vault["id"], mid, sid, revision, "source")
-                deep_links[tok] = {"segment_id": sid, "revision": revision}
-                link = "  - [" + at + "](vera://open/" + meeting_token + "/" + tok + ")"
-                if vault.get("quotes") and isinstance(ref.get("quote"), str):
-                    link += "：" + text(ref["quote"])
-                lines.append(link)
+            if links := citations(row):
+                lines.append("  - " + links)
             status = _STATUS_LABELS.get(row.get("status"))
-            if status and sec == "actions":
+            if kind == "minutes" and sec == "questions":
+                status = f"待核实（{status}）" if status and status != "待核实" else "待核实"
+            if status and (
+                sec in ("actions", "questions") or row.get("status") != "stated" or "status" in field_revs
+            ):
                 if s_rev := field_revs.get("status"):
                     orig_status = s_rev.get("original_value")
                     suffix = (
@@ -493,6 +566,11 @@ def render(
                     lines.append("  - 状态：" + status + suffix)
                 else:
                     lines.append("  - 状态：" + status)
+            if kind == "minutes" and (sec == "actions" or row.get("kind") == "action") and not any(
+                value and value != "本人" for key, value in (row.get("roles") or {}).items()
+                if key in ("lead", "assigned", "accepted", "team")
+            ):
+                lines.append("  - 负责人待确认")
             for group in ("fields", "roles"):
                 for key, value in (row.get(group) or {}).items():
                     if (
@@ -500,6 +578,8 @@ def render(
                         or not isinstance(value, str)
                         or not value
                     ):
+                        continue
+                    if kind == "minutes" and key not in field_revs and text(value) == description:
                         continue
                     if (
                         kind != "personal"
@@ -527,5 +607,7 @@ def render(
             ):
                 if isinstance(row.get(detail), str) and row[detail]:
                     lines.append("  - " + text(row[detail]))
+        if fold:
+            fold_pending(lines, fold_start, len(items) - 6)
         lines.append("")
     return "\n".join(lines), new_anchors, deep_links

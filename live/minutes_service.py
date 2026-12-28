@@ -29,6 +29,7 @@ from live.minutes_pipeline import (
 )
 from live.store import LiveError, database_files_signature, encode, match_if_none_match, require
 from live.minutes_restore import check_current
+from live.minutes_reading import fold_pending, metric_cells, reading_payload, reading_sections
 from live import minutes_budget as fees
 
 TABLES = {
@@ -1475,7 +1476,10 @@ def apply_events(
                     if not f["field_revisions"]:
                         f.pop("field_revisions", None)
                 continue
-            f["roles"][field] = value
+            if value == "":
+                f["roles"].pop(field, None)
+            else:
+                f["roles"][field] = value
             current_val = f["roles"].get(field)
             default_base = g_base["roles"].get(field)
         elif field in ("text", "status"):
@@ -2064,14 +2068,33 @@ def render(projection):
         ),
         "",
     ]
-    for sec, label in LABELS.items():
-        if sec == "personal":
-            continue
-        rows = projection["sections"].get(sec, [])
-        text.extend(["## " + label, ""])
+    text.extend(["> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。", ""])
+    sections = reading_sections(projection["sections"])
+    order = ["focus", "metrics", "decisions", "actions", "questions"]
+    for sec in order + [k for k in LABELS if k not in order]:
+        rows = sections.get(sec, [])
         if not rows:
-            text.append("暂无可核实内容。")
-        for row in rows:
+            continue
+        if sec == "metrics":
+            data = [(row, metric_cells(row)) for row in rows]
+            compare = any(values[1] != "—" for _, values in data)
+            text.extend(["## 关键数据", ""])
+            text.extend(["| 指标 | 原值 | 记录值 | 变化 | 原话 |", "| --- | ---: | ---: | ---: | --- |"]
+                        if compare else ["| 指标 | 记录值 | 原话 |", "| --- | ---: | --- |"])
+            for row, values in data:
+                cells = [literal(x) for x in (values if compare else values[::2])]
+                times = [r["start_ms"] for r in row.get("source_refs", []) if r.get("start_ms") is not None]
+                seconds = int(times[0] // 1000) if times else 0
+                cells.append(f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}" if times else "—")
+                text.append("| " + " | ".join(cells) + " |")
+            text.append("")
+            continue
+        label = "待确认" if sec == "questions" else LABELS[sec]
+        text.extend(["## " + label, ""])
+        for index, row in enumerate(rows):
+            if sec == "questions" and index == 6:
+                text.append("")
+                fold_start = len(text)
             field_revs = row.get("field_revisions") or {}
             text.append("- " + literal(row["text"]))
             if t_rev := field_revs.get("text"):
@@ -2082,8 +2105,10 @@ def render(projection):
                     else "  - 表述来源：会后修订"
                 )
             extra = {**row.get("fields", {}), **row.get("roles", {})}
-            if sec == "actions":
-                status_label = STATUSES.get(row["status"], "待核实")
+            if sec in ("actions", "questions"):
+                status_label = STATUSES.get(row.get("status"), "待核实")
+                if sec == "questions" and status_label != "待核实":
+                    status_label = "待核实（" + status_label + "）"
                 if s_rev := field_revs.get("status"):
                     orig_status = s_rev.get("original_value")
                     status_suffix = (
@@ -2094,8 +2119,8 @@ def render(projection):
                     text.append("  - 状态：" + status_label + status_suffix)
                 else:
                     text.append("  - 状态：" + status_label)
-                if not any(
-                    k in extra for k in ("lead", "assigned", "accepted", "team")
+                if (sec == "actions" or row.get("kind") == "action") and not any(
+                    extra.get(k) and extra[k] != "本人" for k in ("lead", "assigned", "accepted", "team")
                 ):
                     text.append("  - 负责人待确认")
             for k, v in extra.items():
@@ -2117,12 +2142,15 @@ def render(projection):
                         + "存在分歧："
                         + " / ".join(literal(v["value"]) for v in choices)
                     )
-            if sec != "sources":
-                for ref in row["source_refs"]:
-                    seconds = (ref.get("start_ms") or 0) // 1000
-                    text.append(
-                        f"  - 原话 {seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}：{literal(ref['quote'])}"
-                    )
+            locations = []
+            for ref in row.get("source_refs", []):
+                if ref.get("start_ms") is not None:
+                    seconds = int(ref["start_ms"] // 1000)
+                    locations.append(f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}")
+            if locations:
+                text.append("  - 原话 " + "、".join(dict.fromkeys(locations)))
+        if sec == "questions" and len(rows) > 6:
+            fold_pending(text, fold_start, len(rows) - 6)
         text.append("")
     return "\n".join(text)
 
@@ -2269,6 +2297,8 @@ def register_minutes(app, wb):
             )
             if desired:
                 require(desired == obj["run"], "纪要已有新版，请重新查看", 409)
+            if s == "focus" and not cursor and obj["run"] and principal["role"] == "owner":
+                obj["reading"] = reading_payload(obj["sections"])
             arr = obj.pop("sections")[s]
             locator_keys = []
             if s == "materials" and principal["role"] == "owner":
@@ -2548,7 +2578,8 @@ def register_minutes(app, wb):
                 require(
                     field in EDIT_FIELDS
                     and isinstance(value, str)
-                    and len(value.strip()) in range(1, 801)
+                    and (len(value.strip()) in range(1, 801)
+                         or (value == "" and field in {"assigned", "accepted", "lead", "team"}))
                     and isinstance(body.get("fact_id"), str),
                     "修改字段无效",
                     400,
