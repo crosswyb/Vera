@@ -379,6 +379,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onGenerationChanged,
   onReadingVisibleChange,
   onDraftVisibleChange,
+  modelUnavailable = false,
   onTranscript,
   generation,
   onOpenObsidianSettings,
@@ -392,6 +393,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onGenerationChanged?: () => void
   onReadingVisibleChange?: (visible: boolean) => void
   onDraftVisibleChange?: (visible: boolean) => void
+  modelUnavailable?: boolean
   onTranscript?: () => void
   generation?: number
   onOpenObsidianSettings?: () => void
@@ -1332,7 +1334,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
                 </button> : onTranscript && <button onClick={onTranscript}>查看原话</button>}
                 {page.run && <button onClick={() => setShowReview(true)}>查看核对结果{basisStale ? '（旧版）' : ''}</button>}
-                {!readOnly && !submitting && (hasUnknown ?
+                {!readOnly && !modelUnavailable && !submitting && (hasUnknown ?
                   <button disabled={busy || checking} onClick={() => void generate()}>确认可能重复计费，继续{page.mode === 'verify' ? '核对' : '生成'}</button>
                   : <>
                     <button disabled={busy || checking} onClick={() => void generate('verify')}>
@@ -1341,7 +1343,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                     <button disabled={busy || checking} onClick={() => void generate('draft')}>重新生成正文</button>
                   </>)}
               </div>
-              {!readOnly && !submitting && <p className="text-[12px] text-[var(--muted)]">逐条核对会使用本场已授权的文字模型，可能产生额外费用。核对结果单独保存。</p>}
+              {!readOnly && !submitting && <p className="text-[12px] text-[var(--muted)]">
+                {modelUnavailable ? '继续生成或核对前，请先配置文字模型并确认本场授权。' : '逐条核对会使用本场已授权的文字模型，可能产生额外费用。核对结果单独保存。'}
+              </p>}
             </div>
           </>}
           {!!page.draft_parts?.length && <details className="px-5 py-3 text-[13px]">
@@ -1414,7 +1418,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                     )
                   )}
                   {!page.run && onTranscript && <button className="mac-btn-secondary !h-[30px] mr-2" onClick={onTranscript}>查看原话</button>}
-                  {!readOnly && !progress && (
+                  {!readOnly && !modelUnavailable && !progress && (
                     <button
                       type="button"
                       className="mac-btn-primary !h-[30px] !px-3 text-[12.5px]"

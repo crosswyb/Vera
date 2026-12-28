@@ -217,6 +217,16 @@ def _make_rich_v2_model(pgs, *, delay_fn=None, fail_hook=None, track=None):
 
 
 class R7MinutesParallelTests(unittest.TestCase):
+    def _claim_review(self, wb, owner, agent, mid):
+        # The parallel transport is now reached through an explicit review.
+        generation = wb.snapshot(owner, mid)["meeting"]["summary"]["generation"]
+        wb.cancel_minutes(owner, mid, generation)
+        wb.retry_summary(owner, mid, regenerate=True, v2=True)
+        work = wb.summary_work(agent)
+        self.assertTrue(work["minutes_v2_requested"])
+        self.assertFalse(work["draft_only"])
+        return work
+
     def test_throttled_correction_retries_only_the_correction_in_both_pipelines(self):
         for v2 in (False, True):
             with self.subTest(minutes_v2=v2):
@@ -1426,9 +1436,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
-            work = wb.summary_work(agent)
-            self.assertIsNotNone(work)
-            self.assertTrue(work.get("minutes_v2_requested"))
+            work = self._claim_review(wb, owner, agent, mid)
 
             # Tighten cap so at most 2 concurrent page holds (~0.18 CNY each) fit before BudgetPause
             cur2 = client.get(base + "/minutes/budget", headers=h).json
@@ -1629,9 +1637,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
-            work = wb.summary_work(agent)
-            self.assertIsNotNone(work)
-            self.assertTrue(work.get("minutes_v2_requested"))
+            work = self._claim_review(wb, owner, agent, mid)
 
             runtime._summarize(
                 agent,
@@ -1673,7 +1679,7 @@ class R7MinutesParallelTests(unittest.TestCase):
             for seg in segs:
                 wb.utterance(owner, mid_unpriced, Utterance(text=seg["text"], segment_id=seg["id"]))
             wb.control(owner, mid_unpriced, "end")
-            work_unpriced = wb.summary_work(agent)
+            work_unpriced = self._claim_review(wb, owner, agent, mid_unpriced)
             self.assertIsNotNone(work_unpriced)
 
             runtime._summarize(
@@ -1721,7 +1727,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
-            work_perm = wb.summary_work(agent)
+            work_perm = self._claim_review(wb, owner, agent, mid_perm)
             self.assertIsNotNone(work_perm)
 
             runtime._summarize(
@@ -1899,9 +1905,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 for seg in segs:
                     wb.utterance(owner, mid, Utterance(text=seg["text"], segment_id=seg["id"]))
                 wb.control(owner, mid, "end")
-                work = wb.summary_work(agent)
-                self.assertIsNotNone(work)
-                self.assertTrue(work.get("minutes_v2_requested"))
+                work = self._claim_review(wb, owner, agent, mid)
 
                 model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), cfg)
                 resources.callback(model.close)

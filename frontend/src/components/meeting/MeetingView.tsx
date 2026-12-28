@@ -1107,6 +1107,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     : props.onRegenerateSummary
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
+  const expandReading = layout === 'a' && effectiveTab === 'summary' && readingVisible && !selectedQuestion && !fullSearchOpen
 
   const handleDetectionAction = async (taskId: string, action: 'retry' | 'dismiss') => {
     setDetectionBusy(`${taskId}:${action}`)
@@ -2149,15 +2150,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                     </div>
                     {!snapIsDemo && activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
                       <div className="flex items-center gap-2">
-                        {isOwner && !draftVisible && (
+                        {isOwner && (
                           <>
-                            <button
+                            {!draftVisible && <button
                               type="button"
                               onClick={props.onOpenSummaryRevisionDialog}
                               className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
                             >
                               修订纪要
-                            </button>
+                            </button>}
                             <button
                               type="button"
                               onClick={props.onOpenSummaryFeedbackDialog}
@@ -2208,6 +2209,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           onGenerationChanged={props.onRetrySnapshot}
                           onReadingVisibleChange={setReadingVisible}
                           onDraftVisibleChange={setDraftVisible}
+                          modelUnavailable={summary.action === 'settings' || summary.action === 'authorize'}
                           onTranscript={() => props.onMeetingTabChange('transcript')}
                           generation={meeting.summary?.generation}
                           key={meeting.id + ':' + props.authGeneration}
@@ -2219,7 +2221,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
-                      {summary.message && (!draftVisible || summary.action === 'authorize' || summary.action === 'settings') && (
+                      {summary.message && !draftVisible && (
                         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
                           {summary.message}
                         </div>
@@ -2384,7 +2386,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         )}
 
         {/* Right pane: Evidence Dossier */}
-        <div
+        {!expandReading && <div
           className={`min-w-0 min-h-0 ${
             layout === 'b' ? 'flex-1' : 'w-[42%] max-w-[520px] min-w-[340px]'
           }`}
@@ -2415,7 +2417,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             onSetPublicQuery={props.onOpenPublicQueryDialog}
             onMemoryEntryAction={props.onMemoryEntryAction}
           />
-        </div>
+        </div>}
       </div>
     </section>
   )
