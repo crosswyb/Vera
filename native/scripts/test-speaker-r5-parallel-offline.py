@@ -354,10 +354,34 @@ def dual_track_timing(root, state):
     return timing
 
 
+def check_cold_start(folder: Path):
+    # Measure the first invocation of the newly created worker separately.
+    # No simulated inference delay: this case measures launch and round trip.
+    root, state = run_case(folder, "cold_start", [{
+        "audio_path": "cold.caf", "source": "microphone", "epoch": "cold",
+        "segments": [{"segment_id": "cold1", "start_ms": 0, "end_ms": 3200}],
+    }], extra_env={"TRACK_DELAYS_JSON": json.dumps({"cold.caf": 0.0})})
+    assert state["complete"]["ok"] is True, state["complete"]
+    segments = state["complete"]["segments"]
+    assert [(s["segment_id"], s["source"], s["group"]) for s in segments] == [
+        ("cold1", "microphone", "g1")
+    ], segments
+    events = [json.loads(line) for line in (root / "worker_events.jsonl").read_text().splitlines()]
+    assert [(e["audio"], e["event"]) for e in events] == [("cold.caf", "start"), ("cold.caf", "end")], events
+    start, end = events
+    assert start["pid"] == end["pid"] and state["claim_ts"] <= start["ts"] <= end["ts"] <= state["complete_ts"]
+    wall = state["complete_ts"] - state["claim_ts"]
+    launch = start["ts"] - state["claim_ts"]
+    timing = f"wall={wall*1000:.0f}ms, first start={launch*1000:.1f}ms"
+    assert wall < 0.75, f"Cold worker round trip expected < 0.75s: {timing}"
+    print(f"Cold worker round trip PASS ({timing})", flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="vera-r5-coord-") as tmp:
         folder = Path(tmp)
         compile_harness(folder)
+        check_cold_start(folder)
 
         # 1. Inverted completion must still produce input-ordered groups g1..g4.
         tracks_2 = [
