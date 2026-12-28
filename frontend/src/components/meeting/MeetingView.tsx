@@ -1100,6 +1100,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   // Keep an existing legacy draft on its own path until a V2 run is requested.
   const useMinutes = snapshot.capabilities?.minutes_v2 &&
     (meeting.summary?.minutes_v2_revision || meeting.summary?.minutes_v2_requested || !meeting.summary?.has_result)
+  const sliceIssueInWorkspace = isEnded && isOwner && useMinutes && props.localApi && !props.snapshotFailed &&
+    meeting.summary?.error_details?.code === 'minutes_incomplete_slice' && summary.action !== 'settings' && summary.action !== 'authorize'
   const regenerateSummary = useMinutes
     ? (regenerate: boolean) => props.onRegenerateSummary(regenerate, {
         meetingId: meeting.id, confirmResend: summary.confirmationKey !== null,
@@ -2209,6 +2211,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           onGenerationChanged={props.onRetrySnapshot}
                           onReadingVisibleChange={setReadingVisible}
                           onDraftVisibleChange={setDraftVisible}
+                          onDraftSaved={props.onRetrySummaryLoad}
                           modelUnavailable={summary.action === 'settings' || summary.action === 'authorize'}
                           onTranscript={() => props.onMeetingTabChange('transcript')}
                           generation={meeting.summary?.generation}
@@ -2221,12 +2224,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
-                      {summary.message && !draftVisible && (
+                      {summary.message && !draftVisible && !sliceIssueInWorkspace && (
                         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
                           {summary.message}
                         </div>
                       )}
-                      {props.summaryLoadError && summaryContent && (
+                      {!draftVisible && props.summaryLoadError && summaryContent && (
                         <div
                           role="alert"
                           className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
@@ -2247,7 +2250,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           )}
                         </div>
                       )}
-                      {summaryLoading && !summaryContent ? (
+                      {draftVisible ? null : summaryLoading && !summaryContent ? (
                         <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
                       ) : summaryContent ? (
                         readingVisible ? (

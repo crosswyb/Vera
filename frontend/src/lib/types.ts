@@ -113,6 +113,7 @@ export interface SummaryTermCorrectionRecord {
 }
 
 export interface SummaryStatusInfo {
+  error_details?: { code?: string } | null
   minutes_v2_revision?: number
   state?: string
   generation?: number

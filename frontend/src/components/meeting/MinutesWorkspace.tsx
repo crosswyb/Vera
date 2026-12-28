@@ -379,6 +379,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onGenerationChanged,
   onReadingVisibleChange,
   onDraftVisibleChange,
+  onDraftSaved,
   modelUnavailable = false,
   onTranscript,
   generation,
@@ -393,6 +394,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onGenerationChanged?: () => void
   onReadingVisibleChange?: (visible: boolean) => void
   onDraftVisibleChange?: (visible: boolean) => void
+  onDraftSaved?: () => void
   modelUnavailable?: boolean
   onTranscript?: () => void
   generation?: number
@@ -1320,7 +1322,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           )}
           {showDraft && page.draft && <>
             <MinutesDraft key={base} api={api} base={base} draft={page.draft} native={native}
-              readOnly={readOnly} onChange={handleCardChange} onSettings={openObsidianSettings} />
+              readOnly={readOnly} onChange={() => { handleCardChange(); onDraftSaved?.() }} onSettings={openObsidianSettings} />
             <div className="px-5 py-3 border-t border-[var(--line)] text-[13px] space-y-2 text-[var(--body-ink)]">
               {page.transcript_gaps && <p className="text-[var(--warning)]">转写有缺失，仅覆盖已保存的发言。</p>}
               {hasUnknown ? <p>上次送达未确认，再次请求可能重复计费。当前正文已保留。</p>
@@ -1417,7 +1419,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                       </p>
                     )
                   )}
-                  {!page.run && onTranscript && <button className="mac-btn-secondary !h-[30px] mr-2" onClick={onTranscript}>查看原话</button>}
+                  {issue?.segment_id ? <button className="mac-btn-secondary !h-[30px] mr-2" onClick={() => onLocate(issue.segment_id!, issue.revision)}>
+                    查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
+                  </button> : !page.run && onTranscript && <button className="mac-btn-secondary !h-[30px] mr-2" onClick={onTranscript}>查看原话</button>}
                   {!readOnly && !modelUnavailable && !progress && (
                     <button
                       type="button"

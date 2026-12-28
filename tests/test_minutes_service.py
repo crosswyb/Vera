@@ -150,6 +150,26 @@ class MinutesServiceTests(unittest.TestCase):
         with self.wb.store.read_transaction(fenced=True) as db:
             self.assertFalse(db.execute("SELECT 1 FROM wb_minutes_draft").fetchone())
 
+    def test_stale_manual_version_can_adopt_an_edited_current_suggestion_only(self):
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, {"draft": "上一稿"})
+        url = self.base + "/minutes/draft"
+        def save(revision, **kw):
+            return self.client.put(url, headers=self.h, json={"revision": revision, "markdown": "人工改写", **kw})
+        self.assertEqual(200, save(1).status_code)
+        with self.wb.store.transaction() as db:
+            db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (self.mid,))
+        self.assertEqual(409, save(2, from_suggestion=True).status_code)
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=True)
+        job = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, job, {"draft": "按新转写整理"})
+        self.assertEqual(409, save(2, from_suggestion=True).status_code)
+        self.assertEqual(409, save(3).status_code)
+        self.assertEqual(200, save(3, from_suggestion=True).status_code)
+        latest = self.get("/minutes")["draft"]
+        self.assertFalse(latest["stale"])
+        self.assertIsNone(latest["suggestion"])
+
     def test_stop_leaves_non_utf8_status_file_intact(self):
         work = self.wb.summary_work(self.agent)
         meeting = work["meeting"]

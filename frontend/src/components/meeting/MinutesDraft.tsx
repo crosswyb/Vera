@@ -51,7 +51,7 @@ interface Props {
 type Preview = { vault: Vault; receipt: string; content: string; revision: number; edited?: boolean }
 
 export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onSettings }: Props) {
-  const [edit, setEdit] = useState<{ value: string; revision: number } | null>(null)
+  const [edit, setEdit] = useState<{ value: string; revision: number; fromSuggestion?: boolean } | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
@@ -102,7 +102,8 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
     if (!edit || edit.revision !== draft.revision) return
     void act(async signal => {
       const result = await api<{ revision: number }>(base + '/minutes/draft', {
-        method: 'PUT', body: { revision: edit.revision, markdown: edit.value }, signal,
+        method: 'PUT', body: { revision: edit.revision, markdown: edit.value,
+          ...(edit.fromSuggestion ? { from_suggestion: true } : {}) }, signal,
       })
       if (signal.aborted) return
       if (result.revision !== edit.revision + 1) throw Error('未确认保存，请保留修改并刷新。')
@@ -144,7 +145,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
     })
   }
 
-  const changed = edit && edit.revision !== draft.revision
+  const changed = edit && (edit.revision !== draft.revision || (draft.stale && !(edit.fromSuggestion && draft.suggestion)))
   return <div className="px-5 py-5 space-y-4">
     {draft.stale && <p className="text-[13px] text-[var(--warning)]">转写已更新，以下是之前保存的正文。请重新生成后核对。</p>}
     {edit ? <>
@@ -154,7 +155,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
       {changed && <p role="alert">保存版本已变化。请保留输入，再核对新版本。</p>}
       <div className="flex gap-2">
         <button className={button} disabled={busy} onClick={() => setEdit(null)}>取消</button>
-        <button className="mac-btn-primary !h-[30px]" disabled={busy || readOnly || !!changed || !edit.value.trim() || edit.value === draft.markdown}
+        <button className="mac-btn-primary !h-[30px]" disabled={busy || readOnly || !!changed || !edit.value.trim() || (!draft.stale && edit.value === draft.markdown)}
           onClick={save}>保存修订</button>
       </div>
     </> : <>
@@ -164,7 +165,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
         <Body value={draft.suggestion} />
         {!readOnly && <button className={button} disabled={busy} onClick={() => {
           setPreview(null)
-          setEdit({ value: draft.suggestion!, revision: draft.revision })
+          setEdit({ value: draft.suggestion!, revision: draft.revision, fromSuggestion: true })
         }}>用新稿编辑</button>}
       </details>}
       {!readOnly && !draft.stale && <div className="flex flex-wrap gap-2">

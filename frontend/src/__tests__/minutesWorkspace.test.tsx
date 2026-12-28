@@ -7,6 +7,49 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 const ready = {enabled:true,complete:true,revision:2,run:'r2',section:'focus',total:1,
   state:'complete',coverage:{},next_cursor:null,items:[{id:'f1',kind:'decision',text:'仅限甲区，三例均须现场通过。',fields:{},roles:{},status:'decided',source_refs:[{segment_id:'s12',revision:2,quote:'只限甲区',start_ms:6000}]}]}
 describe('会议事实阅读', () => {
+  it('旧会议首次核对出错时直接定位原话，允许生成正文', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValue({
+        enabled: true, complete: false, state: 'failed', mode: 'draft', items: [], revision: 0,
+        generation_issue: { code: 'minutes_incomplete_slice', segment_id: 's8', revision: 3 },
+      })
+      const locate = vi.fn()
+      render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={locate} />)
+      await act(async () => {})
+      fireEvent.click(screen.getByText('查看待核原话'))
+      expect(locate).toHaveBeenCalledWith('s8', 3)
+      expect(screen.queryByText(/尚无可展示/)).toBeNull()
+      api.mockResolvedValueOnce({ state: 'pending' })
+      await act(async () => { fireEvent.click(screen.getByText('生成纪要正文')) })
+      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs', { method: 'POST', body: { mode: 'draft' } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+  it('转写更新后可以在新稿上继续修改，保存后刷新文件', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValue({
+        enabled: true, complete: false, state: 'completed', mode: 'draft', items: [], revision: 0,
+        draft: { markdown: '旧稿', manual: true, revision: 3, stale: true, suggestion: '新稿' },
+      })
+      const saved = vi.fn()
+      render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={vi.fn()} onDraftSaved={saved} />)
+      await act(async () => {})
+      fireEvent.click(screen.getByText(/查看新稿/))
+      fireEvent.click(screen.getByText('用新稿编辑'))
+      fireEvent.change(screen.getByRole('textbox', { name: '编辑纪要正文' }), { target: { value: '新稿修改' } })
+      api.mockResolvedValueOnce({ revision: 4 })
+      await act(async () => { fireEvent.click(screen.getByText('保存修订')) })
+      expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/draft', expect.objectContaining({
+        method: 'PUT', body: { revision: 3, markdown: '新稿修改', from_suggestion: true },
+      }))
+      expect(saved).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('核对失败保留可编辑正文，定位原话并只续核对', async () => {
     vi.useFakeTimers()
     try {

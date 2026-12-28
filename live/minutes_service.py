@@ -2533,15 +2533,19 @@ def register_minutes(app, wb):
         local_only()
         gate()
         body = request.get_json(silent=True)
-        require(isinstance(body, dict) and set(body) == {"revision", "markdown"}
-                and type(body["revision"]) is int and isinstance(body["markdown"], str)
+        require(isinstance(body, dict) and set(body) <= {"revision", "markdown", "from_suggestion"}
+                and type(body.get("from_suggestion", False)) is bool
+                and type(body.get("revision")) is int and isinstance(body.get("markdown"), str)
                 and 0 < len(body["markdown"].strip()) <= 200000 and "\x00" not in body["markdown"],
                 "请填写纪要正文，最多 20 万字。", 400)
         with wb.store.transaction() as db:
             m = select_meeting(wb, db, g.member, mid, True)
             current = read_draft(wb, db, m, g.member["id"])
             require(current and current["revision"] == body["revision"], "纪要已更新，未覆盖新版本。", 409)
-            latest = current["suggestion"] == body["markdown"]
+            # A new suggestion bumps rev and is only returned for the current
+            # transcript. Its editor may already contain the owner's changes.
+            latest = current["suggestion"] is not None and (
+                body.get("from_suggestion") or current["suggestion"] == body["markdown"])
             require(not current["stale"] or latest, "转写已更新，请先重新生成并核对新稿。", 409)
             db.execute(
                 "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=?,suggestion=NULL,suggestion_input=NULL "
