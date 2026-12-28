@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 from live.business_memory import _parse_cn_numeral
-from live.minutes_pipeline import SECTION_KIND
+from live.minutes_pipeline import SECTION_KIND, contains_quantity
 
 
 _INACTIVE = {"cancelled", "superseded"}
@@ -75,8 +75,8 @@ def _observation(row, value):
     """Older minutes often have just one measurement. Do not infer the missing baseline."""
     if row.get("kind") != "material" or not value or len(value) > 32:
         return ()
-    if value not in row["text"] or not any(
-        value in r.get("quote", "") and not r.get("disputed")
+    if not contains_quantity(row["text"], value) or not any(
+        contains_quantity(r.get("quote", ""), value) and not r.get("disputed")
         for r in row.get("field_sources", {}).get("quantity", [])
     ):
         return ()
@@ -170,17 +170,25 @@ def _overlapping_repeats(rows):
     chosen = {}
     skipped = set()
     for section, row in rows:
-        if section != "actions" or row.get("status") not in ("assigned", "accepted"):
+        # Compare against the assignment that existed before the user checked
+        # it off. Keep the revised fact, regardless of the order of the rows.
+        revisions = row.get("field_revisions", {})
+        original = revisions.get("status", {}).get("original_value")
+        assignment = dict(row, status=original) if original else row
+        if section != "actions" or assignment.get("status") not in ("assigned", "accepted"):
             continue
         anchors = _anchors(row)
-        if not anchors or not task_eligible(row) or row.get("requires_rebind") or row.get("task_anchor_fid"):
+        if not anchors or not task_eligible(assignment) or row.get("requires_rebind") or row.get("task_anchor_fid"):
             continue
         fields = row.get("fields", {})
         scope = (anchors, tuple(sorted(row.get("roles", {}).items())), fields.get("scope"),
-                 fields.get("due"), row["status"])
+                 fields.get("due"), assignment["status"])
         key = _key(row["text"])
         old = chosen.get(scope)
-        if old and not (row.get("field_revisions") or old.get("field_revisions")):
+        if old:
+            previous = old.get("field_revisions", {})
+            if (previous and revisions) or (previous.keys() | revisions.keys()) - {"status"}:
+                continue
             # One utterance can assign both a report and its appendix.
             explicit = (fields.get("deliverable"), old.get("fields", {}).get("deliverable"))
             if all(explicit) and _key(explicit[0]) != _key(explicit[1]):
@@ -188,7 +196,7 @@ def _overlapping_repeats(rows):
                 continue
             old_key = _key(old["text"])
             if min(len(old_key), len(key)) >= 4 and (old_key in key or key in old_key):
-                if len(old_key) <= len(key):
+                if previous or (not revisions and len(old_key) <= len(key)):
                     skipped.add(id(row))
                     continue
                 skipped.add(id(old))
@@ -240,8 +248,8 @@ def _ambiguous_decision(row):
 def reading_sections(sections):
     result = {k: [] for k in (*SECTION_KIND.values(), "focus", "overview", "sources", "metrics")}
     rows = list(_facts(sections))
-    blocked = _conflicts(rows)
     repeated = _overlapping_repeats(rows)
+    blocked = _conflicts((section, row) for section, row in rows if id(row) not in repeated)
     background = []
     pending = []
     seen = set()

@@ -18,6 +18,13 @@ def fact(fid, kind, text, status="stated", *, sid=None, fields=None, **extra):
 
 
 class ReadingTests(unittest.TestCase):
+    def test_partial_numbers_in_existing_materials_are_not_metrics(self):
+        for text, value in (("预算150万元", "50万元"), ("耗时1.5秒", "5秒"),
+                            ("预算一百五十万元", "五十万元"), ("比例25%", "25")):
+            item = fact("m", "material", text, fields={"quantity": value})
+            item["field_sources"] = {"quantity": item["source_refs"]}
+            self.assertFalse(reading_sections({"materials": [item]})["metrics"], text)
+
     def test_one_utterance_can_assign_distinct_work_and_report_equal_measurements(self):
         actions = [
             fact(str(i), "action", text, "assigned", sid="s", fields={"deliverable": text})

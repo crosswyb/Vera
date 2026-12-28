@@ -62,6 +62,23 @@ class ReadingExportTests(unittest.TestCase):
         self.assertNotIn("尚无有据条目", body)
         self.assertNotIn("测试版本", body)
 
+    def test_completing_merged_assignment_does_not_open_another_checkbox(self):
+        c = self.case
+        task = dict(c.tasks[0], kind="action", status="assigned", text="提交季度报告",
+                    roles={"lead": "甲"}, fields={"deliverable": "提交季度报告"},
+                    source_refs=c.fact["source_refs"])
+        duplicate = dict(task, id="T2", text="甲负责提交季度报告")
+        c.tasks = [task, duplicate]
+        first = c.publish(kinds=["minutes"])[0]
+        self.assertEqual((c.vault / first["path"]).read_text().count("- [ ] "), 1)
+        task.update(status="done", field_revisions={"status": {"original_value": "assigned"}})
+        c.rev += 1
+        for pair in ([task, duplicate], [duplicate, task]):
+            c.tasks = pair
+            body = c.publish("preview", ["minutes"])[0]["content"]
+            self.assertIn("已完成", body)
+            self.assertNotIn("- [ ] ", body)
+
     def test_disputed_duplicate_does_not_reappear_as_personal_task(self):
         c = self.case
         c.configure(outputs=["minutes", "personal"], ack_local_visibility=True)

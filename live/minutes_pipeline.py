@@ -986,6 +986,31 @@ def occurrences(refs):
     return count
 
 
+_NUMERIC_EDGE = r"\d〇零一二两三四五六七八九十百千万亿点"
+
+
+def contains_quantity(text, value, start=0, end=None):
+    """Check both edges in the source, even if a quote cuts through a number."""
+    if not value:
+        return False
+    end = len(text) if end is None else end
+    for match in re.compile(re.escape(value)).finditer(text, start, end):
+        left, right = match.span()
+        if re.match(rf"[{_NUMERIC_EDGE}]", value) and re.search(
+            rf"(?:[{_NUMERIC_EDGE}+\-−负.]|\d,|百分之)$", text[max(0, left - 3):left]
+        ):
+            continue
+        tail = text[right:right + 8]
+        if re.match(rf"[{_NUMERIC_EDGE}]", value[-1]) and re.match(
+            rf"\s*(?:[{_NUMERIC_EDGE}%％a-zA-Z]|[.,]\d|毫?秒|分钟|小时|元|人|件|次|个|天|套|项|台|吨)", tail
+        ):
+            continue
+        if value[-1].isascii() and value[-1].isalpha() and re.match("[a-zA-Z]", tail):
+            continue
+        return True
+    return False
+
+
 def _question_or_waiver(quoted, catalogue):
     """Check the sentence, including words omitted from a proposed deliverable."""
     text = catalogue[quoted.span]["text"]
@@ -997,6 +1022,7 @@ def _question_or_waiver(quoted, catalogue):
         end = _SENTENCE_BOUND_RE.search(text, last)
         right = end.end() if end else len(text)
         # A separate clause may withdraw one task and assign a different one.
+        sentence_start = left
         left = max(left, *(text.rfind(c, left, start) + 1 for c in "，,；;"))
         boundary = re.search(r"[，,；;]", text[last:right])
         if boundary:
@@ -1006,7 +1032,11 @@ def _question_or_waiver(quoted, catalogue):
             r"^[，,]\s*(?:对吧|是吧|对吗|行吗|可以吗|好吗|是不是)", text[right:]
         ):
             return True
-        if re.search(r"不(?:用|必|需要|再)|无需|免于|暂缓|已(?:经)?(?:取消|撤回)", sentence):
+        if re.search(r"不(?:用|必|要(?!忘|漏)|需要|再|得)|无需|免于|暂缓|禁止|别再|已(?:经)?(?:取消|撤回|完成)", sentence):
+            return True
+        if re.match(r"^(?:如果|假如|要是|若)", text[sentence_start:right].strip()) and (
+            sentence_start == left or re.match(r"^(?:再|才|就|则|那么)", sentence)
+        ):
             return True
     return False
 
@@ -1031,6 +1061,16 @@ def make_facts(claims, verdicts, catalogue, mid, *, segment_texts=None):
             if field.field not in v.supported_fields:
                 continue
             field_refs = [bind(q, catalogue, allow) for q in field.refs]
+            if field.field in ("quantity", "prior"):
+                supported = []
+                for ref, q in zip(field_refs, field.refs, strict=True):
+                    item = catalogue[q.span]
+                    if contains_quantity(item["text"], field.value,
+                                         ref["start"] - item["offset"], ref["end"] - item["offset"]):
+                        supported.append(ref)
+                if not supported:
+                    continue
+                field_refs = supported
             if field.field in ("quantity", "due", "polarity") and any(
                 field.value in r["quote"] for r in field_refs
             ):

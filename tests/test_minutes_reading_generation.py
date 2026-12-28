@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from live.meeting_archive import MeetingArchive
 from live.minutes_pipeline import (
-    Claim, Quote, Verdict, bind, catalog, generate, make_facts, threads,
+    Claim, FieldClaim, Quote, Verdict, bind, catalog, generate, make_facts, threads,
 )
 from live.store import LiveError
 
@@ -19,6 +19,22 @@ def evidence(n):
 
 
 class ReadingGeneration(TestCase):
+    def test_quantity_must_match_whole_number_even_in_shortened_evidence(self):
+        for source, value in (("预算150万元", "50万元"), ("参会12人", "2人"),
+                              ("耗时1.5秒", "5秒"), ("净增-12人", "12人"),
+                              ("比例25%", "25"), ("预算一百五十万元", "五十万元")):
+            c = catalog([dict(id="s", revision=1, text=source)])
+            for excerpt in (value, source):
+                with self.subTest(source=source, excerpt=excerpt):
+                    q = Quote(span=1, quote=excerpt)
+                    field = FieldClaim(field="quantity", value=value, refs=[q])
+                    claim = Claim(kind="material", text=source, topic="预算", refs=[q], fields=[field])
+                    verdict = Verdict(candidate=1, disposition="retain", supported_text=source,
+                                      supported_fields=["quantity"], verified_state="stated", evidence=[q])
+                    row, = make_facts([claim], [(verdict, {1})], c, "m")
+                    self.assertNotIn("quantity", row["fields"])
+                    self.assertEqual(row["text"], source)
+
     def test_relation_budget_scales_with_density_and_never_quadratically(self):
         from live.minutes_pipeline import _relation_allowance
 
@@ -78,6 +94,8 @@ class ReadingGeneration(TestCase):
         c = catalog([{"id": str(i), "revision": 1, "text": s} for i, s in enumerate((
             "不用交样稿。", "你要交样稿，对吧？", "不用报销。由甲交样稿。",
             "旧稿不用了，由甲交样稿。", "乙交样稿，旧表暂缓。", "甲不用交样稿，乙先评审。",
+            "请不要交样稿。", "禁止交样稿。", "甲已完成交样稿。", "如果验收通过，再交样稿。",
+            "别再交样稿。", "不要交旧表，乙交样稿。",
         ))])
         for n in c:
             q = Quote(span=n, quote="交样稿")
@@ -85,7 +103,7 @@ class ReadingGeneration(TestCase):
             verdict = Verdict(candidate=1, disposition="retain", supported_text=q.quote,
                               supported_fields=[], verified_state="assigned", evidence=[q])
             fact, = make_facts([claim], [(verdict, {n})], c, "m")
-            self.assertEqual(fact["status"], "assigned" if n in (3, 4, 5) else "disputed")
+            self.assertEqual(fact["status"], "assigned" if n in (3, 4, 5, 12) else "disputed", c[n]["text"])
 
     def test_resume_validated_reviews_and_continue_past_the_call_guard(self):
         saved, calls = {}, Counter()
