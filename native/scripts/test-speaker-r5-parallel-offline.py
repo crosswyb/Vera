@@ -36,6 +36,9 @@ MOCK_WORKER = r"""
 import json, os, signal, sys, time
 from pathlib import Path
 
+if sys.argv[1:] == ["--fixture-preflight"]:
+    sys.exit(0)
+
 assert os.environ.get("VECLIB_MAXIMUM_THREADS") == "1", f"missing VECLIB_MAXIMUM_THREADS=1: {os.environ.get('VECLIB_MAXIMUM_THREADS')}"
 assert os.environ.get("OMP_NUM_THREADS") == "1", f"missing OMP_NUM_THREADS=1: {os.environ.get('OMP_NUM_THREADS')}"
 assert "SECRET_API_KEY_LEAK_PROBE" not in os.environ, "host secret leaked"
@@ -214,6 +217,12 @@ def compile_harness(folder: Path, worker_binary: Path | None = None):
     if worker_binary is None:
         worker_dst.write_text("#!" + sys.executable + "\n" + MOCK_WORKER)
         worker_dst.chmod(0o700)
+        # macOS may spend hundreds of milliseconds on the first execution of a
+        # newly created script. Time that fixture setup separately. The test
+        # still launches both workers from scratch between /claim and /complete.
+        started = time.monotonic()
+        subprocess.run([str(worker_dst), "--fixture-preflight"], env={}, check=True, timeout=10)
+        print(f"Mock worker first launch: {(time.monotonic() - started) * 1000:.1f}ms", flush=True)
     else:
         os.symlink(worker_binary, worker_dst)
     swift_src = folder / "R5Coordinator.swift"
