@@ -1,18 +1,16 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
-import { MinutesBudget } from './MinutesBudget'
-import { MinutesReading, type Reading } from './MinutesReading'
-import { MinutesDraft, type Draft } from './MinutesDraft'
+import { MoreHorizontal, Search } from 'lucide-react'
+import { GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuItem, GlassDropdownMenuTrigger } from '../liquid-glass/glass-dropdown-menu'
+import { MinutesSheet } from './MinutesSheet'
+import { MinutesReading, ReviewTopics, type Reading } from './MinutesReading'
+import { MinutesDraft, type Draft, type MinutesEdits } from './MinutesDraft'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
-import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { findScrollableAncestor } from '../../lib/scrollAncestor'
 import { ApiError } from '../../lib/api'
 import { meetingDurationText } from '../../lib/format'
-import { postNative } from '../../lib/nativeBridge'
-import type { Vault, VaultIndex } from '../../lib/vaultTypes'
 import type { LocalApi } from './LocalMeetingMaterials'
 
 const primarySections = {
@@ -212,7 +210,8 @@ const progressLabels = {
 interface Page {
   mode?: 'draft' | 'verify'
   draft?: Draft
-  draft_parts?: { index: number; markdown: string }[]
+  draft_pages_done?: number
+  meeting_id?: string
   title?: string
   reading?: Reading
   progress?: {
@@ -226,7 +225,7 @@ interface Page {
   basis_stale?: boolean
   basis_digest?: string
   generation_issue?: {
-    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient' | 'minutes_scan_limit'
+    code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient' | 'minutes_scan_limit' | 'minutes_handshake_not_sent'
     message?: string
     phase?: string
     first_span?: number
@@ -256,63 +255,6 @@ interface Note {
   revision: number
   offset_ms?: number | null
 }
-
-interface ExportArtifact {
-  draft?: boolean
-  reading_version?: number
-  id?: string
-  vault_id?: string
-  kind: string
-  path?: string
-  previous_path?: string | null
-  content?: string
-  state: string
-  rev?: number
-  source_revision?: number
-  revision?: number
-  edited?: boolean
-  message?: string
-}
-
-const HAND_EDIT_PREVIEW_MARKER = '\n> 上版有库内编辑，保留在原页，未自动合入。\n'
-
-function isHandEditedPreviewItem(item: ExportArtifact): boolean {
-  if (item.state !== 'preview') return false
-  return (
-    item.edited === true ||
-    (typeof item.content === 'string' && item.content.includes(HAND_EDIT_PREVIEW_MARKER))
-  )
-}
-
-interface SyncedArtifactState {
-  needsReadingUpgrade?: boolean
-  meetingId: string
-  revision: number
-  vaultId: string
-  artifactId: string
-  path: string
-}
-
-interface PendingConflictState {
-  meetingId: string
-  revision: number
-  vaultId: string
-  kinds: string[]
-  receipt: string
-  editedPaths: string[]
-  targetPaths: string[]
-}
-
-interface SyncBannerState {
-  tone: 'ok' | 'warn' | 'err'
-  text: string
-  vaultId?: string
-  artifactId?: string
-  path?: string
-  needsSetup?: boolean
-}
-
-type VaultListCompat = Partial<VaultIndex> & { items?: Vault[] }
 
 function errorMessage(e: unknown) {
   return e instanceof Error ? e.message : '此操作未完成，请刷新后重试。'
@@ -370,78 +312,118 @@ function BasisStaleBadge() {
   )
 }
 
-export const MinutesWorkspace = memo(function MinutesWorkspace({
-  api,
-  meetingId,
-  onLocate,
-  native,
-  forceReadOnly = false,
-  onGenerationChanged,
-  onReadingVisibleChange,
-  onDraftVisibleChange,
-  onDraftSaved,
-  modelUnavailable = false,
-  onTranscript,
-  generation,
-  onOpenObsidianSettings,
-  consumeBootPrefetch,
-}: {
-  forceReadOnly?: boolean
+interface MinutesProps {
   api: LocalApi
   meetingId: string
-  onLocate: (id: string, revision?: number) => void
+  meetingTitle?: string
+  meetingTime?: string
   native: boolean
+  forceReadOnly?: boolean
+  onLocate: (id: string, revision?: number) => void
   onGenerationChanged?: () => void
-  onReadingVisibleChange?: (visible: boolean) => void
-  onDraftVisibleChange?: (visible: boolean) => void
+  hasTranscript?: boolean
+  legacySummary?: () => React.ReactNode
+  edits?: MinutesEdits
+  setupLabel?: string
+  onEditingChange?: (editing: boolean) => void
   onDraftSaved?: () => void
   modelUnavailable?: boolean
+  modelRecipient?: string
+  onModelSetup?: () => void
+  onFeedback?: () => void
+  onBudget?: () => void
+  onRiskAudit?: () => void
+  riskCount?: number
   onTranscript?: () => void
   generation?: number
-  onOpenObsidianSettings?: () => void
+  documentVersion?: string
   consumeBootPrefetch?: (path: string) => Promise<unknown> | null
+}
+
+type Mode = 'draft' | 'verify'
+type Panel = Mode | 'review' | 'facts' | 'notes' | 'brief'
+const action = 'mac-btn-secondary !h-[30px] !px-3 !text-[12.5px]'
+const link = 'text-[13px] text-[var(--accent-ink)] hover:underline'
+
+function ConfirmRun({ api, base, mode, recipient, manual, first, unknown, onClose, onConfirm, onBudget, onModelSetup }: {
+  api: LocalApi
+  base: string
+  mode: Mode
+  recipient?: string
+  manual?: boolean
+  first: boolean
+  unknown: boolean
+  onClose: () => void
+  onConfirm: () => void
+  onBudget?: () => void
+  onModelSetup?: () => void
 }) {
+  const [confirmed, setConfirmed] = useState(false)
+  const verify = mode === 'verify'
+  const [limit, setLimit] = useState('')
+  const withBudget = !!onBudget && !!recipient
+  useEffect(() => {
+    if (!withBudget) return
+    const ctrl = new AbortController()
+    void api<{ limit: string | null; currency: string }>(base + '/minutes/budget', { fresh: true, signal: ctrl.signal })
+      .then(data => {
+        if (!ctrl.signal.aborted) {
+          setLimit(data.limit === null ? '本场未设置费用上限' : '本场费用上限 ' + data.limit + ' ' + data.currency)
+        }
+      })
+      .catch(() => { if (!ctrl.signal.aborted) setLimit('暂时无法读取本场费用上限') })
+    return () => ctrl.abort()
+  }, [api, base, withBudget])
+  return <MinutesSheet title={verify ? '核对原话' : first ? '生成纪要' : '重新生成纪要'} onClose={onClose} actions={<>
+    <button className="mac-btn-secondary" onClick={onClose}>取消</button>
+    {recipient ? <button className="mac-btn-primary" disabled={!confirmed} onClick={onConfirm}>
+      {verify ? '开始核对' : '开始生成'}
+    </button> : onModelSetup && <button className="mac-btn-primary" onClick={() => { onClose(); onModelSetup() }}>查看模型与授权</button>}
+  </>}>
+    <p>{verify ? '逐项核对会产生额外模型用量。核对结果可单独查看，正文保持不变。'
+      : first ? '根据本场定稿转写整理一篇纪要，个人手记不会提交。'
+      : manual ? '会保留你手改的内容，新稿须手动采用。' : '完成后更新自动生成的正文。失败会保留原稿。'}</p>
+    {unknown && <p className="text-[var(--warning)]">上次请求是否送达尚未确认，再次提交可能重复计费。</p>}
+    {recipient ? <>
+      <p className="text-[13px]">本场定稿转写 → 文字模型　{recipient}</p>
+      {onBudget && <p className="text-[13px]">
+        {limit || '正在读取本场费用上限…'}　<button className={link} onClick={() => { onClose(); onBudget() }}>预算与用量</button>
+      </p>}
+      <label className="flex items-start gap-2 text-[13px]">
+        <input type="checkbox" className="mt-1" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+        同意本次提交上述文字并使用模型额度
+      </label>
+    </> : <p>请先配置文字模型并确认本场授权。</p>}
+  </MinutesSheet>
+}
+
+export const MinutesWorkspace = memo(function MinutesWorkspace(props: MinutesProps) {
+  return <MinutesSession key={props.meetingId} {...props} />
+})
+
+function MinutesSession({
+  api, meetingId, meetingTitle, meetingTime, onLocate, native, forceReadOnly = false,
+  onGenerationChanged, hasTranscript, legacySummary, edits, setupLabel = '查看模型与授权', onDraftSaved,
+  onEditingChange, modelUnavailable = false, modelRecipient, onModelSetup, onTranscript,
+  generation, documentVersion, consumeBootPrefetch, onBudget, onFeedback, onRiskAudit, riskCount = 0,
+}: MinutesProps) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
-  const [section, setSection] = useState<Section>('focus')
-  const [showFacts, setShowFacts] = useState(false)
-  const [showReview, setShowReview] = useState(false)
-  const [filter, setFilter] = useState('all')
-  const [role, setRole] = useState('')
+  const path = base + '/minutes?section=focus'
+  const [panel, setPanel] = useState<Panel | null>(null)
   const [reload, setReload] = useState(0)
   const [page, setPage] = useState<Page | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [expanded, setExpanded] = useState(false)
-  const [extra, setExtra] = useState<'brief' | 'notes' | 'vault' | null>(null)
-  const [syncBusy, setSyncBusy] = useState(false)
-  const [syncBanner, setSyncBanner] = useState<SyncBannerState | null>(null)
-  const [connectedVault, setConnectedVault] = useState<Vault | null>(null)
-  const [vaultHydrated, setVaultHydrated] = useState(false)
-  const [syncedArtifact, setSyncedArtifact] = useState<SyncedArtifactState | null>(null)
-  const [pendingConflict, setPendingConflict] = useState<PendingConflictState | null>(null)
-  const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0)
+  const [editing, setEditing] = useState(false)
+  const handleEditing = useCallback((open: boolean) => {
+    setEditing(open)
+    onEditingChange?.(open)
+  }, [onEditingChange])
   const seq = useRef(0)
-  const hydrateSeqRef = useRef(0)
-  const syncActionSeqRef = useRef(0)
-  const latestPageRef = useRef<{
-    meetingId: string
-    revision: number | undefined
-    complete: boolean | undefined
-  }>({
-    meetingId,
-    revision: page?.revision,
-    complete: page?.complete,
-  })
-  latestPageRef.current = {
-    meetingId,
-    revision: page?.revision,
-    complete: page?.complete,
-  }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const preserveErrorNextReloadRef = useRef(false)
   const forceFreshNextRef = useRef(false)
   const active = useRef(false)
-  const lastPath = useRef('')
   const dispatch = useRef(false)
   const [checking, setChecking] = useState(false)
 
@@ -452,58 +434,22 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }
 
-  function matchesLatestPage(targetMid: string, targetRevision: number): boolean {
-    const cur = latestPageRef.current
-    return cur.meetingId === targetMid && cur.revision === targetRevision && cur.complete === true
-  }
-
   useEffect(() => {
     active.current = true
     return () => {
       active.current = false
       clearPollTimer()
       ++seq.current
-      ++hydrateSeqRef.current
-      ++syncActionSeqRef.current
     }
   }, [])
 
-  // Reset sync state immediately when meetingId changes
-  useEffect(() => {
-    ++hydrateSeqRef.current
-    ++syncActionSeqRef.current
-    setShowFacts(false)
-    setShowReview(false)
-    setSection('focus')
-    preserveErrorNextReloadRef.current = false
-    setSyncBusy(false)
-    setSyncedArtifact(null)
-    setPendingConflict(null)
-    setSyncBanner(null)
-    setVaultHydrated(false)
-  }, [meetingId])
-
-  const query = new URLSearchParams({ section })
-  if (section === 'actions') {
-    query.set('filter', filter)
-    if (role) query.set('role', role)
-  }
-  const path = base + '/minutes?' + query.toString()
-
-  // Response-chained single 3,000 ms poll timer (Review #14)
+  // Keep the document on the cursorless owner endpoint while browsing evidence.
   useEffect(() => {
     clearPollTimer()
     const id = ++seq.current
     const ctrl = new AbortController()
-    const pathChanged = lastPath.current !== path
-    const keepError = !pathChanged && preserveErrorNextReloadRef.current
+    if (!preserveErrorNextReloadRef.current) setError('')
     preserveErrorNextReloadRef.current = false
-    if (!keepError) setError('')
-    if (pathChanged) {
-      setPage(null)
-      setExpanded(false)
-    }
-    lastPath.current = path
     setBusy(false)
     let settled = false
     const forceFresh = forceFreshNextRef.current
@@ -524,6 +470,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       .then((data) => {
         settled = true
         if (id !== seq.current || ctrl.signal.aborted || !active.current) return
+        if (data.meeting_id && data.meeting_id !== meetingId) throw new ApiError('会议不匹配。', 409)
         setPage(data)
         setChecking(false)
         const shouldChainPoll =
@@ -544,7 +491,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         settled = true
         if (!ctrl.signal.aborted && id === seq.current && active.current) {
           clearPollTimer()
-          setPage(null)
+          if (e instanceof ApiError && [401, 403, 404, 409].includes(e.status)) {
+            if (e.status !== 409) edits?.delete(base)
+            setPage(null)
+          }
+          setChecking(true)
           setError(errorMessage(e))
         }
       })
@@ -553,141 +504,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (!settled) ctrl.abort()
       ++seq.current
     }
-  }, [api, path, reload, forceReadOnly, generation])
-
-  // Hydrate connected vault and exported artifact revision on mount & vera-vaults-changed
-  const canUseObsidian = Boolean(
-    native &&
-      !forceReadOnly &&
-      page?.enabled === true &&
-      page?.complete === true &&
-      !page?.read_only,
-  )
-  useEffect(() => {
-    if (!canUseObsidian) {
-      ++hydrateSeqRef.current
-      ++syncActionSeqRef.current
-      setSyncBusy(false)
-      setConnectedVault(null)
-      setSyncedArtifact(null)
-      setPendingConflict(null)
-      setVaultHydrated(false)
-      return
-    }
-    let live = true
-    const currentMid = meetingId
-    const hydrateId = ++hydrateSeqRef.current
-    void (async () => {
-      try {
-        const [vaultRes, exportRes] = await Promise.all([
-          api<VaultListCompat>('/live/v2/vaults', { fresh: true }),
-          api<{ items?: ExportArtifact[] }>(base + '/exports', { fresh: true }).catch(() => ({
-            items: [] as ExportArtifact[],
-          })),
-        ])
-        if (!live || hydrateId !== hydrateSeqRef.current) return
-        const list = vaultRes.vaults ?? vaultRes.items ?? []
-        const activeVault = list.find((v) => v.enabled && !v.paused) ?? null
-        setConnectedVault(activeVault)
-        setVaultHydrated(true)
-        if (!activeVault) {
-          setSyncedArtifact(null)
-          setPendingConflict(null)
-          return
-        }
-        const candidates = (exportRes.items ?? []).filter(
-          (item) =>
-            item.kind === 'minutes' &&
-            !item.draft &&
-            Boolean(item.id) &&
-            (!item.vault_id || item.vault_id === activeVault.id) &&
-            ['written', 'unchanged', 'saved'].includes(item.state),
-        )
-        const latest = candidates.sort((a, b) => (b.rev ?? 0) - (a.rev ?? 0))[0]
-        const exportedRev = latest?.source_revision ?? latest?.revision
-        if (latest?.id && typeof exportedRev === 'number') {
-          setSyncedArtifact({
-            meetingId: currentMid,
-            needsReadingUpgrade: latest.reading_version === 0,
-            revision: exportedRev,
-            vaultId: activeVault.id,
-            artifactId: latest.id,
-            path: latest.path ?? '',
-          })
-        } else {
-          setSyncedArtifact((prev) =>
-            prev && prev.meetingId === currentMid && prev.vaultId === activeVault.id ? prev : null,
-          )
-        }
-      } catch {
-        if (live && hydrateId === hydrateSeqRef.current) {
-          setVaultHydrated(true)
-        }
-      }
-    })()
-    const onVaultsChanged = () => {
-      setPendingConflict(null)
-      setVaultRefreshSeq((n) => n + 1)
-    }
-    window.addEventListener('vera-vaults-changed', onVaultsChanged)
-    return () => {
-      live = false
-      window.removeEventListener('vera-vaults-changed', onVaultsChanged)
-    }
-  }, [api, base, canUseObsidian, meetingId, vaultRefreshSeq])
-
-  // Invalidate pending hand-edit preview receipt if meeting revision advances
-  useEffect(() => {
-    if (
-      pendingConflict &&
-      (pendingConflict.meetingId !== meetingId ||
-        (page && pendingConflict.revision !== page.revision))
-    ) {
-      setPendingConflict(null)
-    }
-  }, [meetingId, page?.revision, pendingConflict])
-
-  // A card may unmount while an edit is in flight. Reuse the same draft and
-  // pending flag on return, but never across sections, meetings or revisions.
-  const editorFor = useMemo(() => {
-    const drafts = new Map<string, ReturnType<typeof createMinuteEditor>>()
-    return (id: string) => {
-      let editor = drafts.get(id)
-      if (!editor) {
-        editor = createMinuteEditor()
-        drafts.set(id, editor)
-      }
-      return editor
-    }
-  }, [path, page?.run, page?.revision, page?.read_only, forceReadOnly])
-  const handleCardChange = useCallback(() => {
-    forceFreshNextRef.current = true
-    setReload((n) => n + 1)
-  }, [])
-  const items = page?.items ?? []
-  const clipped = section === 'focus' && !expanded
-  const displayItems = useMemo(
-    () => (clipped ? items.slice(0, 2) : items),
-    [clipped, items],
-  )
-  const getFactItemKey = useCallback(
-    (index: number) => displayItems[index]?.id ?? String(index),
-    [displayItems],
-  )
-  const jsdomFallbackViewport =
-    typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) === 0
-      ? 600
-      : undefined
-  const factVirtual = useVirtualWindow({
-    count: displayItems.length,
-    estimateSize: 128,
-    overscan: 6,
-    threshold: 40,
-    measureVariable: true,
-    getItemKey: getFactItemKey,
-    resetKey: `${meetingId}:${section}:${filter}:${role}:${clipped ? 1 : 0}`,
-    viewportHeightOverride: jsdomFallbackViewport,
-  })
+  }, [api, path, reload, forceReadOnly, generation, documentVersion, edits, base])
 
   const readOnly = forceReadOnly || page?.read_only === true
   const pageState = page?.state ?? ''
@@ -704,78 +521,41 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }, [meetingId, pageState, readOnly, submitting, onGenerationChanged])
 
-  const showDraft = !!page?.draft && !showReview && !showFacts && section === 'focus'
   useLayoutEffect(() => {
-    if (!showDraft || !onDraftVisibleChange) return
-    onDraftVisibleChange(true)
-    return () => onDraftVisibleChange(false)
-  }, [showDraft, onDraftVisibleChange])
-  const showReading = Boolean(!showDraft && page?.enabled && page.reading && section === 'focus' &&
-    !showFacts && !page.basis_stale && pageState !== 'stale')
-  useLayoutEffect(() => {
-    if ((!showReading && !showDraft) || !onReadingVisibleChange) return
-    onReadingVisibleChange(true)
-    return () => onReadingVisibleChange(false)
-  }, [showReading, showDraft, onReadingVisibleChange])
-
-  if (page?.enabled === false) return null
-  if (!page && !error) {
-    return (
-      <p role="status" className="text-[12.5px] text-[var(--muted)] py-2">
-        正在读取本机纪要…
-      </p>
-    )
-  }
-
-  async function run(work: () => Promise<unknown>, refresh = true) {
-    if (busy) return
-    const id = seq.current
-    setBusy(true)
-    setError('')
-    try {
-      await work()
-      if (active.current && id === seq.current && refresh) {
-        forceFreshNextRef.current = true
-        setReload((x) => x + 1)
-      }
-    } catch (e) {
-      if (active.current && id === seq.current) setError(errorMessage(e))
-    } finally {
-      if (active.current && id === seq.current) setBusy(false)
+    if (!page?.enabled) setPanel(null)
+    else if (readOnly || submitting) {
+      setPanel(current => {
+        if (current === 'draft' || current === 'verify') return null
+        if (readOnly && (current === 'notes' || current === 'brief')) return null
+        return current
+      })
     }
+  }, [readOnly, submitting, page?.enabled])
+
+  const showDraft = !!(page?.enabled && page.draft)
+  const showArticle = !!(page?.enabled && (page.draft || page.reading))
+
+  const refresh = useCallback(() => {
+    if (!active.current) return
+    forceFreshNextRef.current = true
+    setReload(n => n + 1)
+  }, [])
+
+  function saved(draft: Draft, state?: string) {
+    // Retire an older in-flight GET before it can replace the confirmed edit.
+    clearPollTimer()
+    ++seq.current
+    setPage(prev => prev ? { ...prev, draft, file_state: state ?? prev.file_state } : prev)
+    refresh()
+    onDraftSaved?.()
   }
 
-  function loadMore() {
-    if (!page?.next_cursor) return
-    const cursor = page.next_cursor
-    const revision = page.revision
-    const digest = page.basis_digest
-    const id = seq.current
-    void run(async () => {
-      const next = await api<Page>(path + '&cursor=' + encodeURIComponent(cursor), { fresh: true })
-      if (!active.current || id !== seq.current) return
-      const digestChanged =
-        digest !== undefined && next.basis_digest !== undefined && next.basis_digest !== digest
-      if (next.revision !== revision || digestChanged) {
-        preserveErrorNextReloadRef.current = true
-        setReload((x) => x + 1)
-        throw new Error('纪要已变化，已重新加载最新内容，未拼接不同版本。')
-      }
-      if (next.next_cursor === cursor) {
-        throw new Error('纪要已变化，请刷新后查看，未拼接不同版本。')
-      }
-      setPage((prev) =>
-        prev &&
-        prev.revision === next.revision &&
-        (prev.basis_digest === undefined ||
-          next.basis_digest === undefined ||
-          prev.basis_digest === next.basis_digest)
-          ? { ...next, reading: prev.reading, items: [...(prev.items ?? []), ...(next.items ?? [])] }
-          : prev,
-      )
-    }, false)
+  if (page?.enabled === false) return <p role="status">本场未启用纪要整理。</p>
+  if (!page && !error) {
+    return <p role="status" className="text-[12.5px] text-[var(--muted)] py-2">正在读取本机纪要…</p>
   }
 
+  const items = page?.items ?? []
   const basisStale = Boolean(page?.basis_stale || pageState === 'stale')
   const progress = submitting && !readOnly ? page?.progress : undefined
   const stopped = page?.stopped || pageState === 'cancelled'
@@ -819,8 +599,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }
 
-  async function generate(mode = page?.mode) {
-    if (dispatch.current || busy || checking || readOnly || submitting) return
+  async function generate(mode: Mode) {
+    if (dispatch.current || busy || checking || readOnly || submitting || modelUnavailable || !modelRecipient) return
     dispatch.current = true
     setBusy(true)
     setError('')
@@ -828,7 +608,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     try {
       const r = await api<{ state?: string }>(base + '/minutes/runs', {
         method: 'POST',
-        body: { ...(mode ? { mode } : {}), ...(hasUnknown ? { confirm_resend: true } : {}) },
+        body: { mode, ...(hasUnknown ? { confirm_resend: true } : {}) },
       })
       if (!r || !['pending', 'queued', 'running'].includes(r.state ?? '')) {
         throw Error('未取得可核对的排队回执。')
@@ -850,879 +630,494 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }
 
-  function openObsidianSettings() {
-    if (onOpenObsidianSettings) {
-      onOpenObsidianSettings()
-    } else {
-      window.location.hash = '#settings/obsidian'
-    }
+  const close = () => setPanel(null)
+  const stale = page?.draft ? page.draft.stale : basisStale
+  const failed = pageState === 'failed' || pageState === 'partial'
+  const retry = !submitting && (failed || hasUnknown || stopped || !!issue || stale)
+  const empty = hasTranscript === false && !showArticle && !page?.run && !items.length && !submitting && !hasUnknown
+  const verify = page?.mode === 'verify'
+  const canReview = !!(page?.run || page?.reading || page?.complete)
+  const statusText = submitting
+    ? showDraft ? verify ? '正在核对原话' : '正在生成新稿'
+      : page?.complete ? '本轮正在整理，展示上一版' : '正在整理'
+    : hasUnknown ? '本次送达未确认'
+    : stopped ? '已停止整理'
+    : paused ? '本次整理因预算暂停'
+    : stale ? '原文已变更'
+    : failed || issue ? '本次整理未完成'
+    : page?.draft?.manual ? '已手动修订'
+    : page?.draft ? '已保存在本机'
+    : page?.complete && !page.transcript_gaps ? '本版完整' : '已保存的核对结果'
+  const ask = (mode: Mode) => {
+    if (!readOnly && !busy && !checking && !submitting && !editing) setPanel(mode)
   }
+  const menu = (canReview || onRiskAudit || (!readOnly && (!hasUnknown || onFeedback))) && <GlassDropdownMenu>
+    <GlassDropdownMenuTrigger asChild>
+      <button type="button" aria-label="更多" className="mac-btn-secondary !h-8 !px-2"><MoreHorizontal size={18} /></button>
+    </GlassDropdownMenuTrigger>
+    <GlassDropdownMenuContent align="end" sideOffset={6}
+      className="border border-[var(--border)] bg-[var(--raised)] shadow-[0_8px_24px_rgba(15,23,42,0.15)]">
+      {!readOnly && !hasUnknown && <GlassDropdownMenuItem disabled={busy || checking || submitting}
+        onSelect={() => ask('draft')}>重新生成…</GlassDropdownMenuItem>}
+      {canReview ? <GlassDropdownMenuItem onSelect={() => setPanel('review')}>查看核对结果</GlassDropdownMenuItem>
+        : !readOnly && !hasUnknown && <GlassDropdownMenuItem disabled={busy || checking || submitting || stale}
+          onSelect={() => ask('verify')}>核对原话…</GlassDropdownMenuItem>}
+      {!readOnly && onFeedback && <GlassDropdownMenuItem onSelect={onFeedback}>调整写法…</GlassDropdownMenuItem>}
+      {onRiskAudit && <GlassDropdownMenuItem onSelect={onRiskAudit}>风险审校</GlassDropdownMenuItem>}
+    </GlassDropdownMenuContent>
+  </GlassDropdownMenu>
 
-  async function publishWithReceipt(opts: {
-    targetMid: string
-    targetRevision: number
-    vaultId: string
-    vaultFolder?: string
-    kinds: string[]
-    receipt: string
-    confirmedHandEdit: boolean
-    existingActionId?: number
-  }) {
-    if (!matchesLatestPage(opts.targetMid, opts.targetRevision)) {
-      setPendingConflict(null)
-      return
+  const notice = <>
+    {error && <div role="alert" className="mt-3 flex flex-wrap gap-2 items-center text-[13px] text-[var(--danger)]">
+      {error}
+      <button className={action} disabled={busy} onClick={refresh}>刷新纪要</button>
+    </div>}
+    {readOnly && !editing && <p role="status" className="mt-3 text-[13px] text-[var(--muted)]">
+      当前为只读状态，仍可查看本机保存的事实和原话。
+    </p>}
+    {page?.transcript_gaps && <p className="mt-3 text-[13px] text-[var(--warning)]">转写有缺失区间。仅覆盖已保存的发言。</p>}
+    {page?.file_state === 'save_failed' && <p role="alert" className="mt-3 text-[13px] text-[var(--warning)]">
+      已存入 Vera，会议目录写入失败。可在「会议文件」中重试。
+    </p>}
+    {page?.file_state === 'external_edit' && <p role="status" className="mt-3 text-[13px] text-[var(--warning)]">
+      会议目录中的副本有外部修改。这里保留 Vera 里的正文。
+    </p>}
+    {page?.file_state === 'unavailable' && <p role="status" className="mt-3 text-[13px] text-[var(--warning)]">
+      未找到原文件，Vera 中的正文仍在。
+    </p>}
+    {page?.file_state === 'outdated' && <p role="status" className="mt-3 text-[13px] text-[var(--muted)]">
+      会议已改名。可在「会议文件」中按新标题另存本机副本。
+    </p>}
+    {progress && <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--panel)] px-4 py-3 text-[13px]">
+      <div>
+        <p className="text-[var(--text)] tabular-nums">
+          {progress.phase && Object.hasOwn(progressLabels, progress.phase)
+            ? progressLabels[progress.phase] : pageState === 'pending' ? '已排队' : '正在准备'}
+          {progress.correcting && ' · 纠错中'}
+          {' · '}{progress.requests} 次请求
+          {progress.started_at != null && ' · 已用 ' + meetingDurationText(Date.now() / 1000 - progress.started_at, true)}
+        </p>
+        <p className="text-[12px] text-[var(--muted)]">停止后保留已完成的部分，已发出的请求仍可能计费。</p>
+      </div>
+      <button type="button" className={action} disabled={busy} onClick={() => void stopGeneration()}>停止整理</button>
+    </div>}
+    {!!page?.draft_pages_done && <p className="mt-2 text-[12.5px] text-[var(--muted)]">已整理 {page.draft_pages_done} 段发言，尚未合成完整纪要。</p>}
+    {retry && (!empty || legacySummary) && <div className="mt-4 rounded-lg bg-[var(--panel)] px-4 py-3 space-y-2 text-[13px] text-[var(--warning)]">
+      {hasUnknown ? <p>上次请求是否已计费无法确认，再次提交可能重复计费。{showDraft ? '当前正文已保留。' : page?.complete ? '下面仍是上次完整版本。' : ''}</p>
+        : stopped ? <p>{showDraft ? '已停止本次整理，正文已保留。' : '本次整理已停止，保留已完成的部分。'}</p>
+        : stale ? <p>{showDraft ? '转写已更新，这是上次保存的内容。请按最新转写重新生成。' : '转写或查证依据已更新；原有纪要仍可在下方查看。'}</p>
+        : showDraft ? <p>{verify ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}</p>
+        : <p>{page?.complete || legacySummary ? '这一轮没有生成新纪要，下面保留上次完整版本。' : '这一轮没有生成完整纪要。'}</p>}
+      {(span || issue?.message) && <p>{span}{issue?.message}</p>}
+      <div className="flex flex-wrap items-center gap-3">
+        {issue?.segment_id ? <button className={link} onClick={() => onLocate(issue.segment_id!, issue.revision)}>
+          查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
+        </button> : onTranscript && <button className={link} onClick={onTranscript}>查看原话</button>}
+        {paused && !readOnly && onBudget && <button className={link} onClick={onBudget}>查看本场预算与用量</button>}
+        {!readOnly && !editing && (!modelUnavailable ? <button type="button" className={action} disabled={busy || checking}
+          onClick={() => ask(verify && (!stale || hasUnknown) ? 'verify' : 'draft')}>
+          {hasUnknown ? verify ? '确认可能重复计费，继续核对' : '确认可能重复计费，重新生成'
+            : verify && !stale ? '继续核对未完成部分' : showDraft ? '重新生成'
+            : page?.mode === 'draft' ? '生成纪要正文' : issue || priorFailed || stopped ? '核对后继续生成' : '生成新版纪要'}
+        </button> : onModelSetup && <button className={action} onClick={onModelSetup}>{setupLabel}</button>)}
+      </div>
+    </div>}
+    {riskCount > 0 && onRiskAudit && !editing && <button className="mt-3 text-[13px] text-[var(--warning)] hover:underline"
+      onClick={onRiskAudit}>风险审校 · {riskCount} 项待处理</button>}
+  </>
+
+  const openEvidence = (id: string, revision?: number) => {
+    close()
+    onLocate(id, revision)
+  }
+  const facts = page && <FactBrowser key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
+    api={api} base={base} meetingId={meetingId} initial={page} readOnly={readOnly}
+    onLocate={showArticle ? openEvidence : onLocate} onChange={refresh} />
+  const articleFacts = page && !basisStale && page.complete ? [
+    ...items, ...(page.reading?.topics.flatMap(t => t.items) ?? []),
+  ] : []
+  const uniqueFacts = [...new Map(articleFacts.map(item => [item.id, item])).values()]
+  const footer = <div className="flex items-center flex-wrap gap-4">
+    {canReview && !showDraft && <button className={link} onClick={() => setPanel('review')}>议题核对</button>}
+    {!readOnly && <button className={link} onClick={() => setPanel('notes')}>个人手记</button>}
+  </div>
+
+  return <section aria-label={showArticle ? '会议纪要' : '纪要工作区'} data-glass-skip="">
+    {showArticle && page ? <MinutesDraft api={api} base={base} native={native} edits={edits}
+      readOnly={readOnly} draft={page.draft} revision={page.draft?.revision ?? page.revision}
+      title={meetingTitle} time={meetingTime} status={statusText}
+      exportDisabled={submitting || checking || !!error || (!page.draft && (!page.complete || basisStale))}
+      facts={uniqueFacts} onLocate={onLocate} onChange={saved} onEditingChange={handleEditing}
+      notice={notice} menu={menu} footer={footer}>
+      {page.reading && !showDraft && <MinutesReading
+        key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
+        reading={page.reading} api={api} base={base} revision={page.revision}
+        readOnly={readOnly || !page.complete || submitting} onLocate={onLocate} onChange={refresh} />}
+    </MinutesDraft> : <>
+      {page && (canReview || items.length > 0 || (submitting && !progress)) && <p role="status" className="text-[13px] text-[var(--muted)]">{statusText}{page.revision > 0 && ' · 第 ' + page.revision + ' 版'}</p>}
+      {notice}
+      {page && !error && !legacySummary && !canReview && !items.length && !submitting && (empty || !retry) && (
+        <div className="mt-6 space-y-3">
+          <p role="status" className="text-[14px] leading-relaxed text-[var(--body-ink)]">
+            {empty ? '本场没有可整理的转写。'
+              : modelUnavailable ? '本场转写已保留。生成纪要前，请先确认文字模型和授权。' : '本场转写已保留，可据此生成纪要。'}
+          </p>
+          {!readOnly && !empty && (modelUnavailable
+            ? onModelSetup && <button className={action} onClick={onModelSetup}>{setupLabel}</button>
+            : <button className={action} disabled={busy || checking} onClick={() => ask('draft')}>生成纪要</button>)}
+        </div>
+      )}
+      {page && legacySummary?.()}
+      {page && (canReview || items.length > 0 || (!page.mode && !empty)) && facts}
+      {page && !readOnly && <div className="mt-4 flex flex-wrap gap-3">
+        {canReview && <button className={link} aria-expanded={panel === 'brief'} onClick={() => setPanel(panel === 'brief' ? null : 'brief')}>个人会议笔记</button>}
+        <button className={link} onClick={() => setPanel('notes')}>个人手记</button>
+        {!canReview && hasTranscript && !retry && !submitting && onTranscript &&
+          <button className={link} onClick={onTranscript}>查看原话</button>}
+        {!canReview && hasTranscript && !riskCount && onRiskAudit &&
+          <button className={link} onClick={onRiskAudit}>风险审校</button>}
+      </div>}
+    </>}
+    {page && (panel === 'draft' || panel === 'verify') && !submitting && !readOnly && !editing &&
+      <ConfirmRun api={api} base={base} key={JSON.stringify([panel, modelRecipient, modelUnavailable, generation, documentVersion, page.state, page.draft?.revision, page.revision])}
+        mode={panel} recipient={modelUnavailable ? undefined : modelRecipient} manual={page.draft?.manual}
+        first={!showArticle && !legacySummary} unknown={hasUnknown} onClose={close} onModelSetup={onModelSetup} onBudget={onBudget}
+        onConfirm={() => { close(); void generate(panel) }} />}
+    {page && panel === 'notes' && !readOnly && <MinutesSheet title="个人手记" wide onClose={close}>
+      <PersonalNotes api={api} base={base} />
+    </MinutesSheet>}
+    {page && panel === 'brief' && !readOnly && !showArticle &&
+      <PersonalBrief key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />}
+    {page && panel === 'brief' && !readOnly && showArticle && <MinutesSheet title="个人会议笔记" wide onClose={close}>
+      <PersonalBrief key={base + ':' + page.revision} api={api} base={base} onLocate={openEvidence} />
+    </MinutesSheet>}
+    {page && panel === 'review' && <MinutesSheet title="核对结果" wide onClose={close}
+      actions={<button className={action} onClick={close}>回到纪要</button>}>
+      {basisStale && <p className="text-[var(--warning)]">转写或查证依据已变更，以下为旧版核对结果。</p>}
+      {showDraft && <p>以下依据来自定稿转写，人工修改的段落需自行确认。更正核对项不会改写正文。</p>}
+      {page.reading && <ReviewTopics reading={page.reading} onLocate={openEvidence} />}
+      <div className="flex flex-wrap gap-3 pt-3 border-t border-[var(--line)]">
+        <button className={link} onClick={() => setPanel('facts')}>全部事实</button>
+        {!readOnly && <button className={link} onClick={() => setPanel('brief')}>个人会议笔记</button>}
+        {!readOnly && !hasUnknown && <button className={link} disabled={busy || checking || submitting || stale}
+          onClick={() => ask('verify')}>重新核对原话…</button>}
+      </div>
+    </MinutesSheet>}
+    {page && panel === 'facts' && <MinutesSheet title="核对全部事实" wide onClose={close}
+      actions={<button className={action} onClick={close}>回到纪要</button>}>
+      {facts}
+    </MinutesSheet>}
+  </section>
+}
+
+function FactBrowser({ api, base, meetingId, initial, readOnly, onLocate, onChange }: {
+  api: LocalApi
+  base: string
+  meetingId: string
+  initial: Page
+  readOnly: boolean
+  onLocate: MinutesProps['onLocate']
+  onChange: () => void
+}) {
+  const [section, setSection] = useState<Section>('focus')
+  const [filter, setFilter] = useState('all')
+  const [role, setRole] = useState('')
+  const [expanded, setExpanded] = useState(false)
+  const [page, setPage] = useState<Page | null>(initial)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [reload, setReload] = useState(0)
+  const preserveError = useRef(false)
+  const first = useRef(true)
+  const seq = useRef(0)
+  const more = useRef<AbortController | null>(null)
+  const query = new URLSearchParams({ section })
+  if (section === 'actions') {
+    query.set('filter', filter)
+    if (role) query.set('role', role)
+  }
+  const path = base + '/minutes?' + query.toString()
+  const previous = useRef(path)
+  useEffect(() => {
+    const ctrl = new AbortController()
+    const id = ++seq.current
+    const fresh = previous.current === path
+    previous.current = path
+    setBusy(false)
+    if (!preserveError.current) setError('')
+    preserveError.current = false
+    if (first.current) first.current = false
+    else {
+      setPage(null)
+      setExpanded(false)
+      void api<Page>(path, fresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
+        .then(next => {
+          if (ctrl.signal.aborted || id !== seq.current) return
+          if (!next.enabled || (next.meeting_id && next.meeting_id !== meetingId)) throw Error('此会议已不可用。')
+          setPage(next)
+        })
+        .catch(e => {
+          if (!ctrl.signal.aborted && id === seq.current) setError(errorMessage(e))
+        })
     }
-    const reqId = opts.existingActionId ?? ++syncActionSeqRef.current
-    ++hydrateSeqRef.current
-    setSyncBusy(true)
-    setSyncBanner(null)
+    return () => {
+      ++seq.current
+      ctrl.abort()
+      more.current?.abort()
+      more.current = null
+    }
+  }, [api, path, reload, meetingId])
+
+  const handleCardChange = useCallback(() => {
+    if (section === 'focus') onChange()
+    else {
+      setReload(n => n + 1)
+      onChange()
+    }
+  }, [onChange, section])
+
+  async function loadMore() {
+    if (!page?.next_cursor || more.current) return
+    const cursor = page.next_cursor
+    const ctrl = new AbortController()
+    more.current = ctrl
+    setBusy(true)
+    setError('')
     try {
-      const published = await api<{ items: ExportArtifact[]; complete?: boolean }>(base + '/exports', {
-        method: 'POST',
-        body: {
-          vault_id: opts.vaultId,
-          mode: 'publish',
-          kinds: opts.kinds,
-          receipt: opts.receipt,
-        },
-      })
-      if (
-        !active.current ||
-        reqId !== syncActionSeqRef.current ||
-        latestPageRef.current.meetingId !== opts.targetMid
-      ) {
-        return
+      const next = await api<Page>(path + '&cursor=' + encodeURIComponent(cursor), { fresh: true, signal: ctrl.signal })
+      if (ctrl.signal.aborted) return
+      if (!next.enabled || next.read_only !== page.read_only || (next.meeting_id && next.meeting_id !== meetingId) ||
+          next.revision !== page.revision || next.run !== page.run || next.basis_digest !== page.basis_digest) {
+        preserveError.current = true
+        setReload(n => n + 1)
+        throw Error('纪要已变化，已重新加载最新内容，未拼接不同版本。')
       }
-      ++hydrateSeqRef.current
-      setPendingConflict(null)
-      const primary = published.items.find(
-        (i) => i.kind === 'minutes' && i.id && ['written', 'unchanged', 'saved'].includes(i.state),
-      )
-      if (primary?.id) {
-        setSyncedArtifact({
-          meetingId: opts.targetMid,
-          revision: primary.source_revision ?? opts.targetRevision,
-          vaultId: opts.vaultId,
-          artifactId: primary.id,
-          path: primary.path ?? '',
-        })
-      }
-      if (published.complete === false || !primary) {
-        setSyncBanner({
-          tone: 'warn',
-          text: '部分文件未写入；已写入的文件不会重复覆盖，请稍后重试。',
-          vaultId: opts.vaultId,
-          artifactId: primary?.id,
-          path: primary?.path,
-        })
-      } else if (opts.confirmedHandEdit || published.items.some((i) => i.edited === true)) {
-        setSyncBanner({
-          tone: 'ok',
-          text: `已保留库内手改原文件，并将新版另存为 ${primary?.path || '新版本'}。`,
-          vaultId: opts.vaultId,
-          artifactId: primary?.id,
-          path: primary?.path,
-        })
-      } else {
-        setSyncBanner({
-          tone: 'ok',
-          text: `已同步到 Obsidian：${primary?.path || opts.vaultFolder || 'Vera'}`,
-          vaultId: opts.vaultId,
-          artifactId: primary?.id,
-          path: primary?.path,
-        })
-      }
+      if (next.next_cursor === cursor) throw Error('纪要已变化，请刷新后查看，未拼接不同版本。')
+      setPage({ ...page, next_cursor: next.next_cursor, items: [...page.items, ...next.items] })
     } catch (e) {
-      if (active.current && reqId === syncActionSeqRef.current) {
-        setPendingConflict(null)
-        setSyncBanner({ tone: 'err', text: errorMessage(e) })
-      }
+      if (!ctrl.signal.aborted) setError(errorMessage(e))
     } finally {
-      if (active.current && reqId === syncActionSeqRef.current) {
-        setSyncBusy(false)
+      if (more.current === ctrl) {
+        more.current = null
+        setBusy(false)
       }
     }
   }
 
-  async function startSyncObsidian() {
-    if (syncBusy || readOnly || !native || !page?.complete) return
-    const targetMid = meetingId
-    const targetRevision = page.revision
-    const reqId = ++syncActionSeqRef.current
-    ++hydrateSeqRef.current
-    setSyncBusy(true)
-    setSyncBanner(null)
-    setPendingConflict(null)
-    try {
-      const idx = await api<VaultListCompat>('/live/v2/vaults', { fresh: true })
-      if (
-        !active.current ||
-        reqId !== syncActionSeqRef.current ||
-        !matchesLatestPage(targetMid, targetRevision)
-      ) {
-        return
+  // A card may unmount while an edit is in flight. Reuse the same draft and
+  // pending flag on return, but never across sections, meetings or revisions.
+  const editorFor = useMemo(() => {
+    const drafts = new Map<string, ReturnType<typeof createMinuteEditor>>()
+    return (id: string) => {
+      let editor = drafts.get(id)
+      if (!editor) {
+        editor = createMinuteEditor()
+        drafts.set(id, editor)
       }
-      const list = idx.vaults ?? idx.items ?? []
-      const vault = list.find((v) => v.enabled && !v.paused) ?? null
-      setConnectedVault(vault)
-      setVaultHydrated(true)
-      if (!vault) {
-        setSyncedArtifact(null)
-        setSyncBanner({
-          tone: 'warn',
-          text: list.length
-            ? '已连接笔记库但尚未启用写入，请先到「设置 → Obsidian」启用。'
-            : '尚未连接 Obsidian 笔记库，请先到「设置 → Obsidian」选择笔记库。',
-          needsSetup: true,
-        })
-        return
-      }
-      const allowed = (vault.outputs ?? []).filter((k) =>
-        ['minutes', 'personal', 'verification', 'note', 'transcript', 'audio'].includes(k),
-      )
-      if (!allowed.includes('minutes')) {
-        setSyncBanner({
-          tone: 'warn', text: '目标库尚未启用会议纪要，请在 Obsidian 设置中勾选后再同步。', needsSetup: true,
-        })
-        return
-      }
-      const kinds = allowed
-      const preview = await api<{ items: ExportArtifact[]; receipt?: string }>(base + '/exports', {
-        method: 'POST',
-        body: { vault_id: vault.id, mode: 'preview', kinds },
-      })
-      if (
-        !active.current ||
-        reqId !== syncActionSeqRef.current ||
-        !matchesLatestPage(targetMid, targetRevision)
-      ) {
-        return
-      }
-      const blockedItem = preview.items.find((i) => i.state === 'blocked')
-      if (blockedItem) {
-        setSyncBanner({
-          tone: 'warn',
-          text: blockedItem.message || '检测到库内同名文件冲突，Vera 已停止写入，未覆盖已有内容。',
-          path: blockedItem.path,
-        })
-        return
-      }
-      const hasPendingWrite = preview.items.some((i) => i.state === 'preview')
-      if (
-        !hasPendingWrite &&
-        preview.items.length > 0 &&
-        preview.items.every((i) => i.state === 'unchanged' || i.state === 'empty')
-      ) {
-        ++hydrateSeqRef.current
-        const unchanged = preview.items.find(
-          (i) => i.kind === 'minutes' && i.state === 'unchanged' && i.id,
-        )
-        if (unchanged?.id) {
-          setSyncedArtifact({
-            meetingId: targetMid,
-            revision: unchanged.source_revision ?? targetRevision,
-            vaultId: vault.id,
-            artifactId: unchanged.id,
-            path: unchanged.path ?? '',
-          })
-          setSyncBanner({
-            tone: 'ok',
-            text: `本版已是最新（${unchanged.path || '已同步'}），无需重复写入。`,
-            vaultId: vault.id,
-            artifactId: unchanged.id,
-            path: unchanged.path,
-          })
-          return
-        }
-        setSyncBanner({ tone: 'warn', text: '当前版本暂无可同步的新内容。' })
-        return
-      }
-      if (!preview.receipt) {
-        setSyncBanner({ tone: 'warn', text: '当前版本暂无可同步的新内容。' })
-        return
-      }
-
-      const editedItems = preview.items.filter(isHandEditedPreviewItem)
-      if (editedItems.length > 0) {
-        setPendingConflict({
-          meetingId: targetMid,
-          revision: targetRevision,
-          vaultId: vault.id,
-          kinds,
-          receipt: preview.receipt,
-          editedPaths: editedItems
-            .map((i) => i.previous_path)
-            .filter((p): p is string => Boolean(p)),
-          targetPaths: editedItems
-            .map((i) => i.path)
-            .filter((p): p is string => Boolean(p)),
-        })
-        return
-      }
-
-      await publishWithReceipt({
-        targetMid,
-        targetRevision,
-        vaultId: vault.id,
-        vaultFolder: vault.folder,
-        kinds,
-        receipt: preview.receipt,
-        confirmedHandEdit: false,
-        existingActionId: reqId,
-      })
-    } catch (e) {
-      if (active.current && reqId === syncActionSeqRef.current) {
-        setSyncBanner({ tone: 'err', text: errorMessage(e) })
-      }
-    } finally {
-      if (active.current && reqId === syncActionSeqRef.current) {
-        setSyncBusy(false)
-      }
+      return editor
     }
-  }
-
-  const currentSynced =
-    syncedArtifact &&
-    syncedArtifact.meetingId === meetingId &&
-    (!connectedVault || syncedArtifact.vaultId === connectedVault.id)
-      ? syncedArtifact
-      : null
-
-  const statusText = showDraft && submitting
-    ? page?.mode === 'verify' ? '正在核对原话' : '正在生成新稿'
-    : showDraft
-    ? page?.draft?.manual ? '已手动修订' : '未经逐条核对'
-    : page?.mode === 'draft' && !page.run && pageState === 'failed'
-    ? '正文未生成'
-    : stopped
-    ? (page?.complete ? '已停止整理，展示上一版' : '已停止整理')
-    : hasUnknown
-    ? '本次送达未确认'
-    : issue || priorFailed
-      ? paused
-        ? '本次整理因预算暂停'
-        : '本次整理未完成'
-      : submitting && (page?.complete || items.length > 0)
-        ? '本轮正在整理，展示上一版'
-        : submitting
-          ? states[pageState] ?? '整理中'
-          : basisStale
-            ? '原文已变更'
-            : page?.complete
-              ? (page.transcript_gaps ? '已整理 · 转写有缺失' : '本版完整')
-              : states[pageState] ?? '覆盖待核'
-
-  const statusTone =
-    hasUnknown || issue || priorFailed || basisStale || page?.transcript_gaps
-      ? 'bg-[var(--warning-bg)] text-[var(--warning)] border-[var(--warning-line)]'
-      : page?.complete && !submitting && !stopped
-        ? 'bg-[var(--success-bg)] text-[var(--success)] border-[var(--success-line)]'
-        : 'bg-[var(--panel)] text-[var(--muted)] border-[var(--line)]'
+  }, [path, page?.run, page?.revision, page?.read_only, readOnly])
+  const items = page?.items ?? []
+  const clipped = section === 'focus' && !expanded
+  const displayItems = useMemo(
+    () => (clipped ? items.slice(0, 2) : items),
+    [clipped, items],
+  )
+  const getFactItemKey = useCallback(
+    (index: number) => displayItems[index]?.id ?? String(index),
+    [displayItems],
+  )
+  const jsdomFallbackViewport =
+    typeof document !== 'undefined' && (document.documentElement?.clientHeight ?? 0) === 0
+      ? 600
+      : undefined
+  const factVirtual = useVirtualWindow({
+    count: displayItems.length,
+    estimateSize: 128,
+    overscan: 6,
+    threshold: 40,
+    measureVariable: true,
+    getItemKey: getFactItemKey,
+    resetKey: `${meetingId}:${section}:${filter}:${role}:${clipped ? 1 : 0}`,
+    viewportHeightOverride: jsdomFallbackViewport,
+  })
 
   const secondaryValue = Object.hasOwn(secondarySections, section) ? section : ''
-
-  return (
-    <section
-      aria-label="纪要工作区"
-      data-glass-skip=""
-      className="mb-5 rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden"
+  const alert = error && <p role="alert" className="text-[13px] text-[var(--warning)]">
+    {error} <button className={link} onClick={() => setReload(n => n + 1)}>刷新纪要</button>
+  </p>
+  if (!page) return alert || <p role="status">正在读取核对结果…</p>
+  return <>
+    {alert}
+    <FactSearch key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />
+    {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
+    <div
+      aria-label="纪要分区"
+      className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2"
     >
-      {/* Header bar */}
-      <div className="px-5 py-3.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <h3 className="text-[15px] font-semibold text-[var(--text)]">会议重点与工作</h3>
-          <span
-            role="status"
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium border ${statusTone}`}
+      <div className="flex flex-wrap items-center gap-1">
+        {Object.entries(primarySections).map(([key, name]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={section === key}
+            onClick={() => {
+              setSection(key as Section)
+            }}
+            className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+              section === key
+                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
+            }`}
           >
-            {statusText}
-            {!showDraft && page && page.revision > 0 ? ' · 第 ' + page.revision + ' 版' : ''}
-          </span>
-        </div>
-
-        {!showDraft && !readOnly && native && page?.complete && (
-          <div className="flex items-center gap-2 shrink-0">
-            {vaultHydrated && !connectedVault ? (
-              <button
-                type="button"
-                className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                onClick={openObsidianSettings}
-              >
-                连接 Obsidian
-              </button>
-            ) : currentSynced && currentSynced.revision === page.revision && !currentSynced.needsReadingUpgrade ? (
-              <button
-                type="button"
-                className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                onClick={() =>
-                  postNative({
-                    action: 'openObsidianArtifact',
-                    vaultId: currentSynced.vaultId,
-                    fileId: currentSynced.artifactId,
-                  })
-                }
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
-                已同步 · 在 Obsidian 打开
-                <ExternalLink className="w-3.5 h-3.5 text-[var(--muted)]" />
-              </button>
-            ) : currentSynced ? (
-              <button
-                type="button"
-                disabled={syncBusy}
-                className="mac-btn-primary !h-[30px] !px-3 text-[12.5px]"
-                onClick={() => void startSyncObsidian()}
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {syncBusy ? '同步中…' : '同步新版到 Obsidian'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={syncBusy}
-                className="mac-btn-primary !h-[30px] !px-3 text-[12.5px]"
-                onClick={() => void startSyncObsidian()}
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {syncBusy ? '同步中…' : '同步到 Obsidian'}
-              </button>
-            )}
-          </div>
-        )}
+            {name}
+          </button>
+        ))}
       </div>
+      <div className="flex items-center gap-2">
+        <select
+          aria-label="更多纪要分区"
+          value={secondaryValue}
+          onChange={(e) => {
+            if (e.target.value) {
+              setSection(e.target.value as Section)
+            }
+          }}
+          className="vera-select !h-[28px] !text-[12px] !min-w-[112px]"
+        >
+          <option value="">更多视角…</option>
+          {Object.entries(secondarySections).map(([key, name]) => (
+            <option key={key} value={key}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
 
-      {progress && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-[var(--line)] text-[12.5px]">
-          <div className="min-w-0">
-            <p className="text-[var(--text)] tabular-nums">
-              {progress.phase && Object.hasOwn(progressLabels, progress.phase)
-                ? progressLabels[progress.phase] : pageState === 'pending' ? '已排队' : '正在准备'}
-              {progress.correcting && ' · 纠错中'}
-              {' · '}{progress.requests} 次请求
-              {progress.started_at != null && ' · 已用 ' + meetingDurationText(Date.now() / 1000 - progress.started_at, true)}
+    {/* Action filters */}
+    {section === 'actions' && (
+      <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--panel)]/45 flex flex-wrap items-center gap-3 text-[12.5px]">
+        <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+          显示
+          <select
+            className="vera-select !h-[28px] !text-[12px]"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            {Object.entries(filters).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+          角色
+          <select
+            className="vera-select !h-[28px] !text-[12px]"
+            value={role}
+            onChange={(e) => setRole(e.target.value)}
+          >
+            <option value="">全部角色</option>
+            {['assigned', 'accepted', 'lead', 'assist'].map((k) => (
+              <option key={k} value={k}>
+                {roleNames[k]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    )}
+
+    {/* Section heading + list */}
+    <div className="px-5 pt-3.5 pb-1 flex items-center justify-between gap-2">
+      <h4 className="font-semibold text-[13.5px] text-[var(--text)]">
+        {sections[section]}{' '}
+        <span className="text-[12px] font-normal text-[var(--muted)] tabular">
+          共 {page.total ?? items.length} 项
+        </span>
+      </h4>
+      {typeof page.coverage?.expected === 'number' && (
+        <LazyDetails
+          className="text-[12px] text-[var(--muted)]"
+          summaryClassName="cursor-pointer hover:text-[var(--text)]"
+          summary="原文覆盖情况"
+        >
+          {() => (
+            <p className="mt-1">
+              共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
+              {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
+              {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
+              {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
             </p>
-            <p className="text-[var(--muted)]">停止后保留已完成的片段，已发出的请求仍可能计费。</p>
-          </div>
-          <button type="button" className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
-            disabled={busy} onClick={() => void stopGeneration()}>停止整理</button>
-        </div>
+          )}
+        </LazyDetails>
       )}
+    </div>
 
-      {/* Inline Hand-Edit Conflict Confirmation Bar (CB-5) */}
-      {pendingConflict &&
-        pendingConflict.meetingId === meetingId &&
-        pendingConflict.revision === page?.revision && (
-        <div
-          role="alert"
-          className="px-5 py-3 border-b border-[var(--line)] bg-[var(--warning-bg)] text-[var(--warning)] flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
-        >
-          <span className="min-w-0 break-all">
-            {pendingConflict.editedPaths.length > 0
-              ? `检测到笔记库中原文件已有手改内容（${pendingConflict.editedPaths.join('、')}），继续同步将保留原文件并另存为新版本${pendingConflict.targetPaths.length > 0 ? `（${pendingConflict.targetPaths.join('、')}）` : ''}。`
-              : `检测到笔记库中已有手改内容，继续同步将保留原文件并另存为新版本${pendingConflict.targetPaths.length > 0 ? `（${pendingConflict.targetPaths.join('、')}）` : ''}。`}
-          </span>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={syncBusy}
-              className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
-              onClick={() => setPendingConflict(null)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={syncBusy}
-              className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
-              onClick={() =>
-                void publishWithReceipt({
-                  targetMid: pendingConflict.meetingId,
-                  targetRevision: pendingConflict.revision,
-                  vaultId: pendingConflict.vaultId,
-                  vaultFolder: connectedVault?.folder,
-                  kinds: pendingConflict.kinds,
-                  receipt: pendingConflict.receipt,
-                  confirmedHandEdit: true,
-                })
-              }
-            >
-              确认另存新版
-            </button>
-          </div>
-        </div>
+    <div
+      ref={factVirtual.scrollRef}
+      className={
+        displayItems.length > 40
+          ? 'divide-y divide-[var(--line)] max-h-[68vh] overflow-y-auto vera-scroll'
+          : 'divide-y divide-[var(--line)]'
+      }
+    >
+      {!items.length && (
+        <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
+          {page.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
+        </p>
       )}
-
-      {/* Sync feedback banner */}
-      {syncBanner && (
-        <div
-          role={syncBanner.tone === 'err' ? 'alert' : 'status'}
-          className={`px-5 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2.5 text-[12.5px] ${
-            syncBanner.tone === 'err'
-              ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
-              : syncBanner.tone === 'warn'
-                ? 'bg-[var(--warning-bg)] text-[var(--warning)]'
-                : 'bg-[var(--success-bg)] text-[var(--success)]'
-          }`}
-        >
-          <span className="min-w-0 break-all">{syncBanner.text}</span>
-          <div className="flex items-center gap-2 shrink-0">
-            {syncBanner.needsSetup && (
-              <button
-                type="button"
-                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                onClick={openObsidianSettings}
-              >
-                前往 Obsidian 设置
-              </button>
-            )}
-            {syncBanner.vaultId && syncBanner.artifactId && (
-              <button
-                type="button"
-                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                onClick={() =>
-                  postNative({
-                    action: 'openObsidianArtifact',
-                    vaultId: syncBanner.vaultId,
-                    fileId: syncBanner.artifactId,
-                  })
-                }
-              >
-                在 Obsidian 打开
-              </button>
-            )}
-          </div>
-        </div>
+      {factVirtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="!border-0" style={{ height: factVirtual.paddingTop }} />
       )}
+      {displayItems.slice(factVirtual.startIndex, factVirtual.endIndex).map((f) => (
+        <div key={f.id} ref={factVirtual.getItemRef(f.id)}>
+          <MinuteCard
+            compact={clipped}
+            editor={editorFor(f.id)}
+            readOnly={readOnly || !!page.read_only}
+            fact={f}
+            revision={page.revision}
+            api={api}
+            base={base}
+            onLocate={onLocate}
+            onChange={handleCardChange}
+          />
+        </div>
+      ))}
+      {factVirtual.paddingBottom > 0 && (
+        <div aria-hidden="true" style={{ height: factVirtual.paddingBottom }} />
+      )}
+    </div>
 
-      {error && (
-        <div
-          role="alert"
-          className="px-5 py-3 border-b border-[var(--line)] bg-[var(--danger-bg)] text-[var(--danger)] flex flex-wrap items-center justify-between gap-2 text-[13px]"
-        >
-          <span>{error}</span>
+    {(clipped && items.length > 2) || page.next_cursor ? (
+      <div className="px-5 py-3 border-t border-[var(--line)]">
+        {clipped && items.length > 2 ? (
           <button
             type="button"
-            className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-            onClick={() => {
-              forceFreshNextRef.current = true
-              setReload((n) => n + 1)
-            }}
+            className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
+            onClick={() => setExpanded(true)}
           >
-            刷新纪要
+            展开其余 {items.length - 2} 项重点
           </button>
-        </div>
-      )}
-
-      {page && (
-        <>
-          {page.draft && !showDraft && (
-            <button className="m-3 mac-btn-secondary !h-7" onClick={() => {
-              setShowFacts(false)
-              setShowReview(false)
-              setSection('focus')
-            }}>返回纪要正文</button>
-          )}
-          {showDraft && page.draft && <>
-            <MinutesDraft key={base} api={api} base={base} draft={page.draft} native={native}
-              readOnly={readOnly} onChange={() => { handleCardChange(); onDraftSaved?.() }} onSettings={openObsidianSettings} />
-            <div className="px-5 py-3 border-t border-[var(--line)] text-[13px] space-y-2 text-[var(--body-ink)]">
-              {page.transcript_gaps && <p className="text-[var(--warning)]">转写有缺失，仅覆盖已保存的发言。</p>}
-              {hasUnknown ? <p>上次送达未确认，再次请求可能重复计费。当前正文已保留。</p>
-                : stopped ? <p>已停止本次整理，正文已保留。</p>
-                : pageState === 'failed' && <p role="status" className="text-[var(--warning)]">
-                  {page.mode === 'verify' ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}
-                  {issue?.code !== 'minutes_incomplete_slice' && issue?.message}
-                </p>}
-              <div className="flex items-center flex-wrap gap-3 text-[var(--accent-ink)]">
-                {issue?.segment_id ? <button onClick={() => onLocate(issue.segment_id!, issue.revision)}>
-                  查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
-                </button> : onTranscript && <button onClick={onTranscript}>查看原话</button>}
-                {page.run && <button onClick={() => setShowReview(true)}>查看核对结果{basisStale ? '（旧版）' : ''}</button>}
-                {!readOnly && !modelUnavailable && !submitting && (hasUnknown ?
-                  <button disabled={busy || checking} onClick={() => void generate()}>确认可能重复计费，继续{page.mode === 'verify' ? '核对' : '生成'}</button>
-                  : <>
-                    <button disabled={busy || checking} onClick={() => void generate('verify')}>
-                      {page.mode === 'verify' && (pageState === 'failed' || stopped) ? '继续核对未完成部分' : '逐条核对原话'}
-                    </button>
-                    <button disabled={busy || checking} onClick={() => void generate('draft')}>重新生成正文</button>
-                  </>)}
-              </div>
-              {!readOnly && !submitting && <p className="text-[12px] text-[var(--muted)]">
-                {modelUnavailable ? '继续生成或核对前，请先配置文字模型并确认本场授权。' : '逐条核对会使用本场已授权的文字模型，可能产生额外费用。核对结果单独保存。'}
-              </p>}
-            </div>
-          </>}
-          {!!page.draft_parts?.length && <details className="px-5 py-3 text-[13px]">
-            <summary className="cursor-pointer">查看已整理的 {page.draft_parts.length} 段 · 后续发言可能改变结论</summary>
-            {page.draft_parts.map(part => <p className="mt-3 whitespace-pre-wrap break-words" key={part.index}>第 {part.index} 段{'\n'}{part.markdown}</p>)}
-          </details>}
-          {!showDraft && (readOnly ||
-            stopped ||
-            page.transcript_gaps ||
-            (page.complete &&
-              page.file_state &&
-              !['saved', 'written', 'ready'].includes(page.file_state)) ||
-            issue ||
-            priorFailed ||
-            (!page.complete && !progress) ||
-            hasUnknown ||
-            basisStale) && (
-            <div className="px-5 py-3.5 border-b border-[var(--line)] bg-[var(--panel)]/55 space-y-2 text-[13px]">
-              {readOnly && (
-                <p role="status" className="text-[var(--body-ink)]">
-                  整理功能已关闭。仍可查看本机保存的事实和原话，不会发起新的生成或修改。
-                </p>
-              )}
-              {page.transcript_gaps && (
-                <p role="status" className="text-[var(--warning)]">
-                  转写有缺失区间。以下结论仅覆盖已取得的定稿原话。
-                </p>
-              )}
-              {page.complete &&
-                page.file_state &&
-                !['saved', 'written', 'ready'].includes(page.file_state) && (
-                  <p role="status" className="text-[var(--muted)]">
-                    纪要可在本机查看，但 03 纪要文件尚未确认保存。
-                  </p>
-                )}
-              {(issue || priorFailed || !page.complete || hasUnknown || basisStale || stopped) && (
-                <div className="space-y-2">
-                  {issue && (
-                    <p role="status" className="text-[var(--body-ink)]">
-                      <strong className="text-[var(--text)]">
-                        {page.complete
-                          ? '这一轮没有生成新纪要，下面保留上次完整版本。'
-                          : '这一轮没有生成完整纪要。'}
-                      </strong>{' '}
-                      {span}
-                      {issue.message || (paused ? '本场费用门槛暂未满足。' : '部分原话尚未核对完。')}
-                      {paused && !readOnly
-                        ? ' 可在「本场生成预算与用量」核对上限、费率及预留；保存不会自行重跑。'
-                        : ''}
-                    </p>
-                  )}
-                  {hasUnknown ? (
-                    <p className="text-[var(--warning)]">
-                      上次请求是否已计费无法确认，再次生成可能重复计费。
-                      {page.complete || items.length > 0 ? ' 下面仍是上次完整版本。' : ''}
-                    </p>
-                  ) : (
-                    !issue && !stopped && !progress && (
-                      <p className="text-[var(--body-ink)]">
-                        {page.mode === 'draft' && !page.run && pageState === 'failed'
-                          ? '正文暂未生成。可以先查看已保存的发言。'
-                          : priorFailed
-                          ? '这一轮没有生成新纪要，下面保留上次完整版本。'
-                          : submitting
-                            ? '正在整理本场发言，完成前不作为完整纪要。'
-                            : basisStale
-                              ? '转写或查证依据已更新；原有纪要仍可在下方查看。'
-                              : '本场尚无已核对的完整新纪要；原有纪要仍可在下方查看。'}
-                      </p>
-                    )
-                  )}
-                  {issue?.segment_id ? <button className="mac-btn-secondary !h-[30px] mr-2" onClick={() => onLocate(issue.segment_id!, issue.revision)}>
-                    查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
-                  </button> : !page.run && onTranscript && <button className="mac-btn-secondary !h-[30px] mr-2" onClick={onTranscript}>查看原话</button>}
-                  {!readOnly && !modelUnavailable && !progress && (
-                    <button
-                      type="button"
-                      className="mac-btn-primary !h-[30px] !px-3 text-[12.5px]"
-                      disabled={busy || submitting || checking}
-                      onClick={() => void generate()}
-                    >
-                      {hasUnknown
-                        ? '确认可能重复计费，重新生成'
-                        : page.mode === 'draft' ? '生成纪要正文'
-                        : issue || priorFailed || stopped
-                          ? '核对后继续生成'
-                          : '生成新版纪要'}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {showDraft || (page.mode === 'draft' && !page.run && !showFacts && section === 'focus') ? null : showReading && page.reading ? (
-            <MinutesReading
-              key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
-              reading={page.reading}
-              title={page.title}
-              api={api}
-              base={base}
-              vault={canUseObsidian ? connectedVault : null}
-              revision={page.revision}
-              readOnly={readOnly || !page.complete || submitting || syncBusy}
-              onLocate={onLocate}
-              onChange={handleCardChange}
-              onDetails={(target) => {
-                setShowFacts(true)
-                setSection(target)
-                setExtra(null)
-              }}
-            />
-          ) : (
-            <>
-          {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
-          <div
-            aria-label="纪要分区"
-            className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2"
-          >
-            <div className="flex flex-wrap items-center gap-1">
-              {showFacts && (
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-                  onClick={() => {
-                    setShowFacts(false)
-                    setSection('focus')
-                    setExtra(null)
-                  }}
-                >
-                  返回一页纪要
-                </button>
-              )}
-              {Object.entries(primarySections).map(([key, name]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={section === key}
-                  onClick={() => {
-                    setSection(key as Section)
-                    setExtra(null)
-                  }}
-                  className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                    section === key
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                      : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
-                  }`}
-                >
-                  {name}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="更多纪要分区"
-                value={secondaryValue}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setSection(e.target.value as Section)
-                    setExtra(null)
-                  }
-                }}
-                className="vera-select !h-[28px] !text-[12px] !min-w-[112px]"
-              >
-                <option value="">更多视角…</option>
-                {Object.entries(secondarySections).map(([key, name]) => (
-                  <option key={key} value={key}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Action filters */}
-          {section === 'actions' && (
-            <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--panel)]/45 flex flex-wrap items-center gap-3 text-[12.5px]">
-              <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
-                显示
-                <select
-                  className="vera-select !h-[28px] !text-[12px]"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                >
-                  {Object.entries(filters).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
-                角色
-                <select
-                  className="vera-select !h-[28px] !text-[12px]"
-                  value={role}
-                  onChange={(e) => setRole(e.target.value)}
-                >
-                  <option value="">全部角色</option>
-                  {['assigned', 'accepted', 'lead', 'assist'].map((k) => (
-                    <option key={k} value={k}>
-                      {roleNames[k]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          )}
-
-          {/* Section heading + list */}
-          <div className="px-5 pt-3.5 pb-1 flex items-center justify-between gap-2">
-            <h4 className="font-semibold text-[13.5px] text-[var(--text)]">
-              {sections[section]}{' '}
-              <span className="text-[12px] font-normal text-[var(--muted)] tabular">
-                共 {page.total ?? items.length} 项
-              </span>
-            </h4>
-            {typeof page.coverage?.expected === 'number' && (
-              <LazyDetails
-                className="text-[12px] text-[var(--muted)]"
-                summaryClassName="cursor-pointer hover:text-[var(--text)]"
-                summary="原文覆盖情况"
-              >
-                {() => (
-                  <p className="mt-1">
-                    共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
-                    {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
-                    {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
-                    {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
-                  </p>
-                )}
-              </LazyDetails>
-            )}
-          </div>
-
-          <div
-            ref={factVirtual.scrollRef}
-            className={
-              displayItems.length > 40
-                ? 'divide-y divide-[var(--line)] max-h-[68vh] overflow-y-auto vera-scroll'
-                : 'divide-y divide-[var(--line)]'
-            }
-          >
-            {!items.length && (
-              <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
-                {page.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
-              </p>
-            )}
-            {factVirtual.paddingTop > 0 && (
-              <div aria-hidden="true" className="!border-0" style={{ height: factVirtual.paddingTop }} />
-            )}
-            {displayItems.slice(factVirtual.startIndex, factVirtual.endIndex).map((f) => (
-              <div key={f.id} ref={factVirtual.getItemRef(f.id)}>
-                <MinuteCard
-                  compact={clipped}
-                  editor={editorFor(f.id)}
-                  readOnly={readOnly}
-                  fact={f}
-                  revision={page.revision}
-                  api={api}
-                  base={base}
-                  onLocate={onLocate}
-                  onChange={handleCardChange}
-                />
-              </div>
-            ))}
-            {factVirtual.paddingBottom > 0 && (
-              <div aria-hidden="true" style={{ height: factVirtual.paddingBottom }} />
-            )}
-          </div>
-
-          {(clipped && items.length > 2) || page.next_cursor ? (
-            <div className="px-5 py-3 border-t border-[var(--line)]">
-              {clipped && items.length > 2 ? (
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                  onClick={() => setExpanded(true)}
-                >
-                  展开其余 {items.length - 2} 项重点
-                </button>
-              ) : (
-                page.next_cursor && (
-                  <button
-                    type="button"
-                    className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                    disabled={busy}
-                    onClick={loadMore}
-                  >
-                    加载更多{sections[section]}
-                  </button>
-                )
-              )}
-            </div>
-          ) : null}
-
-            </>
-          )}
-
-          {/* Footer toolbar + collapsed advanced disclosures */}
-          <div className="px-5 py-3 border-t border-[var(--line)] bg-[var(--panel)]/45 space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {!readOnly && (
-                <>
-                  <button
-                    type="button"
-                    aria-expanded={extra === 'brief'}
-                    onClick={() => setExtra(extra === 'brief' ? null : 'brief')}
-                    className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                      extra === 'brief' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
-                    }`}
-                  >
-                    个人会议笔记
-                  </button>
-                  <button
-                    type="button"
-                    aria-expanded={extra === 'notes'}
-                    onClick={() => setExtra(extra === 'notes' ? null : 'notes')}
-                    className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                      extra === 'notes' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
-                    }`}
-                  >
-                    个人手记
-                  </button>
-                </>
-              )}
-              <FactSearch key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />
-              {!readOnly && <MinutesBudget api={api} base={base} />}
-              {!readOnly && native && (
-                <button
-                  type="button"
-                  aria-expanded={extra === 'vault'}
-                  onClick={() => setExtra(extra === 'vault' ? null : 'vault')}
-                  className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                    extra === 'vault' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
-                  }`}
-                >
-                  导出回执与跨会关联
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                      extra === 'vault' ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-              )}
-            </div>
-
-            {!readOnly && extra === 'brief' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <PersonalBrief
-                  key={base + ':' + page.revision}
-                  api={api}
-                  base={base}
-                  onLocate={onLocate}
-                />
-              </div>
-            )}
-            {!readOnly && extra === 'notes' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <PersonalNotes api={api} base={base} />
-              </div>
-            )}
-            {!readOnly && native && extra === 'vault' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <VaultMeetingTools api={api} meetingId={meetingId} />
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </section>
-  )
-})
+        ) : (
+          page.next_cursor && (
+            <button
+              type="button"
+              className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
+              disabled={busy}
+              onClick={loadMore}
+            >
+              加载更多{sections[section]}
+            </button>
+          )
+        )}
+      </div>
+    ) : null}
+  </>
+}
 
 const FactSearch = memo(function FactSearch({
   api,
@@ -3083,7 +2478,7 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
   return (
     <div className="space-y-2.5 text-[13px]">
       <p className="text-[12px] text-[var(--muted)]">
-        这是你写的手记，默认不导出，也不计入会议原话。
+        手记单独保存在 Vera，不计入会议原话，也不随纪要写入笔记库。
       </p>
       <PersonalNotesList
         entries={preparedNotes}

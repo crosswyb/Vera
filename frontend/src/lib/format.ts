@@ -634,6 +634,20 @@ export function meetingModelActionAllowed(meeting: MeetingRecord, capabilities?:
     recipient && !grant.model_recipient_changed && grant.model_recipient === recipient)
 }
 
+// A legacy result stays on its existing reader until this meeting actually uses minutes.
+export function usesMinutesDocument(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
+  const summary = meeting.summary
+  if (summary?.document_revision || summary?.minutes_v2_revision) return true
+  return !!capabilities?.minutes_v2 && (!!summary?.minutes_v2_requested || !summary?.has_result)
+}
+
+// A first upgrade can fail while a legacy file remains readable. Older
+// reviewed meetings may also expose facts without an inline reading.
+export function hasStandaloneMinutes(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
+  return usesMinutesDocument(meeting, capabilities) &&
+    (!!meeting.summary?.document_revision || (!meeting.summary?.minutes_v2_revision && !meeting.summary?.has_result))
+}
+
 // Both the summary tab and the file card must use the live, scoped receipt.
 export function summaryPresentation(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
   const state = meeting.summary?.state || meeting.summary_state

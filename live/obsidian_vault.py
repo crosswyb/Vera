@@ -1,6 +1,7 @@
 """Owner-scoped, opt-in vault grants and immutable local artifacts. No cloud client."""
 
 import collections
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import json
@@ -104,6 +105,40 @@ def directory_list(values):
     return list(dict.fromkeys(values))
 
 
+def sync_location(vault):
+    # Obsidian Sync and third-party sync software cannot be inferred reliably.
+    # A user's explicit shared flag can further restrict these known locations.
+    parts = tuple(s.casefold() for s in Path(vault.get("root", "")).parts)
+    return any(
+        part == "library" and child in {"cloudstorage", "mobile documents"}
+        for part, child in zip(parts, parts[1:])
+    ) or any(
+        part in {"dropbox", "onedrive", "google drive"} or part.startswith("onedrive - ")
+        for part in parts
+    )
+
+
+def private_vault(vault):
+    return not vault.get("shared") and not sync_location(vault)
+
+
+def independent_transcript(vault):
+    # Before the attachment switch existed, transcript in outputs always
+    # represented an independent grant. Ambiguous newer records fail closed.
+    return ("transcript" in vault.get("outputs", ())
+            and vault.get("independent_transcript", not vault.get("document_transcript")) is True)
+
+
+def artifact_allowed(v, record):
+    kind = record["kind"]
+    if not v["enabled"] or v["paused"] or kind not in v["outputs"]:
+        return False
+    if record.get("draft") or record.get("document_token"):
+        return (private_vault(v) and "minutes" in v["outputs"]
+                and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript") is True)))
+    return kind != "transcript" or independent_transcript(v)
+
+
 def public(vault):
     keys = (
         "id",
@@ -127,6 +162,10 @@ def public(vault):
     )
     return {
         **{k: vault[k] for k in keys if k in vault},
+        "document_auto": vault.get("document_auto", False),
+        "document_transcript": vault.get("document_transcript", False),
+        "independent_transcript": independent_transcript(vault),
+        "sync_location": sync_location(vault),
         "template_layout": vault.get("template_layout", {}),
         "saved_templates": [
             {"id": key, "name": t["name"]}
@@ -659,6 +698,10 @@ class VaultService:
                 "epoch": 1,
                 "enabled": False,
                 "auto": False,
+                "document_auto": False,
+                "document_auto_since": None,
+                "document_transcript": False,
+                "independent_transcript": False,
                 "paused": False,
                 "shared": False,
                 "outputs": [],
@@ -760,10 +803,14 @@ class VaultService:
         return result
 
     def _configure(self, principal, vid, value, *, disconnect=False):
+        from live.obsidian_retry import KIND as RETRY
+
         allowed = {
             "expected_epoch",
             "enabled",
             "auto",
+            "document_auto",
+            "document_transcript",
             "paused",
             "shared",
             "outputs",
@@ -807,6 +854,7 @@ class VaultService:
                     KNOW,
                     EXCLUDE,
                     PREVIEW,
+                    RETRY,
                     "wb_obsidian_counter",
                 ):
                     db.execute(
@@ -818,8 +866,12 @@ class VaultService:
                     "disconnected": True,
                     "message": "已断开，库内现有文件与第三方副本不受影响。",
                 }
+            v.setdefault("document_auto", False)
+            v.setdefault("document_transcript", False)
+            v.setdefault("independent_transcript", independent_transcript(v))
             old = dict(v)
-            for key in ("enabled", "auto", "paused", "shared", "quotes"):
+            for key in ("enabled", "auto", "paused", "shared", "quotes",
+                        "document_auto", "document_transcript"):
                 if key in value:
                     require(type(value[key]) is bool, "开关格式无效", 400)
                     v[key] = value[key]
@@ -827,6 +879,21 @@ class VaultService:
                 v["auto"] = False
             if "outputs" in value:
                 v["outputs"] = subset(value["outputs"], OUTPUTS)
+            if not v["enabled"] or "minutes" not in v["outputs"] or not private_vault(v):
+                require(not value.get("document_auto") and not value.get("document_transcript"),
+                        "请先为本机私人库启用纪要正文。", 403)
+                if v.get("document_auto") or v.get("document_transcript"):
+                    v.update(document_auto=False, document_transcript=False)
+            if "transcript" not in v["outputs"]:
+                require(not value.get("document_transcript"), "请单独授权完整转写。", 403)
+                if v.get("document_transcript"):
+                    v["document_transcript"] = False
+                v["independent_transcript"] = False
+            elif old["document_transcript"] and not v["document_transcript"]:
+                if not old["independent_transcript"]:
+                    v["outputs"] = [k for k in v["outputs"] if k != "transcript"]
+            elif "transcript" not in old["outputs"]:
+                v["independent_transcript"] = not v["document_transcript"]
             if "purposes" in value:
                 v["purposes"] = subset(value["purposes"], USE)
             if "folder" in value:
@@ -888,6 +955,8 @@ class VaultService:
             if v["enabled"] and changed & {
                 "enabled",
                 "auto",
+                "document_auto",
+                "document_transcript",
                 "outputs",
                 "quotes",
                 "folder",
@@ -902,39 +971,118 @@ class VaultService:
                 )
             if v["auto"]:
                 require(
-                    v["enabled"] and bool(v["outputs"]) and not v["shared"],
+                    v["enabled"] and bool(v["outputs"]) and private_vault(v),
                     "共享库未验证多设备写入，仅支持手动发布；自动写需启用指定输出。",
                     409,
                 )
+                # Adding a transcript to the new document flow cannot enlarge
+                # a pre-existing automatic grant for verified minutes.
+                if {"document_auto", "document_transcript"} & value.keys():
+                    allowed = old.get("auto_outputs", old["outputs"]) if old["auto"] else ()
+                    v["auto_outputs"] = [k for k in v["outputs"] if k in allowed]
+                elif changed & {"auto", "outputs"}:
+                    v["auto_outputs"] = [k for k in v["outputs"]
+                                         if k != "transcript" or not v.get("document_transcript")
+                                         or k in old.get("auto_outputs", old["outputs"])]
             if not old["auto"] and v["auto"]:
                 v["auto_since"] = time.time()
+            if v.get("document_auto"):
+                require(
+                    not any(other["id"] != vid and other.get("document_auto")
+                            for other in scoped(db, GRANT, principal)),
+                    "已有其他笔记库自动存入正文，请先关闭原库的自动存入。", 409,
+                )
+                if (changed & {"document_auto", "paused"}
+                        or old["folders"].get("minutes", old["folder"]) != v["folders"].get("minutes", v["folder"])):
+                    require(v["paused"] or value.get("ack_local_visibility") is True,
+                            "请确认自动存入新会议的目标及内容。", 400)
+                    v["document_auto_since"] = time.time()
+            else:
+                v["document_auto_since"] = None
+            if ("document_transcript" in changed or
+                    old["folders"].get("transcript", old["folder"]) != v["folders"].get("transcript", v["folder"])):
+                v["document_transcript_since"] = time.time() if v["document_transcript"] else None
             if "match_folders" in changed:
                 db.execute(
                     "DELETE FROM records WHERE kind=? AND json_extract(data,'$.vault_id')=?",
                     (REL, vid),
                 )
             v["epoch"] += 1
+            db.execute(
+                "DELETE FROM records WHERE json_extract(data,'$.vault_id')=? AND "
+                "((kind=? AND json_extract(data,'$.draft_revision') IS NOT NULL) OR "
+                "(kind=? AND json_extract(data,'$.item')='draft'))",
+                (vid, PREVIEW, RETRY),
+            )
             self.store._put(db, GRANT, vid, v)
             return public(v)
+
+    def after_document(self, principal, mid):
+        """Publish a newly generated document only under a separate, prospective grant."""
+        from live.minutes_service import read_draft, select_meeting
+
+        with self.store.read_transaction(fenced=True) as db:
+            m = select_meeting(self.wb, db, principal, mid, True)
+            targets = [v for v in scoped(db, GRANT, principal) if v.get("document_auto")]
+            if len(targets) != 1:
+                return []
+            v = targets[0]
+            if not self._document_auto_allowed(m, v):
+                return []
+            draft = read_draft(self.wb, db, m, principal["id"])
+            if not draft or draft["manual"] or draft["stale"]:
+                return []
+        kinds = ["minutes"]
+        if self._document_transcript_allowed(m, v):
+            kinds.append("transcript")
+        try:
+            return [self.export(
+                principal, mid, {"vault_id": v["id"], "mode": "publish", "kinds": kinds,
+                                 "draft_revision": draft["revision"]},
+                automatic=True, epoch=v["epoch"],
+            )]
+        except (LiveError, OSError):
+            return [{"state": "blocked", "vault_id": v["id"]}]
+
+    @staticmethod
+    def _document_auto_allowed(m, v):
+        return (v.get("document_auto") is True and v.get("document_auto_since") is not None
+                and v["enabled"] and not v["paused"] and private_vault(v)
+                and "minutes" in v["outputs"] and m["state"] == "ended"
+                and m["created_at"] >= v["document_auto_since"])
+
+    @staticmethod
+    def _document_transcript_allowed(m, v):
+        return (v.get("document_transcript") is True and "transcript" in v["outputs"]
+                and v.get("document_transcript_since") is not None
+                and m["created_at"] >= v["document_transcript_since"])
+
+    @staticmethod
+    def _has_draft(db, p, mid):
+        from live.minutes_document import has_document
+
+        return has_document(db, {"project_id": p["project_id"], "id": mid}, p["id"])
 
     def after_minutes(self, principal, mid):
         with self.store.read_transaction(fenced=True) as db:
             self.owner(db, principal)
             m = self.wb._meeting(db, principal, mid)
+            has_draft = self._has_draft(db, principal, mid)
             vs = [
                 v
                 for v in scoped(db, GRANT, principal)
                 if v["auto"]
                 and v["enabled"]
                 and not v["paused"]
-                and not v["shared"]
+                and private_vault(v)
                 and v["auto_since"] is not None
                 and m["created_at"] >= v["auto_since"]
             ]
         results = []
         for v in vs:
             try:
-                kinds = [k for k in AUTO_OUTPUTS if k in v["outputs"]]
+                kinds = [k for k in AUTO_OUTPUTS if k in v.get("auto_outputs", v["outputs"])
+                         and not (has_draft and k in ("minutes", "transcript"))]
                 if kinds:
                     results.append(
                         self.export(
@@ -945,7 +1093,7 @@ class VaultService:
                         )
                     )
                 if (
-                    "knowledge" in v["outputs"]
+                    "knowledge" in v.get("auto_outputs", v["outputs"])
                     and "auto" in v.get("knowledge_modes", {}).values()
                 ):
                     from live.obsidian_knowledge import Knowledge
@@ -1008,6 +1156,8 @@ class VaultService:
         # No reading, changing or deleting the user's vault files here.
 
     def exclude(self, principal, mid, vid, value):
+        from live.obsidian_retry import KIND as RETRY
+
         with self.store.transaction() as db:
             self.wb._meeting(db, principal, mid)
             v = self.grant(db, principal, vid)
@@ -1019,6 +1169,11 @@ class VaultService:
             if bool(previous and json.loads(previous[0]).get("excluded")) != value:
                 v["epoch"] += 1
                 self.store._put(db, GRANT, vid, v)
+            if value:
+                db.execute(
+                    "DELETE FROM records WHERE kind IN (?,?) AND json_extract(data,'$.vault_id')=? "
+                    "AND json_extract(data,'$.meeting_id')=?", (PREVIEW, RETRY, vid, mid),
+                )
             self.store._put(
                 db,
                 EXCLUDE,
@@ -1039,7 +1194,7 @@ class VaultService:
         self.index_monitor.refresh_registrations()
         return {"excluded": value}
 
-    def _scope(self, db, principal, mid, vid, kind, automatic):
+    def _scope(self, db, principal, mid, vid, kind, automatic, *, document=False):
         m = self.wb._meeting(db, principal, mid)
         v = self.grant(db, principal, vid)
         require(
@@ -1055,10 +1210,21 @@ class VaultService:
             (EXCLUDE, opaque(vid, mid)),
         ).fetchone()
         require(not row or not json.loads(row[0])["excluded"], "本场已排除", 403)
-        if automatic:
+        if document:
+            require(private_vault(v) and "minutes" in v["outputs"]
+                    and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript"))),
+                    "正文仅限私人库，完整转写需单独授权。", 403)
+            if automatic:
+                require(self._document_auto_allowed(m, v)
+                        and (kind == "minutes" or self._document_transcript_allowed(m, v)),
+                        "本场不在自动存入范围内。", 403)
+        elif kind == "transcript":
+            require(independent_transcript(v), "未单独授权导出完整转写。", 403)
+        if automatic and not document:
             require(
                 v["auto"]
-                and not v["shared"]
+                and private_vault(v)
+                and kind in v.get("auto_outputs", v["outputs"])
                 and v["auto_since"] is not None
                 and m["created_at"] >= v["auto_since"],
                 "本场不在自动写入范围内",
@@ -1114,7 +1280,7 @@ class VaultService:
         raise LiveError("不支持的内容类别", 400)
 
     def _project_minutes(self, principal, mid, v=None):
-        if v and v.get("shared"):
+        if v and not private_vault(v):
             try:
                 return self.minutes(principal, mid, include_local_speakers=False)
             except TypeError:
@@ -1122,21 +1288,43 @@ class VaultService:
         return self.minutes(principal, mid)
 
     def _current(self, p, mid, kind, item, v=None):
-        if kind == "minutes" and item == "draft":
-            from live.minutes_service import read_draft, select_meeting
+        if kind in ("minutes", "transcript") and item == "draft":
+            from live.minutes_service import read_draft, select_meeting, transcript_digest
             from live.transcript_reading_archive import _coverage_incomplete
-            require(v and not v.get("shared") and self.wb.capabilities.get("minutes_v2"),
-                    "纪要正文仅可手动写入私人库。", 403)
+
+            require(v and private_vault(v) and self.wb.capabilities.get("minutes_v2"),
+                    "纪要正文仅可写入本机私人库。", 403)
             with self.store.read_transaction(fenced=True) as db:
                 m = select_meeting(self.wb, db, p, mid, True)
                 draft = read_draft(self.wb, db, m, p["id"])
                 require(draft and not draft["stale"], "没有可导出的当前正文。", 409)
-                return {"title": m["title"], "revision": draft["revision"], "draft": draft["markdown"],
-                        "transcript_gaps": bool(_coverage_incomplete(m)), "complete": True, "sections": {}}
+                gaps = bool(_coverage_incomplete(m))
+                # Receiving a suggestion increments the edit lock without changing the current body.
+                token = opaque(m["title"], draft["markdown"], transcript_digest(self.wb, db, m),
+                               gaps, draft["manual"])
+                note = (self._special(p, mid, kind) if kind == "transcript" else {
+                    "title": m["title"], "revision": draft["revision"], "draft": draft["markdown"],
+                    "transcript_gaps": gaps, "complete": True, "sections": {},
+                })
+                return {**note, "document_token": token, "document_manual": draft["manual"],
+                        "draft_revision": draft["revision"]}
+        if kind == "minutes":
+            with self.store.read_transaction(fenced=True) as db:
+                require(not self._has_draft(db, p, mid), "请预览当前纪要正文，核对结果不会另存。", 409)
         return (
             self._special(p, mid, kind, item)
             if kind in ("note", "transcript")
             else self._project_minutes(p, mid, v)
+        )
+
+    @staticmethod
+    def _require_current(current, note, automatic):
+        require(
+            current.get("complete") is True and current.get("revision") == note.get("revision")
+            and current.get("draft_revision") == note.get("draft_revision")
+            and current.get("document_token") == note.get("document_token")
+            and not (automatic and current.get("document_manual")),
+            "纪要或原话已变化，请重新预览当前版本。", 409,
         )
 
     def after_note(self, p, mid):
@@ -1146,11 +1334,11 @@ class VaultService:
             vs = [
                 v
                 for v in scoped(db, GRANT, p)
-                if "note" in v["outputs"]
+                if "note" in v.get("auto_outputs", v["outputs"])
                 and v["auto"]
                 and v["enabled"]
                 and not v["paused"]
-                and not v["shared"]
+                and private_vault(v)
                 and v["auto_since"] is not None
                 and m["created_at"] >= v["auto_since"]
             ]
@@ -1175,7 +1363,12 @@ class VaultService:
             result = self.export(p, mid, req, clock=now)
             frozen = result.pop("_frozen")
             with self.store.transaction() as db:
-                self.grant(db, p, vid)
+                grant = self.grant(db, p, vid)
+                require(grant["epoch"] == result["_epoch"], "预览期间授权已改变。", 409)
+                if "draft_revision" in req:
+                    self._scope(db, p, mid, vid, "minutes", False, document=True)
+                    current = self._current(p, mid, "minutes", "draft", grant)
+                    require(current["revision"] == req["draft_revision"], "正文已变化，请重新预览。", 409)
                 rid = secrets.token_hex(20)
                 db.execute(
                     "DELETE FROM records WHERE kind=? AND json_extract(data,'$.until')<=?",
@@ -1271,6 +1464,7 @@ class VaultService:
         with self.store.read_transaction(fenced=True) as db:
             self.wb._meeting(db, principal, mid)
             v = self.grant(db, principal, vid)
+            has_draft = self._has_draft(db, principal, mid)
         kinds = subset(
             value.get("kinds", [k for k in AUTO_OUTPUTS if k in v["outputs"]]),
             AUTO_OUTPUTS,
@@ -1280,11 +1474,27 @@ class VaultService:
         projection = None
         draft = "draft_revision" in value
         if draft:
-            require(not automatic and set(kinds) == {"minutes"} and type(value["draft_revision"]) is int
-                    and (mode == "preview" or required is not None), "请单独预览纪要正文。", 409)
+            require("minutes" in kinds and set(kinds) <= {"minutes", "transcript"}
+                    and type(value["draft_revision"]) is int
+                    and (automatic or mode == "preview" or required is not None),
+                    "请单独预览纪要正文。", 409)
+            with self.store.read_transaction(fenced=True) as db:
+                for kind in kinds:
+                    self._scope(db, principal, mid, vid, kind, automatic, document=True)
+                if automatic:
+                    rows = scoped(db, ART, principal, vid, meeting_id=mid)
+                    require(not any(r["kind"] in kinds and r["state"] in ("intent", "blocked")
+                                    for r in rows), "上次存入尚未确认，请先核对笔记库。", 409)
+                    for kind in kinds:
+                        latest = self._latest_document(rows, vid, mid, kind)
+                        require(not latest or not self._file_state(v, latest)[0],
+                                "笔记库中的原页已修改，请确认后另存新版。", 409)
             projection = self._current(principal, mid, "minutes", "draft", v)
             require(projection["revision"] == value["draft_revision"], "正文已变化，请重新预览。", 409)
+            require(not (automatic and projection["document_manual"]), "手动修订请主动更新笔记。", 409)
         elif set(kinds) - {"note", "transcript", "audio"}:
+            require(not ("minutes" in kinds and has_draft),
+                    "请预览当前纪要正文，核对结果不会另存。", 409)
             projection = self._project_minutes(principal, mid, v)
             require(
                 projection.get("complete") is True
@@ -1297,9 +1507,10 @@ class VaultService:
         def deferred(kind,item):
             return automatic and mode=="publish" and retry.pending(self,principal,mid,vid,kind,item,v["epoch"])
 
-        def defer_if_busy(kind,item,exc):
+        def defer_if_busy(kind,item,exc,doc=None):
             if automatic and mode=="publish":
-                retry.schedule(self,principal,mid,vid,kind,item,v["epoch"],exc)
+                retry.schedule(self,principal,mid,vid,kind,item,v["epoch"],exc,
+                               document_token=(doc or {}).get("document_token"))
 
         def finished(kind,item):
             if mode=="publish" and retry.pending(self,principal,mid,vid,kind,item,v["epoch"]):
@@ -1317,7 +1528,7 @@ class VaultService:
         for kind in output_order:
             try:
                 with self.store.read_transaction(fenced=True) as db:
-                    self._scope(db, principal, mid, vid, kind, automatic)
+                    self._scope(db, principal, mid, vid, kind, automatic, document=draft)
             except (LiveError, OSError) as exc:
                 if automatic and mode == "publish":
                     message = str(exc) if isinstance(exc, LiveError) else "授权范围不可用"
@@ -1410,10 +1621,14 @@ class VaultService:
                 )
             for item in ids:
                 doc = (
-                    self._special(principal, mid, kind, item)
+                    self._current(principal, mid, kind, item, v)
                     if kind in ("note", "transcript")
                     else projection
                 )
+                if draft:
+                    require(doc["document_token"] == projection["document_token"]
+                            and doc["draft_revision"] == value["draft_revision"],
+                            "正文已变化，请重新预览。", 409)
                 key = kind + ":" + str(item or "")
                 if required is not None:
                     require(key in required, "内容或文件范围已改变，请重新预览", 409)
@@ -1440,7 +1655,7 @@ class VaultService:
                         transcript_preview=transcript_preview if kind == "minutes" else None,
                     )
                 except (LiveError, OSError) as exc:
-                    defer_if_busy(kind,item,exc)
+                    defer_if_busy(kind,item,exc,doc)
                     if automatic and mode == "publish":
                         message = str(exc) if isinstance(exc, LiveError) else "文件未核验"
                         items.append({"kind": kind, "state": "blocked", "message": message})
@@ -1484,14 +1699,105 @@ class VaultService:
             out.update(_frozen=frozen, _epoch=v["epoch"])
         return out
 
+    @staticmethod
+    def _document_series(rows, vid, mid, kind):
+        # Build 91 split minutes by source. Continue the owner's existing draft
+        # series when present, otherwise keep the original (verified) series.
+        if kind == "minutes":
+            prior = opaque(vid, mid, kind, "draft")
+            if any(r["series"] == prior for r in rows):
+                return prior
+        return opaque(vid, mid, kind, None)
+
+    @classmethod
+    def _latest_document(cls, rows, vid, mid, kind):
+        series = cls._document_series(rows, vid, mid, kind)
+        return max((r for r in rows if r["series"] == series and r["state"] == "written"),
+                   key=lambda r: r["rev"], default=None)
+
+    def document_status(self, p, mid, v, rows, retries, draft):
+        """Check live permissions, source and file without issuing a preview receipt."""
+        vid = v["id"]
+        document = draft is not None
+        summary = {"vault_id": vid, "draft": document}
+        if document and not private_vault(v):
+            return {**summary, "state": "blocked", "message": "纪要正文仅可存入本机私人库。"}
+        if document and draft["stale"]:
+            return {**summary, "state": "stale", "message": "转写已变化，请先核对当前纪要。"}
+
+        def check(kind):
+            unresolved = [r for r in rows if r["kind"] == kind and r["state"] in ("intent", "blocked")]
+            if unresolved:
+                # An interrupted receipt can be confirmed through the regular
+                # preview only after proving the exact staged file arrived.
+                if document and len(unresolved) == 1 and self._can_confirm_delivery(p, mid, v, unresolved[0]):
+                    return {"state": "outdated", "message": "已找到上次写入的原页，请预览后核对记录。"}
+                return {"state": "pending", "message": "上次存入尚未确认，请先核对笔记库。"}
+            latest = self._latest_document(rows, vid, mid, kind)
+            try:
+                item = "draft" if document else None
+                waiting = [r for r in retries if r["kind"] == kind and r["state"] == "waiting"]
+                current = None
+                if waiting and document and not draft["manual"]:
+                    current = self._current(p, mid, kind, item, v)
+                    if any(r.get("document_token") == current["document_token"] for r in waiting):
+                        return {"state": "pending", "message": "笔记库暂时忙，Vera 稍后会重试。"}
+                if not latest:
+                    return {"state": "not_saved"}
+                current = current or self._current(p, mid, kind, item, v)
+                preview = self._export_one(
+                    p, mid, vid, kind, current, item, "preview", False, expected_epoch=v["epoch"],
+                )
+            except (LiveError, OSError) as exc:
+                if isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError):
+                    return {"state": "missing", "message": "原笔记已移动或删除，请先核对位置。"}
+                return {"state": "blocked", "message": "无法确认原笔记，请先核对文件和授权。"}
+            result = {key: latest[key] for key in ("id", "path", "rev", "source_revision")}
+            if preview.get("edited"):
+                return {**result, "state": "edited", "message": "原笔记有修改，确认后可另存新版。"}
+            if preview["state"] == "unchanged":
+                return {**result, "state": "current", "source_revision": current["revision"]}
+            return {**result, "state": "outdated"}
+
+        summary.update(check("minutes"))
+        if document and v.get("document_transcript"):
+            summary["transcript_state"] = check("transcript")["state"]
+        return summary
+
+    def _can_confirm_delivery(self, p, mid, v, r):
+        if (r["state"] != "intent" or r.get("phase") != "publishing" or not r.get("stage_id")
+                or r["epoch"] != v["epoch"] or not r.get("document_token")):
+            return False
+        try:
+            current = self._current(p, mid, r["kind"], "draft", v)
+            if current["document_token"] != r["document_token"]:
+                return False
+            found, _ = VaultFS(v["root"], v["identity"]).read(r["path"], expected=r["stage_id"])
+            if fingerprint(found) != r["hash"]:
+                return False
+            preview = self._export_one(
+                p, mid, v["id"], r["kind"], current, "draft", "preview", False, expected_epoch=v["epoch"],
+            )
+            return preview["path"] == r["path"] and preview.get("content", "").encode() == found
+        except (LiveError, OSError):
+            return False
+
+    @staticmethod
+    def _note_hash(kind, content):
+        # Editors may rewrite Markdown from LF to CRLF without changing its text.
+        if kind in ("minutes", "transcript"):
+            content = content.replace(b"\r\n", b"\n")
+        return fingerprint(content)
+
     def _file_state(self, v, receipt):
         fs = VaultFS(v["root"], v["identity"])
         try:
             content, identity = fs.read(receipt["path"], expected=None)
         except FileNotFoundError as exc:
             raise LiveError("旧文件已移走或删除；本次不会重建，请先重连", 409) from exc
+        changed = self._note_hash(receipt["kind"], content) != receipt["hash"]
         if identity == receipt["file_id"]:
-            return fingerprint(content) != receipt["hash"], content
+            return changed, content
         # Tolerate normal in-place atomic saves (write tmp + rename) on Markdown
         # notes when the file remains a regular single-link file owned by the user
         # in the same vault and its YAML frontmatter unambiguously matches vera_id.
@@ -1543,7 +1849,7 @@ class VaultService:
             "检测到重复页标识，请先清理副本后手动重连",
             409,
         )
-        return True, content
+        return changed if receipt["kind"] in ("minutes", "transcript") else True, content
 
     @staticmethod
     def _export_knowledge_rows(db, p, vid, mid, series):
@@ -1581,11 +1887,12 @@ class VaultService:
         return out
 
     def _transcript_target(self, p, mid, v, rows, preview):
-        if "transcript" not in v["outputs"]:
+        if not independent_transcript(v):
             return None
         target = preview or max(
             (r for r in rows if r["kind"] == "transcript" and r["state"] == "written"
-             and r["series"] == opaque(v["id"], mid, "transcript", None)),
+             and r["series"] == opaque(v["id"], mid, "transcript", None)
+             and artifact_allowed(v, r)),
             key=lambda r: r["rev"], default=None,
         )
         if not target:
@@ -1635,8 +1942,9 @@ class VaultService:
             if kind == "knowledge" and "group_id" in note
             else opaque(vid, mid, kind, item)
         )
+        document = item == "draft" and kind in ("minutes", "transcript")
         with operation() as db:
-            m, v = self._scope(db, p, mid, vid, kind, automatic)
+            m, v = self._scope(db, p, mid, vid, kind, automatic, document=document)
             require(
                 expected_epoch is None or expected_epoch == v["epoch"],
                 "库配置已改变，请重新预览",
@@ -1645,19 +1953,19 @@ class VaultService:
             if not v.get("enabled"):
                 raise LiveError("写入未授权", 403)
             current = self._current(p, mid, kind, item, v)
-            require(
-                current.get("revision") == note.get("revision")
-                and current.get("complete") is True,
-                "会议投影已变，请重新预览",
-                409,
-            )
+            self._require_current(current, note, automatic)
             if kind == "knowledge":
                 rows = self._export_knowledge_rows(db, p, vid, mid, series)
             else:
                 rows = scoped(db, ART, p, vid, meeting_id=mid)
+            if kind in ("minutes", "transcript"):
+                series = self._document_series(rows, vid, mid, kind)
+                require(not any(r["kind"] == kind and r["series"] != series
+                                and r["state"] in ("intent", "blocked") for r in rows),
+                        "有未确认的旧版发布，请先核对原文件。", 409)
             transcript_target = (
                 self._transcript_target(p, mid, v, rows, transcript_preview if mode == "preview" else None)
-                if kind == "minutes" else None
+                if kind == "minutes" and not document else None
             )
             same = sorted(
                 (r for r in rows if r["series"] == series), key=lambda r: r["rev"]
@@ -1666,6 +1974,11 @@ class VaultService:
             pending = next(
                 (r for r in reversed(same) if r["state"] in ("intent", "blocked")), None
             )
+            if kind in ("minutes", "transcript"):
+                # The standalone transcript and attachment share a series.
+                # An old independent grant cannot expose a private receipt.
+                require(all(artifact_allowed(v, row) for row in (latest, pending) if row),
+                        "当前授权无法访问同系列的上一页，请先核对笔记库。", 403)
             # Changing the renderer alone must not publish a new copy of a
             # user's historical meeting in the background.
             legacy_layout = (
@@ -1779,7 +2092,13 @@ class VaultService:
                 for tid, label in candidates.items():
                     if tid not in checked_ids and label not in unkeyed and old_labels[tid] not in unkeyed:
                         anchors.pop(tid, None)
-            if edited is None:
+            previous_hash = None
+            if document and latest:
+                edited, prior_bytes = self._file_state(v, latest)
+                previous_hash = self._note_hash(kind, prior_bytes)
+                require(not (automatic and edited),
+                        "笔记库中的原页已修改，请确认后另存新版。", 409)
+            elif edited is None:
                 edited = self._file_state(v, latest)[0] if latest else False
             if overlay is not None:
                 anchors.update(overlay)
@@ -1797,14 +2116,16 @@ class VaultService:
             # If a pending same-series intent exists, never skip its revision or automatically create another file.
             if pending:
                 require(
-                    pending["state"] == "intent",
+                    pending["state"] == "intent" and not (document and automatic),
                     "上次发布未确认，需要核对后再继续",
                     409,
                 )
                 require(
                     pending["rev"] == rev
                     and pending["epoch"] == v["epoch"]
-                    and pending["source_revision"] == note["revision"],
+                    and pending["source_revision"] == note["revision"]
+                    and pending.get("document_token") == note.get("document_token")
+                    and pending.get("previous_hash") == previous_hash,
                     "有未确认的旧发布；不会向新目标补写",
                     409,
                 )
@@ -1858,7 +2179,10 @@ class VaultService:
             if kind == "note":
                 targetsecs = [note["body"], note.get("offset_ms")]
             if kind == "minutes" and item == "draft":
-                targetsecs = [note["draft"], note["revision"]]
+                # Recheck a build-91 receipt against today's actual body using
+                # that receipt's lock number, which may predate a suggestion.
+                prior_lock = latest["source_revision"] if latest and latest.get("draft") else note["revision"]
+                targetsecs = [note["draft"], prior_lock]
             if kind == "transcript":
                 targetsecs = note["revision"]
             if kind == "knowledge":
@@ -1906,9 +2230,18 @@ class VaultService:
                     transcript_target["path"] if transcript_target else None,
                 ]).encode())
             upgrade = legacy_layout and kind == "minutes" and not automatic
-            if latest and not pending and not upgrade and latest["semantic"] == semantic:
+            same_content = latest and latest["semantic"] == semantic
+            if document and kind == "minutes":
+                # The old receipt format used the edit lock. Keep it readable,
+                # but new receipts track the adopted body and visible layout.
+                semantic = opaque("document", note["document_token"], path_prefix, bindings,
+                                  v.get("template_layout", {}))
+                if latest and latest.get("document_token"):
+                    same_content = latest["semantic"] == semantic
+            if same_content and not pending and not upgrade and not (document and edited):
                 seal = opaque(
-                    "unchanged", latest["id"], semantic, latest["hash"], edited
+                    "unchanged", latest["id"], semantic, latest["hash"], edited,
+                    note.get("document_token"),
                 )
                 require(
                     expected is None or expected == seal, "原页已变化，请重新预览", 409
@@ -1954,6 +2287,8 @@ class VaultService:
                 path,
                 fingerprint(data),
                 semantic,
+                note.get("document_token"),
+                previous_hash,
             )
             require(
                 expected is None or seal == expected,
@@ -1992,6 +2327,8 @@ class VaultService:
                 "semantic": semantic,
                 "anchors": newanchors,
                 **({"draft": True} if kind == "minutes" and item == "draft" else {}),
+                **({"document_token": note["document_token"], "previous_hash": previous_hash}
+                   if document else {}),
                 "sources": links,
                 **({"reading_version": READING_VERSION} if kind in ("minutes", "transcript") else {}),
                 "meeting_token": opaque(vid, mid, "meeting"),
@@ -2054,7 +2391,7 @@ class VaultService:
         # Persist an empty stage's identity BEFORE any private bytes are written to it.
         # The same ACL + generation is revalidated under a write transaction at every handoff.
         def owned(db):
-            _, v = self._scope(db, p, mid, vid, kind, automatic)
+            _, v = self._scope(db, p, mid, vid, kind, automatic, document=document)
             require(
                 projected(self, db, p, mid, v) == bindings,
                 "实体或历史页授权已变化，停止写出并重新预览",
@@ -2062,13 +2399,20 @@ class VaultService:
             )
             r = self.store._get(db, ART, rec["id"])
             current = self._current(p, mid, kind, item, v)
+            self._require_current(current, note, automatic)
             require(
                 v["epoch"] == r["epoch"]
-                and current.get("complete") is True
-                and r["source_revision"] == current.get("revision"),
+                and r["epoch"] == rec["epoch"] and r["stage"] == rec["stage"]
+                and r["hash"] == rec["hash"] and r["path"] == rec["path"]
+                and r["source_revision"] == current.get("revision")
+                and r.get("document_token") == current.get("document_token"),
                 "授权或来源已变化，停止写入",
                 409,
             )
+            if document and latest:
+                require(self.store._get(db, ART, latest["id"]) == latest
+                        and self._note_hash(kind, self._file_state(v, latest)[1]) == previous_hash,
+                        "原笔记已变化，请重新预览。", 409)
             if kind == "knowledge":
                 if "group_id" in note:
                     from live.obsidian_knowledge import Knowledge
@@ -2081,6 +2425,32 @@ class VaultService:
                     403,
                 )
             return r, VaultFS(v["root"], v["identity"])
+
+        @contextmanager
+        def handoff():
+            # A draft edit or revocation may land between two commits. Cancel
+            # only this call's own untouched reservation, never a prior intent.
+            with self.store.transaction() as db:
+                try:
+                    r, fs = owned(db)
+                except (LiveError, OSError) as exc:
+                    if not document or pending:
+                        raise
+                    r = self.store._get(db, ART, rec["id"])
+                    if r["state"] != "intent" or r["stage"] != rec["stage"]:
+                        raise
+                    if r.get("stage_id"):
+                        fs = VaultFS(v["root"], v["identity"])
+                        with fs.folder(path_prefix) as fd:
+                            fs.same_folder(path_prefix, fd)
+                            if not fs.discard_unmoved_stage(fd, r["stage"], r["stage_id"], b"", name):
+                                raise
+                    db.execute("DELETE FROM records WHERE kind=? AND id=?", (ART, r["id"]))
+                    denied = exc
+                else:
+                    yield db, r, fs
+                    return
+            raise denied
 
         def saved(r):
             return {
@@ -2095,35 +2465,56 @@ class VaultService:
                 "local_only": True,
             }
 
-        with self.store.transaction() as db:
-            r, fs = owned(db)
+        allocation_error = None
+        with handoff() as (db, r, fs):
             if r["state"] == "written":
                 self._file_state(v, r)
                 return saved(r)
             if r.get("phase", "reserved") == "reserved":
-                with fs.folder(path_prefix, create=True) as fd:
-                    fs.same_folder(path_prefix, fd)
-                    try:
-                        r["stage_id"] = fs.allocate_stage(fd, r["stage"])
-                    except FileExistsError as exc:
-                        raise LiveError(
-                            "有未确认的暂存文件，不读取也不覆盖，请人工核对", 409
-                        ) from exc
-                r["phase"] = "allocated"
-                self.store._put(db, ART, r["id"], r)
-        with self.store.transaction() as db:
-            r, fs = owned(db)
+                # This new reservation cannot have published yet. Once O_EXCL
+                # was attempted, prove absence before permitting any retry.
+                untouched = True
+                try:
+                    with fs.folder(path_prefix, create=True) as fd:
+                        fs.same_folder(path_prefix, fd)
+                        untouched = False
+                        try:
+                            r["stage_id"] = fs.allocate_stage(fd, r["stage"])
+                        except FileExistsError as exc:
+                            raise LiveError("有未确认的暂存文件，不读取也不覆盖，请人工核对", 409) from exc
+                        except OSError:
+                            try:
+                                os.stat(r["stage"], dir_fd=fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                untouched = True
+                            raise
+                except (LiveError, OSError) as exc:
+                    if not document or pending:
+                        raise
+                    if not untouched:
+                        raise LiveError("暂存结果未确认，请先核对笔记库。", 409) from exc
+                    db.execute("DELETE FROM records WHERE kind=? AND id=?", (ART, r["id"]))
+                    allocation_error = exc
+                else:
+                    r["phase"] = "allocated"
+                    self.store._put(db, ART, r["id"], r)
+        if allocation_error is not None:
+            raise allocation_error
+        with handoff() as (db, r, fs):
             if r["state"] == "written":
                 return saved(r)
             if r["phase"] == "allocated":
-                with fs.folder(path_prefix) as fd:
-                    fs.fill_stage(fd, r["stage"], r["stage_id"], data)
-                    fs.same_folder(path_prefix, fd)
+                # For private documents, even a hidden stage must remain empty
+                # until the last authority check and the exclusive move share
+                # the same write transaction.
+                if not document:
+                    with fs.folder(path_prefix) as fd:
+                        fs.fill_stage(fd, r["stage"], r["stage_id"], data)
+                        fs.same_folder(path_prefix, fd)
                 r["phase"] = "prepared"
                 self.store._put(db, ART, r["id"], r)
         this_call_will_publish = False
-        with self.store.transaction() as db:
-            r, fs = owned(db)
+        with handoff() as (db, r, fs):
             if r["state"] == "written":
                 return saved(r)
             if r["phase"] == "prepared":
@@ -2148,8 +2539,8 @@ class VaultService:
                 r["phase"] = "publishing"
                 self.store._put(db, ART, r["id"], r)
                 this_call_will_publish = True
-        with self.store.transaction() as db:
-            r, fs = owned(db)
+        busy = None
+        with handoff() as (db, r, fs):
             if r["state"] == "written":
                 return saved(r)
             require(r["phase"] == "publishing", "发布状态需要人工核对", 409)
@@ -2200,39 +2591,57 @@ class VaultService:
                     if not this_call_will_publish:
                         require(st.st_size == len(data), "暂存不完整，未补写", 409)
                         fs.fill_stage(fd, r["stage"], r["stage_id"], data)
+                    elif document:
+                        require(st.st_size == 0, "暂存内容已变化，停止发布", 409)
+                        fs.same_folder(path_prefix, fd)
+                        fs.fill_stage(fd, r["stage"], r["stage_id"], data)
                     fs.same_folder(path_prefix, fd)
                     try:
                         exclusive_move(fd, r["stage"], name)
                     except FileExistsError as exc:
                         raise LiveError("同名文件已存在，不会打开或覆盖", 409) from exc
-                    os.fsync(fd)
+                    except OSError as exc:
+                        from live.obsidian_retry import transient
+
+                        if not document or not transient(exc):
+                            raise
+                        # A later manual edit must not be blocked by an old
+                        # retry, nor may an uncertain handoff mint another page.
+                        require(fs.discard_unmoved_stage(fd, r["stage"], r["stage_id"], data, name),
+                                "暂存或目标有变化，请先核对原文件。", 409)
+                        db.execute("DELETE FROM records WHERE kind=? AND id=?", (ART, r["id"]))
+                        busy = exc
+                    else:
+                        os.fsync(fd)
                 elif [destination.st_dev, destination.st_ino] != r["stage_id"]:
                     raise LiveError("同名文件已存在，不会打开或覆盖", 409)
-            try:
-                found, ident = fs.read(path, expected=r["stage_id"])
-            except FileNotFoundError as exc:
-                raise LiveError(
-                    "发布结果未知或原页已移走，请手动核对；没有补写", 409
-                ) from exc
-            require(
-                fingerprint(found) == r["hash"],
-                "未核实唯一且同文的原页，不能补回执",
-                409,
-            )
-            from live.obsidian_query import body_lines
+            if busy is None:
+                try:
+                    found, ident = fs.read(path, expected=r["stage_id"])
+                except FileNotFoundError as exc:
+                    raise LiveError(
+                        "发布结果未知或原页已移走，请手动核对；没有补写", 409
+                    ) from exc
+                require(
+                    fingerprint(found) == r["hash"],
+                    "未核实唯一且同文的原页，不能补回执",
+                    409,
+                )
+                from live.obsidian_query import body_lines
+                from live.obsidian_suppression import line_hashes as denied_hashes
 
-            from live.obsidian_suppression import line_hashes as denied_hashes
-
-            r.update(
-                state="written",
-                phase="verified",
-                file_id=ident,
-                verified_at=timestamp(),
-                line_hashes=sorted(
-                    {h for _, line in body_lines(found) for h in denied_hashes(line)}
-                ),
-            )
-            self.store._put(db, ART, r["id"], r)
+                r.update(
+                    state="written",
+                    phase="verified",
+                    file_id=ident,
+                    verified_at=timestamp(),
+                    line_hashes=sorted(
+                        {h for _, line in body_lines(found) for h in denied_hashes(line)}
+                    ),
+                )
+                self.store._put(db, ART, r["id"], r)
+        if busy is not None:
+            raise busy  # Commit the verified cancellation before scheduling a bounded retry.
         return {
             "_seal": seal,
             "kind": kind,

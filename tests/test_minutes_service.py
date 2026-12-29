@@ -170,7 +170,7 @@ class MinutesServiceTests(unittest.TestCase):
         self.assertFalse(latest["stale"])
         self.assertIsNone(latest["suggestion"])
 
-    def test_verified_file_takes_precedence_over_stale_automatic_draft_only(self):
+    def test_review_does_not_replace_an_older_document_or_remove_its_warning(self):
         self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "过时正文"})
         self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
         self.build()
@@ -180,8 +180,149 @@ class MinutesServiceTests(unittest.TestCase):
             local = self.wb.meeting_file(self.owner, self.mid, "summary")
             remote = self.get("/files/summary")
             self.assertEqual(local["content"], remote["content"])
-            self.assertEqual(bool(manual), "过时正文" in local["content"])
-            self.assertEqual(bool(manual), local["basis_stale"])
+            self.assertIn("过时正文", local["content"])
+            self.assertTrue(local["basis_stale"])
+            self.assertIn("转写已更新", local["content"])
+            self.assertTrue(self.get("/minutes")["draft"]["stale"])
+
+    def test_one_document_in_files_and_local_archive_review_cannot_publish_a_second(self):
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, {"draft": "## 后续工作\n- 周五交方案。"})
+        first = self.get("/files/summary")
+        self.assertEqual("saved", first["state"])
+        path = Path(first["path"])
+        self.assertEqual(first["content"], path.read_text())
+        self.assertIn("周五交方案", first["content"])
+        path.write_text("用户独立维护的原件")
+        changed = self.get("/files/summary")
+        self.assertEqual("external_edit", changed["state"])
+        self.assertIn("周五交方案", changed["content"])
+        self.assertNotIn("用户独立维护", changed["content"])
+        edited = {"revision": 1, "markdown": "## 后续工作\n- 改到下周一交方案。", "archive": True}
+        response = self.client.put(self.base + "/minutes/draft", headers=self.h, json=edited)
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual("saved", response.json["file_state"])
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
+        self.build()
+        page = self.get("/minutes")
+        self.assertTrue(page["complete"])
+        self.assertEqual(edited["markdown"], page["draft"]["markdown"])
+        second = self.get("/files/summary")
+        self.assertNotEqual(first["path"], second["path"])
+        self.assertEqual(second["content"], Path(second["path"]).read_text())
+        self.assertIn("下周一交方案", second["content"])
+        self.assertNotIn("周五交方案", second["content"])
+        self.assertEqual("用户独立维护的原件", path.read_text())
+        self.assertFalse(list(path.parent.glob("03-会议纪要-阅读版*.md")))
+        with self.wb.store.read_transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid)
+        from urllib.parse import unquote
+        index = self.wb.writer_for(m).path(m["index_path"]).read_text()
+        self.assertIn(Path(second["path"]).name, unquote(index))
+        self.assertNotIn("03-会议纪要-状态", unquote(index))
+        member_file = self.client.get(self.base + "/files/summary", headers=self.mh)
+        self.assertNotIn("下周一", member_file.get_data(as_text=True))
+        self.assertNotIn("下周一", str(member_file.json))
+        self.assertNotIn("draft", self.client.get(self.base + "/minutes", headers=self.mh).json)
+
+    def test_draft_only_disabled_keeps_owner_read_only_and_rejects_legacy_dispatch(self):
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "手改前"})
+        self.wb.capabilities["minutes_v2"] = False
+        page = self.get("/minutes")
+        self.assertTrue(page["read_only"])
+        self.assertEqual("手改前", page["draft"]["markdown"])
+        self.assertNotIn("draft", self.client.get(self.base+"/minutes", headers=self.mh).json)
+        self.assertEqual(404, self.client.put(self.base+"/minutes/draft", headers=self.h,
+                                             json={"revision": 1, "markdown": "越权"}).status_code)
+        with self.assertRaises(LiveError):
+            self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+
+    def test_document_commit_precedes_public_file_and_takes_over_without_reading_html(self):
+        work = self.wb.summary_work(self.agent)
+        with self.wb.store.transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid)
+            m.pop("transcript_reading", None)
+            self.wb._save(db, m)
+        self.wb.finish_summary(self.agent, work, {"draft": "第一版已定稿"})
+        with patch.object(self.wb, "_save", side_effect=OSError("synthetic write failure")):
+            failed = self.client.put(self.base + "/minutes/draft", headers=self.h,
+                                     json={"revision": 1, "markdown": "不应发布这版", "archive": True})
+            self.assertGreaterEqual(failed.status_code, 400)
+        local = self.get("/files/summary")
+        self.assertEqual("saved", local["state"])
+        path = Path(local["path"])
+        self.assertEqual([path], list(path.parent.glob("03-会议纪要-正文*.md")))
+        self.assertNotIn("不应发布", local["content"])
+        with self.wb.store.read_transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid)
+        from urllib.parse import unquote
+        self.assertIn(path.name, unquote(self.wb.writer_for(m).path(m["index_path"]).read_text()))
+        response = self.client.get(self.base + "/files/summary", headers=self.h,
+                                   environ_overrides={"REMOTE_ADDR": "192.0.2.2"})
+        self.assertEqual(403, response.status_code)
+        self.assertNotIn("第一版", str(response.json))
+
+    def test_local_document_retry_keeps_current_text_and_never_dispatches_a_generation(self):
+        work = self.wb.summary_work(self.agent)
+        with patch("live.minutes_document._publish_no_clobber", side_effect=OSError("synthetic offline")):
+            self.wb.finish_summary(self.agent, work, {"draft": "本机保存成功的正文"})
+            self.assertEqual("save_failed", self.get("/files/summary")["state"])
+            response = self.client.post(self.base + "/files/retry", json={}, headers=self.h)
+            self.assertEqual(409, response.status_code, response.json)
+            self.assertIn("本机保存成功", self.get("/files/summary")["content"])
+        response = self.client.post(self.base + "/files/retry", json={}, headers=self.h)
+        self.assertEqual(200, response.status_code, response.json)
+        saved = self.get("/files/summary")
+        self.assertEqual("saved", saved["state"])
+        self.assertEqual(saved["content"], Path(saved["path"]).read_text())
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertEqual(1, self.get("/minutes")["draft"]["revision"])
+
+    def test_passive_archive_on_a_legacy_draft_never_requeues_a_paid_request(self):
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "只有这一版"})
+        # Older installs did not copy the owner draft revision into the summary slot.
+        with self.wb.store.transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid, True)
+            meeting["summary"] = {"state": "local_only"}
+            self.wb._save(db, meeting)
+        self.wb.archive_meeting(self.mid)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        visible = self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"]
+        self.assertEqual(1, visible["document_revision"])
+        self.assertNotIn("document_revision", self.wb.snapshot(self.member, self.mid)["meeting"]["summary"])
+        self.assertEqual("只有这一版", self.get("/minutes")["draft"]["markdown"])
+
+    def test_summary_feedback_needs_a_real_owner_document_and_never_collects_text(self):
+        feedback = {"surface": "summary", "key": "detail", "value": "concise"}
+        url = self.base + "/memory-feedback"
+        self.assertEqual(409, self.client.post(url, headers=self.h, json=feedback).status_code)
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "本机才有的正文"})
+        response = self.client.post(url, headers=self.h, json=feedback)
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertNotIn("本机才有的正文", str(response.json))
+        self.assertEqual(403, self.client.post(url, headers=self.mh, json=feedback).status_code)
+        with self.wb.store.read_transaction() as db:
+            preferences = self.wb.memory_preferences._read(db, self.owner["project_id"])
+        self.assertNotIn("本机才有的正文", str(preferences))
+
+    def test_local_only_legacy_edit_and_suggestion_do_not_publish_private_text(self):
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, {"draft": "本场安排"})
+        url = self.base + "/minutes/draft"
+        edit = {"revision": 1, "markdown": "仅本人可见的手改"}
+        self.assertEqual(200, self.client.put(url, headers=self.h, json=edit).status_code)
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=True)
+        self.assertIsNone(self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "新建议"}))
+        self.assertEqual("仅本人可见的手改", self.get("/minutes")["draft"]["markdown"])
+        for path in (self.root / "meetings").rglob("*.md"):
+            self.assertNotIn("仅本人可见的手改", path.read_text())
+            self.assertNotIn("新建议", path.read_text())
+        self.assertEqual(409, self.client.put(url, headers=self.h,
+                                             json={"revision": 2, "dismiss_suggestion": True}).status_code)
+        self.assertEqual(200, self.client.put(url, headers=self.h,
+                                             json={"revision": 3, "dismiss_suggestion": True}).status_code)
+        self.assertIsNone(self.get("/minutes")["draft"]["suggestion"])
+        self.assertIn("仅本人可见的手改", self.get("/files/summary")["content"])
 
     def test_stop_leaves_non_utf8_status_file_intact(self):
         work = self.wb.summary_work(self.agent)
@@ -761,3 +902,168 @@ class MinutesServiceTests(unittest.TestCase):
             200, self.client.get(self.base + path, headers=self.h).status_code
         )
         self.assertNotIn("本机纸条", str(self.get("/minutes?section=materials")))
+
+    def test_document_rename_waits_for_explicit_retry_and_preserves_old_receipt_file(self):
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "周五提交合成方案。"})
+        first = self.get("/files/summary")
+        self.assertEqual("saved", first["state"])
+        original = Path(first["path"])
+        old_bytes = original.read_bytes()
+        self.assertIn("# 合成 ·", first["content"])
+        with patch.object(self.wb, "_queue_summary") as queue, patch.object(TextModel, "call") as send:
+            renamed = self.client.patch(self.base, headers=self.h, json={"title": "合成评议会"})
+            self.assertEqual(200, renamed.status_code, renamed.json)
+            self.assertEqual("outdated", self.get("/minutes")["file_state"])
+            pending = self.get("/files/summary")
+            self.assertEqual("outdated", pending["state"])
+            self.assertIn("# 合成评议会 ·", pending["content"])
+            self.assertNotIn("path", pending)
+            self.assertEqual([original], list(original.parent.glob("03-会议纪要-正文*.md")))
+            self.assertEqual(old_bytes, original.read_bytes())
+            retry = self.client.post(self.base + "/files/retry", json={}, headers=self.h)
+            self.assertEqual(200, retry.status_code, retry.json)
+            self.assertIsNone(self.wb.summary_work(self.agent))
+            queue.assert_not_called()
+            send.assert_not_called()
+        current = self.get("/files/summary")
+        updated = Path(current["path"])
+        self.assertEqual("saved", current["state"])
+        self.assertEqual(pending["content"], updated.read_text())
+        self.assertIn("周五提交合成方案", updated.read_text())
+        self.assertNotEqual(original, updated)
+        self.assertEqual({original, updated}, set(original.parent.glob("03-会议纪要-正文*.md")))
+        self.assertEqual(old_bytes, original.read_bytes())
+        self.assertEqual(1, self.get("/minutes")["draft"]["revision"])
+
+    def test_cached_document_detects_an_external_edit_without_adopting_or_overwriting_it(self):
+        import os
+
+        summary_url = self.base + "/files/summary"
+        minutes_url = self.base + "/minutes"
+        # Cache the legacy summary before the private document takes over.
+        before = self.client.get(summary_url, headers=self.h)
+        self.assertEqual(200, before.status_code, before.json)
+        file_headers = {**self.h, "If-None-Match": before.headers["ETag"]}
+        self.assertEqual(304, self.client.get(summary_url, headers=file_headers).status_code)
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "周五提交合成方案。"})
+        saved = self.client.get(summary_url, headers=file_headers)
+        self.assertEqual(200, saved.status_code, saved.json)
+        self.assertEqual("saved", saved.json["state"])
+        cached = self.client.get(minutes_url, headers=self.h)
+        self.assertEqual("saved", cached.json["file_state"])
+        headers = {**self.h, "If-None-Match": cached.headers["ETag"]}
+        self.assertEqual(304, self.client.get(minutes_url, headers=headers).status_code)
+
+        path = Path(saved.json["path"])
+        stamp = path.stat()
+        changed = path.read_text().replace("周五", "周一").encode()
+        self.assertIn("周一".encode(), changed)
+        self.assertEqual(stamp.st_size, len(changed))
+        path.write_bytes(changed)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        updated = self.client.get(minutes_url, headers=headers)
+        self.assertEqual(200, updated.status_code)
+        self.assertNotEqual(cached.headers["ETag"], updated.headers["ETag"])
+        self.assertEqual("external_edit", updated.json["file_state"])
+        self.assertEqual("周五提交合成方案。", updated.json["draft"]["markdown"])
+        local = self.client.get(summary_url, headers=file_headers)
+        self.assertEqual(200, local.status_code)
+        self.assertEqual("external_edit", local.json["state"])
+        self.assertEqual(saved.json["content"], local.json["content"])
+        self.assertEqual(changed, path.read_bytes())
+        self.assertEqual([path], list(path.parent.glob("03-会议纪要-正文*.md")))
+
+    def test_written_document_survives_receipt_failure_and_retries_once_after_restart(self):
+        import sqlite3
+
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "周五提交合成方案。"})
+        original = Path(self.get("/files/summary")["path"])
+        old_bytes = original.read_bytes()
+        manual = "已改为周一提交合成方案。"
+        saved_files = {}
+        save = self.wb._save
+
+        def fail_final_receipt(db, meeting, **kwargs):
+            result = save(db, meeting, **kwargs)
+            receipt = meeting.get("base_files", {}).get("minutes_document", {})
+            if receipt.get("state") == "saved" and receipt.get("version") == 2:
+                path = self.wb.writer_for(meeting).path(receipt["path"])
+                saved_files[path] = path.read_bytes()
+                raise sqlite3.OperationalError("synthetic receipt failure")
+            return result
+
+        with patch.object(self.wb, "_save", side_effect=fail_final_receipt):
+            response = self.client.put(self.base + "/minutes/draft", headers=self.h,
+                                       json={"revision": 1, "markdown": manual, "archive": True})
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual("save_failed", response.json["file_state"])
+        self.assertEqual(1, len(saved_files))
+        path, data = next(iter(saved_files.items()))
+        self.assertIn(manual.encode(), data)
+        self.assertNotEqual(original, path)
+        with self.wb.store.read_transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid)
+            self.assertEqual("pending", m["base_files"]["minutes_document"]["state"])
+
+        self.wb.store.close()
+        restarted = create_app(self.root / "state.sqlite3", {
+            "TESTING": True, "WORKBENCH_ROOT": self.root / "meetings",
+            "WORKBENCH_CAPABILITIES": {"minutes_v2": True, "model_enabled": True, "search_enabled": False},
+        })
+        wb = restarted.extensions["workbench"]
+        self.addCleanup(wb.store.close)
+        client = restarted.test_client()
+        page = client.get(self.base + "/minutes", headers=self.h)
+        self.assertEqual(200, page.status_code, page.json)
+        self.assertTrue(page.json["draft"]["manual"])
+        self.assertEqual(manual, page.json["draft"]["markdown"])
+        self.assertEqual(2, page.json["draft"]["revision"])
+        with patch("live.minutes_document._publish_no_clobber") as write, \
+                patch.object(wb, "_queue_summary") as queue, patch.object(TextModel, "call") as send:
+            for _ in range(2):
+                retry = client.post(self.base + "/files/retry", headers=self.h, json={})
+                self.assertEqual(200, retry.status_code, retry.json)
+                current = client.get(self.base + "/files/summary", headers=self.h).json
+                self.assertEqual("saved", current["state"])
+                self.assertEqual(path, Path(current["path"]))
+                self.assertEqual(data, current["content"].encode())
+            write.assert_not_called()
+            queue.assert_not_called()
+            send.assert_not_called()
+        self.assertIsNone(wb.summary_work(self.agent))
+        self.assertEqual({original, path}, set(path.parent.glob("03-会议纪要-正文*.md")))
+        self.assertEqual(old_bytes, original.read_bytes())
+        self.assertEqual(data, path.read_bytes())
+
+    def test_stale_document_does_not_block_transcript_and_recording_retries(self):
+        with patch("live.minutes_document._publish_no_clobber", side_effect=OSError("synthetic offline")):
+            self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "旧稿中的合成安排。"})
+        self.assertEqual("save_failed", self.get("/files/summary")["state"])
+        self.wb.utterance(self.owner, self.mid, Utterance(
+            text="你牵头，周一交最新方案。", segment_id="s1", revision=2,
+        ))
+        self.assertTrue(self.get("/minutes")["draft"]["stale"])
+        with self.wb.store.transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid, True)
+            m["recordings"] = [{"id": "track-test", "source": "mic", "path": m["directory"] + "/track.caf",
+                                "state": "saved", "archive_state": "failed"}]
+            m["merged_audio"] = {"state": "failed"}
+            m["transcript_archive_pending"] = True
+            self.wb._save(db, m)
+        with patch.object(self.wb, "_notify_work") as wake, patch.object(self.wb, "_queue_summary") as queue, \
+                patch.object(self.wb, "_write_original_transcript", wraps=self.wb._write_original_transcript) as save:
+            response = self.client.post(self.base + "/files/retry", json={}, headers=self.h)
+            self.assertEqual(409, response.status_code, response.json)
+            self.assertTrue(any("audio" in call.args for call in wake.call_args_list))
+            save.assert_called_once()
+            queue.assert_not_called()
+        with self.wb.store.read_transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid)
+        self.assertEqual("pending", m["recordings"][0]["archive_state"])
+        self.assertEqual("pending", m["merged_audio"]["state"])
+        self.assertFalse(m.get("transcript_archive_pending"))
+        self.assertEqual("saved", m["base_files"]["transcript"]["state"])
+        transcript = self.wb.writer_for(m).path(m["base_files"]["transcript"]["path"])
+        self.assertIn("周一交最新方案", transcript.read_text())
+        self.assertFalse(list(transcript.parent.glob("03-会议纪要-正文*.md")))
+        self.assertIn("旧稿中的合成安排", self.get("/files/summary")["content"])

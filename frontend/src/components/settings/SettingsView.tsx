@@ -1,5 +1,6 @@
 import {SpeakerCleanup} from '../meeting/SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
+import { MinutesBudgetSettings } from '../meeting/MinutesBudget'
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
@@ -16,6 +17,7 @@ import { postNative } from '../../lib/nativeBridge'
 import type {
   DensityPreference,
   LayoutPreference,
+  MeetingRecord,
   NativeState,
   ServiceSettingsResponse,
   SettingsTabKey,
@@ -30,6 +32,10 @@ export interface SettingsViewProps {
   speakerLocalAvailable?: boolean
   speakerLocalEnabled?: boolean
   minutesV2Enabled?: boolean
+  minutesMeetings?: MeetingRecord[]
+  minutesMeetingId?: string
+  minutesAuthGeneration?: number
+  focusBudget?: boolean
   onSpeakerLocalSettingsChanged?: () => void
   activeTab: SettingsTabKey
   isOwner: boolean
@@ -259,8 +265,8 @@ export function SettingsView(props: SettingsViewProps) {
                   ? [
                       {
                         tab: 'obsidian' as SettingsTabKey,
-                        title: '把会议纪要同步到 Obsidian',
-                        desc: '连接你的本机 Obsidian 笔记库，自动或一键沉淀干净的会议纪要，保留手写修改不覆盖。',
+                        title: '将纪要存入 Obsidian',
+                        desc: '连接本机私人笔记库。你可以逐篇存入，也可以为新会议开启自动存入。',
                         status: '按需开启',
                         ready: false,
                       },
@@ -319,6 +325,10 @@ export function SettingsView(props: SettingsViewProps) {
           />
         )}
 
+        {effectiveTab === 'ai' && isOwner && props.minutesV2Enabled && props.minutesMeetings && (
+          <MinutesBudgetSettings api={api} meetings={props.minutesMeetings} meetingId={props.minutesMeetingId}
+            focus={props.focusBudget} key={props.minutesAuthGeneration} />
+        )}
         {effectiveTab === 'ai' && (
           <AiSettingsTab
             api={api}
@@ -354,7 +364,7 @@ export function SettingsView(props: SettingsViewProps) {
                 <div className="min-w-0">
                   <div className="text-[14.5px] font-semibold text-[var(--text)]">写作偏好与习惯</div>
                   <p className="text-[12.5px] text-[var(--muted)] mt-0.5">
-                    管理传统纪要写法与问答项目别名、固定用词偏好
+                    管理纪要写法、项目别名和固定用词
                   </p>
                 </div>
                 <ChevronDown
@@ -373,7 +383,7 @@ export function SettingsView(props: SettingsViewProps) {
         )}
 
         {effectiveTab === 'obsidian' && obsidianAvailable && (
-          <VaultSettings api={api} effectiveTheme={effectiveTheme} />
+          <VaultSettings key={props.minutesAuthGeneration} api={api} effectiveTheme={effectiveTheme} />
         )}
         {effectiveTab === 'feishu' && isOwner && (
           <FeishuSettingsTab api={api} onSettingsSaved={props.onFeishuSettingsSaved} />

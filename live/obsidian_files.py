@@ -754,6 +754,31 @@ class VaultFS:
         finally:
             os.close(f)
 
+    @staticmethod
+    def discard_unmoved_stage(fd, name, identity, data, destination):
+        """Release only our exact unpublished temporary file after a busy rename."""
+        require(re.fullmatch(r"\.vera-[a-f0-9]{24}\.tmp", name), "暂存标识无效", 409)
+        try:
+            os.stat(destination, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        with os.fdopen(os.open(name, FILE_FLAGS, dir_fd=fd), "rb") as stage:
+            start = os.fstat(stage.fileno())
+            if not (stat.S_ISREG(start.st_mode) and start.st_uid == os.geteuid()
+                    and [start.st_dev, start.st_ino] == identity and start.st_nlink == 1
+                    and stat.S_IMODE(start.st_mode) == 0o600 and start.st_size == len(data)
+                    and stage.read(len(data) + 1) == data):
+                return False
+            last = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (not os.path.samestat(start, last) or last.st_nlink != 1
+                    or (start.st_size, start.st_mtime_ns) != (last.st_size, last.st_mtime_ns)):
+                return False
+            os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
+        return True
+
     def publish(self, directory, name, data, temporary, *, verify_parent=None):
         require(
             components(name) == [name] and len(data) <= MAX_NOTE, "导出项目超限", 409

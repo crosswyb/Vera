@@ -6,6 +6,14 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 
 const ready = {enabled:true,complete:true,revision:2,run:'r2',section:'focus',total:1,
   state:'complete',coverage:{},next_cursor:null,items:[{id:'f1',kind:'decision',text:'仅限甲区，三例均须现场通过。',fields:{},roles:{},status:'decided',source_refs:[{segment_id:'s12',revision:2,quote:'只限甲区',start_ms:6000}]}]}
+function confirmRun(label = '开始生成') {
+  const start = screen.getByRole('button', { name: label })
+  expect(start).toBeDisabled()
+  fireEvent.click(screen.getByLabelText('同意本次提交上述文字并使用模型额度'))
+  fireEvent.click(start)
+  return start
+}
+
 describe('会议事实阅读', () => {
   it.each(['draft', 'verify'])('保留正文时也能看到进度并停止当前任务 %s', async mode => {
     vi.useFakeTimers()
@@ -46,13 +54,14 @@ describe('会议事实阅读', () => {
         generation_issue: { code: 'minutes_incomplete_slice', segment_id: 's8', revision: 3 },
       })
       const locate = vi.fn()
-      render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={locate} />)
+      render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" modelRecipient="合成模型 https://model.example.invalid" native={false} onLocate={locate} />)
       await act(async () => {})
       fireEvent.click(screen.getByText('查看待核原话'))
       expect(locate).toHaveBeenCalledWith('s8', 3)
       expect(screen.queryByText(/尚无可展示/)).toBeNull()
       api.mockResolvedValueOnce({ state: 'pending' })
-      await act(async () => { fireEvent.click(screen.getByText('生成纪要正文')) })
+      fireEvent.click(screen.getByText('生成纪要正文'))
+      await act(async () => { confirmRun() })
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs', { method: 'POST', body: { mode: 'draft' } })
     } finally {
       vi.useRealTimers()
@@ -72,9 +81,9 @@ describe('会议事实阅读', () => {
       fireEvent.click(screen.getByText('用新稿编辑'))
       fireEvent.change(screen.getByRole('textbox', { name: '编辑纪要正文' }), { target: { value: '新稿修改' } })
       api.mockResolvedValueOnce({ revision: 4 })
-      await act(async () => { fireEvent.click(screen.getByText('保存修订')) })
+      await act(async () => { fireEvent.click(screen.getByText('保存')) })
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/draft', expect.objectContaining({
-        method: 'PUT', body: { revision: 3, markdown: '新稿修改', from_suggestion: true },
+        method: 'PUT', body: { revision: 3, markdown: '新稿修改', from_suggestion: true, archive: true },
       }))
       expect(saved).toHaveBeenCalledTimes(1)
     } finally {
@@ -90,23 +99,24 @@ describe('会议事实阅读', () => {
         generation_issue: { code: 'minutes_incomplete_slice', segment_id: 's1', revision: 2, start_ms: 12000 },
       })
       const locate = vi.fn()
-      const view = render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={locate} />)
+      const view = render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" modelRecipient="合成模型 https://model.example.invalid" native={false} onLocate={locate} />)
       await act(async () => {})
       expect(screen.getByText(/复核合成方案/)).toBeVisible()
       expect(view.container.querySelector('img')).toBeNull()
       expect(screen.queryByText(/尚无可展示/)).toBeNull()
       fireEvent.click(screen.getByText(/查看待核原话/))
       expect(locate).toHaveBeenCalledWith('s1', 2)
-      fireEvent.click(screen.getByText('编辑正文'))
+      fireEvent.click(screen.getByText('编辑'))
       const editor = screen.getByRole('textbox', { name: '编辑纪要正文' })
       expect((editor as HTMLTextAreaElement).value).toContain('复核合成方案')
       fireEvent.change(editor, { target: { value: '保留我的修改' } })
       api.mockRejectedValueOnce(new Error('版本冲突'))
-      await act(async () => { fireEvent.click(screen.getByText('保存修订')) })
+      await act(async () => { fireEvent.click(screen.getByText('保存')) })
       expect(editor).toHaveValue('保留我的修改')
       fireEvent.click(screen.getByText('取消'))
       api.mockResolvedValueOnce({ state: 'pending' })
-      await act(async () => { fireEvent.click(screen.getByText('继续核对未完成部分')) })
+      fireEvent.click(screen.getByText('继续核对未完成部分'))
+      await act(async () => { confirmRun('开始核对') })
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/minutes/runs', { method: 'POST', body: { mode: 'verify' } })
     } finally {
       vi.useRealTimers()
@@ -200,10 +210,13 @@ describe('会议事实阅读', () => {
     let release:(d:unknown)=>void=()=>{},queued=false
     const issue={code:'minutes_incomplete_slice',phase:'extract',first_span:31,last_span:33,message:'提取步骤仍未覆盖。'}
     const api=vi.fn(async(path:string)=>path.endsWith('/runs')?new Promise(r=>{release=r}):{...ready,state:queued?'pending':'failed',generation_issue:queued?{}:issue})
-    render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={()=>{}}/>)
+    render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" modelRecipient="合成模型 https://model.example.invalid" native={false} onLocate={()=>{}}/>)
     expect(await screen.findByText(/这一轮没有生成新纪要，下面保留上次完整版本/)).toBeVisible()
     expect(screen.getByText(/未完成的核对单元：31–33/)).toBeVisible();expect(screen.getByText(ready.items[0].text)).toBeVisible()
-    expect(screen.queryByText(/本版完整/)).toBeNull();const retry=screen.getByRole('button',{name:'核对后继续生成'});fireEvent.click(retry);fireEvent.click(retry)
+    expect(screen.queryByText(/本版完整/)).toBeNull();const retry=screen.getByRole('button',{name:'核对后继续生成'});fireEvent.click(retry)
+    expect(api.mock.calls.filter(([p])=>p.endsWith('/runs'))).toHaveLength(0)
+    const start = confirmRun()
+    fireEvent.click(start)
     expect(api.mock.calls.filter(([p])=>p.endsWith('/runs'))).toHaveLength(1)
     queued=true;await act(async()=>release({state:'pending'}));await screen.findByText(/本轮正在整理，展示上一版/);expect(screen.queryByRole('button',{name:'核对后继续生成'})).toBeNull()
   })
@@ -222,8 +235,10 @@ describe('会议事实阅读', () => {
   })
   it('a lost response must be rechecked before a user can start another generation',async()=>{
     const api=vi.fn(async(path:string)=>{if(path.endsWith('/runs'))throw Error('连接断开');return {...ready,state:'failed',generation_issue:{code:'minutes_cost_paused',message:'前次费用暂停'}}})
-    render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={()=>{}}/>)
-    fireEvent.click(await screen.findByRole('button',{name:'核对后继续生成'}));await screen.findByText(/请先刷新纪要核对状态/)
+    render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" modelRecipient="合成模型 https://model.example.invalid" native={false} onLocate={()=>{}}/>)
+    fireEvent.click(await screen.findByRole('button',{name:'核对后继续生成'}))
+    confirmRun()
+    await screen.findByText(/请先刷新纪要核对状态/)
     expect(screen.getByRole('button',{name:'核对后继续生成'})).toBeDisabled();expect(api.mock.calls.filter(([p])=>p.endsWith('/runs'))).toHaveLength(1)
     fireEvent.click(screen.getByRole('button',{name:'刷新纪要'}));await vi.waitFor(()=>expect(screen.getByRole('button',{name:'核对后继续生成'})).toBeEnabled());expect(api.mock.calls.filter(([p])=>p.endsWith('/runs'))).toHaveLength(1)
   })

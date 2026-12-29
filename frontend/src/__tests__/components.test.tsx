@@ -771,7 +771,7 @@ describe('meeting model consent', () => {
     expect(screen.queryByText('重试生成纪要')).toBeNull()
   })
 
-  it.each(['summary', 'files'] as const)('新版纪要从 %s 重新生成时使用当前会议的新版入口', async (meetingTab) => {
+  it.each(['summary', 'files'] as const)('新版纪要从 %s 进入同一篇正文后才能重新生成，未知结果需另确认', async (meetingTab) => {
     vi.useFakeTimers()
     try {
       const snapshot: MeetingSnapshot = {
@@ -783,11 +783,18 @@ describe('meeting model consent', () => {
       }
       const props = buildMeetingViewProps(snapshot, null, { meetingTab })
       const view = render(<MeetingView {...props} />)
+      if (meetingTab === 'files') {
+        expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: '阅读纪要' }))
+        expect(props.onMeetingTabChange).toHaveBeenCalledWith('summary')
+        expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+        view.rerender(<MeetingView {...props} meetingTab="summary" />)
+      }
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新生成' })) })
       expect(props.onRegenerateSummary).toHaveBeenCalledWith(true, { meetingId: 'example', confirmResend: false })
       const uncertain = { ...snapshot, meeting: { ...snapshot.meeting,
         summary: { state: 'outcome_unknown', generation: 2, minutes_v2_revision: 1 } } }
-      view.rerender(<MeetingView {...props} snapshot={uncertain} />)
+      view.rerender(<MeetingView {...props} meetingTab="summary" snapshot={uncertain} />)
       fireEvent.click(screen.getByRole('button', { name: '重新生成' }))
       expect(props.onRegenerateSummary).toHaveBeenCalledOnce()
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仍要重新生成' })) })
@@ -889,6 +896,27 @@ describe('meeting model consent', () => {
       expect(props.onRegenerateSummary).not.toHaveBeenCalled()
     },
   )
+
+  it.each(['failed', 'cancelled', 'outcome_unknown'])('keeps the original document during a first upgrade that is %s', async state => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValue({ enabled: true, state, mode: 'draft', revision: 0, items: [] })
+      const props = buildMeetingViewProps({
+        meeting: { id: 'prior', title: '旧会', state: 'ended', data_scope: 'synthetic',
+          summary: { state, has_result: true, minutes_v2_requested: true },
+          permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+        capabilities: { model_consent: a, model_enabled: true, minutes_v2: true },
+        segments: [], segment_count: 4, questions: [], documents: [],
+      }, null, { localApi: api, meetingTab: 'summary', summaryContent: '之前的人工纪要。' })
+      await act(async () => { render(<MeetingView {...props} />) })
+      expect(screen.getAllByText('之前的人工纪要。')).toHaveLength(1)
+      if (state === 'outcome_unknown') expect(screen.getByText(/再次提交可能重复计费/)).toBeVisible()
+      expect(screen.queryByRole('button', { name: '编辑' })).toBeNull()
+      expect(api.mock.calls.every(([, opts]) => !opts?.method)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('requires separate confirmation before retrying only this meeting and retains its prior summary', async () => {
     const path = '/live/v2/meetings/ended/memory-learning'
@@ -1150,6 +1178,25 @@ describe('MeetingFilesPane business invariants', () => {
 })
 
 describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw', () => {
+  it('only offers withdrawal for existing legacy corrections alongside a current document', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValueOnce({
+        history_only: true, points: [],
+        revisions: [{ section: 'topics', anchor: 'earlier', text: '早期修订。', revision: 3 }],
+      }).mockResolvedValueOnce({ revision: 4, withdrawn: true })
+      await act(async () => {
+        render(<SummaryRevisionDialog open meetingId="m" api={api as never} onOpenChange={vi.fn()} onSaved={vi.fn()} />)
+      })
+      expect(screen.getByLabelText('修订内容')).toHaveAttribute('readonly')
+      expect(screen.queryByRole('button', { name: '保存修订' })).toBeNull()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '撤回修订' })) })
+      expect(api.mock.calls[1]?.[1]).toMatchObject({ method: 'DELETE', body: { expected_revision: 3 } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['only', 'selected', 'conflict'])('reviews only checked changes and preserves a draft: %s', async (mode) => {
     const version = 'c'.repeat(64)
     const listing = {

@@ -697,8 +697,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if isinstance(row.get("permissions"), dict):
                 row["permissions"] = {k: v for k, v in row["permissions"].items()
                                       if k not in {"search_recipient", "search_grant_id"}}
-            if isinstance(row.get("summary"), dict) and "term_corrections" in row["summary"]:
-                row["summary"] = {k: v for k, v in row["summary"].items() if k != "term_corrections"}
+            if isinstance(row.get("summary"), dict):
+                row["summary"] = {k: v for k, v in row["summary"].items()
+                                  if k not in {"term_corrections", "document_revision", "document_epoch"}}
+            if "minutes_document" in (row.get("base_files") or {}):
+                row["base_files"] = {k: v for k, v in row["base_files"].items() if k != "minutes_document"}
             row.pop("claim_audit", None)
             if isinstance(row.get("scene_gate"), dict):
                 row["scene_gate"] = {"mode": row["scene_gate"].get("mode", "work")}
@@ -1123,6 +1126,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if m["title"] != title:
                 invalidate_reading(m, source_changed=False)
                 reading_invalidated = bool(m.get("transcript_reading"))
+                if document := m.get("base_files", {}).get("minutes_document"):
+                    # The title is part of the local Markdown. Renaming a
+                    # meeting does not authorize a new file or a vault write.
+                    document.update(state="outdated")
             else:
                 reading_invalidated = False
             m.update(title=title, renamed_at=time.time())
@@ -1641,7 +1648,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ("basis", cursor.get("basis", "")),
         ])
 
-    def _project_service_permissions(self, db, m):
+    def _project_snapshot_access(self, db, m, actor):
+        # Ordinary snapshots only use the public revision hints. The document
+        # itself is read on the fenced, owner-only minutes route.
+        summary = m.get("summary") or {}
+        if (actor["role"] == "owner" and summary.get("has_result")
+                and (summary.get("document_revision") or summary.get("minutes_v2_revision")
+                     or summary.get("minutes_v2_requested"))
+                and any(not row.get("withdrawn") for row in self._summary_revisions(db, m["id"]))):
+            m["summary"] = {**summary, "legacy_revisions": True}
         permissions = m.get("permissions") or {}
         if permissions.get("search") and not self.meeting_search_allowed(db, m):
             m["permissions"] = permissions = {**permissions, "search": False, "auto_search": False,
@@ -1656,7 +1671,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             lvl = self._ephemeral_levels.get(m["id"])
         if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
-        self._project_service_permissions(db, m)
+        self._project_snapshot_access(db, m, actor)
         return self._redact_meeting_for_role(m, actor["role"])
 
     def snapshot(self, principal, mid, *, include_document_content=True, flush_archive=True,
@@ -2114,7 +2129,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 max_event_seq=max_ev_seq,
                 extra_caps_sig=extra_caps_sig,
             ))
-        self._project_service_permissions(db, m)
+        self._project_snapshot_access(db, m, actor)
         m = self._redact_meeting_for_role(m, actor["role"])
         payload = {"server_time": time.time(), "meeting": m, "segments": segments,
                    "transcript_page": {"has_more": has_earlier,
@@ -5192,7 +5207,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.publish_index(doc["meeting_id"])
         return doc
 
-    def publish_index(self, mid, *, reading_refresh=False):
+    def publish_index(self, mid, *, reading_refresh=False, document_refresh=False):
         with self.store.transaction() as db:
             if reading_refresh:
                 # The derivative must not create an archive directory or
@@ -5202,6 +5217,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     return
             else:
                 m = self.store._get(db, "wb_meeting", mid)
+                if document_refresh and (m["state"] != "ended" or not self._reading_folder_ready(db, m)):
+                    return
             if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
                 return
             doc_rows = db.execute(
@@ -5224,6 +5241,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
             for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
                 base = m.get("base_files", {}).get(kind)
+                if kind == "summary" and m.get("summary", {}).get("document_revision"):
+                    base = m.get("base_files", {}).get("minutes_document")
+                    if base and base.get("state") == "outdated":
+                        lines.append("- 会议已改名，最新纪要请在 Vera 中查看。")
+                        continue
+                    if not base or base.get("state") != "saved":
+                        lines.append("- 最新会议纪要保存在 Vera 中。")
+                        continue
+                    if m["summary"].get("document_epoch") != m.get("transcript_revision_epoch", 0):
+                        label = "会议纪要（转写已更新）"
+                elif kind == "summary" and m.get("summary", {}).get("minutes_v2_revision"):
+                    base = m.get("base_files", {}).get("minutes_v2")
+                    if not base or base.get("state") != "saved":
+                        lines.append("- 最新会议纪要保存在 Vera 中。")
+                        continue
                 if (kind == "summary" and base and base["state"] == "save_failed"
                         and db.execute("SELECT 1 FROM records WHERE kind='wb_summary_revision_export' AND id=?", (mid,)).fetchone()):
                     lines += ["- 会议纪要修订已保存在应用内，正式文件待写入。"]

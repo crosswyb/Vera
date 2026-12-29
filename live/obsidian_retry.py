@@ -27,11 +27,11 @@ def identity(p, mid, vid, kind, item, epoch):
     )
 
 
-def schedule(svc, p, mid, vid, kind, item, epoch, exc, *, now=None):
+def schedule(svc, p, mid, vid, kind, item, epoch, exc, *, now=None, document_token=None):
     if not transient(exc):
         return
     with svc.store.transaction() as db:
-        _, v = svc._scope(db, p, mid, vid, kind, True)
+        _, v = svc._scope(db, p, mid, vid, kind, True, document=document_token is not None)
         if v["epoch"] != epoch:
             return
         rid = identity(p, mid, vid, kind, item, epoch)
@@ -53,6 +53,7 @@ def schedule(svc, p, mid, vid, kind, item, epoch, exc, *, now=None):
                 "epoch": epoch,
                 "kind": kind,
                 "item": item,
+                **({"document_token": document_token} if document_token else {}),
                 "attempts": 0,
                 "due": when + DELAYS[0],
                 "state": "waiting",
@@ -111,9 +112,12 @@ def step(svc, *, now=None):
             r["item"],
         )
         try:
-            _, v = svc._scope(db, p, mid, vid, kind, True)
+            document = item == "draft" and kind in ("minutes", "transcript")
+            _, v = svc._scope(db, p, mid, vid, kind, True, document=document)
             if v["epoch"] != r["epoch"]:
                 raise LiveError("scope changed", 403)
+            if kind in ("minutes", "transcript") and not document and svc._has_draft(db, p, mid):
+                raise LiveError("已有当前正文，旧自动发布已失效。", 409)
         except LiveError as exc:
             if exc.status == 503:
                 # A busy authority check says nothing about revocation. Keep
@@ -136,7 +140,11 @@ def step(svc, *, now=None):
                 p, mid, vid, item, "publish", True, expected_epoch=r["epoch"]
             )
         else:
-            note = svc._current(p, mid, kind, item)
+            note = svc._current(p, mid, kind, item, v)
+            if document and (not r.get("document_token") or note.get("document_manual")
+                             or note.get("document_token") != r["document_token"]):
+                clear(svc, p, mid, vid, kind, item, r["epoch"])
+                return True
             svc._export_one(
                 p,
                 mid,

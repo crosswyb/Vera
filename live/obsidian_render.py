@@ -345,7 +345,7 @@ def render(
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))
     if kind == "minutes" and note.get("draft"):
-        lines.append("> 纪要正文，未经逐条核对。工作安排请以原话为准。")
+        lines.append("> 本机修订稿。" if note.get("document_manual") else "> 自动整理，未经逐条核对。")
     elif kind == "minutes":
         lines.append("> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。")
     if edited:

@@ -25,6 +25,7 @@ import {
   validAnchorRef,
 } from './components/meeting/questionPresentation'
 import { MeetingView, type MinutesRunRequest } from './components/meeting/MeetingView'
+import type { MinutesEdits } from './components/meeting/MinutesDraft'
 
 const MaterialsView = lazy(() =>
   import('./components/views/MaterialsView').then((m) => ({ default: m.MaterialsView })),
@@ -92,7 +93,7 @@ import {
   matchesAuthorizedSpeechScope,
   type SpeechUploadScope,
 } from './lib/speechConsent'
-import { formatTime, isWorkingQuestion, meetingModelActionAllowed } from './lib/format'
+import { formatTime, isWorkingQuestion, meetingModelActionAllowed, hasStandaloneMinutes } from './lib/format'
 import {
   isActiveCaptureState,
   resolveBackgroundLiveMeeting,
@@ -329,7 +330,11 @@ function computeSummaryRevisionKey(meeting: MeetingRecord | null | undefined): s
   const generation = meeting.summary?.generation ?? ''
   const hash = meeting.base_files?.summary?.hash || ''
   const path = meeting.base_files?.summary?.path || ''
-  return JSON.stringify([state, generation, hash, path, meeting.summary?.basis_stale, meeting.summary?.incomplete])
+  return JSON.stringify([
+    state, generation, hash, path, meeting.summary?.basis_stale, meeting.summary?.incomplete,
+    meeting.summary?.document_revision, meeting.summary?.minutes_v2_revision,
+    meeting.base_files?.minutes_document?.hash, meeting.transcript_revision_epoch, meeting.title,
+  ])
 }
 
 type SnapshotValidator = { meetingId: string; etag: string; cursor: SnapshotDeltaCursor | null }
@@ -580,6 +585,10 @@ export function App() {
   const [activeMeetingId, setActiveMeetingId] = useState<string>(initialHash.meetingId)
   const [veraSessionId, setVeraSessionId] = useState<string>(initialHash.veraSessionId)
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>(initialHash.settingsTab)
+  const [budgetTarget, setBudgetTarget] = useState<{ meeting: string; auth: number } | null>(null)
+  useEffect(() => {
+    if (route !== 'settings' || settingsTab !== 'ai') setBudgetTarget(null)
+  }, [route, settingsTab])
   const settingsTabRef = useRef(settingsTab)
   settingsTabRef.current = settingsTab
   const [meetingTab, setMeetingTab] = useState<MeetingTabKey>(initialHash.meetingTab)
@@ -703,6 +712,15 @@ export function App() {
   const evidenceReadyRef = useRef(false)
   evidenceReadyRef.current = evidenceReady
   const authGeneration = authGenRef.current
+  // Never persist unsaved private edits to browser storage or another login.
+  const minutesEdits = useMemo<MinutesEdits>(() => new Map(),
+    [authed, authGeneration, home?.member?.id, home?.member?.role])
+  useLayoutEffect(() => () => minutesEdits.clear(), [minutesEdits])
+  useLayoutEffect(() => {
+    if (!minutesEdits.size || !home) return
+    const visible = new Set(home.meetings.map(m => '/live/v2/meetings/' + encodeURIComponent(m.id)))
+    for (const key of minutesEdits.keys()) if (!visible.has(key)) minutesEdits.delete(key)
+  }, [home, minutesEdits])
   // A toast may disappear behind the closing editor. Keep sanitized feedback
   // in the dossier, but never carry it across a navigation (even A → B → A).
   const feedbackSeq = useRef(0)
@@ -2047,14 +2065,18 @@ export function App() {
               meetingTabRef.current === 'summary' &&
               (homeMeeting === undefined || homeMeeting.state === 'ended') &&
               (homeData.capabilities?.minutes_v2 === true ||
-                (homeMeeting?.summary?.minutes_v2_revision ?? 0) > 0)
+                (homeMeeting?.summary?.minutes_v2_revision ?? 0) > 0 ||
+                (homeMeeting?.summary?.document_revision ?? 0) > 0 ||
+                homeMeeting?.summary?.minutes_v2_requested === true)
             if (!canUseMinutes && prefetchEntry.minutesController) {
               prefetchEntry.minutesController.abort()
               prefetchEntry.minutesController = null
               prefetchEntry.minutesPromise = null
               prefetchEntry.minutesPath = null
             }
-            if (meetingTabRef.current !== 'summary' && prefetchEntry.summaryController) {
+            if ((meetingTabRef.current !== 'summary' || (canUseMinutes && homeMeeting &&
+              homeMeeting.mode !== 'demo' && hasStandaloneMinutes(homeMeeting, homeData.capabilities))) &&
+              prefetchEntry.summaryController) {
               prefetchEntry.summaryController.abort()
               prefetchEntry.summaryController = null
               prefetchEntry.summaryPromise = null
@@ -2168,6 +2190,9 @@ export function App() {
 
   // Auto-load summary content when switching to summary tab or when summary revision advances
   const hasActiveSnapshot = Boolean(activeSnapshot)
+  const opensDocument = !!activeSnapshot && isOwnerForAudit && !snapshotFailed &&
+    activeSnapshot.meeting.state === 'ended' && activeSnapshot.meeting.mode !== 'demo' &&
+    hasStandaloneMinutes(activeSnapshot.meeting, activeSnapshot.capabilities)
   const currentSummaryRevisionKey = computeSummaryRevisionKey(activeSnapshot?.meeting)
   const activeSummaryError =
     summaryError?.meetingId === activeMeetingId &&
@@ -2387,6 +2412,7 @@ export function App() {
       route !== 'meeting' ||
       meetingTab !== 'summary' ||
       !activeMeetingId ||
+      opensDocument ||
       !hasActiveSnapshot
     ) {
       return
@@ -2412,6 +2438,7 @@ export function App() {
     meetingTab,
     activeMeetingId,
     hasActiveSnapshot,
+    opensDocument,
     summaryCache,
     activeSummaryError,
     currentSummaryRevisionKey,
@@ -3559,8 +3586,12 @@ export function App() {
     openMicrophoneSettings: () => postNative({ action: 'openMicrophoneSettings' }),
     openSystemAudioSettings: () => postNative({ action: 'openSystemAudioSettings' }),
     openSettings: () => navigateTo('settings', 'ai'),
+    openMinutesBudget: () => {
+      if (!activeMeetingId || activeMeetingIdRef.current !== activeMeetingId || !isOwner) return
+      setBudgetTarget({ meeting: activeMeetingId, auth: authGenRef.current })
+      navigateTo('settings', 'ai')
+    },
     openFeishuSettings: () => navigateTo('settings', 'feishu'),
-    openObsidianSettings: () => navigateTo('settings', 'obsidian'),
     focusSegmentOnly: (sid: string) => {
       setFollowLatest(false)
       setFocusedSegmentId(sid)
@@ -3793,8 +3824,8 @@ export function App() {
       openMicrophoneSettings: () => latestActionsRef.current.openMicrophoneSettings(),
       openSystemAudioSettings: () => latestActionsRef.current.openSystemAudioSettings(),
       openSettings: () => latestActionsRef.current.openSettings(),
+      openMinutesBudget: () => latestActionsRef.current.openMinutesBudget(),
       openFeishuSettings: () => latestActionsRef.current.openFeishuSettings(),
-      openObsidianSettings: () => latestActionsRef.current.openObsidianSettings(),
       focusSegmentOnly: (sid: string) => latestActionsRef.current.focusSegmentOnly(sid),
       openFilePreview: (kind: FilePreview['kind']) => latestActionsRef.current.openFilePreview(kind),
       closeFilePreview: () => latestActionsRef.current.closeFilePreview(),
@@ -4215,8 +4246,9 @@ export function App() {
               onOpenMicrophoneSettings={stableActions.openMicrophoneSettings}
               onOpenSystemAudioSettings={stableActions.openSystemAudioSettings}
               onOpenSettings={stableActions.openSettings}
+              onOpenMinutesBudget={stableActions.openMinutesBudget}
+              minutesEdits={minutesEdits}
               onOpenFeishuSettings={stableActions.openFeishuSettings}
-              onOpenObsidianSettings={stableActions.openObsidianSettings}
               onFocusSegmentOnly={stableActions.focusSegmentOnly}
               onOpenFilePreview={stableActions.openFilePreview}
               onCloseFilePreview={stableActions.closeFilePreview}
@@ -4301,6 +4333,10 @@ export function App() {
                 speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
                 speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
                 minutesV2Enabled={home?.capabilities?.minutes_v2 === true && !homeRefreshFailed}
+                minutesMeetings={isOwner && !homeRefreshFailed ? home?.meetings : undefined}
+                minutesMeetingId={activeMeetingId}
+                minutesAuthGeneration={authGeneration}
+                focusBudget={budgetTarget?.meeting === activeMeetingId && budgetTarget.auth === authGeneration}
                 onSpeakerLocalSettingsChanged={() => {
                   void loadHome().catch(() => setHomeRefreshFailed(true))
                 }}

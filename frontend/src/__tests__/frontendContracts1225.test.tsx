@@ -272,6 +272,7 @@ describe('P1-V1 & P2-03: MinutesWorkspace basis_stale decoupling and MinuteCard 
       <MinutesWorkspace
         api={api as unknown as LocalApi}
         meetingId="m-stale"
+        modelRecipient="合成模型 https://model.example.invalid"
         native={false}
         onLocate={vi.fn()}
       />,
@@ -280,10 +281,12 @@ describe('P1-V1 & P2-03: MinutesWorkspace basis_stale decoupling and MinuteCard 
     expect(screen.getByText(/原文已变更/)).toBeVisible()
     expect(screen.getByText(/转写或查证依据已更新；原有纪要仍可在下方查看/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '生成新版纪要' }))
+    fireEvent.click(screen.getByLabelText('同意本次提交上述文字并使用模型额度'))
+    fireEvent.click(screen.getByRole('button', { name: '开始生成' }))
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m-stale/minutes/runs', {
         method: 'POST',
-        body: {},
+        body: { mode: 'draft' },
       }),
     )
   })

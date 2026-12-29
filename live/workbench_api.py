@@ -999,11 +999,13 @@ def register_workbench(app, store):
     def workbench_meeting_file(mid, kind):
         if kind == "summary":
             payload, etag, not_modified = wb.meeting_file_summary_with_etag(
-                g.member, mid, if_none_match=request.headers.get("If-None-Match")
+                g.member, mid, if_none_match=request.headers.get("If-None-Match"),
+                local_document=request.remote_addr in LOCAL_CLIENTS,
             )
             if not_modified:
                 return "", 304, {"ETag": etag, "Cache-Control": "no-store"}
             response = jsonify(payload)
+            response.headers["Cache-Control"] = "no-store"
             if etag:
                 response.headers["ETag"] = etag
             return response

@@ -41,7 +41,7 @@ from live.memory_learning_quality import (
     LearningClaimEvidence, LearningDetailDraft, LearningReview, TopicEvidenceAssessment, TopicLearningReviewSchema,
     TOPIC_EVIDENCE_SYSTEM, TOPIC_REVIEW_SYSTEM, contains_credential_instruction,
 )
-from live.memory_preferences import MemoryPreferences, folded, mentions
+from live.memory_preferences import MemoryPreferences, STYLES, WRITING_INSTRUCTIONS, folded, mentions
 from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
 from live.source_reader import PERPLEXITY_EXTRACT, SEARCH_CLIENT_CLASSES, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, build_search_client, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, source_contains_quote, validate_result
@@ -1712,6 +1712,14 @@ class TextModel:
         if work.get("minutes_v2_requested"):
             from live.minutes_pipeline import generate, generate_draft
             def structured(system, content, contract, validate, **kwargs):
+                if work.get("draft_only") and kwargs.get("usage_stage") == "summary_overview":
+                    # Only fixed writing choices shape the final document. Never
+                    # send raw rules, glossary entries, old minutes or feedback.
+                    styles = [WRITING_INSTRUCTIONS[rule["value"]] for rule in work.get("preference_rules", ())
+                              if rule.get("kind") == "style" and rule.get("key") in STYLES
+                              and rule.get("value") in STYLES[rule["key"]][1]]
+                    if styles:
+                        system += "\n以下偏好只调整写法，不改变事实和证据要求。" + "".join(styles)
                 return self._structured(SUMMARY_ROLE + system, content, contract, validate, **kwargs)
             from live.minutes_budget import use as use_minutes_meter
             with use_minutes_meter(work.get("minutes_cost_guard")):
@@ -2993,7 +3001,8 @@ class WorkbenchRuntime:
                     minutes_owner = self.wb.finish_summary(actor, work, result=result)
                 if work.get("minutes_v2_requested") and minutes_owner:
                     from live.minutes_service import notify_vault
-                    notify_vault(self.wb, minutes_owner, work["meeting"]["id"], "after_minutes")
+                    event = "after_document" if "draft" in result else "after_minutes"
+                    notify_vault(self.wb, minutes_owner, work["meeting"]["id"], event)
         except Exception as exc:
             code = "outcome_unknown" if isinstance(exc, RequestOutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = (minutes_slice_details(exc) if isinstance(exc, IncompleteSlice)
@@ -3001,6 +3010,9 @@ class WorkbenchRuntime:
             if isinstance(exc, LiveError) and exc.details.get("code") in {"minutes_cost_paused", "minutes_scan_limit"}:
                 code = "budget_exhausted"
                 details.update(code=exc.details["code"], message=str(exc))
+            if isinstance(exc, LiveError) and exc.details.get("code") == "minutes_context_limit":
+                code = "context_invalid"
+                details.update(code="minutes_context_limit", message=str(exc))
             if isinstance(exc, LiveError) and exc.details.get("code") == "summary_reference_changed":
                 code = "context_changed"
                 details.update(code="summary_reference_changed", message=str(exc))

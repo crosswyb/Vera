@@ -1,4 +1,5 @@
 import {createRelocationDraft,VaultRelocation} from './VaultRelocation'
+import {LazyDetails} from '../common/LazyDetails'
 import {LocalVaultLookup} from './LocalVaultLookup'
 import {memo,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {ArtifactNavigation,createArtifactNavDraft,VaultKnowledge} from './VaultKnowledge'
@@ -141,12 +142,12 @@ function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
   const [history,setHistory]=useState<Artifact[]|null>(null),[excluded,setExcluded]=useState<boolean|null>(null)
   const seq=useRef(0)
   const vault=vaults.find(x=>x.id===vid)
-  const eligible=(v:Vault)=>(v.outputs??[]).filter(x=>['minutes','personal','verification','note','transcript','audio'].includes(x))
-  const choose=(v?:Vault)=>{++seq.current;setVid(v?.id??'');setKinds(v?eligible(v).filter(k=>['minutes','personal','verification'].includes(k)):[]);setItems(null);setReceipt('');setHistory(null);setExcluded(null);setBusy(false);setMsg('')}
+  const eligible=(v:Vault)=>(v.outputs??[]).filter(x=>['personal','verification','note','transcript','audio'].includes(x))
+  const choose=(v?:Vault)=>{++seq.current;setVid(v?.id??'');setKinds([]);setItems(null);setReceipt('');setHistory(null);setExcluded(null);setBusy(false);setMsg('')}
   useEffect(()=>{
     let live=true
     api<VaultIndex>('/live/v2/vaults',{fresh:true}).then(d=>{if(live){setVaults(d.vaults);choose(d.vaults.find(x=>x.enabled&&!x.paused)??d.vaults.find(x=>!x.paused))}}).catch(e=>{if(live)setMsg(message(e))})
-    const changed=()=>setRefresh(n=>n+1);window.addEventListener('vera-vaults-changed',changed)
+    const changed=()=>{choose();setVaults([]);setRefresh(n=>n+1)};window.addEventListener('vera-vaults-changed',changed)
     return()=>{live=false;++seq.current;window.removeEventListener('vera-vaults-changed',changed)}
   },[api,refresh])
   async function exportFiles(mode:'preview'|'publish'){
@@ -168,7 +169,7 @@ function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
         if(key===seq.current)setHistory(r.items.filter(x=>x.vault_id===vid))
       }else{
         const r=await api<{excluded:boolean}>(root+'/vaults/'+encodeURIComponent(vid)+'/exclude',{method:'PUT',body:{excluded:op==='exclude'}})
-        if(key===seq.current){setExcluded(r.excluded);setItems(null);setMsg(r.excluded?'本场已排除，不再自动写入。':'已解除本场排除。')}
+        if(key===seq.current){setExcluded(r.excluded);setItems(null);setReceipt('');setMsg(r.excluded?'本场已排除，不再自动写入。':'已解除本场排除。')}
       }
     }catch(e){if(key===seq.current)setMsg(message(e))}
     finally{if(key===seq.current)setBusy(false)}
@@ -179,13 +180,15 @@ function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
     void additionalRef.current('history')
   }, [])
   const prepared=!!receipt&&items?.some(i=>i.state==='preview')
-  return <section aria-label="同步本场会议" className="space-y-3 text-sm"><p>只同步所选类别。这里确认的是本机文件，不代表第三方已同步。</p>
+  return <section aria-label="同步本场会议" className="space-y-3 text-sm"><p>纪要请从正文页存入。此处可单独写入其他内容，写入本机不代表第三方已同步。</p>
     {!vaults.some(v=>!v.paused)?<p>尚无可用的笔记库。请先到「设置 → 输出样式 → Obsidian 笔记库」连接并授权。</p>:<>
       <label>目标笔记库 <select className={input} value={vid} onChange={e=>choose(vaults.find(x=>x.id===e.target.value))}>{vaults.filter(v=>!v.paused).map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>
-      {vault&&!vault.enabled&&<p>本库未授权写入；如已单独授权，可匹配页面或检索。</p>}{vault?.enabled&&<><fieldset className="flex flex-wrap gap-3"><legend>本场输出内容</legend>{eligible(vault).map(k=><label key={k}><input type="checkbox" checked={kinds.includes(k)} onChange={()=>{++seq.current;setBusy(false);setItems(null);setReceipt('');setKinds(toggle(kinds,k))}}/> {outputNames[k]}</label>)}</fieldset>
+      {vault&&!vault.enabled&&<p>本库未授权写入；如已单独授权，可匹配页面或检索。</p>}{vault?.enabled&&eligible(vault).length>0&&<><fieldset className="flex flex-wrap gap-3"><legend>本场输出内容</legend>{eligible(vault).map(k=><label key={k}><input type="checkbox" checked={kinds.includes(k)} onChange={()=>{++seq.current;setBusy(false);setItems(null);setReceipt('');setKinds(toggle(kinds,k))}}/> {outputNames[k]}</label>)}</fieldset>
       <button className={btn} disabled={!kinds.length||busy} onClick={()=>void exportFiles('preview')}>预览内容与目标</button> {prepared&&<button className={btn} disabled={busy} onClick={()=>void exportFiles('publish')}>写入本机库</button>}</>}
     </>}
-    {vault&&<><VaultRelations key={vault.id+':'+vault.epoch} api={api} v={vault} mid={meetingId}/><LocalVaultLookup key={vault.id+":organize"} api={api} purpose="organize" fixedVault={vault.id} meetingId={meetingId}/><VaultKnowledge key={vault.id+":knowledge:"+vault.epoch} api={api} v={vault} mid={meetingId}/>
+    {vault&&<><LazyDetails key={vault.id+':'+vault.epoch} summary="笔记关联、检索与知识页" summaryClassName="cursor-pointer">
+        {() => <><VaultRelations key={vault.id+':'+vault.epoch} api={api} v={vault} mid={meetingId}/><LocalVaultLookup key={vault.id+":organize"} api={api} purpose="organize" fixedVault={vault.id} meetingId={meetingId}/><VaultKnowledge key={vault.id+":knowledge:"+vault.epoch} api={api} v={vault} mid={meetingId}/></>}
+      </LazyDetails>
       <div className="flex flex-wrap gap-2"><button className={btn} disabled={busy} onClick={()=>void additional('history')}>查看本场同步记录</button>
         <button className={btn} disabled={busy||excluded===true} onClick={()=>void additional('exclude')}>排除本场同步</button>
         <button className={btn} disabled={busy||excluded===false} onClick={()=>void additional('include')}>解除本场排除</button></div>

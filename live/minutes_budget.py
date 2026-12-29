@@ -117,11 +117,10 @@ def output_cap(model):
 
 
 def segment_estimate_stats(segments, *, draft=False):
-    from live.minutes_pipeline import batches, catalog, draft_pages
+    from live.minutes_pipeline import batches, catalog, draft_estimate_stats
 
     if draft:
-        lengths = [len(body.encode()) for body in draft_pages(segments)]
-        return len(lengths), sum(lengths)
+        return draft_estimate_stats(segments)
 
     spans = catalog(segments)
     pages = len(list(batches(spans)))
@@ -137,7 +136,8 @@ def estimate_from_stats(pages, raw, model, rate, *, draft=False):
     # Queue planning only. The exact request (including schema/correction prompt) is
     # serialized again at transport handoff. Reconciliation can require extra calls.
     passes = 1 if draft else 2
-    return amount(passes * (raw + pages * 2048), passes * pages * output_cap(model), rate)
+    overhead = 4096 if draft else 2048
+    return amount(passes * (raw + pages * overhead), passes * pages * output_cap(model), rate)
 
 
 def estimate(segments, model, rate):
