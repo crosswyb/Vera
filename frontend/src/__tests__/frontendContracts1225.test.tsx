@@ -46,6 +46,36 @@ function buildFilesPaneProps(meeting: MeetingRecord, isOwner = true) {
 }
 
 describe('P1-M5 & P1-M6: MeetingFilesPane localization, merge gate, and archive retry matrix', () => {
+  it('keeps one local materials panel alongside the Obsidian disclosure across meeting refreshes', async () => {
+    vi.useFakeTimers()
+    try {
+      const localApi = vi.fn(async (path: string) =>
+        path === '/live/v2/vaults' ? { vaults: [] } : { references: [] },
+      )
+      const props = {
+        ...buildFilesPaneProps({ id: 'example-files', title: '样表讨论', state: 'ended' }),
+        localApi: localApi as LocalApi,
+        capabilities: { minutes_v2: true },
+        onReadDocument: vi.fn(),
+      }
+      const view = (meeting: MeetingRecord) => <MeetingFilesPane {...props} meeting={meeting} />
+      const { rerender } = render(view(props.meeting))
+      await act(async () => { rerender(view({ ...props.meeting })) })
+      await act(async () => { rerender(view({ ...props.meeting })) })
+      expect(screen.getAllByRole('heading', { name: '本场资料' })).toHaveLength(1)
+      const disclosure = screen.getByText('Obsidian 写入记录与关联资料')
+      expect(localApi).toHaveBeenCalledTimes(1)
+
+      await act(async () => { fireEvent.click(disclosure) })
+      expect(screen.getByText(/请到「设置 → Obsidian」/)).toBeInTheDocument()
+      await act(async () => { rerender(view({ ...props.meeting, id: 'other-files' })) })
+      expect(screen.queryByText(/请到「设置 → Obsidian」/)).toBeNull()
+      expect(screen.getAllByRole('heading', { name: '本场资料' })).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each<{
     label: string
     meetingState: 'active' | 'ended'

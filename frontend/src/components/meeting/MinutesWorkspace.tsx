@@ -662,7 +662,7 @@ function MinutesSession({
       {canReview ? <GlassDropdownMenuItem onSelect={() => setPanel('review')}>查看核对结果</GlassDropdownMenuItem>
         : !readOnly && !hasUnknown && <GlassDropdownMenuItem disabled={busy || checking || submitting || stale}
           onSelect={() => ask('verify')}>核对原话…</GlassDropdownMenuItem>}
-      {!readOnly && onFeedback && <GlassDropdownMenuItem onSelect={onFeedback}>调整写法…</GlassDropdownMenuItem>}
+      {!readOnly && onFeedback && <GlassDropdownMenuItem onSelect={onFeedback}>反馈写法…</GlassDropdownMenuItem>}
       {onRiskAudit && <GlassDropdownMenuItem onSelect={onRiskAudit}>风险审校</GlassDropdownMenuItem>}
     </GlassDropdownMenuContent>
   </GlassDropdownMenu>

@@ -611,7 +611,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
       )}
 
       {isOwner && localApi && meetingEnded && meeting.mode !== 'demo' && nativeAvailable && capabilities?.minutes_v2 && (
-        <LazyDetails key={meeting.id} className="border-t border-[var(--line)] pt-3"
+        <LazyDetails key={`vault:${meeting.id}`} className="border-t border-[var(--line)] pt-3"
           summary="Obsidian 写入记录与关联资料"
           summaryClassName="cursor-pointer text-[13px] text-[var(--body-ink)] mb-3">
           {() => <VaultMeetingTools api={localApi} meetingId={meeting.id} />}
