@@ -136,12 +136,12 @@ def artifact_allowed(v, record):
     if record.get("draft") or record.get("document_token"):
         # A completed attachment is the same transcript in a private vault.
         # Never infer permission for it from a legacy output or resume an intent.
-        return (private_vault(v) and "minutes" in v["outputs"] and (
-            kind == "minutes" or (kind == "transcript" and (
-                v.get("document_transcript") is True or
-                (record.get("state") == "written" and v.get("independent_transcript") is True)
-            ))
-        ))
+        if not private_vault(v):
+            return False
+        if kind == "transcript" and record.get("state") == "written" and v.get("independent_transcript") is True:
+            return True
+        return ("minutes" in v["outputs"]
+                and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript") is True)))
     return kind != "transcript" or independent_transcript(v)
 
 

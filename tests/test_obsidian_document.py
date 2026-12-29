@@ -227,6 +227,11 @@ class DocumentPublicationTests(TestCase):
                                     headers={**self.h, "X-ZSJH-Speech-Token": "synthetic-open"},
                                     json={"artifact_id": saved["id"]})
         self.assertEqual(200, open_file().status_code)
+        self._configure_vault(outputs=["transcript"], ack_local_visibility=True)
+        self.assertEqual([saved["id"]], [x["id"] for x in self.status()["items"]])
+        self.assertEqual(200, open_file().status_code)
+        self.assertEqual("unchanged", self.write(None, kinds=["transcript"])["items"][0]["state"])
+        self.write(1, kinds=outputs, status=403)
         self._configure_vault(shared=True, ack_local_visibility=True)
         self.write(None, kinds=["transcript"], status=403)
         self.assertEqual(403, open_file().status_code)
