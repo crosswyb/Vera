@@ -146,7 +146,7 @@ export function MinutesDraft({
       active.current?.abort()
       active.current = null
     }
-  }, [base, draft?.revision, draft?.stale, readOnly])
+  }, [base, draft?.revision, readOnly])
 
   function start(value: string, fromSuggestion = false) {
     if (!draft || readOnly || busy) return
@@ -158,7 +158,7 @@ export function MinutesDraft({
   async function save(update: Edit | 'dismiss') {
     if (!draft || readOnly || active.current) return
     if (update !== 'dismiss' && (update.revision !== draft.revision ||
-        (draft.stale && !(update.fromSuggestion && draft.suggestion)))) return
+        (update.fromSuggestion && !draft.suggestion))) return
     const ctrl = new AbortController()
     active.current = ctrl
     setBusy(true)
@@ -175,8 +175,11 @@ export function MinutesDraft({
       if (result.revision !== draft.revision + 1) throw Error('未确认保存，请保留修改并刷新。')
       setEdit(null)
       setSuggestion(null)
+      const clearSuggestion = update === 'dismiss' || update.fromSuggestion
+        || (!!draft.suggestion && (draft.suggestion === update.value || draft.suggestion === update.value.trim()))
       onChange({
-        ...draft, revision: result.revision, suggestion: undefined,
+        ...draft, revision: result.revision,
+        suggestion: clearSuggestion ? undefined : draft.suggestion,
         ...(update === 'dismiss' ? {} : { markdown: update.value.trim(), manual: true, stale: false }),
       }, result.file_state)
     } catch (e) {
@@ -190,7 +193,7 @@ export function MinutesDraft({
   }
 
   const changeBlocked = edit && (edit.revision !== draft?.revision ||
-    (draft.stale && !(edit.fromSuggestion && draft.suggestion)))
+    (edit.fromSuggestion && !draft?.suggestion))
   const showSuggestion = !!draft?.suggestion && suggestion === draft.revision && !readOnly
   return <>
     <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-translucent)] backdrop-blur-xl py-3 px-1">
@@ -205,7 +208,7 @@ export function MinutesDraft({
             disabled={busy || readOnly || !!changeBlocked || !edit.value.trim() || (!edit.fromSuggestion && edit.value.trim() === draft?.markdown.trim())}
             onClick={() => void save(edit)}>{busy ? '保存中…' : '保存'}</button>
         </> : <>
-          {draft && !readOnly && <button className={button} disabled={busy || draft.stale} onClick={() => start(draft.markdown)}>编辑</button>}
+          {draft && !readOnly && <button className={button} disabled={busy} onClick={() => start(draft.markdown)}>编辑</button>}
           {native && !readOnly && <MinutesExport key={JSON.stringify([base, !!draft, revision])} api={api} base={base}
             revision={revision} draft={!!draft} disabled={busy || exportDisabled || !!draft?.stale}
             renderBody={value => <Body value={value} />} onHint={setHint} />}

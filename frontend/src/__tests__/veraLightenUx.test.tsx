@@ -903,6 +903,115 @@ describe('Vera Lighten UX: Unified Minutes single-document view & basis_stale ta
     expect(await screen.findByText('尚无可展示的已核对条目。')).toBeVisible()
     expect(emptyApi.mock.calls.some(([p]) => String(p).includes('/vaults') || String(p).includes('/exports'))).toBe(false)
   })
+
+  it('keeps basis_stale reading tasks editable and manual Obsidian export enabled through MinutesWorkspace', async () => {
+    const api = vi.fn(async (path: string, opts?: { method?: string }) => {
+      if (path === '/live/v2/vaults') return { vaults: [] }
+      if (path.endsWith('/exports')) return { documents: [] }
+      if (path.endsWith('/minutes/events') && opts?.method === 'POST') return { event_id: 'ev-stale-1' }
+      return {
+        enabled: true,
+        complete: false,
+        basis_stale: true,
+        run: 'run-stale-1',
+        state: 'completed',
+        revision: 4,
+        items: [],
+        reading: {
+          focus: [],
+          decisions: [],
+          questions: [],
+          metrics: [],
+          topics: [],
+          actions: [
+            { id: 'a-stale', kind: 'action', text: '旧核对稿可勾任务', status: 'assigned', basis_stale: true, roles: { assigned: '甲' } },
+            { id: 'a-rebind', kind: 'action', text: '沿革锁定不可勾任务', status: 'assigned', requires_rebind: true, roles: { assigned: '乙' } },
+          ],
+        },
+      }
+    })
+    render(
+      <MinutesWorkspace
+        api={api as unknown as LocalApi}
+        meetingId="m-stale-reading"
+        native={true}
+        onLocate={vi.fn()}
+      />,
+    )
+    const staleBox = await screen.findByRole('checkbox', { name: '旧核对稿可勾任务' })
+    const rebindBox = screen.getByRole('checkbox', { name: '沿革锁定不可勾任务' })
+    expect(staleBox).toBeEnabled()
+    expect(rebindBox).toBeDisabled()
+    await waitFor(() => expect(screen.getByRole('button', { name: '存入 Obsidian' })).toBeEnabled())
+    fireEvent.click(staleBox)
+    await waitFor(() =>
+      expect(api).toHaveBeenCalledWith(
+        '/live/v2/meetings/m-stale-reading/minutes/events',
+        expect.objectContaining({ method: 'POST' }),
+      ),
+    )
+  })
+
+  it('allows direct editing of a stale draft while keeping Obsidian export gated and preserving an unchosen suggestion', async () => {
+    let savedRevision = 3
+    let savedMarkdown = '旧稿正文'
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (path === '/live/v2/vaults') return { vaults: [] }
+      if (path.endsWith('/exports')) return { documents: [] }
+      if (path.endsWith('/minutes/draft') && opts?.method === 'PUT') {
+        savedRevision = 4
+        savedMarkdown = String(opts.body?.markdown ?? '')
+        return { revision: 4, file_state: 'saved' }
+      }
+      return {
+        enabled: true,
+        complete: false,
+        state: 'completed',
+        mode: 'draft',
+        revision: 0,
+        items: [],
+        draft: {
+          markdown: savedMarkdown,
+          manual: true,
+          revision: savedRevision,
+          stale: savedRevision === 3,
+          suggestion: '当前转写参考新稿',
+        },
+      }
+    })
+    render(
+      <MinutesWorkspace
+        api={api as unknown as LocalApi}
+        meetingId="m-stale-draft"
+        native={true}
+        onLocate={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText('旧稿正文')).toBeVisible()
+    expect(screen.getByRole('button', { name: '编辑' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '存入 Obsidian' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '查看新稿' })).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    const editor = screen.getByRole('textbox', { name: '编辑纪要正文' })
+    fireEvent.change(editor, { target: { value: '直接手改后的最新正文' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() =>
+      expect(api).toHaveBeenCalledWith(
+        '/live/v2/meetings/m-stale-draft/minutes/draft',
+        expect.objectContaining({
+          method: 'PUT',
+          body: { revision: 3, markdown: '直接手改后的最新正文', archive: true },
+        }),
+      ),
+    )
+    expect(await screen.findByText('直接手改后的最新正文')).toBeVisible()
+    // Unchosen suggestion remains visible without optimistic flicker
+    expect(screen.getByRole('button', { name: '查看新稿' })).toBeVisible()
+    // Once saved against current transcript (stale=false), Obsidian export unlocks
+    await waitFor(() => expect(screen.getByRole('button', { name: '存入 Obsidian' })).toBeEnabled())
+  })
 })
 
 describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & VeraChat forgotten re-ask', () => {

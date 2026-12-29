@@ -705,7 +705,7 @@ function MinutesSession({
     {retry && (!empty || legacySummary) && <div className="mt-4 rounded-lg bg-[var(--panel)] px-4 py-3 space-y-2 text-[13px] text-[var(--warning)]">
       {hasUnknown ? <p>上次请求是否已计费无法确认，再次提交可能重复计费。{showDraft ? '当前正文已保留。' : page?.complete ? '下面仍是上次完整版本。' : ''}</p>
         : stopped ? <p>{showDraft ? '已停止本次整理，正文已保留。' : '本次整理已停止，保留已完成的部分。'}</p>
-        : stale ? <p>{showDraft ? '转写已更新，这是上次保存的内容。请按最新转写重新生成。' : '转写或查证依据已更新；原有纪要仍可在下方查看。'}</p>
+        : stale ? <p>{showDraft ? '转写已更新，这是上次保存的内容。可直接编辑，或按最新转写重新生成。' : '转写或查证依据已更新；原有纪要仍可在下方查看。'}</p>
         : showDraft ? <p>{verify ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}</p>
         : <p>{page?.complete || legacySummary ? '这一轮没有生成新纪要，下面保留上次完整版本。' : '这一轮没有生成完整纪要。'}</p>}
       {(span || issue?.message) && <p>{span}{issue?.message}</p>}
@@ -746,13 +746,13 @@ function MinutesSession({
     {showArticle && page ? <MinutesDraft api={api} base={base} native={native} edits={edits}
       readOnly={readOnly} draft={page.draft} revision={page.draft?.revision ?? page.revision}
       title={meetingTitle} time={meetingTime} status={statusText}
-      exportDisabled={submitting || checking || !!error || (!page.draft && (!page.complete || basisStale))}
+      exportDisabled={submitting || checking || !!error || (!page.draft && !page.complete && !page.run)}
       facts={uniqueFacts} onLocate={onLocate} onChange={saved} onEditingChange={handleEditing}
       notice={notice} menu={menu} footer={footer}>
       {page.reading && !showDraft && <MinutesReading
         key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
         reading={page.reading} api={api} base={base} revision={page.revision}
-        readOnly={readOnly || !page.complete || submitting} onLocate={onLocate} onChange={refresh} />}
+        readOnly={readOnly || (!page.complete && !page.run) || submitting} onLocate={onLocate} onChange={refresh} />}
     </MinutesDraft> : <>
       {page && (canReview || items.length > 0 || (submitting && !progress)) && <p role="status" className="text-[13px] text-[var(--muted)]">{statusText}{page.revision > 0 && ' · 第 ' + page.revision + ' 版'}</p>}
       {notice}
