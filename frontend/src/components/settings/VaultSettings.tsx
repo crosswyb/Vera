@@ -423,11 +423,11 @@ function VaultEditor({
   }
 
   return (
-    <div className="space-y-4">
+    <div className={inline ? 'space-y-2 leading-5 [&>section>div]:py-2.5' : 'space-y-4'}>
       {/* Card 1: Connection Status */}
       <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden">
         <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
+          <div className={inline ? 'min-w-0 flex items-center gap-2 flex-wrap' : 'min-w-0'}>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-[15px] font-semibold text-[var(--text)]">{displayName}</h2>
               {v.enabled && !v.paused ? (
@@ -442,7 +442,7 @@ function VaultEditor({
               )}
             </div>
             <p className="text-[12px] text-[var(--muted)] mt-0.5 tabular">
-              {shortId} · {originalFolder || 'Vera'}
+              {shortId}{!inline && ` · ${originalFolder || 'Vera'}`}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

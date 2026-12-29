@@ -332,15 +332,19 @@ def render(
             + ": "
             + yaml_value(safe_wikilink(entity_link["path"]))
         )
+    heading = text((layout.get("title_prefix", "") + " " + title).strip()) + " · " + OUTPUT_NAMES[kind]
+    notice = "本页记录发布时的内容与分工。"
+    if kind == "minutes" and note.get("draft"):
+        # A page may outlive the version that was current when we wrote it.
+        # Never rewrite prior pages to mark them obsolete.
+        heading += f" · 第 {rev} 版"
+        notice = "本页记录发布时的安排，后续可能有更新。执行前请"
     lines += [
         "---",
         "",
-        "# "
-        + text((layout.get("title_prefix", "") + " " + title).strip())
-        + " · "
-        + OUTPUT_NAMES[kind],
+        "# " + heading,
         "",
-        "> 本页记录发布时的内容与分工。[在 Vera 看当前版](" + current + ")",
+        f"> {notice}[在 Vera 看当前版]({current})",
     ]
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))

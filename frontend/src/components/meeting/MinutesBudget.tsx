@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { message } from '../../lib/vaultTypes'
 import { formatTime } from '../../lib/format'
@@ -65,6 +65,7 @@ function BudgetEditor({ api, base }: BudgetProps) {
   const [outPrice, setOutPrice] = useState('')
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
+  const fieldPrefix = useId()
   const active = useRef<AbortController | null>(null)
   const dirty = snap && (snap.currency !== currency || limit !== (snap.limit ?? '') ||
     inPrice !== (snap.input_per_million ?? '') || outPrice !== (snap.output_per_million ?? ''))
@@ -133,13 +134,25 @@ function BudgetEditor({ api, base }: BudgetProps) {
           </select>
         </label>
         {([['本场费用上限', limit, setLimit], ['每百万输入 token 费率', inPrice, setInPrice],
-          ['每百万输出 token 费率', outPrice, setOutPrice]] as const).map(([label, val, change]) =>
-          <label key={label} className="flex justify-between items-center gap-3">{label}
-            <input inputMode="decimal" maxLength={14} className="vera-field !w-40" value={val} placeholder="未设置"
-              onChange={e => change(e.target.value)} />
-          </label>)}
+          ['每百万输出 token 费率', outPrice, setOutPrice]] as const).map(([label, val, change], index) => {
+          const id = `${fieldPrefix}-${index}`
+          const invalid = !valid(val)
+          return (
+            <div key={label} className="flex justify-between items-center gap-3">
+              <div>
+                <label htmlFor={id}>{label}</label>
+                {invalid && <p id={id + '-error'} role="alert" className="text-[12px] text-[var(--danger)]">
+                  请填非负数，最多七位整数、六位小数，不用逗号或指数。
+                </p>}
+              </div>
+              <input id={id} inputMode="decimal" maxLength={14} className="vera-field !w-40 shrink-0"
+                value={val} placeholder="未设置" aria-invalid={invalid}
+                aria-describedby={invalid ? id + '-error' : undefined}
+                onChange={e => change(e.target.value)} />
+            </div>
+          )
+        })}
         <p className="text-[12px] text-[var(--muted)]">留空表示未设上限或费率未知。填 0 按零计算。</p>
-        {!validAmounts && <p role="alert">请填非负数，最多七位整数、六位小数，不用逗号或指数。</p>}
         {snap.limit != null && !limit.trim() && <p>清空后，本场不再以原费用上限拦截后续生成。</p>}
         <button className="mac-btn-primary" disabled={!dirty || !validAmounts} onClick={() => void load(true)}>
           只保存预算，不启动生成

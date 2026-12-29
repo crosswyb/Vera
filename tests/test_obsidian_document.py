@@ -341,6 +341,11 @@ class DocumentPublicationTests(TestCase):
         self.assertEqual(2, second["rev"])
         self.assertIn("周五提交", (self.vault / first["path"]).read_text())
         self.assertIn("下周一", (self.vault / second["path"]).read_text())
+        for version, receipt in enumerate((first, second), 1):
+            page = (self.vault / receipt["path"]).read_text()
+            self.assertIn(f"# 合成周会 · 会议纪要 · 第 {version} 版\n", page)
+            self.assertIn("执行前请[在 Vera 看当前版](vera://open/", page)
+        self.assertEqual(preview["items"][0]["content"], (self.vault / second["path"]).read_text())
         self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=True)
         self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "另一天。"})
         self.assertEqual("unchanged", self.write(3)["items"][0]["state"])

@@ -6,10 +6,29 @@ import {ArtifactNavigation,createArtifactNavDraft,VaultKnowledge} from './VaultK
 import {VaultRelations} from './VaultRelations'
 import {useVirtualWindow} from '../../hooks/useVirtualWindow'
 import {postNative} from '../../lib/nativeBridge'
-import {btn,input,message,outputNames,toggle,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
+import {btn,input,message,outputNames,toggle,type Vault,type VaultApi,type VaultDocument,type VaultIndex} from '../../lib/vaultTypes'
 
 interface Artifact {track?:string;duration_ms?:number;sha256?:string;blocks?:string[];vault_id?:string;id?:string;kind:string;path?:string;state:string;rev?:number;bytes?:number;content?:string;message?:string;edited?:boolean}
 const states:Record<string,string>={blocked:'已阻止，没有写入',empty:'本场无内容',preview:'预览 · 尚未写入',written:'已写入本机库',unchanged:'本版已有，无需重复写入',partial:'部分完成',failed:'未完成',paused:'已暂停'}
+
+type HistoryItem = Artifact & { versionLabel?: string }
+
+// Older series can share revision numbers. Only the backend's current file ID
+// establishes which saved minutes still match the active document.
+function historyItems(items: Artifact[], vaultId: string, documents?: VaultDocument[]): HistoryItem[] {
+  const visible = items.filter(item => item.vault_id === vaultId)
+  const doc = documents?.find(d => d.vault_id === vaultId)
+  if (!doc?.id || !visible.some(item => item.kind === 'minutes' && item.state === 'written' && item.id === doc.id)) {
+    return visible
+  }
+  return visible.map(item => {
+    if (item.kind !== 'minutes' || item.state !== 'written' || !item.id) return item
+    if (doc.state === 'current') return { ...item, versionLabel: item.id === doc.id ? '当前纪要' : '历史纪要' }
+    if (doc.state === 'edited' && item.id === doc.id) return { ...item, versionLabel: '库内有修改' }
+    if (doc.state === 'outdated') return { ...item, versionLabel: '历史纪要' }
+    return item
+  })
+}
 
 interface ExportDrafts {
   navigation: ReturnType<typeof createArtifactNavDraft>
@@ -63,7 +82,7 @@ const VaultExportHistoryList = memo(function VaultExportHistoryList({
   meetingId,
   onChanged,
 }: {
-  history: Artifact[]
+  history: HistoryItem[]
   api: VaultApi
   vault: Vault
   meetingId: string
@@ -104,7 +123,7 @@ const VaultExportHistoryList = memo(function VaultExportHistoryList({
         ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
         className="py-1 break-all"
       >
-        {x.path} · 第 {x.rev} 版 · {states[x.state] ?? '待核对'}
+        {x.path} · 第 {x.rev} 版 · {x.versionLabel ?? states[x.state] ?? '待核对'}
         {x.kind !== 'audio' && x.id && x.state === 'written' && (
           <ExportActions
             api={api}
@@ -139,7 +158,7 @@ export function VaultMeetingTools({api,meetingId}:{api:VaultApi;meetingId:string
 function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
   const [vaults,setVaults]=useState<Vault[]>([]),[vid,setVid]=useState(''),[receipt,setReceipt]=useState(''),[items,setItems]=useState<Artifact[]|null>(null),[kinds,setKinds]=useState<string[]>([])
   const [msg,setMsg]=useState(''),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0)
-  const [history,setHistory]=useState<Artifact[]|null>(null),[excluded,setExcluded]=useState<boolean|null>(null)
+  const [history,setHistory]=useState<HistoryItem[]|null>(null),[excluded,setExcluded]=useState<boolean|null>(null)
   const seq=useRef(0)
   const vault=vaults.find(x=>x.id===vid)
   const eligible=(v:Vault)=>(v.outputs??[]).filter(x=>['personal','verification','note','transcript','audio'].includes(x))
@@ -165,14 +184,20 @@ function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
     const root='/live/v2/meetings/'+encodeURIComponent(meetingId)
     try{
       if(op==='history'){
-        const r=await api<{items:Artifact[]}>(root+'/exports',{fresh:true})
-        if(key===seq.current)setHistory(r.items.filter(x=>x.vault_id===vid))
+        const r = await api<{ items: Artifact[]; documents?: VaultDocument[] }>(root + '/exports', { fresh: true })
+        if (key === seq.current) setHistory(historyItems(r.items, vid, r.documents))
       }else{
         const r=await api<{excluded:boolean}>(root+'/vaults/'+encodeURIComponent(vid)+'/exclude',{method:'PUT',body:{excluded:op==='exclude'}})
         if(key===seq.current){setExcluded(r.excluded);setItems(null);setReceipt('');setMsg(r.excluded?'本场已排除，不再自动写入。':'已解除本场排除。')}
       }
-    }catch(e){if(key===seq.current)setMsg(message(e))}
-    finally{if(key===seq.current)setBusy(false)}
+    } catch (e) {
+      if (key === seq.current) {
+        if (op === 'history') setHistory(null)
+        setMsg(message(e))
+      }
+    } finally {
+      if (key === seq.current) setBusy(false)
+    }
   }
   const additionalRef = useRef(additional)
   additionalRef.current = additional

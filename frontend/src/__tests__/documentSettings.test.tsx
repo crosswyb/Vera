@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { VaultSettings } from '../components/settings/VaultSettings'
 import { MinutesBudgetSettings } from '../components/meeting/MinutesBudget'
+import { VaultMeetingTools } from '../components/meeting/VaultMeetingTools'
 import type { MeetingRecord } from '../lib/types'
 import type { Vault, VaultApi } from '../lib/vaultTypes'
 
@@ -85,6 +86,62 @@ it('requires a fresh private choice after native selection, rejects cloud and un
     expect(connected).not.toHaveBeenCalled()
     expect(screen.getByRole('alert')).toHaveTextContent('未确认设置已保存')
   } finally { vi.useRealTimers() }
+})
+
+it('distinguishes saved minutes by the verified current ID, never by order, a different vault or the largest revision', async () => {
+  vi.useFakeTimers()
+  try {
+    const item = { kind: 'minutes', vault_id: v.id, state: 'written' }
+    const items = [
+      { ...item, id: 'legacy', rev: 8, path: '会议/旧稿.md' },
+      { ...item, id: 'current', rev: 2, path: '会议/新稿.md' },
+      { ...item, id: 'transcript', kind: 'transcript', rev: 3, path: '转写.md' },
+    ]
+    let documents = [
+      { vault_id: 'other', state: 'current', id: 'legacy' },
+      { vault_id: v.id, state: 'current', id: 'current' },
+    ]
+    const api = vi.fn(async (path: string) => path === '/live/v2/vaults' ? { vaults: [v] } : { items, documents })
+    await act(async () => { render(<VaultMeetingTools api={api as VaultApi} meetingId="one" />) })
+    const read = () => fireEvent.click(screen.getByRole('button', { name: '查看本场同步记录' }))
+    await act(async () => { read() })
+    expect(screen.getByText(/会议\/新稿.md/)).toHaveTextContent('当前纪要')
+    expect(screen.getByText(/会议\/旧稿.md/)).toHaveTextContent('历史纪要')
+    expect(screen.getByText(/转写.md/)).toHaveTextContent('已写入本机库')
+
+    documents = [{ vault_id: v.id, state: 'edited', id: 'current' }]
+    await act(async () => { read() })
+    expect(screen.queryByText(/当前纪要/)).toBeNull()
+    expect(screen.getByText(/会议\/新稿.md/)).toHaveTextContent('库内有修改')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('links a budget error only to the invalid field and clears it as soon as the amount is valid', async () => {
+  vi.useFakeTimers()
+  try {
+    const api = vi.fn().mockResolvedValue({ revision: 1, currency: 'CNY', limit: '6', unpriced_calls: 0 })
+    const meetings: MeetingRecord[] = [{ id: 'one', title: '合成讨论', state: 'ended' }]
+    await act(async () => {
+      render(<MinutesBudgetSettings api={api as VaultApi} meetings={meetings} meetingId="one" focus />)
+    })
+    const limit = screen.getByLabelText('本场费用上限')
+    const saveBudget = screen.getByRole('button', { name: '只保存预算，不启动生成' })
+    fireEvent.change(limit, { target: { value: '-5' } })
+    expect(limit).toBeInvalid()
+    expect(limit).toHaveAccessibleDescription(/非负数/)
+    expect(screen.getByLabelText('每百万输入 token 费率')).toBeValid()
+    expect(saveBudget).toBeDisabled()
+
+    fireEvent.change(limit, { target: { value: '2.5' } })
+    expect(limit).toBeValid()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(saveBudget).toBeEnabled()
+    expect(api).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('only reads a budget after expansion, and ignores the previous meeting when its request resolves late', async () => {
