@@ -74,7 +74,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
       window.removeEventListener('vera-vaults-changed', reset)
       active.current?.abort()
     }
-  }, [base, draft.revision, readOnly, draft.stale])
+  }, [base, draft.revision, readOnly])
 
   async function act(task: (signal: AbortSignal) => Promise<void>) {
     if (active.current || readOnly) return
@@ -119,12 +119,12 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
       if (!vault) {
         const result = await api<{ vaults: Vault[] }>('/live/v2/vaults', { fresh: true, signal })
         if (signal.aborted) return
-        const choices = result.vaults.filter(v => v.enabled && !v.paused && !v.shared && v.outputs.includes('minutes'))
+        const choices = result.vaults.filter(v => v.enabled && !v.paused && v.outputs.includes('minutes'))
         setVaults(choices)
         vault = choices.find(v => v.id === vaultId) ?? (choices.length === 1 ? choices[0] : undefined)
         if (!vault) {
           setSetup(!choices.length)
-          setStatus(choices.length ? '请选择目标笔记库。' : '请先为私人笔记库启用会议纪要。')
+          setStatus(choices.length ? '请选择目标笔记库。' : '请先为笔记库启用会议纪要。')
           return
         }
       }
@@ -145,9 +145,13 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
     })
   }
 
-  const changed = edit && (edit.revision !== draft.revision || (draft.stale && !(edit.fromSuggestion && draft.suggestion)))
+  const changed = edit && edit.revision !== draft.revision
   return <div className="px-5 py-5 space-y-4">
-    {draft.stale && <p className="text-[13px] text-[var(--warning)]">转写已更新，以下是之前保存的正文。请重新生成后核对。</p>}
+    {draft.stale && (
+      <p className="text-[12.5px] text-[var(--muted)]">
+        转写或查证已有更新，当前仍可直接编辑保存或导出；需要时可点下方重新生成。
+      </p>
+    )}
     {edit ? <>
       <textarea aria-label="编辑纪要正文" value={edit.value} disabled={busy || readOnly}
         onChange={e => setEdit({ ...edit, value: e.target.value })}
@@ -177,7 +181,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
           setEdit({ value: draft.suggestion!, revision: draft.revision, fromSuggestion: true })
         }}>用新稿编辑</button>}
       </details>}
-      {!readOnly && !draft.stale && <div className="flex flex-wrap gap-2">
+      {!readOnly && <div className="flex flex-wrap gap-2">
         <button className={button} disabled={busy} onClick={() => {
           setPreview(null)
           setEdit({ value: draft.markdown, revision: draft.revision })
@@ -192,7 +196,7 @@ export function MinutesDraft({ draft, api, base, native, readOnly, onChange, onS
         </>}
       </div>}
     </>}
-    {preview && preview.revision === draft.revision && !readOnly && !draft.stale && <div className="space-y-3 text-[13px]">
+    {preview && preview.revision === draft.revision && !readOnly && <div className="space-y-3 text-[13px]">
       <p>仅写入正文到「{preview.vault.name}」。笔记库可能同步到其他设备。</p>
       {preview.edited && <p>库中有手动修改，将保留原页并另存新版。</p>}
       <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all bg-[var(--panel)] rounded-lg p-3">{preview.content}</pre>

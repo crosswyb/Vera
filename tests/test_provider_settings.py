@@ -719,6 +719,38 @@ class ProviderSettingsTest(unittest.TestCase):
             self.assertEqual(json.loads(post.call_args.args[0].body)["query"], "Python official documentation")
         self.assertFalse(self.path.exists())
 
+    def test_providers_json_stays_strict_for_n_minus_1_rollback_and_speech_state_fails_safe(self):
+        from live.provider_settings import SavedServices
+
+        draft = self.draft()
+        draft["keep_original_caf"] = True
+        self.assertEqual(self.save(draft).status_code, 200)
+        on_disk = json.loads(self.path.read_text(encoding="utf-8"))
+        # N-1 (build 91) validates providers.json with extra="forbid".
+        validated = SavedServices.model_validate(on_disk)
+        self.assertEqual(validated.revision, 1)
+        self.assertNotIn("lease_revisions", on_disk.get("speech", {}))
+        self.assertNotIn("meeting_defaults", on_disk)
+        speech_state = self.path.with_name(self.path.name + ".speech-state.json")
+        self.assertTrue(speech_state.is_file())
+        self.assertEqual(speech_state.stat().st_mode & 0o777, 0o600)
+        reopened = ProviderSettings(self.path)
+        self.assertEqual(reopened.speech_lease_revisions[("dashscope", "live")], 0)
+
+        # Simulate N-1 editing providers.json to revision=2 without updating .speech-state.json.
+        on_disk["revision"] = 2
+        self.path.write_text(json.dumps(on_disk), encoding="utf-8")
+        after_n_minus_1 = ProviderSettings(self.path)
+        self.assertEqual(after_n_minus_1.load_error, "")
+        self.assertEqual(after_n_minus_1.speech_lease_revisions[("dashscope", "live")], 2)
+
+        # Corrupt .speech-state.json must fail-safe to current.revision without disabling network/speech.
+        speech_state.write_text("{broken-json", encoding="utf-8")
+        corrupted = ProviderSettings(self.path)
+        self.assertEqual(corrupted.load_error, "")
+        self.assertTrue(corrupted.current.capabilities()["model_enabled"])
+        self.assertEqual(corrupted.speech_lease_revisions[("dashscope", "live")], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

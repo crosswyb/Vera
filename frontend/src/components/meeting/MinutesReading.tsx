@@ -195,7 +195,7 @@ function WorkItem({ item, citation, busy, disabled, onEdit }: {
   const done = item.status === 'done'
   const previous = item.field_revisions?.status?.original_value
   const restore = previous === 'accepted' || (!previous && field === 'accepted') ? 'accepted' : 'assigned'
-  const locked = disabled || !!item.basis_stale || !!item.requires_rebind
+  const locked = disabled || !!item.requires_rebind
   return (
     <div className="py-3 first:pt-0 last:pb-0">
       <div className="flex gap-2.5 items-start">
@@ -266,7 +266,7 @@ export function MinutesReading({
   const note = view === 'note'
   const workCount = actions.filter(item => item.status === 'done').length
   async function edit(item: MinuteItem, field: string, value: string) {
-    if (readOnly || busy || item.basis_stale || item.requires_rebind) return false
+    if (readOnly || busy || item.requires_rebind) return false
     setBusy(true)
     setStatus('正在保存本项修订…')
     try {

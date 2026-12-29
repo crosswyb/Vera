@@ -193,10 +193,10 @@ export function trackCheck(track: Track, native: NativeState, result?: Evidence)
   }
   return {
     ...base,
-    grade: 'block',
+    grade: 'off',
     code: 'UNTESTED',
-    label: '待试音',
-    detail: mic ? '试音时请对着麦克风说一句话。' : '试音前请先播放一段声音。',
+    label: '未试音（可选）',
+    detail: mic ? '可按需试音，或直接开始会议。' : '可按需试音，或直接开始会议。',
     action: '试音',
   }
 }
@@ -273,7 +273,8 @@ export function checksFor(
     })
   const engine = speechState(mode, native, settings)
   const sample = evidence.sample
-  const passed = engine.installed && (!engine.local || sample?.status === 'passed')
+  const sampleFailed = Boolean(engine.local && sample && sample.status !== 'passed')
+  const passed = engine.installed && !sampleFailed
   const interrupted = transcriptionInterrupted(native)
   checks.push({
     id: 'speech',
@@ -283,24 +284,24 @@ export function checksFor(
       ? 'T04'
       : passed
         ? 'OK'
-        : engine.state === 'unsupported' || sample
+        : engine.state === 'unsupported' || sampleFailed
           ? 'T02'
-          : engine.installed
-            ? 'UNTESTED'
-            : 'T01',
+          : 'T01',
     label: interrupted
       ? '识别中断'
       : passed
-        ? '样本通过'
+        ? sample?.status === 'passed'
+          ? '样本通过'
+          : '已就绪'
         : !engine.installed
           ? '未就绪'
-          : sample
-            ? '样本未通过'
-            : '待验证',
+          : '样本未通过',
     detail: interrupted
       ? '请先核对音频保存状态，结束后可用已保存的录音重新转写。'
       : passed
-        ? '内置样本能出字，实际输入需另外检查。'
+        ? sample?.status === 'passed'
+          ? '内置样本已通过，可直接开始转写。'
+          : '引擎已就绪，可直接开始会议；如有异常可按需验证内置样本。'
         : !engine.installed
           ? '请检查模型、剩余空间及当前用途是否受支持。'
           : '请检查内存和本机模型，空闲时用固定样本重新载入并验证。',
@@ -310,21 +311,27 @@ export function checksFor(
   })
   const disk = storage ?? data
   const verified = disk.storage_status === 'verified'
+  const sufficientUnchecked =
+    disk.storage_status === 'unchecked' &&
+    (disk.free_bytes == null || disk.free_bytes >= 500_000_000)
+  const diskOk = verified || sufficientUnchecked
   checks.push({
     id: 'storage',
     title: '会议保存',
-    grade: verified ? 'pass' : 'block',
-    code: verified ? 'OK' : 'F01',
+    grade: diskOk ? 'pass' : 'block',
+    code: diskOk ? 'OK' : 'F01',
     label: verified
       ? '读写通过'
-      : disk.storage_status === 'low'
-        ? '空间不足'
-        : disk.storage_status === 'unchecked'
-          ? '待验证'
+      : sufficientUnchecked
+        ? '空间充足'
+        : disk.storage_status === 'low'
+          ? '空间不足'
           : '目录不可用',
     detail: verified
       ? '已写入、读回并清理测试文件。请为整场录音预留空间。'
-      : '请检查磁盘连接和剩余空间，或另选目录。不会移动原有会议。',
+      : sufficientUnchecked
+        ? '当前磁盘空间充足，可直接保存会议；如有权限异常可按需测试写入。'
+        : '请检查磁盘连接和剩余空间，或另选目录。不会移动原有会议。',
     action: '检查保存位置',
   })
   for (const id of ['model', 'search'] as const) {

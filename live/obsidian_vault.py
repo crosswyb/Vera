@@ -1121,17 +1121,28 @@ class VaultService:
                 pass
         return self.minutes(principal, mid)
 
+    @staticmethod
+    def _exportable_projection(doc, *, kind, automatic):
+        if doc.get("complete") is True:
+            return True
+        return (
+            not automatic
+            and kind in ("minutes", "personal", "verification")
+            and bool(doc.get("run"))
+        )
+
     def _current(self, p, mid, kind, item, v=None):
         if kind == "minutes" and item == "draft":
             from live.minutes_service import read_draft, select_meeting
             from live.transcript_reading_archive import _coverage_incomplete
-            require(v and not v.get("shared") and self.wb.capabilities.get("minutes_v2"),
-                    "纪要正文仅可手动写入私人库。", 403)
+            require(v and self.wb.capabilities.get("minutes_v2"),
+                    "纪要正文导出尚未启用。", 403)
             with self.store.read_transaction(fenced=True) as db:
                 m = select_meeting(self.wb, db, p, mid, True)
                 draft = read_draft(self.wb, db, m, p["id"])
-                require(draft and not draft["stale"], "没有可导出的当前正文。", 409)
+                require(draft and bool(draft["markdown"].strip()), "没有可导出的当前正文。", 409)
                 return {"title": m["title"], "revision": draft["revision"], "draft": draft["markdown"],
+                        "manual": bool(draft["manual"]), "basis_stale": bool(draft["stale"]),
                         "transcript_gaps": bool(_coverage_incomplete(m)), "complete": True, "sections": {}}
         return (
             self._special(p, mid, kind, item)
@@ -1286,8 +1297,9 @@ class VaultService:
             require(projection["revision"] == value["draft_revision"], "正文已变化，请重新预览。", 409)
         elif set(kinds) - {"note", "transcript", "audio"}:
             projection = self._project_minutes(principal, mid, v)
+            derived_kinds = set(kinds) - {"note", "transcript", "audio"}
             require(
-                projection.get("complete") is True
+                all(self._exportable_projection(projection, kind=k, automatic=automatic) for k in derived_kinds)
                 and type(projection.get("revision")) is int,
                 "本场会后事实未生成或不完整，没有写出文件",
                 409,
@@ -1647,7 +1659,7 @@ class VaultService:
             current = self._current(p, mid, kind, item, v)
             require(
                 current.get("revision") == note.get("revision")
-                and current.get("complete") is True,
+                and self._exportable_projection(current, kind=kind, automatic=automatic),
                 "会议投影已变，请重新预览",
                 409,
             )
@@ -2064,7 +2076,7 @@ class VaultService:
             current = self._current(p, mid, kind, item, v)
             require(
                 v["epoch"] == r["epoch"]
-                and current.get("complete") is True
+                and self._exportable_projection(current, kind=kind, automatic=automatic)
                 and r["source_revision"] == current.get("revision"),
                 "授权或来源已变化，停止写入",
                 409,

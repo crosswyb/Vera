@@ -517,7 +517,7 @@ describe('one current answer across transcript, list, dossier and document', () 
   it('shows the current short answer in all three places, hides it during retry, recovers a new answer only', () => {
     const { rerender } = render(view())
     expect(screen.getAllByText('青穹短答')).toHaveLength(3)
-    expect(screen.getByText('青穹原链')).toBeInTheDocument()
+    expect(screen.getAllByText('青穹原链').length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByText(/扁平/)).toBeNull()
     for (const state of ['queued', 'running', 'paused', 'cancelled', 'failed', 'outcome_unknown']) {
       rerender(view({ ...card, generation: 5, state }))

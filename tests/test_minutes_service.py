@@ -154,18 +154,31 @@ class MinutesServiceTests(unittest.TestCase):
         work = self.wb.summary_work(self.agent)
         self.wb.finish_summary(self.agent, work, {"draft": "上一稿"})
         url = self.base + "/minutes/draft"
-        def save(revision, **kw):
-            return self.client.put(url, headers=self.h, json={"revision": revision, "markdown": "人工改写", **kw})
+        def save(revision, markdown="人工改写", **kw):
+            return self.client.put(url, headers=self.h, json={"revision": revision, "markdown": markdown, **kw})
         self.assertEqual(200, save(1).status_code)
         with self.wb.store.transaction() as db:
-            db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (self.mid,))
+            db.execute(
+                "UPDATE wb_minutes_draft SET input='older', suggestion='陈旧建议', suggestion_input='older' WHERE mid=?",
+                (self.mid,),
+            )
+        # Claiming from_suggestion when no current suggestion exists still fails closed (409),
+        # while direct manual editing of a stale draft succeeds and purges the obsolete suggestion.
         self.assertEqual(409, save(2, from_suggestion=True).status_code)
+        self.assertEqual(200, save(2, markdown="转写更新后继续人工改写").status_code)
+        with self.wb.store.read_transaction(fenced=True) as db:
+            sug_row = db.execute("SELECT suggestion, suggestion_input FROM wb_minutes_draft WHERE mid=?", (self.mid,)).fetchone()
+            self.assertEqual((None, None), tuple(sug_row))
         self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=True)
         job = self.wb.summary_work(self.agent)
         self.wb.finish_summary(self.agent, job, {"draft": "按新转写整理"})
-        self.assertEqual(409, save(2, from_suggestion=True).status_code)
-        self.assertEqual(409, save(3).status_code)
-        self.assertEqual(200, save(3, from_suggestion=True).status_code)
+        self.assertEqual(409, save(3, from_suggestion=True).status_code)
+        # Editing own manual draft without adopting suggestion preserves the current suggestion.
+        self.assertEqual(200, save(4, markdown="保留新稿同时微调本人正文").status_code)
+        kept = self.get("/minutes")
+        self.assertTrue(kept["editable"])
+        self.assertEqual("按新转写整理", kept["draft"]["suggestion"])
+        self.assertEqual(200, save(5, markdown="采纳并微调新稿", from_suggestion=True).status_code)
         latest = self.get("/minutes")["draft"]
         self.assertFalse(latest["stale"])
         self.assertIsNone(latest["suggestion"])

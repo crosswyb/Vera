@@ -568,8 +568,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
 
   const handleBackFromDossier = useCallback(() => {
     props.onSelectQuestion(null)
-    props.onMeetingTabChange('questions')
-  }, [props.onSelectQuestion, props.onMeetingTabChange])
+  }, [props.onSelectQuestion])
 
   const handleEditDossierQuestion = useCallback(
     (q: QuestionRecord) => {
@@ -1109,7 +1108,53 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     : props.onRegenerateSummary
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
-  const expandReading = layout === 'a' && effectiveTab === 'summary' && readingVisible && !selectedQuestion && !fullSearchOpen
+  const showDossierPane = layout === 'b' || Boolean(selectedQuestion)
+  const canControlResearchAutomation =
+    !isEnded &&
+    !snapIsDemo &&
+    meeting.scene_gate?.mode !== 'listen' &&
+    !detection.permission &&
+    snapshot.capabilities?.model_enabled === true &&
+    meeting.permissions?.model === true &&
+    !meeting.permissions?.model_recipient_changed &&
+    (!snapshot.capabilities?.model_consent?.recipient_id ||
+      !meeting.permissions?.model_recipient ||
+      meeting.permissions.model_recipient === snapshot.capabilities.model_consent.recipient_id)
+
+  type MeetingNoticeKey =
+    | 'live_native_error'
+    | 'import_progress'
+    | 'unstarted_import'
+    | 'interrupted'
+    | 'detection_notice'
+    | 'background_live'
+    | 'speaker_live_warning'
+    | 'research_warning'
+    | 'scene_gate'
+    | 'synthetic'
+
+  const activeNoticeKeys: MeetingNoticeKey[] = []
+  if (showLiveNativeError) activeNoticeKeys.push('live_native_error')
+  if (showImportProgress && audioImport) activeNoticeKeys.push('import_progress')
+  if (showUnstartedImportNotice) activeNoticeKeys.push('unstarted_import')
+  if (!isListeningThis && !isStartingThis && !showLiveNativeError && interruptedBannerText) {
+    activeNoticeKeys.push('interrupted')
+  }
+  if (detection.notice) activeNoticeKeys.push('detection_notice')
+  if (isEnded && props.backgroundLiveMeeting) activeNoticeKeys.push('background_live')
+  if (speakerLiveWarning) activeNoticeKeys.push('speaker_live_warning')
+  const showChangedResearchWarning = showResearchWarning && detection.permission === 'changed'
+  const showPassiveResearchWarning =
+    showResearchWarning &&
+    detection.permission !== 'changed' &&
+    effectiveTab !== 'summary' &&
+    !isSynthetic
+  if (showChangedResearchWarning) activeNoticeKeys.push('research_warning')
+  if (isSynthetic) activeNoticeKeys.push('synthetic')
+  if (showPassiveResearchWarning) activeNoticeKeys.push('research_warning')
+  if (meeting.scene_gate?.mode === 'listen') activeNoticeKeys.push('scene_gate')
+  const primaryNoticeKey: MeetingNoticeKey | null = activeNoticeKeys[0] ?? null
+  const extraNoticeCount = Math.max(0, activeNoticeKeys.length - 1)
 
   const handleDetectionAction = async (taskId: string, action: 'retry' | 'dismiss') => {
     setDetectionBusy(`${taskId}:${action}`)
@@ -1148,6 +1193,23 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             {isSynthetic && (
               <span className="rounded-full bg-[var(--warning-bg)] text-[var(--warning)] border border-[var(--warning-line)] px-2.5 py-0.5 text-[12px] font-medium">
                 示例会议
+              </span>
+            )}
+            {isCloudSpeechAuthorized && speechAuth?.provider && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--panel)] border border-[var(--line)] px-2.5 py-0.5 text-[11.5px] text-[var(--body-ink)]">
+                <span>
+                  云端转写：{SPEECH_PROVIDER_LABELS[speechAuth.provider] || speechAuth.provider}
+                  {authorizedHotwordCount > 0 ? ` · 同步 ${authorizedHotwordCount} 个常驻热词` : ''}
+                </span>
+                {isOwner && !isEnded && (
+                  <button
+                    type="button"
+                    onClick={() => void props.onRevokeSpeech()}
+                    className="text-[var(--danger)] hover:underline font-medium cursor-pointer"
+                  >
+                    撤回音频上传授权
+                  </button>
+                )}
               </span>
             )}
           </div>
@@ -1342,8 +1404,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         </div>
       </header>
 
-      {/* Conditional status notices */}
-      <div className="px-5 space-y-2 empty:hidden pt-2.5 shrink-0">
+      {/* Single converged status notice slot (at most 1 active notice at a time) */}
+      <div className="px-5 space-y-2 empty:hidden pt-2 shrink-0">
         {isEnded && isOwner && props.localApi && snapshot.capabilities?.memory_learning_quality_trial && (
           <MeetingLearning
             key={JSON.stringify([
@@ -1356,7 +1418,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             meetingId={meeting.id}
           />
         )}
-        {isEnded && props.backgroundLiveMeeting && (
+        {primaryNoticeKey === 'background_live' && props.backgroundLiveMeeting && (
           <div
             id="background-live-banner"
             role="status"
@@ -1384,7 +1446,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {showImportProgress && audioImport && (
+        {primaryNoticeKey === 'import_progress' && audioImport && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <div className="space-y-1 min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1475,7 +1537,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {showUnstartedImportNotice && (
+        {primaryNoticeKey === 'unstarted_import' && (
           <div
             className={`rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px] ${
               preRegistrationImportError
@@ -1512,13 +1574,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {speakerLiveWarning && (
+        {primaryNoticeKey === 'speaker_live_warning' && speakerLiveWarning && (
           <p role="status" className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px] text-[var(--warning)]">
             {speakerLiveWarning}
           </p>
         )}
 
-        {showLiveNativeError && (
+        {primaryNoticeKey === 'live_native_error' && (
           <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--danger)] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1554,7 +1616,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {!isListeningThis && !isStartingThis && !showLiveNativeError && interruptedBannerText && (
+        {primaryNoticeKey === 'interrupted' && interruptedBannerText && (
           <div
             id="capture-interrupted-banner"
             className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]"
@@ -1572,25 +1634,6 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               <Play className="w-3 h-3" />
               <span>继续收听</span>
             </button>
-          </div>
-        )}
-
-        {isCloudSpeechAuthorized && speechAuth?.provider && (
-          <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex items-center justify-between gap-2 text-[12.5px]">
-            <span className="text-[var(--body-ink)]">
-              已授权上传音频至 {SPEECH_PROVIDER_LABELS[speechAuth.provider] || speechAuth.provider}
-              {speechAuth.destination ? `（${speechAuth.destination}）` : ''}
-              {authorizedHotwordCount > 0 ? ` · 同步 ${authorizedHotwordCount} 个常驻热词` : ''}
-            </span>
-            {isOwner && !isEnded && (
-              <button
-                type="button"
-                onClick={() => void props.onRevokeSpeech()}
-                className="text-[var(--danger)] hover:underline font-medium shrink-0"
-              >
-                撤回音频上传授权
-              </button>
-            )}
           </div>
         )}
 
@@ -1683,7 +1726,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </LazyDetails>
         )}
 
-        {showResearchWarning && (
+        {primaryNoticeKey === 'research_warning' && (
           <div className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--warning)] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1714,7 +1757,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {detection.notice && (
+        {primaryNoticeKey === 'detection_notice' && detection.notice && (
           <div
             role="status"
             className={`rounded-xl border px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px] ${badgeStyles[detection.tone]}`}
@@ -1823,7 +1866,28 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </LazyDetails>
         )}
 
-        {isSynthetic && (
+        {primaryNoticeKey === 'scene_gate' && meeting.scene_gate?.mode === 'listen' && (
+          <div
+            role="status"
+            data-testid="scene-gate-listen-banner"
+            className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+          >
+            <span className="text-[var(--body-ink)]">
+              已识别为外部节目/访谈，实时自动查证与会后自动风险审校已静默（仅响应直接委托）。
+            </span>
+            {isOwner && props.onOverrideSceneGate && (
+              <button
+                type="button"
+                onClick={() => void props.onOverrideSceneGate?.()}
+                className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px] shrink-0"
+              >
+                按工作会议处理
+              </button>
+            )}
+          </div>
+        )}
+
+        {primaryNoticeKey === 'synthetic' && isSynthetic && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--body-ink)]">
               {snapIsDemo ? '内置演示 · 仅回看预置内容，不调用文字模型或搜索服务'
@@ -1844,29 +1908,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         )}
       </div>
 
-      {meeting.scene_gate?.mode === 'listen' && (
-        <div
-          role="status"
-          data-testid="scene-gate-listen-banner"
-          className="px-5 py-1.5 border-b border-[var(--line)] bg-[var(--panel)]/85 flex flex-wrap items-center justify-between gap-2 text-[12px]"
-        >
-          <span className="text-[var(--body-ink)]">
-            已识别为外部节目/访谈，实时自动查证与会后自动风险审校已静默（仅响应直接委托）。
-          </span>
-          {isOwner && props.onOverrideSceneGate && (
-            <button
-              type="button"
-              onClick={() => void props.onOverrideSceneGate?.()}
-              className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px] shrink-0"
-            >
-              按工作会议处理
-            </button>
-          )}
-        </div>
-      )}
-
       {/* Dedicated translucent tab bar row */}
-      <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--surface-translucent)] backdrop-blur-xl flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div className="px-5 py-2 border-b border-[var(--line)] bg-[var(--surface-translucent)] backdrop-blur-xl flex flex-wrap items-center justify-between gap-3 shrink-0">
         <GlassTabs
           key={`meeting-tabs-${layout}`}
           aria-label="会议内容"
@@ -1886,7 +1929,16 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         />
 
         <div className="flex items-center gap-2 shrink-0">
-          {!isEnded && meeting.scene_gate?.mode !== 'listen' && (
+          {extraNoticeCount > 0 && (
+            <button
+              type="button"
+              onClick={props.onOpenActivityDialog}
+              className="text-[11.5px] text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
+            >
+              另有 {extraNoticeCount} 条状态提示
+            </button>
+          )}
+          {canControlResearchAutomation && (
             <button
               id="research-control"
               type="button"
@@ -1924,13 +1976,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         </div>
       </div>
 
-      {/* Main Content Split: Focus (2-col) vs Panorama (3-col) */}
+      {/* Main Content Split: Focus (1-col or 2-col on demand) vs Panorama (3-col) */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left pane: Transcript / Summary / Questions(Focus) / Files / In-Meeting Search */}
         <div
-          className={`min-w-0 min-h-0 flex flex-col border-r border-[var(--line)] ${
-            layout === 'b' ? 'w-[42%]' : 'flex-1'
-          }`}
+          className={`min-w-0 min-h-0 flex flex-col ${
+            showDossierPane ? 'border-r border-[var(--line)] ' : ''
+          }${layout === 'b' ? 'w-[42%]' : 'flex-1'}`}
         >
           {fullSearchOpen ? (
             <MeetingSearchPane
@@ -2086,71 +2138,46 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                 props.claimAuditDoc?.unresolved_p0_count ??
                 meeting.claim_audit?.unresolved_p0_count ??
                 0
-              const auditState = meeting.claim_audit?.state ?? props.claimAuditDoc?.state ?? 'idle'
-              const auditSubtitle =
-                auditState === 'completed'
-                  ? '已审校 · 可逐条核对或转查证'
-                  : auditState === 'running' || auditState === 'pending'
-                    ? '审校进行中 · 完成后自动展示'
-                    : auditState === 'permission_revoked'
-                      ? '上次审校因授权变更而停止'
-                      : meeting.scene_gate?.mode === 'listen'
-                        ? '已按外部节目静默 · 可手动触发'
-                        : '可按需梳理本场高风险主张'
+              const hasMinutesWorkspace = Boolean(
+                (snapshot.capabilities?.minutes_v2 || (meeting.summary?.minutes_v2_revision ?? 0) > 0) &&
+                  isEnded &&
+                  isOwner &&
+                  props.localApi &&
+                  !props.snapshotFailed,
+              )
+              const claimAuditNode = showClaimAuditSwitch ? (
+                <ClaimAuditPane
+                  speakerScope={auditSpeakerScope}
+                  meeting={meeting}
+                  doc={props.claimAuditDoc ?? null}
+                  loading={Boolean(props.claimAuditLoading)}
+                  error={props.claimAuditError ?? null}
+                  capabilities={snapshot.capabilities}
+                  hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
+                  scrollContainerRef={summaryScrollRef}
+                  onRunAudit={handleRunClaimAudit}
+                  onItemAction={handleClaimAuditItemAction}
+                  onPromoteItem={handlePromoteClaimAuditItem}
+                  onInspectSource={handleInspectClaimAuditSource}
+                  onSelectQuestion={props.onSelectQuestion}
+                  onRetryLoad={handleRetryClaimAuditLoad}
+                  onOpenPermissions={props.onOpenPermissionsDialog}
+                  onNotify={props.onNotify}
+                />
+              ) : null
 
               return (
                 <div ref={summaryScrollRef} data-glass-skip="" className="h-full min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
                     <div className="flex flex-wrap items-center gap-3 min-w-0">
-                      <div className="min-w-[168px]">
-                        <h2 className="text-[15.5px] font-semibold text-[var(--text)]">
-                          {activeSummarySubTab === 'claim_audit' ? '风险审校' : '会议纪要'}
-                        </h2>
+                      <div className="min-w-[140px]">
+                        <h2 className="text-[15.5px] font-semibold text-[var(--text)]">会议纪要</h2>
                         <p className="text-[12px] text-[var(--muted)] mt-0.5 truncate">
-                          {activeSummarySubTab === 'claim_audit' ? auditSubtitle : draftVisible ? '本机已保存' : summary.label}
+                          {draftVisible ? '本机已保存' : summary.label}
                         </p>
                       </div>
-                      {showClaimAuditSwitch && props.onSummarySubTabChange && (
-                        <div
-                          role="tablist"
-                          aria-label="纪要与风险审校切换"
-                          className="inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--panel)] p-0.5 text-[12px]"
-                        >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeSummarySubTab === 'summary'}
-                            onClick={() => props.onSummarySubTabChange?.('summary')}
-                            className={`px-2.5 py-1 rounded-md transition-colors ${
-                              activeSummarySubTab === 'summary'
-                                ? 'bg-[var(--surface)] text-[var(--text)] font-medium shadow-xs'
-                                : 'text-[var(--muted)] hover:text-[var(--text)]'
-                            }`}
-                          >
-                            纪要正文
-                          </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeSummarySubTab === 'claim_audit'}
-                            onClick={() => props.onSummarySubTabChange?.('claim_audit')}
-                            className={`px-2.5 py-1 rounded-md transition-colors inline-flex items-center gap-1.5 ${
-                              activeSummarySubTab === 'claim_audit'
-                                ? 'bg-[var(--surface)] text-[var(--text)] font-medium shadow-xs'
-                                : 'text-[var(--muted)] hover:text-[var(--text)]'
-                            }`}
-                          >
-                            <span>风险审校</span>
-                            {unresolvedP0 > 0 && (
-                              <span className="inline-flex items-center justify-center min-w-[18px] h-[16px] px-1 rounded-full text-[10.5px] font-semibold bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-line)] mono-num">
-                                {unresolvedP0}
-                              </span>
-                            )}
-                          </button>
-                        </div>
-                      )}
                     </div>
-                    {!snapIsDemo && activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
+                    {!snapIsDemo && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
                       <div className="flex items-center gap-2">
                         {isOwner && (
                           <>
@@ -2183,120 +2210,140 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                       </div>
                     )}
                   </div>
-                  {activeSummarySubTab === 'claim_audit' ? (
-                    <ClaimAuditPane
-                      speakerScope={auditSpeakerScope}
-                      meeting={meeting}
-                      doc={props.claimAuditDoc ?? null}
-                      loading={Boolean(props.claimAuditLoading)}
-                      error={props.claimAuditError ?? null}
-                      capabilities={snapshot.capabilities}
-                      hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
-                      scrollContainerRef={summaryScrollRef}
-                      onRunAudit={handleRunClaimAudit}
-                      onItemAction={handleClaimAuditItemAction}
-                      onPromoteItem={handlePromoteClaimAuditItem}
-                      onInspectSource={handleInspectClaimAuditSource}
-                      onSelectQuestion={props.onSelectQuestion}
-                      onRetryLoad={handleRetryClaimAuditLoad}
-                      onOpenPermissions={props.onOpenPermissionsDialog}
-                      onNotify={props.onNotify}
-                    />
-                  ) : (
-                    <>
-                      {snapshot.capabilities?.minutes_v2 && !isEnded && isOwner && props.localApi && !props.snapshotFailed && <LivePersonalNotes key={meeting.id} api={props.localApi} meetingId={meeting.id}/>}
-                      {(snapshot.capabilities?.minutes_v2 || (meeting.summary?.minutes_v2_revision??0)>0) && isEnded && isOwner && props.localApi && !props.snapshotFailed && (
-                        <MinutesWorkspace
-                          forceReadOnly={!snapshot.capabilities?.minutes_v2}
-                          onGenerationChanged={props.onRetrySnapshot}
-                          onReadingVisibleChange={setReadingVisible}
-                          onDraftVisibleChange={setDraftVisible}
-                          onDraftSaved={props.onRetrySummaryLoad}
-                          modelUnavailable={summary.action === 'settings' || summary.action === 'authorize'}
-                          onTranscript={() => props.onMeetingTabChange('transcript')}
-                          generation={meeting.summary?.generation}
-                          key={meeting.id + ':' + props.authGeneration}
-                          api={props.localApi}
-                          meetingId={meeting.id}
-                          onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}
-                          native={nativeAvailable}
-                          onOpenObsidianSettings={props.onOpenObsidianSettings}
-                          consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
-                        />
-                      )}
-                      {summary.message && !draftVisible && !sliceIssueInWorkspace && (
-                        <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
-                          {summary.message}
-                        </div>
-                      )}
-                      {!draftVisible && props.summaryLoadError && summaryContent && (
-                        <div
-                          role="alert"
-                          className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
-                        >
-                          <span className="text-[var(--warning)]">
-                            刷新最新会议纪要失败：{props.summaryLoadError}（当前展示上一版纪要）
-                          </span>
-                          {props.onRetrySummaryLoad && (
-                            <button
-                              type="button"
-                              disabled={summaryLoading}
-                              onClick={props.onRetrySummaryLoad}
-                              className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
-                            >
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              <span>{summaryLoading ? '重试中…' : '重试读取'}</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {draftVisible ? null : summaryLoading && !summaryContent ? (
-                        <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
-                      ) : summaryContent ? (
-                        readingVisible ? (
-                          <LazyDetails
-                            key={meeting.id}
-                            summary="查看纪要文件"
-                            summaryClassName="cursor-pointer text-[13px] text-[var(--accent-ink)] mb-3"
+                  <>
+                    {snapshot.capabilities?.minutes_v2 && !isEnded && isOwner && props.localApi && !props.snapshotFailed && <LivePersonalNotes key={meeting.id} api={props.localApi} meetingId={meeting.id}/>}
+                    {hasMinutesWorkspace && props.localApi && (
+                      <MinutesWorkspace
+                        compactHeader
+                        claimAuditSlot={claimAuditNode}
+                        claimAuditBadgeCount={unresolvedP0}
+                        claimAuditActive={activeSummarySubTab === 'claim_audit'}
+                        onClaimAuditActiveChange={(active) =>
+                          props.onSummarySubTabChange?.(active ? 'claim_audit' : 'summary')
+                        }
+                        forceReadOnly={!snapshot.capabilities?.minutes_v2}
+                        onGenerationChanged={props.onRetrySnapshot}
+                        onReadingVisibleChange={setReadingVisible}
+                        onDraftVisibleChange={setDraftVisible}
+                        onDraftSaved={props.onRetrySummaryLoad}
+                        modelUnavailable={summary.action === 'settings' || summary.action === 'authorize'}
+                        onTranscript={() => props.onMeetingTabChange('transcript')}
+                        generation={meeting.summary?.generation}
+                        key={meeting.id + ':' + props.authGeneration}
+                        api={props.localApi}
+                        meetingId={meeting.id}
+                        onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}
+                        native={nativeAvailable}
+                        onOpenObsidianSettings={props.onOpenObsidianSettings}
+                        consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
+                      />
+                    )}
+                    {summary.message && !draftVisible && !sliceIssueInWorkspace && (
+                      <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
+                        {summary.message}
+                      </div>
+                    )}
+                    {!draftVisible && props.summaryLoadError && summaryContent && (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+                      >
+                        <span className="text-[var(--warning)]">
+                          刷新最新会议纪要失败：{props.summaryLoadError}（当前展示上一版纪要）
+                        </span>
+                        {props.onRetrySummaryLoad && (
+                          <button
+                            type="button"
+                            disabled={summaryLoading}
+                            onClick={props.onRetrySummaryLoad}
+                            className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
                           >
-                            {showMinutesFile}
-                          </LazyDetails>
-                        ) : showMinutesFile()
-                      ) : props.summaryLoadError ? (
-                        <div
-                          id="summary-load-error"
-                          role="alert"
-                          className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-4 py-5 flex flex-wrap items-center justify-between gap-3 text-[13px]"
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>{summaryLoading ? '重试中…' : '重试读取'}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {draftVisible ? null : summaryLoading && !summaryContent ? (
+                      <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
+                    ) : summaryContent ? (
+                      readingVisible ? (
+                        <LazyDetails
+                          key={meeting.id}
+                          summary="查看纪要文件"
+                          summaryClassName="cursor-pointer text-[13px] text-[var(--accent-ink)] mb-3"
                         >
-                          <div className="space-y-1 min-w-0">
-                            <p className="font-medium text-[var(--danger)] flex items-center gap-1.5">
-                              <AlertTriangle className="w-4 h-4 shrink-0" />
-                              <span>会议纪要读取失败</span>
-                            </p>
-                            <p className="text-[12.5px] text-[var(--body-ink)]">{props.summaryLoadError}</p>
-                          </div>
-                          {props.onRetrySummaryLoad && (
-                            <button
-                              type="button"
-                              disabled={summaryLoading}
-                              onClick={props.onRetrySummaryLoad}
-                              className="mac-btn-secondary !h-[30px] !px-3.5 text-[12px] shrink-0"
-                            >
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              <span>重试读取</span>
-                            </button>
-                          )}
+                          {showMinutesFile}
+                        </LazyDetails>
+                      ) : showMinutesFile()
+                    ) : props.summaryLoadError ? (
+                      <div
+                        id="summary-load-error"
+                        role="alert"
+                        className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-4 py-5 flex flex-wrap items-center justify-between gap-3 text-[13px]"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <p className="font-medium text-[var(--danger)] flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>会议纪要读取失败</span>
+                          </p>
+                          <p className="text-[12.5px] text-[var(--body-ink)]">{props.summaryLoadError}</p>
                         </div>
-                      ) : (
-                        <div className="py-12 text-center space-y-2">
-                          <p className="text-[14px] font-medium text-[var(--text)]">会议纪要尚未生成</p>
-                          {!isEnded && !summary.message && (!isSynthetic || (meeting.permissions?.model && snapshot.capabilities?.model_enabled)) && (
-                            <p className="text-[12.5px] text-[var(--muted)]">会议结束后会自动整理纪要。</p>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  )}
+                        {props.onRetrySummaryLoad && (
+                          <button
+                            type="button"
+                            disabled={summaryLoading}
+                            onClick={props.onRetrySummaryLoad}
+                            className="mac-btn-secondary !h-[30px] !px-3.5 text-[12px] shrink-0"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>重试读取</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="py-12 text-center space-y-2">
+                        <p className="text-[14px] font-medium text-[var(--text)]">会议纪要尚未生成</p>
+                        {!isEnded && !summary.message && (!isSynthetic || (meeting.permissions?.model && snapshot.capabilities?.model_enabled)) && (
+                          <p className="text-[12.5px] text-[var(--muted)]">会议结束后会自动整理纪要。</p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Fallback「深度核对 · 风险审校」disclosure when MinutesWorkspace is not active */}
+                    {!hasMinutesWorkspace && showClaimAuditSwitch && claimAuditNode && (
+                      <div
+                        data-testid="minutes-deep-check"
+                        className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          aria-expanded={activeSummarySubTab === 'claim_audit'}
+                          onClick={() =>
+                            props.onSummarySubTabChange?.(
+                              activeSummarySubTab === 'claim_audit' ? 'summary' : 'claim_audit',
+                            )
+                          }
+                          className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--nav-hover)] transition-colors cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <span className="text-[13px] font-medium text-[var(--text)]">深度核对 · 风险审校</span>
+                            {unresolvedP0 > 0 && activeSummarySubTab !== 'claim_audit' && (
+                              <span className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-line)] mono-num">
+                                {unresolvedP0} 项高风险待核
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[12px] text-[var(--muted)]">
+                            {activeSummarySubTab === 'claim_audit' ? '收起' : '展开'}
+                          </span>
+                        </button>
+                        {activeSummarySubTab === 'claim_audit' && (
+                          <div className="p-5 border-t border-[var(--line)]">{claimAuditNode}</div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 </div>
               )
             })()
@@ -2388,8 +2435,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {/* Right pane: Evidence Dossier */}
-        {!expandReading && <div
+        {/* Right pane: Evidence Dossier (auto-collapsed in Focus mode when no question selected) */}
+        {showDossierPane && <div
           className={`min-w-0 min-h-0 ${
             layout === 'b' ? 'flex-1' : 'w-[42%] max-w-[520px] min-w-[340px]'
           }`}
@@ -2404,6 +2451,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             document={selectedDoc}
             detailTab={detailTab}
             showBackButton={layout === 'a' && Boolean(selectedQuestion)}
+            backLabel={effectiveTab === 'questions' ? '全部问题' : '收起案卷'}
             effectiveTheme={effectiveTheme}
             serverOffsetMs={serverOffsetMs}
             nowMs={nowMs}

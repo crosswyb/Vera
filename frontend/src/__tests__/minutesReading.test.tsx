@@ -51,7 +51,10 @@ it('presents the approved reading first, keeping disputed items out of tasks and
     expect(screen.getByText(original.text)).toBeVisible()
     fireEvent.click(button('全部事实'))
     expect(button('全场重点')).toBeVisible()
-    fireEvent.click(button('返回一页纪要'))
+    fireEvent.click(button(/深度核对/))
+    expect(screen.queryByRole('button', { name: '全场重点' })).toBeNull()
+    expect(button('议题核对')).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(button('一页纪要'))
     expect(button('一页纪要')).toHaveAttribute('aria-pressed', 'true')
     expect(api).toHaveBeenCalledTimes(1)
   } finally {

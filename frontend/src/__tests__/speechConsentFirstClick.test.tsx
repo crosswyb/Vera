@@ -68,7 +68,7 @@ describe('first click after a consent control appears', () => {
     const view = render(dialog(false))
     view.rerender(dialog(true))
     expect(screen.getByLabelText(liveLabel)).toBeChecked()
-    await submit('创建并开始收听')
+    await submit('开始会议')
     expect(onCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       speechScope: expect.objectContaining({ provider: 'dashscope', revision: 2 }),
     }))

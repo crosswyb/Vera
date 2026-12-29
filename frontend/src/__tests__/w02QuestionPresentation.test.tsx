@@ -612,10 +612,10 @@ describe('T02.1: exact 14-term canCollapse negation matrix and 1-click expansion
     expect(document.getElementById('collapsed-inferred-group')).toBeNull()
   })
 
-  it('collapses 5 ordinary inferred cards with failed/needs_query badges and expands all 5 in 1 click without mutating state', () => {
+  it('surfaces high-value supported inferred card directly while silently collapsing 4 background cards without red/yellow badges and expanding in 1 click', () => {
     const ctx = makeEvidenceContext()
     const inferred5: QuestionRecord[] = [
-      makeInferredQuestion({ id: 'q-1', title: '推断卡 1（完成）', state: 'completed' }),
+      makeInferredQuestion({ id: 'q-1', title: '推断卡 1（高价值完成）', state: 'completed' }),
       makeInferredQuestion({ id: 'q-2', title: '推断卡 2（排队）', state: 'queued', result: null }),
       makeInferredQuestion({ id: 'q-3', title: '推断卡 3（失败）', state: 'failed', error: '超时', result: null }),
       makeInferredQuestion({ id: 'q-4', title: '推断卡 4（缺词）', state: 'needs_query', result: null }),
@@ -644,15 +644,16 @@ describe('T02.1: exact 14-term canCollapse negation matrix and 1-click expansion
     expect(screen.getByRole('tab', { name: '查证 2' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: '完成 1' })).toBeInTheDocument()
 
-    // Collapsed by default with failed & needs_query micro-badges
+    // High-value completed/supported card surfaces directly; 4 background cards stay quietly collapsed without red/yellow badges
+    expect(screen.getByText('推断卡 1（高价值完成）')).toBeInTheDocument()
     const group = document.getElementById('collapsed-inferred-group')!
-    expect(group).toHaveAttribute('data-collapsed-count', '5')
+    expect(group).toHaveAttribute('data-collapsed-count', '4')
     expect(group).toHaveAttribute('data-expanded', 'false')
-    expect(group.querySelector('[data-collapsed-badge="failed"]')).toHaveTextContent('失败 1')
-    expect(group.querySelector('[data-collapsed-badge="needs_query"]')).toHaveTextContent('待填词 1')
-    expect(screen.queryByText('推断卡 1（完成）')).toBeNull()
+    expect(group.querySelector('[data-collapsed-badge="failed"]')).toBeNull()
+    expect(group.querySelector('[data-collapsed-badge="needs_query"]')).toBeNull()
+    expect(screen.queryByText('推断卡 2（排队）')).toBeNull()
 
-    // One click expands all 5 without modifying any card state
+    // One click expands all 4 background cards without modifying any card state
     fireEvent.click(document.getElementById('toggle-collapsed-inferred')!)
     expect(group).toHaveAttribute('data-expanded', 'true')
     for (const card of inferred5) {
@@ -895,6 +896,9 @@ describe('F09: TranscriptPane, MeetingSearchPane, deep-link anchor_ref, offline,
     const inferredQ = makeInferredQuestion({
       id: 'q-inf-anchor',
       title: '自动推断接口标准',
+      state: 'failed',
+      error: '超时',
+      result: null,
       anchor_ref: { segment_id: 'seg-2', revision: 1 },
       source_refs: [{ segment_id: 'seg-2', revision: 1 }],
     })
@@ -1130,7 +1134,7 @@ describe('T02.5: Feishu pending projection (owner ok/unknown/pending vs non-owne
       feishuPendingStatus: status,
       feishuPendingByQuestion: byQuestion,
     })
-    const card = makeInferredQuestion({ id: 'q-inf-1', title: '合成公开核验题' })
+    const card = makeInferredQuestion({ id: 'q-inf-1', title: '合成公开核验题', state: 'queued', result: null })
     const onOpenFeishuSettings = vi.fn()
 
     render(
@@ -1271,6 +1275,8 @@ describe('T02.5: Feishu pending projection (owner ok/unknown/pending vs non-owne
     const deepQuestion = makeInferredQuestion({
       id: 'q-inf-deep',
       title: '深链定位系统推断题',
+      state: 'queued',
+      result: null,
       anchor_ref: { segment_id: 'seg-2', revision: 1 },
       source_refs: [{ segment_id: 'seg-2', revision: 1 }],
     })
@@ -1340,12 +1346,16 @@ describe('P2 regression: manual collapse of auto-expanded inferred groups in Tra
   const qInfA = makeInferredQuestion({
     id: 'q-seg2-a',
     title: '推断甲：接口版本核验',
+    state: 'queued',
+    result: null,
     anchor_ref: { segment_id: 'seg-2', revision: 1 },
     source_refs: [{ segment_id: 'seg-2', revision: 1 }],
   })
   const qInfB = makeInferredQuestion({
     id: 'q-seg2-b',
     title: '推断乙：安全基线核验',
+    state: 'searching',
+    result: null,
     anchor_ref: { segment_id: 'seg-2', revision: 1 },
     source_refs: [{ segment_id: 'seg-2', revision: 1 }],
   })
@@ -1620,6 +1630,8 @@ describe('P1-2 regression: one-shot questionLocateSeq never overrides later tab 
     const offPageQuestion = makeInferredQuestion({
       id: 'q-old-anchor',
       title: '指向更早分页的系统推断题',
+      state: 'queued',
+      result: null,
       anchor_ref: { segment_id: 'seg-old-1', revision: 1 },
       source_refs: [{ segment_id: 'seg-old-1', revision: 1 }],
     })

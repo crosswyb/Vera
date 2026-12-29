@@ -24,6 +24,7 @@ import type {
 
 export interface SettingsViewProps {
   readinessActions?: React.ReactNode
+  onOpenChecks?: () => void
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   speakerProfiles?: {scope:number; current:()=>boolean}
   speakerCleanup?: {scope:number; current:()=>boolean}
@@ -395,6 +396,7 @@ export function SettingsView(props: SettingsViewProps) {
             onLayoutPreferenceChange={props.onLayoutPreferenceChange}
             onDensityPreferenceChange={props.onDensityPreferenceChange}
             onSettingsUpdated={onSettingsUpdated}
+            onOpenChecks={props.onOpenChecks}
           />
         )}
       </div>

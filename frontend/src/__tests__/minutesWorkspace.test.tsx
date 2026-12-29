@@ -249,6 +249,7 @@ describe('会议事实阅读', () => {
   it('searches across fact sections locally only when asked; clears stale results on editing',async()=>{
     const api=vi.fn(async(path:string)=>path.includes('/minutes/search?')?{...ready,section:'search',items:[{...ready.items[0],id:'other',kind:'method',text:'方法分区：校准须由两人核对。'}]}:ready)
     render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m1" native={false} onLocate={()=>{}}/>)
+    fireEvent.click(await screen.findByRole('button',{name:/深度核对/}))
     fireEvent.click(await screen.findByRole('button',{name:'查找全场事实'}));const input=screen.getByLabelText('事实关键词')
     fireEvent.change(input,{target:{value:'校准'}});expect(api).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button',{name:'跨所有分区查找'}));await screen.findByText('方法分区：校准须由两人核对。')

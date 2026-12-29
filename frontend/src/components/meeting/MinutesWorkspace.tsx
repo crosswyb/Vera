@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinutesReading, type Reading } from './MinutesReading'
@@ -225,6 +225,11 @@ interface Page {
   stopped?: boolean
   basis_stale?: boolean
   basis_digest?: string
+  editable?: boolean
+  stale_summary?: {
+    transcript_facts?: number
+    verification_cards?: number
+  } | null
   generation_issue?: {
     code?: 'minutes_incomplete_slice' | 'minutes_cost_paused' | 'minutes_call_limit_insufficient' | 'minutes_scan_limit'
     message?: string
@@ -376,6 +381,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onLocate,
   native,
   forceReadOnly = false,
+  compactHeader = false,
+  claimAuditSlot,
+  claimAuditBadgeCount = 0,
+  claimAuditActive = false,
+  onClaimAuditActiveChange,
   onGenerationChanged,
   onReadingVisibleChange,
   onDraftVisibleChange,
@@ -387,6 +397,11 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   consumeBootPrefetch,
 }: {
   forceReadOnly?: boolean
+  compactHeader?: boolean
+  claimAuditSlot?: ReactNode
+  claimAuditBadgeCount?: number
+  claimAuditActive?: boolean
+  onClaimAuditActiveChange?: (active: boolean) => void
   api: LocalApi
   meetingId: string
   onLocate: (id: string, revision?: number) => void
@@ -405,6 +420,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const [section, setSection] = useState<Section>('focus')
   const [showFacts, setShowFacts] = useState(false)
   const [showReview, setShowReview] = useState(false)
+  const [deepCheckOpen, setDeepCheckOpen] = useState(Boolean(claimAuditActive))
+  const [deepCheckTab, setDeepCheckTab] = useState<'audit' | 'facts' | 'tools'>(
+    claimAuditActive ? 'audit' : 'facts',
+  )
   const [filter, setFilter] = useState('all')
   const [role, setRole] = useState('')
   const [reload, setReload] = useState(0)
@@ -420,22 +439,23 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const [syncedArtifact, setSyncedArtifact] = useState<SyncedArtifactState | null>(null)
   const [pendingConflict, setPendingConflict] = useState<PendingConflictState | null>(null)
   const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0)
+  const claimAuditSectionRef = useRef<HTMLDivElement | null>(null)
   const seq = useRef(0)
   const hydrateSeqRef = useRef(0)
   const syncActionSeqRef = useRef(0)
   const latestPageRef = useRef<{
     meetingId: string
     revision: number | undefined
-    complete: boolean | undefined
+    hasExportableMinutes: boolean
   }>({
     meetingId,
     revision: page?.revision,
-    complete: page?.complete,
+    hasExportableMinutes: Boolean(page?.complete || page?.run || page?.editable),
   })
   latestPageRef.current = {
     meetingId,
     revision: page?.revision,
-    complete: page?.complete,
+    hasExportableMinutes: Boolean(page?.complete || page?.run || page?.editable),
   }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const preserveErrorNextReloadRef = useRef(false)
@@ -454,7 +474,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
 
   function matchesLatestPage(targetMid: string, targetRevision: number): boolean {
     const cur = latestPageRef.current
-    return cur.meetingId === targetMid && cur.revision === targetRevision && cur.complete === true
+    return cur.meetingId === targetMid && cur.revision === targetRevision && cur.hasExportableMinutes
   }
 
   useEffect(() => {
@@ -474,6 +494,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     ++syncActionSeqRef.current
     setShowFacts(false)
     setShowReview(false)
+    setDeepCheckOpen(Boolean(claimAuditActive))
+    setDeepCheckTab(claimAuditActive ? 'audit' : 'facts')
     setSection('focus')
     preserveErrorNextReloadRef.current = false
     setSyncBusy(false)
@@ -482,6 +504,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     setSyncBanner(null)
     setVaultHydrated(false)
   }, [meetingId])
+
+  useEffect(() => {
+    if (claimAuditActive) {
+      setDeepCheckOpen(true)
+      setDeepCheckTab('audit')
+      claimAuditSectionRef.current?.scrollIntoView?.({ block: 'nearest' })
+    }
+  }, [claimAuditActive])
 
   const query = new URLSearchParams({ section })
   if (section === 'actions') {
@@ -556,11 +586,12 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }, [api, path, reload, forceReadOnly, generation])
 
   // Hydrate connected vault and exported artifact revision on mount & vera-vaults-changed
+  const hasExportableMinutes = Boolean(page?.complete === true || page?.run || page?.editable)
   const canUseObsidian = Boolean(
     native &&
       !forceReadOnly &&
       page?.enabled === true &&
-      page?.complete === true &&
+      hasExportableMinutes &&
       !page?.read_only,
   )
   useEffect(() => {
@@ -710,8 +741,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     onDraftVisibleChange(true)
     return () => onDraftVisibleChange(false)
   }, [showDraft, onDraftVisibleChange])
-  const showReading = Boolean(!showDraft && page?.enabled && page.reading && section === 'focus' &&
-    !showFacts && !page.basis_stale && pageState !== 'stale')
+  const showReading = Boolean(!showDraft && page?.enabled && page.reading && section === 'focus' && !showFacts)
   useLayoutEffect(() => {
     if ((!showReading && !showDraft) || !onReadingVisibleChange) return
     onReadingVisibleChange(true)
@@ -945,7 +975,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }
 
   async function startSyncObsidian() {
-    if (syncBusy || readOnly || !native || !page?.complete) return
+    if (syncBusy || readOnly || !native || !hasExportableMinutes || !page) return
     const targetMid = meetingId
     const targetRevision = page.revision
     const reqId = ++syncActionSeqRef.current
@@ -1120,6 +1150,207 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         : 'bg-[var(--panel)] text-[var(--muted)] border-[var(--line)]'
 
   const secondaryValue = Object.hasOwn(secondarySections, section) ? section : ''
+  const hasOnePageView = Boolean(page?.draft || page?.reading)
+  const staleDeltaParts: string[] = []
+  if ((page?.stale_summary?.transcript_facts ?? 0) > 0) {
+    staleDeltaParts.push(`原话变动 ${page?.stale_summary?.transcript_facts} 处`)
+  }
+  if ((page?.stale_summary?.verification_cards ?? 0) > 0) {
+    staleDeltaParts.push(`查证更新 ${page?.stale_summary?.verification_cards} 条`)
+  }
+  const staleGentleHint = staleDeltaParts.length > 0
+    ? `原话或查证有新变化（${staleDeltaParts.join('，')}），当前纪要仍可直接编辑与导出；需要时可重新生成。`
+    : '转写或查证有新变化，当前纪要仍可直接编辑与导出；需要时可重新生成。'
+  const showMainFactLedger =
+    !showDraft &&
+    !showReading &&
+    !(page?.mode === 'draft' && !page?.run && !showFacts && section === 'focus')
+
+  const renderFactLedger = (embeddedInDeepCheck: boolean) => (
+    <>
+      {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
+      <div
+        aria-label="纪要分区"
+        className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2"
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          {!embeddedInDeepCheck && showFacts && (
+            <button
+              type="button"
+              className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+              onClick={() => {
+                setShowFacts(false)
+                setSection('focus')
+                setExtra(null)
+              }}
+            >
+              返回一页纪要
+            </button>
+          )}
+          {Object.entries(primarySections).map(([key, name]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={section === key}
+              onClick={() => {
+                setSection(key as Section)
+                setExtra(null)
+              }}
+              className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                section === key
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
+              }`}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="更多纪要分区"
+            value={secondaryValue}
+            onChange={(e) => {
+              if (e.target.value) {
+                setSection(e.target.value as Section)
+                setExtra(null)
+              }
+            }}
+            className="vera-select !h-[28px] !text-[12px] !min-w-[112px]"
+          >
+            <option value="">更多视角…</option>
+            {Object.entries(secondarySections).map(([key, name]) => (
+              <option key={key} value={key}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Action filters */}
+      {section === 'actions' && (
+        <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--panel)]/45 flex flex-wrap items-center gap-3 text-[12.5px]">
+          <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+            显示
+            <select
+              className="vera-select !h-[28px] !text-[12px]"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            >
+              {Object.entries(filters).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+            角色
+            <select
+              className="vera-select !h-[28px] !text-[12px]"
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+            >
+              <option value="">全部角色</option>
+              {['assigned', 'accepted', 'lead', 'assist'].map((k) => (
+                <option key={k} value={k}>
+                  {roleNames[k]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
+
+      {/* Section heading + list */}
+      <div className="px-5 pt-3.5 pb-1 flex items-center justify-between gap-2">
+        <h4 className="font-semibold text-[13.5px] text-[var(--text)]">
+          {sections[section]}{' '}
+          <span className="text-[12px] font-normal text-[var(--muted)] tabular">
+            共 {page?.total ?? items.length} 项
+          </span>
+        </h4>
+        {typeof page?.coverage?.expected === 'number' && (
+          <LazyDetails
+            className="text-[12px] text-[var(--muted)]"
+            summaryClassName="cursor-pointer hover:text-[var(--text)]"
+            summary="原文覆盖情况"
+          >
+            {() => (
+              <p className="mt-1">
+                共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
+                {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
+                {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
+                {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
+              </p>
+            )}
+          </LazyDetails>
+        )}
+      </div>
+
+      <div
+        ref={factVirtual.scrollRef}
+        className={
+          displayItems.length > 40
+            ? 'divide-y divide-[var(--line)] max-h-[68vh] overflow-y-auto vera-scroll'
+            : 'divide-y divide-[var(--line)]'
+        }
+      >
+        {!items.length && (
+          <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
+            {page?.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
+          </p>
+        )}
+        {factVirtual.paddingTop > 0 && (
+          <div aria-hidden="true" className="!border-0" style={{ height: factVirtual.paddingTop }} />
+        )}
+        {displayItems.slice(factVirtual.startIndex, factVirtual.endIndex).map((f) => (
+          <div key={f.id} ref={factVirtual.getItemRef(f.id)}>
+            <MinuteCard
+              compact={clipped}
+              editor={editorFor(f.id)}
+              readOnly={readOnly}
+              fact={f}
+              revision={page?.revision ?? 0}
+              api={api}
+              base={base}
+              onLocate={onLocate}
+              onChange={handleCardChange}
+            />
+          </div>
+        ))}
+        {factVirtual.paddingBottom > 0 && (
+          <div aria-hidden="true" style={{ height: factVirtual.paddingBottom }} />
+        )}
+      </div>
+
+      {(clipped && items.length > 2) || page?.next_cursor ? (
+        <div className="px-5 py-3 border-t border-[var(--line)]">
+          {clipped && items.length > 2 ? (
+            <button
+              type="button"
+              className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
+              onClick={() => setExpanded(true)}
+            >
+              展开其余 {items.length - 2} 项重点
+            </button>
+          ) : (
+            page?.next_cursor && (
+              <button
+                type="button"
+                className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
+                disabled={busy}
+                onClick={loadMore}
+              >
+                加载更多{sections[section]}
+              </button>
+            )
+          )}
+        </div>
+      ) : null}
+    </>
+  )
 
   return (
     <section
@@ -1128,9 +1359,9 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       className="mb-5 rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden"
     >
       {/* Header bar */}
-      <div className="px-5 py-3.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
+      <div className={`px-5 ${compactHeader ? 'py-2.5' : 'py-3.5'} border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-3`}>
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <h3 className="text-[15px] font-semibold text-[var(--text)]">会议重点与工作</h3>
+          {!compactHeader && <h3 className="text-[15px] font-semibold text-[var(--text)]">会议重点与工作</h3>}
           <span
             role="status"
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium border ${statusTone}`}
@@ -1140,7 +1371,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           </span>
         </div>
 
-        {!showDraft && !readOnly && native && page?.complete && (
+        {!showDraft && !readOnly && native && hasExportableMinutes && page && (
           <div className="flex items-center gap-2 shrink-0">
             {vaultHydrated && !connectedVault ? (
               <button
@@ -1416,7 +1647,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                           : submitting
                             ? '正在整理本场发言，完成前不作为完整纪要。'
                             : basisStale
-                              ? '转写或查证依据已更新；原有纪要仍可在下方查看。'
+                              ? staleGentleHint
                               : '本场尚无已核对的完整新纪要；原有纪要仍可在下方查看。'}
                       </p>
                     )
@@ -1453,268 +1684,207 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
               base={base}
               vault={canUseObsidian ? connectedVault : null}
               revision={page.revision}
-              readOnly={readOnly || !page.complete || submitting || syncBusy}
+              readOnly={readOnly || !(page.editable ?? hasExportableMinutes) || submitting || syncBusy}
               onLocate={onLocate}
               onChange={handleCardChange}
               onDetails={(target) => {
-                setShowFacts(true)
                 setSection(target)
+                setDeepCheckOpen(true)
+                setDeepCheckTab('facts')
                 setExtra(null)
               }}
             />
-          ) : (
-            <>
-          {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
-          <div
-            aria-label="纪要分区"
-            className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2"
-          >
-            <div className="flex flex-wrap items-center gap-1">
-              {showFacts && (
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-                  onClick={() => {
-                    setShowFacts(false)
-                    setSection('focus')
-                    setExtra(null)
-                  }}
-                >
-                  返回一页纪要
-                </button>
-              )}
-              {Object.entries(primarySections).map(([key, name]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={section === key}
-                  onClick={() => {
-                    setSection(key as Section)
-                    setExtra(null)
-                  }}
-                  className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                    section === key
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                      : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
-                  }`}
-                >
-                  {name}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="更多纪要分区"
-                value={secondaryValue}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setSection(e.target.value as Section)
-                    setExtra(null)
-                  }
-                }}
-                className="vera-select !h-[28px] !text-[12px] !min-w-[112px]"
-              >
-                <option value="">更多视角…</option>
-                {Object.entries(secondarySections).map(([key, name]) => (
-                  <option key={key} value={key}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Action filters */}
-          {section === 'actions' && (
-            <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--panel)]/45 flex flex-wrap items-center gap-3 text-[12.5px]">
-              <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
-                显示
-                <select
-                  className="vera-select !h-[28px] !text-[12px]"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                >
-                  {Object.entries(filters).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-[var(--muted)]">
-                角色
-                <select
-                  className="vera-select !h-[28px] !text-[12px]"
-                  value={role}
-                  onChange={(e) => setRole(e.target.value)}
-                >
-                  <option value="">全部角色</option>
-                  {['assigned', 'accepted', 'lead', 'assist'].map((k) => (
-                    <option key={k} value={k}>
-                      {roleNames[k]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          )}
-
-          {/* Section heading + list */}
-          <div className="px-5 pt-3.5 pb-1 flex items-center justify-between gap-2">
-            <h4 className="font-semibold text-[13.5px] text-[var(--text)]">
-              {sections[section]}{' '}
-              <span className="text-[12px] font-normal text-[var(--muted)] tabular">
-                共 {page.total ?? items.length} 项
-              </span>
-            </h4>
-            {typeof page.coverage?.expected === 'number' && (
-              <LazyDetails
-                className="text-[12px] text-[var(--muted)]"
-                summaryClassName="cursor-pointer hover:text-[var(--text)]"
-                summary="原文覆盖情况"
-              >
-                {() => (
-                  <p className="mt-1">
-                    共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
-                    {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
-                    {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
-                    {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
-                  </p>
-                )}
-              </LazyDetails>
-            )}
-          </div>
-
-          <div
-            ref={factVirtual.scrollRef}
-            className={
-              displayItems.length > 40
-                ? 'divide-y divide-[var(--line)] max-h-[68vh] overflow-y-auto vera-scroll'
-                : 'divide-y divide-[var(--line)]'
-            }
-          >
-            {!items.length && (
-              <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
-                {page.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
-              </p>
-            )}
-            {factVirtual.paddingTop > 0 && (
-              <div aria-hidden="true" className="!border-0" style={{ height: factVirtual.paddingTop }} />
-            )}
-            {displayItems.slice(factVirtual.startIndex, factVirtual.endIndex).map((f) => (
-              <div key={f.id} ref={factVirtual.getItemRef(f.id)}>
-                <MinuteCard
-                  compact={clipped}
-                  editor={editorFor(f.id)}
-                  readOnly={readOnly}
-                  fact={f}
-                  revision={page.revision}
-                  api={api}
-                  base={base}
-                  onLocate={onLocate}
-                  onChange={handleCardChange}
-                />
-              </div>
-            ))}
-            {factVirtual.paddingBottom > 0 && (
-              <div aria-hidden="true" style={{ height: factVirtual.paddingBottom }} />
-            )}
-          </div>
-
-          {(clipped && items.length > 2) || page.next_cursor ? (
-            <div className="px-5 py-3 border-t border-[var(--line)]">
-              {clipped && items.length > 2 ? (
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                  onClick={() => setExpanded(true)}
-                >
-                  展开其余 {items.length - 2} 项重点
-                </button>
-              ) : (
-                page.next_cursor && (
-                  <button
-                    type="button"
-                    className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-                    disabled={busy}
-                    onClick={loadMore}
-                  >
-                    加载更多{sections[section]}
-                  </button>
-                )
-              )}
-            </div>
+          ) : showMainFactLedger ? (
+            renderFactLedger(false)
           ) : null}
 
-            </>
-          )}
-
-          {/* Footer toolbar + collapsed advanced disclosures */}
-          <div className="px-5 py-3 border-t border-[var(--line)] bg-[var(--panel)]/45 space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {!readOnly && (
-                <>
-                  <button
-                    type="button"
-                    aria-expanded={extra === 'brief'}
-                    onClick={() => setExtra(extra === 'brief' ? null : 'brief')}
-                    className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                      extra === 'brief' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
-                    }`}
-                  >
-                    个人会议笔记
-                  </button>
-                  <button
-                    type="button"
-                    aria-expanded={extra === 'notes'}
-                    onClick={() => setExtra(extra === 'notes' ? null : 'notes')}
-                    className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                      extra === 'notes' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
-                    }`}
-                  >
-                    个人手记
-                  </button>
-                </>
-              )}
-              <FactSearch key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />
-              {!readOnly && <MinutesBudget api={api} base={base} />}
-              {!readOnly && native && (
-                <button
-                  type="button"
-                  aria-expanded={extra === 'vault'}
-                  onClick={() => setExtra(extra === 'vault' ? null : 'vault')}
-                  className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
-                    extra === 'vault' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
+          {/* Collapsible「深度核对」drawer: folds 14-section facts, claim audit, budget, notes & export receipts */}
+          <div
+            data-testid="minutes-deep-check"
+            className="border-t border-[var(--line)] bg-[var(--panel)]/45"
+          >
+            <button
+              type="button"
+              aria-expanded={deepCheckOpen}
+              onClick={() => {
+                const next = !deepCheckOpen
+                setDeepCheckOpen(next)
+                if (!next && claimAuditActive) {
+                  onClaimAuditActiveChange?.(false)
+                } else if (next && deepCheckTab === 'audit' && claimAuditSlot && !claimAuditActive) {
+                  onClaimAuditActiveChange?.(true)
+                }
+              }}
+              className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--nav-hover)] transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <span className="text-[13px] font-medium text-[var(--text)]">深度核对</span>
+                <span className="text-[12px] text-[var(--muted)] truncate">
+                  {[
+                    claimAuditSlot ? '风险审校' : null,
+                    hasOnePageView ? '事实账本与原话' : null,
+                    !readOnly ? '笔记、预算与导出回执' : '检索事实',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+                {claimAuditBadgeCount > 0 && !deepCheckOpen && (
+                  <span className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-line)] mono-num shrink-0">
+                    {claimAuditBadgeCount} 项高风险待核
+                  </span>
+                )}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[12px] text-[var(--muted)] shrink-0">
+                <span>{deepCheckOpen ? '收起' : '展开'}</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                    deepCheckOpen ? 'rotate-180' : ''
                   }`}
-                >
-                  导出回执与跨会关联
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                      extra === 'vault' ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-              )}
-            </div>
-
-            {!readOnly && extra === 'brief' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <PersonalBrief
-                  key={base + ':' + page.revision}
-                  api={api}
-                  base={base}
-                  onLocate={onLocate}
                 />
-              </div>
-            )}
-            {!readOnly && extra === 'notes' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <PersonalNotes api={api} base={base} />
-              </div>
-            )}
-            {!readOnly && native && extra === 'vault' && (
-              <div className="pt-2 border-t border-[var(--line)]">
-                <VaultMeetingTools api={api} meetingId={meetingId} />
+              </span>
+            </button>
+
+            {deepCheckOpen && (
+              <div className="border-t border-[var(--line)] bg-[var(--surface)]">
+                <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--panel)]/40 flex flex-wrap items-center gap-1.5">
+                  {claimAuditSlot && (
+                    <button
+                      type="button"
+                      aria-pressed={deepCheckTab === 'audit'}
+                      onClick={() => {
+                        setDeepCheckTab('audit')
+                        onClaimAuditActiveChange?.(true)
+                      }}
+                      className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        deepCheckTab === 'audit'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                          : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
+                      }`}
+                    >
+                      <span>风险审校</span>
+                      {claimAuditBadgeCount > 0 && (
+                        <span className="inline-flex items-center justify-center min-w-[18px] h-[16px] px-1 rounded-full text-[10.5px] font-semibold bg-[var(--danger-bg)] text-[var(--danger)] border border-[var(--danger-line)] mono-num">
+                          {claimAuditBadgeCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  {hasOnePageView && (
+                    <button
+                      type="button"
+                      aria-pressed={deepCheckTab === 'facts'}
+                      onClick={() => {
+                        setDeepCheckTab('facts')
+                        if (claimAuditActive) onClaimAuditActiveChange?.(false)
+                      }}
+                      className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                        deepCheckTab === 'facts'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                          : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
+                      }`}
+                    >
+                      事实账本与原话
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-pressed={deepCheckTab === 'tools' || (!hasOnePageView && !claimAuditSlot)}
+                    onClick={() => {
+                      setDeepCheckTab('tools')
+                      if (claimAuditActive) onClaimAuditActiveChange?.(false)
+                    }}
+                    className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                      deepCheckTab === 'tools' || (!hasOnePageView && !claimAuditSlot)
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                        : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
+                    }`}
+                  >
+                    笔记、预算与导出回执
+                  </button>
+                </div>
+
+                {claimAuditSlot && deepCheckTab === 'audit' && (
+                  <div ref={claimAuditSectionRef} className="p-5">
+                    {claimAuditSlot}
+                  </div>
+                )}
+
+                {hasOnePageView && deepCheckTab === 'facts' && (
+                  <div>
+                    {renderFactLedger(true)}
+                  </div>
+                )}
+
+                {(deepCheckTab === 'tools' || (!hasOnePageView && (!claimAuditSlot || deepCheckTab !== 'audit'))) && (
+                  <div className="px-5 py-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!readOnly && (
+                        <>
+                          <button
+                            type="button"
+                            aria-expanded={extra === 'brief'}
+                            onClick={() => setExtra(extra === 'brief' ? null : 'brief')}
+                            className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
+                              extra === 'brief' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
+                            }`}
+                          >
+                            个人会议笔记
+                          </button>
+                          <button
+                            type="button"
+                            aria-expanded={extra === 'notes'}
+                            onClick={() => setExtra(extra === 'notes' ? null : 'notes')}
+                            className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
+                              extra === 'notes' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
+                            }`}
+                          >
+                            个人手记
+                          </button>
+                        </>
+                      )}
+                      <FactSearch key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />
+                      {!readOnly && <MinutesBudget api={api} base={base} />}
+                      {!readOnly && native && (
+                        <button
+                          type="button"
+                          aria-expanded={extra === 'vault'}
+                          onClick={() => setExtra(extra === 'vault' ? null : 'vault')}
+                          className={`mac-btn-secondary !h-[28px] !px-2.5 text-[12px] ${
+                            extra === 'vault' ? '!border-[var(--accent)] !text-[var(--accent-ink)]' : ''
+                          }`}
+                        >
+                          导出回执与跨会关联
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                              extra === 'vault' ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </div>
+
+                    {!readOnly && extra === 'brief' && (
+                      <div className="pt-2 border-t border-[var(--line)]">
+                        <PersonalBrief
+                          key={base + ':' + page.revision}
+                          api={api}
+                          base={base}
+                          onLocate={onLocate}
+                        />
+                      </div>
+                    )}
+                    {!readOnly && extra === 'notes' && (
+                      <div className="pt-2 border-t border-[var(--line)]">
+                        <PersonalNotes api={api} base={base} />
+                      </div>
+                    )}
+                    {!readOnly && native && extra === 'vault' && (
+                      <div className="pt-2 border-t border-[var(--line)]">
+                        <VaultMeetingTools api={api} meetingId={meetingId} />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -640,7 +640,7 @@ describe('meeting model consent', () => {
       expect(searchBox).not.toBeChecked()
       fireEvent.click(searchBox)
     }
-    fireEvent.click(screen.getByText('创建会议'))
+    fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
     await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
       dataScope: 'synthetic', allowResearch: mode !== 'off', allowSearch: mode === 'both',
       modelRecipient: mode === 'off' ? undefined : a.recipient_id,
@@ -706,7 +706,7 @@ describe('meeting model consent', () => {
     expect(checkbox).not.toBeChecked()
     view.rerender(<StartMeetingDialog {...props} recipient={b} />)
     fireEvent.click(checkbox)
-    fireEvent.click(screen.getByText('创建会议'))
+    fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
     await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
       modelRecipient: b.recipient_id, allowResearch: true,
     })))

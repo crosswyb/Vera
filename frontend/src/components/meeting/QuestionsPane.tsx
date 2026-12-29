@@ -646,44 +646,23 @@ export const QuestionsPane = memo(function QuestionsPane({
                   onClick={handleToggleCollapsed}
                   className="w-full rounded-[10px] border border-[var(--line)] bg-[var(--panel)] hover:bg-[var(--nav-hover)] px-3 py-2 flex items-center justify-between gap-2 text-[12px] transition-colors duration-150 cursor-pointer"
                 >
-                  <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--body-ink)] font-medium">
+                  <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--muted)] font-medium">
                     {isCollapsedExpanded ? (
                       <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
                     )}
                     <span className="truncate">
-                      系统推断{' '}
+                      后台处理记录{' '}
                       <span className="mono-num tabular-nums">{view.collapsed.length}</span>
                     </span>
-                    {view.collapsedFailedCount > 0 && (
-                      <span
-                        data-collapsed-badge="failed"
-                        className="inline-flex items-center rounded-full border border-[var(--danger-line)] bg-[var(--danger-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--danger)] mono-num tabular-nums whitespace-nowrap"
-                      >
-                        失败 {view.collapsedFailedCount}
-                      </span>
-                    )}
-                    {view.collapsedNeedsQueryCount > 0 && (
-                      <span
-                        data-collapsed-badge="needs_query"
-                        className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning)] mono-num tabular-nums whitespace-nowrap"
-                      >
-                        待填词 {view.collapsedNeedsQueryCount}
-                      </span>
-                    )}
-                    {!isCollapsedExpanded && view.collapsedWorkingCount > 0 && (
-                      <span className="text-[11px] text-[var(--muted)] mono-num tabular-nums whitespace-nowrap">
-                        查证中 {view.collapsedWorkingCount}
-                      </span>
-                    )}
                   </span>
-                  <span className="text-[11.5px] text-[var(--accent-ink)] shrink-0 whitespace-nowrap">
+                  <span className="text-[11.5px] text-[var(--muted)] shrink-0 whitespace-nowrap">
                     {isCollapsedExpanded
                       ? tempExpanded && !manualExpanded
                         ? '已临时展开 · 收起'
                         : '收起'
-                      : '展开全部'}
+                      : '展开'}
                   </span>
                 </button>
 

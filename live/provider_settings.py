@@ -414,6 +414,7 @@ class ProviderSettings:
         self.search_state_invalid = False
         self.search_addresses = {}
         self.search_state_path = self.path.with_name(self.path.name + ".search-state.json") if self.path else None
+        self.speech_state_path = self.path.with_name(self.path.name + ".speech-state.json") if self.path else None
         self._reset_placeholder_model = None
         self._reset_model_warning = ""
         model_reset_on_load = False
@@ -538,13 +539,51 @@ class ProviderSettings:
                     "search": self.current.search.model_copy(update={"enabled": False, "api_key": "", "use_model_key": False})})
                 self.load_error = "已保存的搜索授权状态无法读取，搜索已关闭；请检查状态文件后重新确认设置。"
         self.search_addresses[self.current.search.provider] = self.current.search.base_url
-        # After restart we cannot attest to older settings. Within this process
-        # unrelated saves need not interrupt a running capture or file import.
+        # Within one settings lineage, unrelated saves (CAF, model, search) need
+        # not invalidate an existing speech grant or interrupt an active lease.
         self.speech_lease_revisions = {
             (provider, kind): self.current.revision
-            for provider, kinds in PROVIDER_KINDS.items() if provider not in LOCAL_SPEECH_PROVIDERS
+            for provider, kinds in PROVIDER_KINDS.items()
             for kind in kinds
         }
+        if (
+            self.speech_state_path
+            and not self.load_error
+            and self.current.revision > 0
+            and (self.speech_state_path.exists() or self.speech_state_path.is_symlink())
+        ):
+            try:
+                self._check_file(self.speech_state_path)
+                require(self.speech_state_path.stat().st_size <= 32768, "语音状态文件过大", 409)
+                raw_speech_state = json.loads(self.speech_state_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw_speech_state, dict)
+                    and type(raw_speech_state.get("settings_revision")) is int
+                    and raw_speech_state["settings_revision"] == self.current.revision
+                    and isinstance(raw_speech_state.get("lease_revisions"), dict)
+                ):
+                    restored = {}
+                    valid = True
+                    for provider, kind in self.speech_lease_revisions:
+                        prov_map = raw_speech_state["lease_revisions"].get(provider)
+                        rev_val = prov_map.get(kind) if isinstance(prov_map, dict) else None
+                        if type(rev_val) is int and 0 <= rev_val <= self.current.revision:
+                            restored[(provider, kind)] = rev_val
+                        else:
+                            valid = False
+                            break
+                    if valid:
+                        self.speech_lease_revisions = restored
+                        self.speech_state_path.chmod(0o600)
+            except (OSError, ValueError, LiveError):
+                pass
+
+    @staticmethod
+    def _nested_speech_revisions(revisions):
+        nested = {}
+        for (provider, kind), rev in revisions.items():
+            nested.setdefault(provider, {})[kind] = rev
+        return nested
 
     def _profiles_for(self, active):
         profiles = [active] if active.name else []
@@ -567,7 +606,11 @@ class ProviderSettings:
             if self.current.search.provider not in {"deepseek", "tavily"}:
                 rollback = "回退旧版前，请先切回 DeepSeek 或 Tavily 并保存，或恢复旧版可读的设置备份；直接用旧版保存当前配置可能丢失模型和语音设置。"
                 warning = " ".join(filter(None, (warning, rollback)))
-            return {**self.current.public(), "model_profiles": [p.public() for p in self.model_profiles],
+            base = self.current.public()
+            lease_revisions = self._nested_speech_revisions(self.speech_lease_revisions)
+            speech_rev = max(self.speech_lease_revisions.values(), default=self.current.revision)
+            base["speech"] = {**base["speech"], "revision": speech_rev, "lease_revisions": lease_revisions}
+            return {**base, "model_profiles": [p.public() for p in self.model_profiles],
                     "search_addresses": dict(self.search_addresses),
                     "editable": self.path is not None, "warning": warning}
 
@@ -654,17 +697,43 @@ class ProviderSettings:
             if before != after:
                 for provider, kind in self.speech_lease_revisions:
                     selected = f"{kind}_provider"
+                    local_extra_changed = (
+                        provider == "qwen_local"
+                        and (before.fallback_to_apple != after.fallback_to_apple
+                             or before.custom_hotwords != after.custom_hotwords)
+                    )
+                    cloud_hotwords_changed = (
+                        provider not in LOCAL_SPEECH_PROVIDERS
+                        and before.cloud_hotwords_for_scope(provider, kind) != after.cloud_hotwords_for_scope(provider, kind)
+                    )
                     if (getattr(before, selected) != getattr(after, selected)
                             or before.session(provider, kind) != after.session(provider, kind)
                             or before.available(provider, kind) != after.available(provider, kind)
-                            or before.cloud_hotwords_for_scope(provider, kind) != after.cloud_hotwords_for_scope(provider, kind)):
+                            or local_extra_changed
+                            or cloud_hotwords_changed):
                         changed_leases.append((provider, kind))
-            self._atomic_write(self.path, encoded)
+            next_lease_revisions = dict(self.speech_lease_revisions)
             for binding in changed_leases:
-                self.speech_lease_revisions[binding] = candidate.revision
+                next_lease_revisions[binding] = candidate.revision
+            self._atomic_write(self.path, encoded)
+            self.speech_lease_revisions = next_lease_revisions
             self.current = candidate
             self.model_profiles = profiles
             self.search_addresses[candidate.search.provider] = candidate.search.base_url
+            if self.speech_state_path is not None:
+                try:
+                    if self.speech_state_path.exists() or self.speech_state_path.is_symlink():
+                        self._check_file(self.speech_state_path)
+                    self._atomic_write(
+                        self.speech_state_path,
+                        json.dumps({
+                            "settings_revision": candidate.revision,
+                            "lease_revisions": self._nested_speech_revisions(next_lease_revisions),
+                        }),
+                    )
+                    self.speech_state_path.chmod(0o600)
+                except (OSError, LiveError):
+                    pass
             if preserving_reset_placeholder:
                 self.load_error = self._reset_model_warning or self.load_error
             else:

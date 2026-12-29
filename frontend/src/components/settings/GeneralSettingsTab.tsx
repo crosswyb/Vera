@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Download, FolderOpen, RefreshCw } from 'lucide-react'
-import { Switch } from '../liquid-glass/controls/Switch'
+import { SettingsSwitch } from './SettingsSwitch'
 import type {
   DensityPreference,
   LayoutPreference,
@@ -26,6 +26,7 @@ export interface GeneralSettingsTabProps {
   onLayoutPreferenceChange: (pref: LayoutPreference) => void
   onDensityPreferenceChange: (pref: DensityPreference) => void
   onSettingsUpdated: (s: ServiceSettingsResponse) => void
+  onOpenChecks?: () => void
 }
 
 export function describeUpdateStatus(updates?: NativeState['updates']): string {
@@ -57,6 +58,7 @@ export function GeneralSettingsTab({
   onLayoutPreferenceChange,
   onDensityPreferenceChange,
   onSettingsUpdated,
+  onOpenChecks,
 }: GeneralSettingsTabProps) {
   const [outputRoot, setOutputRoot] = useState('正在读取保存位置…')
   const [retentionNote, setRetentionNote] = useState('')
@@ -309,12 +311,10 @@ export function GeneralSettingsTab({
               实时录音会后默认压缩为 M4A；开启此项将额外保留无损 CAF 原始录音。
             </p>
           </div>
-          <Switch
+          <SettingsSwitch
             checked={Boolean(settings?.keep_original_caf)}
             disabled={!isOwner || !settings || archiveBusy}
-            theme={effectiveTheme}
-            color={effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'}
-            label=""
+            ariaLabel="额外保留无损 CAF 原始录音"
             onChange={(v) => void handleToggleKeepCaf(v)}
           />
         </div>
@@ -323,6 +323,45 @@ export function GeneralSettingsTab({
             {archiveResult}
           </p>
         )}
+      </section>
+
+      {/* Diagnostics & About / OSS Licenses */}
+      <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/static/vera-icon.png"
+              alt="Vera"
+              className="w-7 h-7 rounded-lg object-cover shrink-0"
+            />
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-semibold text-[var(--text)]">关于与诊断</h2>
+              <p className="text-[12px] text-[var(--muted)]">
+                真实交互 · Vera{' '}
+                {updates?.currentVersion
+                  ? `${updates.currentVersion} (build ${updates.currentBuild ?? ''})`
+                  : ''}
+              </p>
+            </div>
+          </div>
+          {onOpenChecks && (
+            <button
+              type="button"
+              onClick={onOpenChecks}
+              className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
+            >
+              运行检查
+            </button>
+          )}
+        </div>
+        <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 px-3.5 py-2.5 text-[12px] text-[var(--muted)]">
+          <summary className="cursor-pointer font-medium text-[var(--body-ink)] select-none">
+            第三方模型与开源许可
+          </summary>
+          <p className="mt-2 leading-relaxed">
+            本机发言人模型许可：LS-EEND（MIT · Audio-WestlakeU / Fluid Inference CoreML 转换版）· Speaker Diarization Community-1（CC-BY-4.0 · pyannote / WeSpeaker / BUT Speech@FIT / Fluid Inference CoreML 转换版；完整条款与学术引用见应用包内 ThirdParty/speaker-models）。
+          </p>
+        </details>
       </section>
     </div>
   )

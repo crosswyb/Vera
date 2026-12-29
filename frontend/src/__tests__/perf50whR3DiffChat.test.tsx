@@ -243,7 +243,7 @@ function makeSyntheticQuestions(meetingId: string, count: number, sameTopic = fa
       title: sameTopic
         ? `合成统一议题 AlphaPipeline 阶段校验 #${i + 1}`
         : `独立合成问题 Topic${i + 1} 验收标准核对`,
-      state: inferred ? 'completed' : i % 3 === 0 ? 'completed' : 'needs_review',
+      state: inferred ? 'queued' : i % 3 === 0 ? 'completed' : 'needs_review',
       origin: inferred ? 'coordinator' : 'manual',
       request_kind: inferred ? 'inferred' : 'explicit',
       initial_request_kind: inferred ? 'inferred' : 'explicit',
@@ -254,7 +254,9 @@ function makeSyntheticQuestions(meetingId: string, count: number, sameTopic = fa
       created_at: base + (sameTopic ? i * 5 : i * 600),
       anchor_ref: { segment_id: sameTopic ? 'seg-shared' : `seg-${i + 1}`, revision: 1 },
       source_refs: [{ segment_id: sameTopic ? 'seg-shared' : `seg-${i + 1}`, revision: 1 }],
-      result: {
+      result: inferred
+        ? null
+        : {
         answer: `合成查证结论 #${i + 1}`,
         brief: { short_answer: `合成查证结论 #${i + 1}` },
         evidence_status: 'supported',

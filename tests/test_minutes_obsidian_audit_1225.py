@@ -194,7 +194,9 @@ class MinutesAndSearchAudit1225Tests(unittest.TestCase):
         self.assertIn("上一版已核对纪要", summary_doc["content"])
         self.assertIn("交方案", summary_doc["content"])
 
-        # New edits on stale snapshot are still rejected (409), and hints stay empty.
+        # Direct manual edits on stale snapshot remain allowed (200) with lightweight stale_summary, while model hints stay empty.
+        self.assertTrue(stale_view["editable"])
+        self.assertEqual({"transcript_facts": 1, "verification_cards": 0}, stale_view["stale_summary"])
         stale_edit = self.client.post(
             self.base + "/minutes/events",
             headers=self.h,
@@ -207,7 +209,7 @@ class MinutesAndSearchAudit1225Tests(unittest.TestCase):
                 "value": "周五",
             },
         )
-        self.assertEqual(409, stale_edit.status_code)
+        self.assertEqual(200, stale_edit.status_code, stale_edit.data)
         with self.wb.store.read_transaction(fenced=True) as db:
             m = self.wb._meeting(db, self.owner, self.mid)
             self.assertEqual(

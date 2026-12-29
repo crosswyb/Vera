@@ -23,8 +23,10 @@
   --accent-solid: #0071e3;
   --accent-hover: #0062c4;
   --accent-ink: #005bb5;
-  --accent-soft: rgba(0, 113, 227, 0.095);
+  --accent-soft: rgba(0, 113, 227, 0.13);
   --accent-ring: rgba(0, 113, 227, 0.22);
+  --switch-track-off: rgba(29, 29, 31, 0.28);
+  --switch-track-off-border: rgba(29, 29, 31, 0.14);
   --nav-hover: rgba(29, 29, 31, 0.045);
   --hover: var(--nav-hover);
   --focus-ring: rgba(0, 113, 227, 0.26);
@@ -78,8 +80,10 @@
   --accent-solid: #0a84ff;
   --accent-hover: #2490ff;
   --accent-ink: #70b5ff;
-  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-soft: rgba(10, 132, 255, 0.18);
   --accent-ring: rgba(50, 145, 255, 0.28);
+  --switch-track-off: rgba(242, 243, 245, 0.24);
+  --switch-track-off-border: rgba(255, 255, 255, 0.12);
   --nav-hover: rgba(255, 255, 255, 0.055);
   --hover: var(--nav-hover);
   --focus-ring: rgba(50, 145, 255, 0.34);
@@ -573,39 +577,6 @@ textarea.mac-field {
   height: 40px;
   padding: 0 16px;
   border-radius: 10px;
-}
-
-/* Destructive Slide-to-Confirm theming */
-.vera-slide-end [role="slider"] {
-  color: var(--text) !important;
-}
-.vera-slide-end [role="slider"]:focus-visible {
-  --tw-ring-color: rgba(217, 56, 41, 0.50) !important;
-}
-.vera-slide-end [data-glass-slide="bed"] {
-  background-color: rgba(198, 40, 40, 0.09) !important;
-  box-shadow: inset 0 0 0 1px rgba(198, 40, 40, 0.22);
-}
-.dark .vera-slide-end [data-glass-slide="bed"],
-[data-theme="dark"] .vera-slide-end [data-glass-slide="bed"] {
-  background-color: rgba(229, 72, 77, 0.15) !important;
-  box-shadow: inset 0 0 0 1px rgba(255, 123, 114, 0.24);
-}
-.vera-slide-end [data-glass-slide="label"] {
-  color: var(--danger) !important;
-  font-weight: 500;
-  letter-spacing: 0;
-}
-.dark .vera-slide-end [data-glass-slide="label"],
-[data-theme="dark"] .vera-slide-end [data-glass-slide="label"] {
-  color: #ffc2be !important;
-}
-.vera-slide-end [data-glass-slide="disc"] {
-  background-color: var(--danger-solid) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.20) !important;
-}
-.vera-slide-end [data-glass-slide="thumb"] {
-  color: #ffffff !important;
 }
 
 /* Keycap (24px x 20px, 12px text) */

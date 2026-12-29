@@ -102,6 +102,7 @@ export interface DossierPaneProps {
   document: DocumentRecord | null
   detailTab: DetailTabKey
   showBackButton: boolean
+  backLabel?: string
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
   nowMs?: number
@@ -185,6 +186,7 @@ export const DossierPane = memo(function DossierPane({
   document,
   detailTab,
   showBackButton,
+  backLabel = '全部问题',
   effectiveTheme,
   serverOffsetMs,
   nowMs,
@@ -344,7 +346,7 @@ export const DossierPane = memo(function DossierPane({
               className="mac-btn-ghost !h-[28px] !px-2.5 text-[12px]"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>全部问题</span>
+              <span>{backLabel}</span>
             </button>
           )}
         </div>

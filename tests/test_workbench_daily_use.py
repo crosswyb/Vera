@@ -311,6 +311,141 @@ class DailyUseTest(unittest.TestCase):
             self.assertIsNone(runtime.researcher.search.budget.limit)
             self.assertEqual(ModelBudget(self.root / "other-service.sqlite3").limit, 6)
 
+    def test_meeting_defaults_persist_isolate_projects_handle_recipient_changes_and_gate_auto_summary(self):
+        from live_api import create_app as create_live_app
+
+        settings_path = self.root / "mode-providers.json"
+        with patch.dict("os.environ", {
+            "ZSJH_LIVE_MODEL_PROVIDER": "deepseek",
+            "ZSJH_LIVE_MODEL_ENDPOINT": "https://api.deepseek.com",
+            "ZSJH_LIVE_MODEL_NAME": "deepseek-flash",
+            "ZSJH_LIVE_MODEL_API_KEY": "synthetic-mode-key-1",
+            "ZSJH_WB_MODEL_APPROVED": "true",
+            "ZSJH_WB_SEARCH_APPROVED": "true",
+        }, clear=True):
+            app = create_live_app(self.root / "mode-state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_SETTINGS_PATH": settings_path,
+                "WORKBENCH_ROOT": self.root / "mode-meetings",
+            })
+        store = app.extensions["live_store"]
+        wb = app.extensions["workbench"]
+        client = app.test_client()
+        real_members = store.seed(fixture=True)["members"]
+        owner_hdr = {"Authorization": "Bearer " + real_members[0]["token"]}
+        member_hdr = {"Authorization": "Bearer " + real_members[1]["token"]}
+
+        # Initial unconfigured state: never silently enables external sending; hidden from non-owners.
+        home0 = client.get("/live/v2/home", headers=owner_hdr)
+        self.assertEqual(home0.status_code, 200)
+        etag0 = home0.headers.get("ETag")
+        d0 = home0.get_json()["capabilities"]["meeting_defaults"]
+        self.assertFalse(d0["configured"])
+        self.assertFalse(d0["model"])
+        self.assertNotIn("fingerprint", str(d0))
+        member_home = client.get("/live/v2/home", headers=member_hdr).get_json()
+        self.assertNotIn("meeting_defaults", member_home["capabilities"])
+        self.assertEqual(client.put("/live/v2/settings/meeting-defaults", headers=member_hdr, json={}).status_code, 403)
+
+        model_rid = home0.get_json()["capabilities"]["model_consent"]["recipient_id"]
+        search_rid = home0.get_json()["capabilities"]["search_consent"]["recipient_id"]
+
+        # Save meeting defaults (with auto_summary=False); ETag must advance (no 304 stale cache).
+        saved = client.put("/live/v2/settings/meeting-defaults", headers=owner_hdr, json={
+            "audio_source": "microphone",
+            "model": True,
+            "model_recipient": model_rid,
+            "search": True,
+            "search_recipient": search_rid,
+            "auto_search": True,
+            "auto_summary": False,
+        })
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        self.assertTrue(saved.get_json()["meeting_defaults"]["configured"])
+        self.assertFalse(saved.get_json()["meeting_defaults"]["auto_summary"])
+        home1 = client.get("/live/v2/home", headers={**owner_hdr, "If-None-Match": etag0})
+        self.assertEqual(home1.status_code, 200)
+        self.assertTrue(home1.get_json()["capabilities"]["meeting_defaults"]["model"])
+
+        # Multi-project isolation: synthetic project must not see real project's meeting_defaults.
+        syn_members = store.seed(synthetic=True)["members"]
+        syn_hdr = {"Authorization": "Bearer " + syn_members[0]["token"]}
+        syn_home = client.get("/live/v2/home", headers=syn_hdr).get_json()
+        self.assertFalse(syn_home["capabilities"]["meeting_defaults"]["configured"])
+        self.assertEqual(client.post("/live/v2/meetings", headers=syn_hdr, json={
+            "title": "合成会", "data_scope": "synthetic", "save_as_default": True,
+        }).status_code, 400)
+
+        # Renaming model on the same DeepSeek account keeps meeting_defaults active without nagging.
+        settings_json = client.get("/live/v2/settings", headers=owner_hdr).get_json()
+        draft = {
+            "revision": settings_json["revision"],
+            "keep_original_caf": False,
+            "model": {**{k: v for k, v in settings_json["model"].items() if k != "api_key_configured"},
+                      "name": "deepseek-chat", "api_key": None},
+            "search": {k: v for k, v in settings_json["search"].items()
+                       if k not in {"api_key_configured", "effective_key_configured"}},
+        }
+        draft["search"]["api_key"] = None
+        upd = client.put("/live/v2/settings", headers=owner_hdr, json=draft)
+        self.assertEqual(upd.status_code, 200, upd.get_json())
+        d_renamed = upd.get_json()["meeting_defaults"]
+        self.assertTrue(d_renamed["model"])
+        self.assertFalse(d_renamed["model_recipient_changed"])
+        new_model_rid = upd.get_json()["capabilities"]["model_consent"]["recipient_id"]
+        self.assertNotEqual(new_model_rid, model_rid)
+        self.assertEqual(d_renamed["model_recipient"], new_model_rid)
+
+        # Create meeting with auto_summary=False: ending does not auto-queue summary, manual retry works.
+        created = client.post("/live/v2/meetings", headers=owner_hdr, json={
+            "title": "无自动纪要合成测试",
+            "permissions": {
+                "model": True,
+                "model_recipient": new_model_rid,
+                "search": False,
+                "auto_search": False,
+                "auto_summary": False,
+            },
+        })
+        self.assertEqual(created.status_code, 201, created.get_json())
+        mid = created.get_json()["id"]
+        owner_principal = store.authenticate(real_members[0]["token"])
+        wb.utterance(owner_principal, mid, Utterance(text="合成讨论不自动触发纪要。"))
+        ended = wb.control(owner_principal, mid, "end")
+        self.assertEqual(ended["summary"]["state"], "local_only")
+        retried = wb.retry_summary(owner_principal, mid)
+        self.assertEqual(retried["summary"]["state"], "pending")
+
+        # One-click local-only meeting (save_as_default=False) does not overwrite saved meeting_defaults.
+        local_m = client.post("/live/v2/meetings", headers=owner_hdr, json={
+            "title": "单场仅本机",
+            "save_as_default": False,
+            "permissions": {"model": False, "search": False, "auto_search": False, "auto_summary": False},
+        })
+        self.assertEqual(local_m.status_code, 201)
+        self.assertFalse(local_m.get_json()["permissions"]["model"])
+        self.assertTrue(client.get("/live/v2/home", headers=owner_hdr).get_json()["capabilities"]["meeting_defaults"]["model"])
+
+        # Switching model destination to a new gateway flags model_recipient_changed=True and degrades model=False.
+        etag_before_switch = client.get("/live/v2/home", headers=owner_hdr).headers.get("ETag")
+        s2 = client.get("/live/v2/settings", headers=owner_hdr).get_json()
+        draft2 = {
+            "revision": s2["revision"],
+            "keep_original_caf": False,
+            "model": {**{k: v for k, v in s2["model"].items() if k != "api_key_configured"},
+                      "provider": "openai_compatible", "base_url": "https://gateway.example/v1",
+                      "api_key": "other-gateway-synthetic-key"},
+            "search": {**{k: v for k, v in s2["search"].items()
+                          if k not in {"api_key_configured", "effective_key_configured"}},
+                       "use_model_key": False, "api_key": None},
+        }
+        self.assertEqual(client.put("/live/v2/settings", headers=owner_hdr, json=draft2).status_code, 200)
+        home_switched = client.get("/live/v2/home", headers={**owner_hdr, "If-None-Match": etag_before_switch})
+        self.assertEqual(home_switched.status_code, 200)
+        d_switched = home_switched.get_json()["capabilities"]["meeting_defaults"]
+        self.assertFalse(d_switched["model"])
+        self.assertTrue(d_switched["model_recipient_changed"])
+
 
 if __name__ == "__main__":
     unittest.main()

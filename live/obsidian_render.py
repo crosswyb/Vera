@@ -290,7 +290,9 @@ def render(
 ):
     require(kind in OUTPUT_NAMES, "文件种类无效", 400)
     require(
-        kind in ("note", "knowledge", "transcript") or note.get("complete") is True,
+        kind in ("note", "knowledge", "transcript")
+        or note.get("complete") is True
+        or (kind in ("minutes", "personal", "verification") and bool(note.get("run"))),
         "尚无完整纪要；不会导出空壳",
         409,
     )
@@ -299,10 +301,11 @@ def render(
     if kind in ("minutes", "personal"):
         reading = reading_sections(var)
         # The personal template keeps its detail, but cannot mint a checkbox
-        # for a claim routed to review or merged into a different task.
+        # for a claim routed to review, merged into a different task, or stale.
         actionable = {
             row.get("id") for row in reading["actions"]
-            if task_eligible(row) or ("kind" not in row and "status" not in row)
+            if not row.get("basis_stale")
+            and (task_eligible(row) or ("kind" not in row and "status" not in row))
         }
         if kind == "minutes":
             var = reading
@@ -345,9 +348,11 @@ def render(
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))
     if kind == "minutes" and note.get("draft"):
-        lines.append("> 纪要正文，未经逐条核对。工作安排请以原话为准。")
+        lines.append("> 本机修订稿。" if note.get("manual") else "> 纪要正文，未经逐条核对。工作安排请以原话为准。")
     elif kind == "minutes":
         lines.append("> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。")
+    if kind in ("minutes", "personal", "verification") and note.get("basis_stale"):
+        lines.append("> 转写或查证依据在生成后有更新，以下保留上一版内容。")
     if edited:
         lines.append("> 上版有库内编辑，保留在原页，未自动合入。")
     if kind in ("minutes", "personal", "verification", "transcript") and note.get("transcript_gaps"):
@@ -542,7 +547,7 @@ def render(
                         line += " · " + safe_wikilink(
                             anchor["path"], anchor["block"], "原任务位置（关系待确认）"
                         )
-                elif allow_new_tasks and sec == "actions" and anchor is None and row["id"] in actionable:
+                elif allow_new_tasks and sec == "actions" and anchor is None and row["id"] in actionable and not row.get("basis_stale"):
                     if layout.get("tasks", "checkbox") == "checkbox":
                         new_anchors[tid] = {"path": path, "block": tid}
                         line = "- [ ] " + description + " ^" + tid

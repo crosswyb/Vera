@@ -360,8 +360,7 @@ describe('E2E visual & ordering regression fixes', () => {
     )
 
     render(<App />)
-    const switchGroup = await screen.findByLabelText('纪要与风险审校切换')
-    fireEvent.click(within(switchGroup).getByText(/风险审校/))
+    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
     await screen.findByText('旧原话一百八十毫秒')
 
     // Simulate transcript edit + detail refresh 500 on next snapshot poll
@@ -507,8 +506,7 @@ describe('E2E visual & ordering regression fixes', () => {
     )
 
     render(<App />)
-    const switchGroup = await screen.findByLabelText('纪要与风险审校切换')
-    fireEvent.click(within(switchGroup).getByText(/风险审校/))
+    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
     await screen.findByText('旧版未处理高危卡')
 
     // Ack sends doc_generation=1 (NOT run_generation=2)

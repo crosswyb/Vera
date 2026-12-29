@@ -2,7 +2,7 @@
 
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 
@@ -16,6 +16,17 @@ class MeetingPermissions(Contract):
     search: bool = False
     search_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
     auto_search: bool = False
+    auto_summary: bool | None = None
+
+
+class MeetingDefaultsUpdate(Contract):
+    audio_source: Literal["system", "microphone", "both"] = "both"
+    model: bool = False
+    model_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    search: bool = False
+    search_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    auto_search: bool = False
+    auto_summary: bool | None = None
 
 
 class MeetingPermissionsUpdate(MeetingPermissions):
@@ -38,6 +49,8 @@ class NewMeeting(Contract):
     input_kind: Literal["live", "audio_file"] = "live"
     permissions: MeetingPermissions | None = None
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
+    save_as_default: bool = Field(default=False, exclude=True)
+    audio_source: Literal["system", "microphone", "both"] = Field(default="both", exclude=True)
 
 
 class RenameMeeting(Contract):
@@ -335,8 +348,13 @@ class AnswerPoint(Contract):
 class AnswerBrief(Contract):
     short_answer: str = Field(min_length=1)
     key_points: list[AnswerPoint] = Field(min_length=1, max_length=3)
-    caveat: str = Field(min_length=1, max_length=180)
+    caveat: str = Field(default="", max_length=180)
     follow_up_questions: list[str] | None = Field(default=None, max_length=3)
+
+    @field_validator("caveat", mode="before")
+    @classmethod
+    def optional_caveat(cls, value):
+        return "" if value is None else value
 
 
 class SearchDecision(Contract):

@@ -295,7 +295,8 @@ def render_document(meeting, question, result, segments=None):
                 lines.append("")
         elif result["answer"].strip() != brief["short_answer"].strip():
             lines += ["## 完整分析", "", result["answer"], ""]
-        lines += ["## 适用范围", "", brief['caveat'], ""]
+        if (brief.get("caveat") or "").strip():
+            lines += ["## 适用范围", "", brief["caveat"].strip(), ""]
         if result.get("meeting_evidence"):
             lines += ["## 会中原话", ""]
             segment_map = segments if isinstance(segments, dict) else {}

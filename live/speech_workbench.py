@@ -198,24 +198,33 @@ class SpeechWorkbench:
         """Validate registration while the meeting transaction is held."""
         if settings is None:
             settings = self.provider_settings.current
-        if revision is not None:
-            require(settings.revision == revision, '设置已更新，请重新选择语音转写服务', 409)
         require(kind in PROVIDER_KINDS[provider], '服务不支持本场转写用途', 400)
+        changed = self.provider_settings.speech_lease_revisions.get((provider, kind), settings.revision)
+        if revision is not None:
+            require(type(revision) is int and changed <= revision <= settings.revision,
+                    '设置已更新，请重新选择语音转写服务', 409)
         if provider in LOCAL_SPEECH_PROVIDERS:
             return {'provider': provider}
-        require(revision is not None and settings.revision == revision, '设置已更新，请重新选择语音转写服务', 409)
+        require(type(revision) is int and changed <= revision <= settings.revision,
+                '设置已更新，请重新选择语音转写服务', 409)
         require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
         require(settings.speech.available(provider, kind), '语音服务还未通过测试', 409)
         session = settings.speech.session(provider, kind)
         scope = meeting.get('speech_authorization', {})
         confirmed_revision = scope.get('settings_revision')
+        legacy_unversioned = False
         if resume and 'settings_revision' not in scope:
             # Older grants have no revision. Only the already registered job
             # can attest to the settings used with this exact authorization.
+            legacy_unversioned = True
             job = meeting.get('audio_import', {})
             if scope.get('version') is not None and job.get('authorization_version') == scope['version']:
                 confirmed_revision = job.get('settings_revision')
-        require(confirmed_revision == settings.revision, '请主持人重新确认本场音频上传服务和音源', 409)
+        if legacy_unversioned:
+            require(confirmed_revision == settings.revision, '请主持人重新确认本场音频上传服务和音源', 409)
+        else:
+            require(type(confirmed_revision) is int and changed <= confirmed_revision <= settings.revision,
+                    '请主持人重新确认本场音频上传服务和音源', 409)
         expected_hotwords = settings.speech.cloud_hotwords_for_scope(provider, kind)
         expected_vocab_dest = self._cloud_vocabulary_destination_for_scope(
             settings, provider, kind, expected_hotwords)
@@ -301,14 +310,14 @@ class SpeechWorkbench:
         vocab_id = ''
         if terms:
             sync = self._get_vocab_sync()
-            require(self.provider_settings.current is pre_settings, '语音设置已更新，请重试', 409)
+            require(self.provider_settings.current.speech == pre_settings.speech, '语音设置已更新，请重试', 409)
             vocab_id = sync.sync(base_url, api_key, target_model, terms)
 
         with self.provider_settings.lock, self.store.transaction() as db:
             meeting, task, result, need_vocab, settings = self._validate_speech_session(
                 db, principal, mid, value, renew=False
             )
-            require(settings is pre_settings and self.provider_settings.current is settings,
+            require(self.provider_settings.current is settings and settings.speech == pre_settings.speech,
                     '语音设置已更新，请重试', 409)
             if terms:
                 require(

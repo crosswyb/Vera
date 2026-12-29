@@ -362,8 +362,32 @@ export default function ReadinessDialog(props: Props) {
       },
     }))
   }, [])
-  function finish() {
-    if (blockers.length || locked || props.unavailable || !settings || tested?.storage_status !== 'verified') return
+  const [saveAsDefault, setSaveAsDefault] = useState(true)
+  async function finish() {
+    if (blockers.length || locked || props.unavailable || !settings) return
+    const caps = settings.capabilities
+    if (saveAsDefault && mode !== 'file' && caps?.model_enabled && caps.model_consent?.recipient_id) {
+      try {
+        await api('/live/v2/settings/meeting-defaults', {
+          method: 'PUT',
+          body: {
+            audio_source: mode,
+            model: true,
+            model_recipient: caps.model_consent.recipient_id,
+            search: Boolean(caps.search_enabled && caps.search_consent?.recipient_id),
+            search_recipient:
+              caps.search_enabled && caps.search_consent?.recipient_id
+                ? caps.search_consent.recipient_id
+                : null,
+            auto_search: Boolean(caps.search_enabled && caps.search_consent?.recipient_id),
+            auto_summary: true,
+          },
+        })
+        await props.reloadSettings().catch(() => {})
+      } catch {
+        // Non-blocking: user can still adjust in StartMeetingDialog
+      }
+    }
     transfer.current = mode === 'file'
     remember('confirm', mode, true)
     const evidence: PreparedChecks['evidence'] = {}
@@ -371,7 +395,14 @@ export default function ReadinessDialog(props: Props) {
       const item = probe.evidence[target]
       if (item) evidence[target] = { ...item, text: undefined }
     }
-    props.ready(mode, context, mode === 'file' ? selection : undefined, { evidence, storage: tested })
+    const storageResult = tested ?? {
+      output_root: data.output_root,
+      free_bytes: data.free_bytes,
+      storage_status: data.storage_status,
+      at: Date.now(),
+      attempts: 0,
+    }
+    props.ready(mode, context, mode === 'file' ? selection : undefined, { evidence, storage: storageResult })
   }
   function limitMessage() {
     return (
@@ -767,11 +798,26 @@ export default function ReadinessDialog(props: Props) {
         </div>
         {disk()}
         <div>
-          <strong>本场数据去向</strong>
-          <p>会议文字和检索词默认不发送。在下一步分别授权后，才会使用对应服务。</p>
-          {caps?.model_enabled && <p>转写文字 → {caps.model_consent?.base_url || settings?.model?.base_url}</p>}
-          {caps?.search_enabled && <p>检索词 → {caps.search_consent?.base_url || settings?.search?.base_url}</p>}
-          <small>模型测试不代表会议授权。历史记忆与同步继续沿用各自的设置。</small>
+          <strong>智能辅助与数据去向</strong>
+          {caps?.model_enabled ? (
+            <>
+              <p>文字模型 → {caps.model_consent?.base_url || settings?.model?.base_url}</p>
+              {caps?.search_enabled && <p>网页查证 → {caps.search_consent?.base_url || settings?.search?.base_url}</p>}
+              {mode !== 'file' && (
+                <label className="mt-2 flex items-center gap-2 text-[13px] text-[var(--text)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mac-checkbox"
+                    checked={saveAsDefault}
+                    onChange={(e) => setSaveAsDefault(e.target.checked)}
+                  />
+                  <span>将当前声音与智能辅助设为常用会议模式（开会随时可一键切「仅本机」）</span>
+                </label>
+              )}
+            </>
+          ) : (
+            <p>当前未启用文字模型，将使用本机纯转写；可随时在设置中配置智能辅助。</p>
+          )}
         </div>
         {quietAccepted && <p className="prep-note">仍有一路暂时安静，开始后请留意电平。</p>}
         {blockers.length > 0 && (
@@ -938,6 +984,7 @@ export default function ReadinessDialog(props: Props) {
         optics={DIALOG_GLASS_OPTICS}
         className="prep-dialog"
       >
+        <div className="prep-shell">
         <div className="prep-between prep-header">
           <div className="prep-actions">
             <img src="/static/vera-icon.png" width="28" height="28" alt="Vera" />
@@ -989,12 +1036,7 @@ export default function ReadinessDialog(props: Props) {
               {sources()}
             </>
           )}
-          {page === 'speech' && (
-            <>
-              {speech()}
-              {mode !== 'file' && active && engine.local && enginePassed && sources()}
-            </>
-          )}
+          {page === 'speech' && speech()}
           {page === 'smart' && smart()}
           {page === 'confirm' && summary()}
           {page === 'checks' && diagnostics()}
@@ -1048,7 +1090,7 @@ export default function ReadinessDialog(props: Props) {
               <button
                 className="mac-btn-primary"
                 disabled={locked || !!blockers.length || props.unavailable}
-                onClick={finish}
+                onClick={() => void finish()}
               >
                 {mode === 'file' ? '前往导入确认' : '前往开始会议'}
               </button>
@@ -1058,7 +1100,7 @@ export default function ReadinessDialog(props: Props) {
                 className="mac-btn-primary"
                 disabled={actionBusy}
                 onClick={() => {
-                  if (isLinked && !blockers.length && !locked && !props.unavailable) finish()
+                  if (isLinked && !blockers.length && !locked && !props.unavailable) void finish()
                   else if (returnStep) move(returnStep)
                   else close()
                 }}
@@ -1068,6 +1110,7 @@ export default function ReadinessDialog(props: Props) {
             )}
           </div>
         </footer>
+        </div>
       </GlassDialogContent>
     </GlassDialog>
   )

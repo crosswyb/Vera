@@ -89,6 +89,7 @@ import {
 } from './lib/preferences'
 import {
   computeSpeechUploadScope,
+  isAuthorizedSpeechRevisionValid,
   matchesAuthorizedSpeechScope,
   type SpeechUploadScope,
 } from './lib/speechConsent'
@@ -2665,6 +2666,8 @@ export function App() {
     searchRecipient?: string
     allowSearch?: boolean
     allowResearch: boolean
+    autoSummary?: boolean
+    saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
   }) => {
     const attempt: typeof newMeetingAttempt.current = newMeetingOpen ? newMeetingAttempt.current : {}
@@ -2681,18 +2684,23 @@ export function App() {
     if (!attempt.meeting) {
       attempt.creating = true
       try {
+        const shouldSaveDefault = opts.dataScope === 'real' && Boolean(opts.saveAsDefault)
         attempt.meeting = await api<MeetingRecord>('/live/v2/meetings', {
           method: 'POST',
           body: {
             title: opts.title,
             data_scope: opts.dataScope,
             input_kind: 'live',
+            ...(shouldSaveDefault
+              ? { save_as_default: true, audio_source: opts.audioSource }
+              : {}),
             permissions: {
               model_recipient: opts.modelRecipient,
               search_recipient: opts.searchRecipient,
               model: opts.allowResearch,
               search: Boolean(opts.allowSearch),
               auto_search: Boolean(opts.allowSearch),
+              ...(opts.autoSummary !== undefined ? { auto_summary: opts.allowResearch && opts.autoSummary } : {}),
             },
           },
         })
@@ -2732,6 +2740,9 @@ export function App() {
       attempt.grant = { signature: scope.signature, revision: scope.revision, input: speechInputs.live }
     }
     await loadHome()
+    if (opts.dataScope === 'real' && opts.saveAsDefault) {
+      void loadSettings()
+    }
     if (!isCurrent()) return
     if (newMeetingOpen) newMeetingAttempt.current = {}
     commitMeetingSelection(created.id)
@@ -2756,6 +2767,8 @@ export function App() {
     searchRecipient?: string
     allowModel: boolean
     allowSearch: boolean
+    autoSummary?: boolean
+    saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     retranscribeMeetingId?: string | null
   }) => {
@@ -2786,10 +2799,16 @@ export function App() {
       model: opts.allowModel,
       search: opts.allowSearch,
       auto_search: opts.allowSearch,
+      ...(opts.autoSummary !== undefined ? { auto_summary: opts.allowModel && opts.autoSummary } : {}),
     }
     if (!targetId) {
       attempt.creating = true
       try {
+        const defaultAudioSource =
+          home?.capabilities?.meeting_defaults?.audio_source ??
+          serviceSettings?.meeting_defaults?.audio_source ??
+          nativeState?.audioSource ??
+          'both'
         attempt.created = await api<MeetingRecord>('/live/v2/meetings', {
           method: 'POST',
           body: {
@@ -2797,6 +2816,7 @@ export function App() {
             data_scope: 'real',
             input_kind: 'audio_file',
             audio_digest: opts.audioDigest,
+            ...(opts.saveAsDefault ? { save_as_default: true, audio_source: defaultAudioSource } : {}),
             permissions,
           },
         })
@@ -2842,6 +2862,7 @@ export function App() {
     }
     if (!opts.retranscribeMeetingId) {
       await loadHome()
+      if (opts.saveAsDefault) void loadSettings()
       if (!isCurrent()) return
     }
     const selectionId = nativeStateRef.current!.audioSelectionRequestId!
@@ -2921,8 +2942,8 @@ export function App() {
     }
     const speechAuth = activeSnapshot?.meeting.speech_authorization
     if (scope.requiresConsent && (!matchesAuthorizedSpeechScope(speechAuth, scope) ||
-        speechAuth?.settings_revision !== scope.revision ||
-        speechAuth.source_revision !== nativeState?.audioSourceRevision ||
+        !isAuthorizedSpeechRevisionValid(speechAuth, scope) ||
+        speechAuth?.source_revision !== nativeState?.audioSourceRevision ||
         (speechInputs.live > 0 && !renewedGrants.current.live.has(activeMeetingId)))) {
       setSpeechConsentState({
         open: true,
@@ -2993,7 +3014,7 @@ export function App() {
     }
     const speechAuth = activeSnapshot.meeting.speech_authorization
     if (scope.requiresConsent && (!matchesAuthorizedSpeechScope(speechAuth, scope) ||
-        speechAuth?.audio_digest !== pending.digest || speechAuth.settings_revision !== scope.revision ||
+        speechAuth?.audio_digest !== pending.digest || !isAuthorizedSpeechRevisionValid(speechAuth, scope) ||
         scope.provider !== fileSpeechProvider ||
         (speechInputs.file > 0 && !renewedGrants.current.file.has(activeMeetingId)))) {
       setSpeechConsentState({
@@ -3244,11 +3265,13 @@ export function App() {
       setFullSearchOpen(false)
       setReturnToClaimAudit(false)
       setMeetingTab(tab)
+      const clearSelection = layoutPref === 'a' && (tab === 'summary' || tab === 'files')
+      if (clearSelection) setSelectedQuestionId(null)
       if (activeMeetingIdRef.current) {
         const nextHash = buildMeetingHash(activeMeetingIdRef.current, {
           meetingTab: tab,
           detailTab,
-          questionId: selectedQuestionId,
+          questionId: clearSelection ? null : selectedQuestionId,
         })
         if (window.location.hash !== nextHash) {
           window.history.replaceState(null, '', nextHash)
@@ -3934,18 +3957,19 @@ export function App() {
     const changed = handoff && preparationKey(mode, nativeState, serviceSettings, setup.output_root) !== handoff.key
     const issue = readiness.failed ? '无法确认当前准备状态' : isOccupied(nativeState) ? '请先停止收听或导入' : !engine.installed ? engine.name + ' 未就绪'
       : setup.storage_status !== 'unchecked' ? '请核对保存位置' : changed ? '选择已变化，请重新检查' : ''
+    if (!issue) return null
     return <div className="prep-between text-[12.5px]">
-      <span>{issue || (handoff ? '已完成会前检查' : '检查声音、转写和保存位置')}</span>
+      <span>{issue}</span>
       <button type="button" className="prep-link" onClick={() => {
         setPreparation({
           page: checks ? 'checks' : 'source', mode, source: mode === 'file' ? 'import' : 'start',
           selection: mode === 'file' ? importSession?.requestId : undefined,
-          previous: issue ? undefined : handoff?.checks,
+          previous: undefined,
         })
         // A new inspection supersedes the previous result, even if cancelled.
         if (handoff) setHandoff({mode:handoff.mode, key:''})
       }}>
-        {issue ? '处理' : checks ? '运行检查' : '重新准备'}</button>
+        处理</button>
     </div>
   }
   const knownMaterials = home?.materials ?? EMPTY_MATERIALS
@@ -4022,7 +4046,8 @@ export function App() {
 
         <NativeRecoveryBanner nativeState={nativeState} />
         {checks && route === 'meeting' && (captureIssue || interrupted) &&
-          (checks.meetingId || checks.captureFinishMeetingId || checks.lastMeetingId) === activeMeetingId && (
+          (checks.meetingId || checks.captureFinishMeetingId || checks.lastMeetingId) === activeMeetingId &&
+          !(activeSnapshot?.meeting.id === activeMeetingId && activeSnapshot.meeting.state === 'active' && nativeState?.captureState === 'error') && (
           <section role="alert" className="prep-between mx-5 mt-2 px-4 py-2 rounded-xl bg-[var(--danger-bg)] text-[var(--danger)] text-[13px]">
             <span>{captureIssue ? '收听或保存异常，请核对最后一段转写和录音状态。' : '实时文字暂停。请先确认录音保存状态，结束后可用已保存的音频补转。'}</span>
             <button type="button" className="prep-link" onClick={() => setPreparation({
@@ -4281,20 +4306,21 @@ export function App() {
           {route === 'settings' && (
             <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
               <SettingsView
-                readinessActions={(wizard || checks || readiness.failed) && <div className="prep-actions">
-                  {wizard && settingsTab === 'start' && <>
-                    <button className="mac-btn-primary" onClick={() => openGuide(setup.progress.step)}>
-                      {setup.progress.step === 'welcome' ? '开始首次引导' : '继续准备会议'}</button>
-                    <button className="mac-btn-secondary" onClick={demo}>体验示例会议</button>
-                    {setup.progress.step !== 'welcome' && <button className="prep-link" onClick={() => {
-                      readiness.save({version:1, mode:'microphone',step:'welcome',deferred:false,seen_example:false})
-                      setPreparation({page:'welcome',mode:'microphone'})
-                    }}>重置引导进度</button>}
-                  </>}
-                  {checks && <button className="mac-btn-secondary" onClick={() => openGuide('checks')}>运行检查</button>}
-                  {readiness.failed && <button className="prep-link" onClick={() => void readiness.refresh()}>重新读取准备状态</button>}
-                  {readiness.saveFailed && <span role="alert">引导进度未保存</span>}
-                </div>}
+                readinessActions={((wizard && settingsTab === 'start') || readiness.failed || readiness.saveFailed) ? (
+                  <div className="prep-actions">
+                    {wizard && settingsTab === 'start' && (
+                      <>
+                        <button className="mac-btn-primary" onClick={() => openGuide(setup.progress.step)}>
+                          {setup.progress.step === 'welcome' ? '开始首次引导' : '继续准备会议'}
+                        </button>
+                        <button className="prep-link" onClick={demo}>体验示例会议</button>
+                      </>
+                    )}
+                    {readiness.failed && <button className="prep-link" onClick={() => void readiness.refresh()}>重新读取准备状态</button>}
+                    {readiness.saveFailed && <span role="alert">引导进度未保存</span>}
+                  </div>
+                ) : undefined}
+                onOpenChecks={checks ? () => openGuide('checks') : undefined}
                 api={api}
                 speakerCleanup={home?.capabilities?.speaker_cleanup_available===true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration,current:()=>authGenRef.current===authGeneration&&routeRef.current==='settings'}:undefined}
                 speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
@@ -4345,6 +4371,7 @@ export function App() {
           open={newMeetingOpen}
           created={meetingCreated}
           inputVersion={speechInputs.live}
+          meetingDefaults={home?.capabilities?.meeting_defaults ?? serviceSettings?.meeting_defaults ?? null}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           effectiveTheme={effectiveTheme}
@@ -4377,6 +4404,7 @@ export function App() {
           selectionRequestId={importSession.requestId}
           inputVersion={speechInputs.file}
           expectedAudioDigest={retranscribeTarget?.digest}
+          meetingDefaults={home?.capabilities?.meeting_defaults ?? serviceSettings?.meeting_defaults ?? null}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           initialPermissions={

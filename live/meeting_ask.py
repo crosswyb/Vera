@@ -226,6 +226,13 @@ class MeetingAsk:
             else:
                 key = json.loads(row[0])["key"]
         self.recipient_key = bytes.fromhex(key)
+        self._meeting_mode_lock = threading.Lock()
+        self._meeting_mode_cache: dict[str, dict | None] = {}
+        self.store.add_invalidation_listener(lambda _external=False: self.invalidate_meeting_mode_cache())
+
+    def invalidate_meeting_mode_cache(self):
+        with self._meeting_mode_lock:
+            self._meeting_mode_cache.clear()
 
     @staticmethod
     def _session_pool_key(config):
@@ -341,6 +348,177 @@ class MeetingAsk:
         if fetch_url:
             recipient["fetch_url"] = fetch_url
         return recipient
+
+    def _model_account_fingerprint(self, config=None):
+        from live.provider_settings import credential_endpoint
+
+        cfg = self.settings.current if config is None else config
+        model = cfg.model
+        endpoint = "https://api.deepseek.com" if model.official_deepseek() else model.base_url
+        identity = json.dumps([credential_endpoint(model.provider, endpoint), model.api_key])
+        return hmac.new(self.recipient_key, ("mode-model:" + identity).encode(), hashlib.sha256).hexdigest()
+
+    def _search_account_fingerprint(self, config=None):
+        from live.provider_settings import search_account_identity
+
+        cfg = self.settings.current if config is None else config
+        identity_fields = search_account_identity(cfg)
+        if self.settings.search_epoch:
+            identity_fields.append(self.settings.search_epoch)
+        identity = json.dumps(identity_fields)
+        return hmac.new(self.recipient_key, ("mode-search:" + identity).encode(), hashlib.sha256).hexdigest()
+
+    def _load_saved_meeting_mode(self, project_id):
+        with self._meeting_mode_lock:
+            if project_id in self._meeting_mode_cache:
+                return self._meeting_mode_cache[project_id]
+        ver_before = self.store.write_version
+        with self.store.read_transaction() as db:
+            row = db.execute(
+                "SELECT data FROM records WHERE kind='wb_meeting_mode' AND id=?",
+                (project_id,),
+            ).fetchone()
+        parsed = json.loads(row[0]) if row else None
+        if self.store.write_version == ver_before:
+            with self._meeting_mode_lock:
+                self._meeting_mode_cache.setdefault(project_id, parsed)
+        return parsed
+
+    def project_meeting_defaults(self, project_id):
+        raw = self._load_saved_meeting_mode(project_id)
+        if not isinstance(raw, dict):
+            return {
+                "configured": False,
+                "audio_source": "both",
+                "model": False,
+                "search": False,
+                "auto_search": False,
+                "auto_summary": False,
+                "model_recipient": None,
+                "search_recipient": None,
+                "model_recipient_changed": False,
+                "search_recipient_changed": False,
+                "updated_at": None,
+            }
+        config = self.settings.current
+        caps = self.wb.capabilities
+        model_enabled = bool(caps.get("model_enabled"))
+        search_enabled = bool(caps.get("search_enabled"))
+        model_consent = caps.get("model_consent") or {}
+        search_consent = caps.get("search_consent") or {}
+        cur_model_rid = model_consent.get("recipient_id") if model_enabled else None
+        cur_search_rid = search_consent.get("recipient_id") if search_enabled else None
+
+        saved_model = bool(raw.get("model"))
+        saved_search = bool(raw.get("search")) and saved_model
+        saved_auto_search = bool(raw.get("auto_search")) and saved_search
+        saved_auto_summary = (
+            saved_model if raw.get("auto_summary") is None else bool(raw.get("auto_summary"))
+        ) and saved_model
+
+        if not saved_model:
+            eff_model = False
+            model_changed = False
+        else:
+            fp_ok = hmac.compare_digest(
+                str(raw.get("model_fingerprint") or ""),
+                self._model_account_fingerprint(config),
+            )
+            if model_enabled and cur_model_rid:
+                eff_model = fp_ok
+                model_changed = not fp_ok
+            else:
+                eff_model = False
+                model_changed = not fp_ok and bool(config.model.configured)
+
+        eff_auto_summary = saved_auto_summary if eff_model else False
+
+        if not saved_search:
+            eff_search = False
+            eff_auto_search = False
+            search_changed = False
+        else:
+            s_fp_ok = hmac.compare_digest(
+                str(raw.get("search_fingerprint") or ""),
+                self._search_account_fingerprint(config),
+            )
+            if eff_model and search_enabled and cur_search_rid:
+                eff_search = s_fp_ok
+                eff_auto_search = saved_auto_search if eff_search else False
+                search_changed = not s_fp_ok
+            else:
+                eff_search = False
+                eff_auto_search = False
+                search_changed = not s_fp_ok and search_enabled
+
+        audio_src = raw.get("audio_source")
+        return {
+            "configured": True,
+            "audio_source": audio_src if audio_src in {"system", "microphone", "both"} else "both",
+            "model": eff_model,
+            "search": eff_search,
+            "auto_search": eff_auto_search,
+            "auto_summary": eff_auto_summary,
+            "model_recipient": cur_model_rid if eff_model else None,
+            "search_recipient": cur_search_rid if eff_search else None,
+            "model_recipient_changed": model_changed,
+            "search_recipient_changed": search_changed,
+            "updated_at": raw.get("updated_at"),
+        }
+
+    def save_meeting_defaults_in(self, db, principal, *, audio_source, permissions):
+        config = self.settings.current
+        eff_auto_summary = (
+            bool(permissions.model)
+            if permissions.auto_summary is None
+            else bool(permissions.auto_summary and permissions.model)
+        )
+        record = {
+            "audio_source": audio_source if audio_source in {"system", "microphone", "both"} else "both",
+            "model": bool(permissions.model),
+            "search": bool(permissions.model and permissions.search),
+            "auto_search": bool(permissions.model and permissions.search and permissions.auto_search),
+            "auto_summary": eff_auto_summary,
+            "model_fingerprint": self._model_account_fingerprint(config) if permissions.model else "",
+            "search_fingerprint": (
+                self._search_account_fingerprint(config)
+                if (permissions.model and permissions.search)
+                else ""
+            ),
+            "updated_at": time.time(),
+            "actor_id": principal["id"],
+        }
+        pid = principal["project_id"]
+        self.store._put(db, "wb_meeting_mode", pid, record)
+        self.invalidate_meeting_mode_cache()
+        self.store.notify_after_commit(db, self.invalidate_meeting_mode_cache)
+
+    def save_meeting_defaults(self, principal, update):
+        with self.settings.lock:
+            self.wb._validate_permissions(update)
+            with self.store.transaction() as db:
+                self.store._acl(db, principal, principal["project_id"], {"owner"})
+                if update.model:
+                    recipient = self._recipient(db, allow_write=False)
+                    require(
+                        recipient and update.model_recipient == recipient["recipient_id"],
+                        "模型接收方已变化，请刷新后重新确认",
+                        409,
+                    )
+                if update.search:
+                    s_recipient = self._search_recipient(db)
+                    require(
+                        s_recipient and update.search_recipient == s_recipient["recipient_id"],
+                        "搜索接收方已变化或未获确认，请刷新后重新确认",
+                        409,
+                    )
+                self.save_meeting_defaults_in(
+                    db,
+                    principal,
+                    audio_source=update.audio_source,
+                    permissions=update,
+                )
+            return self.project_meeting_defaults(principal["project_id"])
 
     def _owned_meeting(self, db, principal, mid):
         m = self.evidence.check_meeting(db, principal, mid)

@@ -112,3 +112,68 @@ class QueryRoutingRepairsTest(unittest.TestCase):
                     self.engine.run(self.meeting, {**base, **fields}, stage)
         self.search.search.assert_not_called()
         progress.assert_not_called()
+
+    def test_camel_and_snake_technical_identifiers_pass_while_real_secrets_stay_blocked(self):
+        public_terms = (
+            'CoreAudioHardware architecture',
+            'SpeechRecognition framework',
+            'SpeechTranscriber macOS',
+            'ThreadPoolExecutor Python',
+            'IntersectionObserver MDN',
+            'AVAudioSessionPort docs',
+            'XMLHttpRequestHandler spec',
+            'HttpsClientTransport config',
+            'GraphQLSchemaBuilder guide',
+            'NSXMLParserDelegate Apple',
+            'GrpcClientChannel options',
+            'Base64UrlEncoder RFC',
+            'Python311Runtime wheels',
+            'OAuth2ClientConfig OIDC',
+            'SQLite3Connection WAL',
+            'Http2StreamHandler spec',
+            'IPv4ToIPv6Migration RFC',
+            'Qwen2_5_72B_Instruct benchmark',
+            'Llama_3_1_70B_Instruct_FP8 vllm',
+            'SwinTransformerV2 paper',
+            'application/javascript MIME',
+            'multipart/form-data boundary',
+        )
+        for query in public_terms:
+            with self.subTest(allowed=query):
+                self.engine.run(self.meeting, {
+                    'title': '公开技术规格', 'evidence_need': 'public',
+                    'public_query_origin': 'model', 'public_query': query,
+                    'discussion_context': [{'text': '请查一下官方技术文档。'}],
+                }, lambda _: None)
+                self.search.search.assert_called_once_with(query)
+                self.search.search.reset_mock()
+
+        secret_queries = (
+            'tv' + 'ly-' + 'a8F3k9Lp2Qx7Wm4Zn1R0',
+            'pp' + 'lx-' + '9bK4mN2vQ8xL5wP1zR7t',
+            'ji' + 'na_' + '4fH8kL2pQ9xM3vN7wR1z',
+            'f' + 'c-' + '7mP2xK9vL4nQ8wR3zT6y',
+            'gh' + 'u_' + 'AbCdEfGhIjKlMnOpQrSt12',
+            'github' + '_pat_' + '11ABCDEFG0a1b2c3d4e5f6g7h8',
+            'gl' + 'pat-' + 'xK9mPq2vWl7zNr4tY8',
+            'h' + 'f_' + 'AbCdEfGhIjKlMnOpQrStUv',
+            'xa' + 'pp-1-' + 'A0123456789-abcdef123456',
+            'AK' + 'IA' + 'IOSFODNN7EXAMPLE',
+            'LT' + 'AI' + '5tSyntheticKey1234',
+            'ey' + 'J' + 'hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+            'bXktaW50' + 'ZXJuYWwtcGFzcw',
+            'YWJjZGVm' + 'Z2hpamtsbW5vcA',
+            'a8F3k9Lp' + '2Qx7Wm4Zn1R0',
+            'xK9mPq2vWl7z_' + 'nR4tY8bC3dF6_' + 'hJ1kL5mN9pQ2',
+        )
+        for secret in secret_queries:
+            self.model.generate_public_query.return_value = Mock(public_query=secret)
+            for fields, err_type in (
+                ({'public_query_origin': 'model', 'public_query': secret}, (PublicQueryRequired, ValueError)),
+                ({'auto_query_pending': True}, PublicQueryRequired),
+            ):
+                with self.subTest(blocked=secret, fields=fields), self.assertRaises(err_type):
+                    self.engine.run(self.meeting, {
+                        'title': '公开技术规格', 'evidence_need': 'public', **fields,
+                    }, lambda _: None)
+        self.search.search.assert_not_called()

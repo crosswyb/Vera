@@ -1001,20 +1001,40 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
                                   json={**req, "mode": "publish", "receipt": fresh["receipt"]})
         self.assertEqual(200, actual.status_code, actual.json)
         self.assertEqual(fresh["items"][0]["content"], (self.vault / actual.json["items"][0]["path"]).read_text())
-        self._configure_vault(shared=True, ack_local_visibility=True)
-        self.assertEqual(403, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
-        self._configure_vault(shared=False, ack_local_visibility=True)
+        # Manual export of edited/stale draft remains allowed even on cloud-synced (shared=True) vaults.
         with self.wb.store.transaction() as db:
             db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (mid,))
-        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+        stale_same_rev = self.client.post(base + "/exports", headers=self.h, json=req)
+        self.assertEqual(200, stale_same_rev.status_code, stale_same_rev.json)
+        self.assertEqual("unchanged", stale_same_rev.json["items"][0]["state"])
 
-        # A later review writes its own series, leaving the manual page alone.
+        # Re-saving manual draft and bumping to rev=3, then staling transcript again -> preview succeeds on shared=True vault too.
+        self.assertEqual(200, self.client.put(base + "/minutes/draft", headers=self.h,
+                         json={"revision": 2, "markdown": "二次修订后的合成结论"}).status_code)
+        with self.wb.store.transaction() as db:
+            db.execute("UPDATE wb_minutes_draft SET input='older-2' WHERE mid=?", (mid,))
+        req3 = {**req, "draft_revision": 3}
+        self._configure_vault(shared=True, ack_local_visibility=True)
+        shared_prev = self.client.post(base + "/exports", headers=self.h, json=req3)
+        self.assertEqual(200, shared_prev.status_code, shared_prev.json)
+        self.assertIn("本机修订稿", shared_prev.json["items"][0]["content"])
+        self.assertIn("转写或查证依据在生成后有更新", shared_prev.json["items"][0]["content"])
+        self._configure_vault(shared=False, ack_local_visibility=True)
+
+        # A later review writes its own series, leaving the manual page alone;
+        # if transcript later drifts (basis_stale=True), manual structured export still works without minting stale checkboxes, while automatic sync stays fenced.
         self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
         review = self.wb.summary_work(self.agent)
-        def no_claims(system, data, contract, validate, **kw):
-            return validate(contract.model_validate({"coverage": [1], "claims": []}))
+        def one_action(system, data, contract, validate, **kw):
+            if contract is ScanPage:
+                return validate(contract.model_validate({
+                    "coverage": [1],
+                    "claims": [{"kind": "action", "text": "完成合成校验", "status": "assigned",
+                                "roles": {"assigned": "李工"}, "sources": [{"span": 1, "quote": "待确认"}]}],
+                }))
+            return validate(contract.model_validate({"coverage": [1], "claims": data.get("claims", [])}))
 
-        self.wb.finish_summary(self.agent, review, generate(no_claims, review))
+        self.wb.finish_summary(self.agent, review, generate(one_action, review))
         verified = self.wb.obsidian.export(
             self.owner, mid, {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
         )["items"][0]
@@ -1022,6 +1042,37 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertNotEqual(original, self.vault / verified["path"])
         self.assertEqual(fresh["items"][0]["content"], original.read_text())
         self.assertNotIn("修订后的合成结论", (self.vault / verified["path"]).read_text())
+
+        # Mutate transcript after verified run -> basis_stale=True; manual export succeeds without new checkbox anchors, automatic fails closed.
+        self._configure_vault(auto=True, ack_local_visibility=True)
+        mid2 = self.wb.create(self.owner, NewMeeting(title="陈旧结构化手动导出", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, mid2, Utterance(text="请李工整理合成台账", segment_id="s1"))
+        self.wb.control(self.owner, mid2, "end")
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "初稿"})
+        self.wb.retry_summary(self.owner, mid2, regenerate=True, v2=True)
+        w2 = self.wb.summary_work(self.agent)
+        def action_mid2(system, data, contract, validate, **kw):
+            if contract is ScanPage:
+                return validate(contract.model_validate({
+                    "coverage": [1],
+                    "claims": [{"kind": "action", "text": "整理合成台账", "status": "assigned",
+                                "roles": {"assigned": "李工"}, "sources": [{"span": 1, "quote": "请李工整理合成台账"}]}],
+                }))
+            return validate(contract.model_validate({"coverage": [1], "claims": data.get("claims", [])}))
+        self.wb.finish_summary(self.agent, w2, generate(action_mid2, w2))
+        self.wb.utterance(self.owner, mid2, Utterance(text="请李工整理合成台账（补充说明）", segment_id="s1", revision=2))
+        self.assertEqual([{"state": "blocked", "vault_id": self.vid}], self.wb.obsidian.after_minutes(self.owner, mid2))
+        stale_struct_prev = self.client.post(f"/live/v2/meetings/{mid2}/exports", headers=self.h,
+                                             json={"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"]})
+        self.assertEqual(200, stale_struct_prev.status_code, stale_struct_prev.json)
+        stale_md = stale_struct_prev.json["items"][0]["content"]
+        self.assertIn("转写或查证依据在生成后有更新", stale_md)
+        self.assertNotIn("- [ ]", stale_md)
+        stale_struct_pub = self.client.post(
+            f"/live/v2/meetings/{mid2}/exports", headers=self.h,
+            json={"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"], "receipt": stale_struct_prev.json["receipt"]},
+        )
+        self.assertEqual(200, stale_struct_pub.status_code, stale_struct_pub.json)
 
     def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
         mid = self.wb.create(

@@ -920,7 +920,8 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     expect(screen.getByText(/现行值：下周三 · 来源：会后修订 · 原话提取值：本周五/)).toBeVisible()
     expect(screen.getByText(/原话记录：你牵头准备邮件。/)).toBeVisible()
 
-    // PersonalBrief also renders basis_stale capsule on focus items
+    // PersonalBrief inside「深度核对」also renders basis_stale capsule on focus items
+    fireEvent.click(button(/深度核对/))
     fireEvent.click(button('个人会议笔记'))
     expect(await screen.findByText('简报待重核事项')).toBeVisible()
     expect(screen.getAllByText('原话依据已变更 · 待重核')).toHaveLength(2)

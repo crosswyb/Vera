@@ -160,8 +160,11 @@ class AnswerBriefTest(unittest.TestCase):
         for count in (1, 3):
             value = {**BRIEF, "key_points": [point] * count, "follow_up_questions": ["合成追问？"] * count}
             self.assertEqual(len(AnswerBrief.model_validate(value).key_points), count)
+        for empty_caveat in ("", None):
+            parsed = AnswerBrief.model_validate({**BRIEF, "caveat": empty_caveat})
+            self.assertEqual(parsed.caveat, "")
         for field, value in (
-            ("short_answer", ""), ("caveat", ""), ("key_points", []),
+            ("short_answer", ""), ("key_points", []),
             ("key_points", [point] * 4), ("follow_up_questions", ["合成追问？"] * 4),
         ):
             with self.subTest(field=field, value=value):
@@ -375,6 +378,25 @@ class AnswerContextTest(unittest.TestCase):
         self.say("不相关的讨论", "other")
         self.question([])
         self.assertEqual(self.wb.claim(self.agent)["question"]["discussion_context"], [])
+
+    def test_empty_caveat_omits_scope_heading_and_answer_system_drops_contract_disclaimer(self):
+        from live.workbench_runtime import ANSWER_SYSTEM
+
+        self.assertNotIn("本项目是否允许需以合同约定及客户书面确认为准", ANSWER_SYSTEM)
+        no_caveat = validate_result({**ANSWER, "brief": {**BRIEF, "caveat": ""}, "sources": SOURCES})
+        self.assertEqual(no_caveat["brief"]["caveat"], "")
+        meeting_meta = {"id": "m-syn-1", "data_scope": "synthetic", "mode": "live"}
+        question_meta = {"id": "q-syn-1", "title": "合成问题", "version": 1, "source_refs": []}
+        md_without = render_document(meeting_meta, question_meta, no_caveat)
+        self.assertNotIn("## 适用范围", md_without)
+        with_caveat = validate_result({**ANSWER, "sources": SOURCES})
+        md_with = render_document(meeting_meta, question_meta, with_caveat)
+        self.assertIn("## 适用范围", md_with)
+        bad_quote = copy.deepcopy(ANSWER)
+        bad_quote["brief"]["caveat"] = ""
+        bad_quote["claims"][0]["quote"] = "来源中不存在的合成句子。"
+        with self.assertRaises(OutputValidationError):
+            validate_result({**bad_quote, "sources": SOURCES})
 
 
 if __name__ == "__main__":

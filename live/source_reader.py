@@ -420,7 +420,11 @@ _PRIVATE_CORE_RE = re.compile(
     r'(?:内部|保密|未公开|密钥|令牌)|'
     r'\bapi_key\b|'
     r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*+[:=]\s*+\S|'
-    r'(?:bearer\s++[A-Za-z0-9._-]{8}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8}|gh[posr]_[A-Za-z0-9]{16}|AIza[A-Za-z0-9_-]{16}|sk-[A-Za-z0-9]{16})|'
+    r'(?:bearer\s++[A-Za-z0-9._-]{8}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8}'
+    r'|gh[posru]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9_]{16}|glpat-[A-Za-z0-9_-]{12}'
+    r'|hf_[A-Za-z0-9]{16}|(?:tvly|pplx|jina|fc)[-_][A-Za-z0-9_-]{10}|xapp-\d-[A-Za-z0-9_-]{10}'
+    r'|AKIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12}|eyJ[A-Za-z0-9_-]{10}'
+    r'|AIza[A-Za-z0-9_-]{16}|sk-[A-Za-z0-9_-]{16})|'
     r'(?:人民币|[￥¥$])\s*+\d|'
     r'(?<!\d)1[3-9]\d{9}(?!\d)',
     re.I,
@@ -450,6 +454,49 @@ _PRIVATE_NAME = re.compile(
     r'(?:项目代号|代号|项目名称|客户名称|客户名|客户是|客户为|项目叫|项目名|code\s*name|client name)'
     r'[\s:：是为叫“「"]*([\w.-]{2,40})', re.I)
 _ENCODED_QUERY = re.compile(r'\\|%[0-9a-fA-F]{2}|&#|[A-Za-z0-9+/_-]{6,}={1,2}')
+_CAMEL_SUBWORDS_RE = re.compile(r'[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+')
+_LOWER_CONSONANT_RUN_RE = re.compile(r'[bcdfghjklmnpqrstvwxz]{5,}')
+
+
+def _is_opaque_secret_token(token):
+    """Distinguish random credentials / unpadded Base64 from CamelCase or snake_case technical terms."""
+    if '+' in token or ('/' in token and not token.islower() and not token.isupper()):
+        return True
+    parts = [p for p in re.split(r'[_-]+', token) if p]
+    for p in parts:
+        digit_runs = re.findall(r'\d+', p)
+        if len(digit_runs) >= 3 or (len(digit_runs) >= 2 and not re.search(r'[A-Z]?[a-z]{4,}', p)):
+            return True
+        if not p.islower() and not p.isupper():
+            if _LOWER_CONSONANT_RUN_RE.search(p):
+                return True
+            if len(p) >= 12:
+                subs = _CAMEL_SUBWORDS_RE.findall(p)
+                has_clean_word = any(len(s) >= 6 and s[0].isupper() and s[1:].islower() for s in subs)
+                short_noisy = sum(
+                    len(s) <= 2 and not s.isdigit() and not (len(s) == 2 and s.isupper())
+                    for s in subs
+                )
+                if not has_clean_word and len(subs) >= 6 and short_noisy >= 5:
+                    return True
+    if not token.islower() and not token.isupper():
+        if any(_LOWER_CONSONANT_RUN_RE.search(p) for p in parts):
+            return True
+        noisy_parts = sum(
+            len(re.findall(r'[a-z][A-Z]|[a-zA-Z]\d|\d[a-zA-Z]', p)) >= 2
+            for p in parts
+        )
+        if noisy_parts >= 2:
+            return True
+        if len(parts) > 1:
+            all_subs = [s for p in parts for s in _CAMEL_SUBWORDS_RE.findall(p)]
+            short_non_pure = sum(
+                len(s) <= 2 and not s.isdigit() and not (len(s) == 2 and s.isupper())
+                for s in all_subs
+            )
+            if len(all_subs) >= 6 and short_non_pure >= 5:
+                return True
+    return False
 
 
 def _compact_term(text):
@@ -460,14 +507,14 @@ def _check_automatic_query(query, meeting, question):
     """Screen automatic drafts locally. Heuristics cannot establish that every name is public."""
     normalized = unicodedata.normalize('NFKC', query)
     compact = _compact_term(normalized)
-    opaque = re.findall(r'[A-Za-z0-9+/_]{16,}', normalized)
+    opaque = re.findall(r'[A-Za-z0-9+/_-]{16,}', normalized)
     fragments = re.findall(r'(?:[A-Za-z0-9+/]{2,4} ){3,}[A-Za-z0-9+/]{2,4}(?:==?)?(?!\w)', normalized)
     if (not meeting.get('permissions', {}).get('auto_search') or question.get('restricted_context')
             or not compact or len(query) > 128 or any(unicodedata.category(c).startswith('C') for c in normalized)
             or restrict_public_query(normalized) or restrict_public_query(compact)
             or restricted_speech(compact) or _ENCODED_QUERY.search(normalized)
-            or re.search(r'[0-9a-f]{12,}', compact)
-            or any(not token.islower() and not token.isupper() for token in opaque)
+            or any(sum(ch.isdigit() for ch in hit) >= 2 for hit in re.findall(r'[0-9a-f]{12,}', compact))
+            or any(_is_opaque_secret_token(token) for token in opaque)
             or any('=' in group or len(re.findall(r'[a-z][A-Z]|[a-zA-Z]\d', group)) >= 2
                    for group in fragments)):
         raise PublicQueryRequired('自动检索词未通过本机隐私检查，未发送到搜索服务')
@@ -914,7 +961,7 @@ class Researcher:
                 raise
             note = '完整分析未能生成，已保留会中短答及其出处。'
             return {**quick, 'uncertainty': [*quick['uncertainty'][:11], note],
-                    'brief': {**quick['brief'], 'caveat': (quick['brief']['caveat'][:140] + ' ' + note).strip()}}
+                    'brief': {**quick['brief'], 'caveat': ((quick['brief'].get('caveat') or '')[:140] + ' ' + note).strip()}}
         if inferred_standard_id and checked.get("claims"):
             notice = f"会议未提及标准编号，以下基于检索命中的唯一候选国标 {inferred_standard_id} 整理，请核对是否与群内所发文件一致。"
             if checked.get("evidence_status") == "supported":

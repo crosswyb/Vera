@@ -1232,7 +1232,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._archive_file(db, m, "summary", render_summary(m, segments, status=old["state"]),
                                        "03-会议纪要-状态")
             else:
-                can_start = m["state"] == "ended" and segments and self._summary_allowed(db, m)
+                can_start = (
+                    m["state"] == "ended"
+                    and segments
+                    and self._auto_summary_enabled(m)
+                    and self._summary_allowed(db, m)
+                )
                 if can_start or old.get("fingerprint") != fingerprint or not self._saved_file_exists(m, summary_file):
                     m["summary"] = {"state": "local_only", "fingerprint": fingerprint,
                                     "generation": old.get("generation", 0) + 1}

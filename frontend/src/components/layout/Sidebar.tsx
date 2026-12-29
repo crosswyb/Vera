@@ -115,13 +115,14 @@ function NavRow({ id, active = false, collapsed, icon, label, trailing, onClick,
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
+      data-active={active ? 'true' : undefined}
       title={title ?? label}
       className={`group w-full flex items-center h-8 rounded-[8px] text-[13px] transition-[background-color,color] duration-150 cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
         collapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
       } ${
         active
           ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-          : 'text-[var(--body-ink)] font-normal hover:bg-[var(--nav-hover)] hover:text-[var(--text)]'
+          : 'bg-transparent text-[var(--body-ink)] font-normal hover:bg-[var(--nav-hover)] hover:text-[var(--text)]'
       }`}
     >
       <span
@@ -202,6 +203,7 @@ export const Sidebar = memo(function Sidebar({
     <aside
       id="app-navigation"
       aria-label="主导航"
+      data-active-route={route}
       className={`shrink-0 h-full flex flex-col rounded-[16px] bg-[var(--sidebar)] backdrop-blur-xl border border-[var(--line)] transition-[width] duration-200 select-none overflow-hidden ${
         collapsed ? 'w-[64px]' : 'w-[248px]'
       }`}

@@ -49,7 +49,7 @@ def _has_configuration(db, principal, settings, storage):
             or (settings.path and settings.path.exists()) or storage["output_root"] != storage["default_output_root"]):
         return True
     return db.execute("""SELECT 1 FROM records
-        WHERE (kind IN ('wb_business_memory_settings','wb_memory_preferences','wb_feishu_settings') AND id=?)
+        WHERE (kind IN ('wb_business_memory_settings','wb_memory_preferences','wb_feishu_settings','wb_meeting_mode') AND id=?)
            OR (kind='wb_voice_local_settings' AND id='default')
            OR (kind='wb_obsidian_grant' AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?)
         LIMIT 1""", (principal["project_id"], principal["project_id"], principal["id"])).fetchone() is not None

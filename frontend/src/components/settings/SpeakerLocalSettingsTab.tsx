@@ -16,7 +16,7 @@ import {
   UserRoundCheck,
   X,
 } from 'lucide-react'
-import { Switch } from '../liquid-glass/controls/Switch'
+import { SettingsSwitch } from './SettingsSwitch'
 import { postNative } from '../../lib/nativeBridge'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type {
@@ -820,7 +820,38 @@ export function SpeakerLocalSettingsTab({
             ? '当前设备架构暂不支持 Apple Silicon CoreML 说话人推理。'
             : '首次使用需下载约 60 MB 本机离线模型，支持断点续传与本机缓存导入。'
 
-  const accentHex = effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'
+  const showMinimalCard =
+    !loading && !error && Boolean(cfg) && !cfg?.enabled && profiles.length === 0 && !modelBusy
+
+  if (showMinimalCard) {
+    return (
+      <section
+        id="speaker-local-settings"
+        aria-label="发言人识别"
+        className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] px-6 py-10"
+      >
+        <div className="max-w-[440px] mx-auto text-center space-y-3">
+          <div className="w-11 h-11 rounded-xl border border-[var(--line)] bg-[var(--panel)] mx-auto flex items-center justify-center text-[var(--body-ink)]">
+            <UserRoundCheck className="w-5 h-5" />
+          </div>
+          <h2 className="text-[16px] font-semibold text-[var(--text)]">启用本机发言人识别</h2>
+          <p className="text-[13px] text-[var(--muted)] leading-relaxed">
+            完全在 Mac 本机离线区分同场不同声音，并可按需记住熟悉同事的声纹给出建议称呼，音频与声纹特征永不上传云端。
+          </p>
+          <div className="pt-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void updateSettings({ enabled: true })}
+              className="mac-btn-primary !h-[36px] !px-4"
+            >
+              {saving ? '正在开启…' : '开启发言人识别'}
+            </button>
+          </div>
+        </div>
+      </section>
+    )
+  }
 
   return (
     <div id="speaker-local-settings" className="space-y-5">
@@ -844,12 +875,10 @@ export function SpeakerLocalSettingsTab({
             <span className="text-[12.5px] font-medium text-[var(--body-ink)]">
               {cfg?.enabled ? '已开启' : '默认关闭'}
             </span>
-            <Switch
+            <SettingsSwitch
               checked={Boolean(cfg?.enabled)}
               disabled={loading || saving || !cfg}
-              theme={effectiveTheme}
-              color={accentHex}
-              label=""
+              ariaLabel="本机发言人分人与声纹识别"
               onChange={(v) => void updateSettings({ enabled: v })}
             />
           </div>
@@ -865,12 +894,8 @@ export function SpeakerLocalSettingsTab({
 
         {/* Sub-options */}
         <div className="divide-y divide-[var(--line)]">
-          <div
-            className={`px-5 py-3.5 flex items-center justify-between gap-4 transition-opacity ${
-              !cfg?.enabled ? 'opacity-50' : ''
-            }`}
-          >
-            <div className="min-w-0">
+          <div className="px-5 py-3.5 flex items-center justify-between gap-4">
+            <div className={`min-w-0 transition-opacity ${!cfg?.enabled ? 'opacity-60' : ''}`}>
               <div className="text-[13.5px] font-medium text-[var(--text)]">
                 新建会议默认开启本场分人
               </div>
@@ -878,22 +903,16 @@ export function SpeakerLocalSettingsTab({
                 开启后，新的实时收听或录音导入会议会自动启用本机发言人分人，也可在单场会议中随时关闭。
               </p>
             </div>
-            <Switch
+            <SettingsSwitch
               checked={Boolean(cfg?.enabled && cfg?.auto_enable_new_meetings)}
               disabled={loading || saving || !cfg?.enabled}
-              theme={effectiveTheme}
-              color={accentHex}
-              label=""
+              ariaLabel="新建会议默认开启本场分人"
               onChange={(v) => void updateSettings({ auto_enable_new_meetings: v })}
             />
           </div>
 
-          <div
-            className={`px-5 py-3.5 flex items-center justify-between gap-4 transition-opacity ${
-              !cfg?.enabled ? 'opacity-50' : ''
-            }`}
-          >
-            <div className="min-w-0">
+          <div className="px-5 py-3.5 flex items-center justify-between gap-4">
+            <div className={`min-w-0 transition-opacity ${!cfg?.enabled ? 'opacity-60' : ''}`}>
               <div className="text-[13.5px] font-medium text-[var(--text)]">
                 自动对照本机声纹给出建议名称
               </div>
@@ -901,12 +920,10 @@ export function SpeakerLocalSettingsTab({
                 分析或实时收听时对照下方已记住的声纹档案，高把握时显示「建议：姓名」供一键确认或排除。
               </p>
             </div>
-            <Switch
+            <SettingsSwitch
               checked={Boolean(cfg?.live_suggestions_enabled ?? true)}
               disabled={loading || saving || !cfg?.enabled}
-              theme={effectiveTheme}
-              color={accentHex}
-              label=""
+              ariaLabel="自动对照本机声纹给出建议名称"
               onChange={(v) => void updateSettings({ live_suggestions_enabled: v })}
             />
           </div>
@@ -1042,9 +1059,6 @@ export function SpeakerLocalSettingsTab({
             </div>
           )}
 
-          <p className="text-[11.5px] text-[var(--muted)] dark:text-slate-300/80 pt-1 border-t border-[var(--line)] leading-relaxed">
-            模型许可：LS-EEND（MIT · Audio-WestlakeU / Fluid Inference CoreML 转换版）· Speaker Diarization Community-1（CC-BY-4.0 · pyannote / WeSpeaker / BUT Speech@FIT / Fluid Inference CoreML 转换版；完整条款与学术引用见应用包内 ThirdParty/speaker-models）。
-          </p>
         </div>
       </section>
 

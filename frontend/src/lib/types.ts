@@ -20,8 +20,23 @@ export interface ModelConsent {
   base_url: string
 }
 
+export interface MeetingDefaultsInfo {
+  configured?: boolean
+  audio_source?: AudioSourceKind
+  model: boolean
+  search: boolean
+  auto_search: boolean
+  auto_summary?: boolean
+  model_recipient?: string | null
+  search_recipient?: string | null
+  model_recipient_changed?: boolean
+  search_recipient_changed?: boolean
+  updated_at?: number | null
+}
+
 export interface CapabilitiesInfo {
   minutes_v2?: boolean
+  meeting_defaults?: MeetingDefaultsInfo
   model_consent?: ModelConsent
   search_consent?: ModelConsent
   reasoning?: boolean
@@ -157,6 +172,7 @@ export interface MeetingPermissions {
   model: boolean
   search: boolean
   auto_search: boolean
+  auto_summary?: boolean
 }
 
 export type TranscriptReading =
@@ -1124,6 +1140,8 @@ export interface ServiceSettingsResponse {
     [key: string]: unknown
   }
   speech?: {
+    revision?: number
+    lease_revisions?: Record<string, Record<string, number>>
     live_provider?: string
     file_provider?: string
     fallback_to_apple?: boolean
@@ -1145,6 +1163,7 @@ export interface ServiceSettingsResponse {
       tested_at?: number
     }>>
   }
+  meeting_defaults?: MeetingDefaultsInfo
   capabilities?: CapabilitiesInfo
 }
 

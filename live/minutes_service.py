@@ -1612,6 +1612,8 @@ def _finalize_projection_from_facts(
     if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed", "cancelled"}:
         result["state"] = "stale"
 
+    stale_transcript_facts = 0
+    stale_verification_cards = 0
     for fact in fs:
         if fact["kind"] == "verification":
             fact_stale = card_ver_map.get(fact["id"]) != fact.get(
@@ -1619,6 +1621,8 @@ def _finalize_projection_from_facts(
             ) or any(
                 not _ref_is_current(r) for r in (fact.get("source_refs") or ())
             )
+            if fact_stale:
+                stale_verification_cards += 1
         else:
             all_refs = list(fact.get("source_refs") or ())
             for ref_list in (fact.get("field_sources") or {}).values():
@@ -1631,6 +1635,8 @@ def _finalize_projection_from_facts(
                         if isinstance(choice, dict):
                             all_refs.extend(choice.get("source_refs") or ())
             fact_stale = any(not _ref_is_current(r) for r in all_refs)
+            if fact_stale:
+                stale_transcript_facts += 1
         fact["basis_stale"] = fact_stale
         # An uncertain conclusion must not turn into a confident short title.
         status = fact["status"]
@@ -1687,7 +1693,17 @@ def _finalize_projection_from_facts(
                 },
             )
     sections["sources"] = list(unique.values())
-    result.update(complete=not basis_stale)
+    result.update(
+        complete=not basis_stale,
+        stale_summary=(
+            {
+                "transcript_facts": stale_transcript_facts,
+                "verification_cards": stale_verification_cards,
+            }
+            if basis_stale
+            else None
+        ),
+    )
     return result, cur_digest
 
 
@@ -2445,10 +2461,12 @@ def register_minutes(app, wb):
                 }
             if m.get("summary", {}).get("error") == "minutes_cancelled":
                 obj["stopped"] = True
+            read_only = not wb.capabilities.get("minutes_v2")
             response = jsonify(
                 **obj,
                 section=s,
-                read_only=not wb.capabilities.get("minutes_v2"),
+                read_only=read_only,
+                editable=bool(not read_only and principal["role"] == "owner"),
                 total=len(arr),
                 items=arr[offset : offset + size],
                 next_cursor=f"{binding}:{offset + size}"
@@ -2549,16 +2567,25 @@ def register_minutes(app, wb):
             m = select_meeting(wb, db, g.member, mid, True)
             current = read_draft(wb, db, m, g.member["id"])
             require(current and current["revision"] == body["revision"], "纪要已更新，未覆盖新版本。", 409)
-            # A new suggestion bumps rev and is only returned for the current
-            # transcript. Its editor may already contain the owner's changes.
+            # Keep an unchosen suggestion for the current transcript intact when
+            # the owner continues polishing their own draft; purge superseded ones.
+            require(not body.get("from_suggestion") or current["suggestion"] is not None,
+                    "当前没有可采纳的新稿建议。", 409)
             latest = current["suggestion"] is not None and (
                 body.get("from_suggestion") or current["suggestion"] == body["markdown"])
-            require(not current["stale"] or latest, "转写已更新，请先重新生成并核对新稿。", 409)
-            db.execute(
-                "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=?,suggestion=NULL,suggestion_input=NULL "
-                "WHERE project=? AND mid=? AND owner=?",
-                (body["markdown"].strip(), transcript_digest(wb, db, m), m["project_id"], mid, g.member["id"]),
-            )
+            cur_digest = transcript_digest(wb, db, m)
+            if current["suggestion"] is not None and not latest:
+                db.execute(
+                    "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=? "
+                    "WHERE project=? AND mid=? AND owner=?",
+                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, g.member["id"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=?,suggestion=NULL,suggestion_input=NULL "
+                    "WHERE project=? AND mid=? AND owner=?",
+                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, g.member["id"]),
+                )
         return jsonify(revision=body["revision"] + 1)
 
     @app.post("/live/v2/meetings/<mid>/minutes/runs")
@@ -2646,7 +2673,6 @@ def register_minutes(app, wb):
             seg_rev_map, card_ver_map, cur_digest = _snapshot_index_for_query(
                 wb, db, m
             )
-            require(cur_digest == item[0], "会议原文或纪要已更改，请重新核对", 409)
             action = body.get("action")
             field = body.get("field")
             value = body.get("value")

@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Check, ChevronRight, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
-import { Switch } from '../liquid-glass/controls/Switch'
+import { SettingsSwitch } from './SettingsSwitch'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
@@ -1237,12 +1237,10 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
         </div>
         <div className="flex items-center gap-3">
           <span className="text-[12.5px] font-medium text-[var(--body-ink)]">使用记忆</span>
-          <Switch
+          <SettingsSwitch
             checked={Boolean(snap?.enabled && !recipientMismatch)}
             disabled={!snap || busy}
-            theme={effectiveTheme}
-            color={effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'}
-            label=""
+            ariaLabel="使用记忆"
             onChange={(v) => void handleToggleMaster(v)}
           />
         </div>

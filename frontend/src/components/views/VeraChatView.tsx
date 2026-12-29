@@ -538,6 +538,7 @@ interface VeraChatTurnCardProps {
   sessionOriginMeetingId: string | null
   scopeMeetingId: string
   onFollowupAction: (payload: Record<string, unknown>, followupTurnId: string) => void
+  onReaskQuestion?: (question: string) => void
   onCitationClick: (cit: AskCitation) => void
   onOpenAnswerFeedback: (opts: {
     meetingId: string
@@ -554,6 +555,7 @@ const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
   sessionOriginMeetingId,
   scopeMeetingId,
   onFollowupAction,
+  onReaskQuestion,
   onCitationClick,
   onOpenAnswerFeedback,
 }: VeraChatTurnCardProps) {
@@ -860,6 +862,21 @@ const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
             ))}
           </div>
         )}
+
+        {(turn.status === 'forgotten' || turn.state === 'forgotten') &&
+          turn.question?.trim() &&
+          onReaskQuestion && (
+            <div className="pt-1">
+              <button
+                type="button"
+                disabled={interactiveBusy}
+                onClick={() => onReaskQuestion(turn.question!)}
+                className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+              >
+                按新版原话重问
+              </button>
+            </div>
+          )}
 
         {(coverageLabel || canSubmitFeedback) && (
           <div className="flex items-center justify-between gap-3 pt-1 text-[12px] text-[var(--muted)]">
@@ -1768,7 +1785,12 @@ export function VeraChatView({
                     ? activeSpeakerTurn
                     : stored
                 const interactiveBusy =
-                  turn.status === 'choose' || turn.status === 'approve' ? busy : false
+                  turn.status === 'choose' ||
+                  turn.status === 'approve' ||
+                  turn.status === 'forgotten' ||
+                  turn.state === 'forgotten'
+                    ? busy
+                    : false
                 return (
                   <div
                     key={stored.turn_id}
@@ -1782,6 +1804,9 @@ export function VeraChatView({
                       sessionOriginMeetingId={sessionOriginMeetingId}
                       scopeMeetingId={scopeMeetingId ?? ''}
                       onFollowupAction={handleFollowupAction}
+                      onReaskQuestion={
+                        !scopeUnavailable ? (q) => void handleSubmitQuestion(q) : undefined
+                      }
                       onCitationClick={handleCitationClick}
                       onOpenAnswerFeedback={handleAnswerFeedback}
                     />

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { ExternalLink, RefreshCw } from 'lucide-react'
+import { ExternalLink, RefreshCw, Send } from 'lucide-react'
 import type {
   FeishuConfirmationStatus,
   FeishuPending,
@@ -613,6 +613,20 @@ export function FeishuSettingsTab({
   }, [resetReview])
 
   const pending = payload?.pending
+  const [showDisconnectedForm, setShowDisconnectedForm] = useState(false)
+  const hasExistingFeishuActivity = Boolean(
+    payload?.settings.enabled ||
+      status?.authorized ||
+      authUrl ||
+      dirty ||
+      confirmationState !== 'none' ||
+      (pending && (pending.items.length > 0 || offset > 0)) ||
+      (payload?.deleted_receipts?.length ?? 0) > 0 ||
+      (payload?.jobs?.length ?? 0) > 0,
+  )
+  const showMinimalCard = Boolean(
+    payload && status && !hasExistingFeishuActivity && !showDisconnectedForm,
+  )
   const badgeTone =
     confirmationState === 'system_cannot_send'
       ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
@@ -631,6 +645,62 @@ export function FeishuSettingsTab({
             ? '已开启 · 未保存'
             : '已开启'
           : '未开启'
+
+  if (showMinimalCard) {
+    return (
+      <section
+        id="feishu-section"
+        aria-label="飞书同步"
+        className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] px-6 py-10"
+      >
+        <div className="max-w-[440px] mx-auto text-center space-y-3">
+          <div className="w-11 h-11 rounded-xl border border-[var(--line)] bg-[var(--panel)] mx-auto flex items-center justify-center text-[var(--body-ink)]">
+            <Send className="w-5 h-5" />
+          </div>
+          <h2 className="text-[16px] font-semibold text-[var(--text)]">连接你的飞书账号</h2>
+          <p className="text-[13px] text-[var(--muted)] leading-relaxed">
+            连接后，Vera 可将公开查证结果整理为飞书云文档，并按你的规则在指定群聊发送提醒。
+          </p>
+          {!status?.configured && status?.message && (
+            <p className="text-[12.5px] text-[var(--warning)] leading-relaxed">{status.message}</p>
+          )}
+          {(feedback || notice) && (
+            <p role="status" className="text-[12.5px] text-[var(--body-ink)]">
+              {feedback || notice}
+            </p>
+          )}
+          <div className="pt-2 flex items-center justify-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              disabled={busy || !status?.configured}
+              onClick={() => void handleConnect()}
+              className="mac-btn-primary !h-[36px] !px-4"
+            >
+              连接飞书
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void load({ refresh: true })}
+              className="mac-btn-secondary !h-[36px] !px-3.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              刷新状态
+            </button>
+          </div>
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowDisconnectedForm(true)}
+              className="text-[12px] text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
+            >
+              查看完整配置项
+            </button>
+          </div>
+        </div>
+      </section>
+    )
+  }
 
   return (
     <section

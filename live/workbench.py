@@ -1040,10 +1040,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if principal["role"] == "owner":
             topics_on = bool(self.capabilities.get("topics_enabled", False))
             topic_ask_on = bool(topics_on and self.capabilities.get("topic_ask_enabled", False))
-            return {**self.capabilities, "topics_enabled": topics_on, "topic_ask_enabled": topic_ask_on}
+            out = {**self.capabilities, "topics_enabled": topics_on, "topic_ask_enabled": topic_ask_on}
+            if (ask := getattr(self, "meeting_ask", None)) is not None and principal.get("project_id"):
+                out["meeting_defaults"] = ask.project_meeting_defaults(principal["project_id"])
+            return out
         return {k: v for k, v in self.capabilities.items()
                 if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features",
-                             "scene_gate_enabled", "claim_audit_enabled"}}
+                             "scene_gate_enabled", "claim_audit_enabled", "meeting_defaults"}}
 
     def _update_readiness(self, meetings, questions, documents, *, speaker_busy=False):
         reason = ""
@@ -1077,20 +1080,33 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             search_allowed = model_allowed and bool(self.capabilities.get("search_enabled"))
             permissions = value.permissions if value.permissions is not None else MeetingPermissions(
                 model=model_allowed, search=search_allowed, auto_search=search_allowed)
-            if permissions.model or permissions.search or permissions.auto_search:
+            if permissions.model or permissions.search or permissions.auto_search or permissions.auto_summary:
+                self.store._acl(db, principal, project["id"], {"owner"})
+            if value.save_as_default:
+                require(value.data_scope == "real", "示例会议不保存为正式常用模式", 400)
                 self.store._acl(db, principal, project["id"], {"owner"})
             self._validate_permissions(permissions)
             if value.audio_digest:
                 require(value.input_kind == "audio_file", "仅导入音频时可指定录音标识", 400)
                 self._check_audio_import(db, project["id"], value.audio_digest)
+            perm_dump = permissions.model_dump()
+            if perm_dump.get("auto_summary") is None:
+                perm_dump["auto_summary"] = bool(permissions.model)
             m = {"id": uid("wb"), "project_id": project["id"], "title": value.title.strip(),
                  "data_scope": value.data_scope, "mode": "live", "input_kind": value.input_kind,
                  "state": "active", "research_paused": False,
                  "created_at": time.time(), "seq": 0, "semantic_seq": 0, "coordinator_cursor": 0,
                  "coordinator_state": "idle", "capture": {"status": "disconnected"}, "generation": 1,
-                 "permissions": {**permissions.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}}
+                 "permissions": {**perm_dump, "updated_at": time.time(), "actor_id": principal["id"]}}
             self._bind_model(db, m, permissions, require_recipient)
             self._bind_search(db, m, permissions, require_recipient)
+            if value.save_as_default and ask is not None:
+                ask.save_meeting_defaults_in(
+                    db,
+                    principal,
+                    audio_source=value.audio_source,
+                    permissions=permissions,
+                )
             m["output_root"] = self.store._get(db, "wb_storage", "default")["output_root"]
             writer = self.writer_for(m)
             m["directory"] = writer.meeting_dir(m)
@@ -1648,7 +1664,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                               "search_recipient_changed": True}
         if permissions.get("model") and (not has_consent_receipt(m) or (
                 self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m))):
-            m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
+            m["permissions"] = {**permissions, "model": False, "auto_summary": False, "model_recipient_changed": True}
 
     def _prepare_meeting_for_snapshot(self, db, raw_meeting, actor):
         m = self._hydrate_meeting_summary(db, raw_meeting)
@@ -2882,11 +2898,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 meeting["coordinator_state"] = "idle"
         return docs_staled
 
+    @staticmethod
+    def _auto_summary_enabled(meeting):
+        perms = meeting.get("permissions") or {}
+        flag = perms.get("auto_summary")
+        return bool(perms.get("model")) if flag is None else bool(flag and perms.get("model"))
+
     def _validate_permissions(self, value):
         require(not value.model or self.capabilities.get("model_enabled"), "请先在设置中配置并启用文字模型", 409)
         require(not value.search or self.capabilities.get("search_enabled"), "请先在设置中配置并启用搜索服务", 409)
         require(not value.search or value.model, "查证需要同时允许文字模型", 400)
         require(not value.auto_search or value.search, "自动检索需要同时允许搜索服务", 400)
+        require(not value.auto_summary or value.model, "会后自动纪要需要同时允许文字模型", 400)
 
     def _bind_model(self, db, meeting, value, require_recipient):
         if not value.model:
@@ -2988,12 +3011,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             if audio_digest:
                 self._check_audio_import(db, m["project_id"], audio_digest, target=m)
-            require(m.get("mode") != "demo" or not (value.model or value.search or value.auto_search),
+            require(m.get("mode") != "demo" or not (value.model or value.search or value.auto_search or value.auto_summary),
                     "内置演示不启用联网服务，请新建会议使用查证", 409)
             self._validate_permissions(value)
             previous = m.get("permissions") or {}
             valid_previous_format = has_consent_receipt(m)
-            m["permissions"] = {**value.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}
+            dumped = value.model_dump()
+            if dumped.get("auto_summary") is None:
+                dumped["auto_summary"] = bool(value.model)
+            prev_auto_summary = (
+                bool(previous.get("model"))
+                if previous.get("auto_summary") is None
+                else bool(previous.get("auto_summary"))
+            )
+            m["permissions"] = {**dumped, "updated_at": time.time(), "actor_id": principal["id"]}
             self._bind_model(db, m, value, require_recipient)
             self._bind_search(db, m, value, require_recipient)
             new_search = m["permissions"].get("search_recipient")
@@ -3005,7 +3036,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 not valid_previous_format or not value.model
                 or previous.get("model_recipient") != m["permissions"].get("model_recipient"))
             if previous.get("model") and previous.get("updated_at") and not changed:
-                if not changed_search and all(previous.get(key) == flag for key, flag in value.model_dump().items()):
+                if (
+                    not changed_search
+                    and prev_auto_summary == dumped["auto_summary"]
+                    and all(previous.get(key) == flag for key, flag in dumped.items() if key != "auto_summary")
+                ):
                     m["permissions"] = previous
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
@@ -4713,7 +4748,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if kind == 'verified_brief':
                 result = validate_result(details)
                 by_id = {source['id']: source for source in result['sources']}
-                p['verified_brief'] = {'text': result['brief']['short_answer'], 'caveat': result['brief']['caveat'],
+                p['verified_brief'] = {'text': result['brief']['short_answer'], 'caveat': result['brief'].get('caveat', ''),
                     'sources': [{'url': by_id[c['source_id']]['url'], 'title': by_id[c['source_id']]['title'],
                                  'quote': c['quote']} for c in result['claims'][:2]]}
                 self._event(db, m, 'research.brief_ready', {'question_id': q['id'], 'version': q['version']})
@@ -6659,7 +6694,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return False
         if not distinct_utterances(segments):
             return False
-        if not self._summary_allowed(db, m):
+        if not (self._auto_summary_enabled(m) and self._summary_allowed(db, m)):
             return False
         self._queue_claim_audit(db, m, fingerprint, trigger="auto")
         return True

@@ -133,10 +133,14 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
   const editable = Boolean(isOwner && settings?.editable)
   const model = settings?.model
   const search = settings?.search
-  const modelEnabledNow = onboarding ? settings?.capabilities?.model_enabled ??
-    (model?.enabled && (model.api_key_configured || isLoopback(checkedAddress(model.base_url || '')))) : model?.enabled
-  const searchEnabledNow = onboarding ? settings?.capabilities?.search_enabled ??
-    (search?.enabled && (search.effective_key_configured ?? search.api_key_configured)) : search?.enabled
+  const modelEnabledNow = Boolean(
+    settings?.capabilities?.model_enabled ??
+      (model?.enabled && (model.api_key_configured || isLoopback(checkedAddress(model.base_url || '')))),
+  )
+  const searchEnabledNow = Boolean(
+    settings?.capabilities?.search_enabled ??
+      (search?.enabled && (search.effective_key_configured ?? search.api_key_configured)),
+  )
   const profiles = new Map<string, ModelProfileOption>()
   const saved = settings?.model_profiles ?? []
   const compatible = model?.provider === 'openai_compatible' ? [model, ...saved] : saved
@@ -452,7 +456,7 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
                 : 'bg-[var(--panel)] text-[var(--muted)]'
             }`}
           >
-            {modelEnabledNow ? '已启用' : '未启用'}
+            {modelEnabledNow ? '已启用' : model?.enabled ? '待填密钥' : '未启用'}
           </span>
         </div>
 
@@ -595,17 +599,19 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
                 ({keyStatus})
               </span>
             </label>
-            <button
-              type="button"
-              disabled={!editable || !modelKeySaved || clearModelKey}
-              onClick={() => {
-                setClearModelKey(true)
-                setModelKey('')
-              }}
-              className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
-            >
-              清除已存密钥
-            </button>
+            {modelKeySaved && (
+              <button
+                type="button"
+                disabled={!editable || clearModelKey}
+                onClick={() => {
+                  setClearModelKey(true)
+                  setModelKey('')
+                }}
+                className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
+              >
+                清除已存密钥
+              </button>
+            )}
           </div>
           <input
             id="service-model-key"
@@ -777,7 +783,7 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
                 : 'bg-[var(--panel)] text-[var(--muted)]'
             }`}
           >
-            {searchEnabledNow ? '已启用' : '未启用'}
+            {searchEnabledNow ? '已启用' : search?.enabled ? '待填密钥' : '未启用'}
           </span>
         </div>
 
@@ -882,18 +888,20 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
                   ({clearSearchKey ? '将清除' : searchKey.trim() ? '已填入，待保存' : searchKeySaved ? '已保存' : '未配置'})
                 </span>
               </label>
-              <button
-                type="button"
-                disabled={!editable || !searchKeySaved || clearSearchKey}
-                onClick={() => {
-                  setClearSearchKey(true)
-                  setSearchKey('')
-                  resetSearchTest()
-                }}
-                className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
-              >
-                清除已存密钥
-              </button>
+              {searchKeySaved && (
+                <button
+                  type="button"
+                  disabled={!editable || clearSearchKey}
+                  onClick={() => {
+                    setClearSearchKey(true)
+                    setSearchKey('')
+                    resetSearchTest()
+                  }}
+                  className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
+                >
+                  清除已存密钥
+                </button>
+              )}
             </div>
             <input
               id="service-search-key"

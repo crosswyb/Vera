@@ -688,6 +688,27 @@ function feishuPendingForQuestion(
   }
 }
 
+function isHighValueInferred(
+  state: string,
+  answer: QuestionResultPayload | null,
+  shortAnswer: string | undefined,
+): boolean {
+  if (!answer) return false
+  if (state === 'completed') {
+    return (
+      hasNonBlankText(shortAnswer) &&
+      (answer.evidence_status === 'supported' || answer.evidence_status === 'mixed')
+    )
+  }
+  if (state === 'insufficient') {
+    return (
+      hasNonBlankText(shortAnswer) ||
+      Boolean(answer.uncertainty?.some((u) => hasNonBlankText(u)))
+    )
+  }
+  return false
+}
+
 function presentQuestionWithIndexes(
   ctx: ReadScope | undefined,
   q: QuestionRecord,
@@ -759,6 +780,7 @@ function presentQuestionWithIndexes(
   const state = pending ? 'outcome_unknown' : invalid && terminal ? 'needs_review' :
     (terminal && !answer) || LEGACY_DONE_STATES.has(q.state) ? 'outcome_unknown' : q.state
   const feishu = feishuPendingForQuestion(ctx, q)
+  const shortAnswer = answer?.brief?.short_answer ?? answer?.short_answer
   const canCollapse =
     sameMeeting &&
     !pending &&
@@ -770,6 +792,7 @@ function presentQuestionWithIndexes(
     q.manual_requested === false &&
     q.priority === 0 &&
     COLLAPSIBLE_STATES.has(state) &&
+    !isHighValueInferred(state, answer, shortAnswer) &&
     !q.feishu_review_required &&
     feishu.status === 'ok' &&
     !feishu.hasPendingJob
@@ -780,7 +803,7 @@ function presentQuestionWithIndexes(
     state,
     invalid,
     progress,
-    shortAnswer: answer?.brief?.short_answer ?? answer?.short_answer,
+    shortAnswer,
     evidenceStatus: q.state === 'insufficient' ? undefined : answer?.evidence_status,
     feishuPendingStatus: feishu.status,
     feishuPendingJobs: feishu.jobs,

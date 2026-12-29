@@ -25,7 +25,7 @@ from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
-    EditQuestion, MeetingControl, MeetingPermissions, MeetingPermissionsUpdate, NewMeeting, NewQuestion,
+    EditQuestion, MeetingControl, MeetingDefaultsUpdate, MeetingPermissions, MeetingPermissionsUpdate, NewMeeting, NewQuestion,
     QuestionAction, RecordingStart,
     RenameMeeting, SceneGateOverride, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
     SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
@@ -182,7 +182,9 @@ def register_workbench(app, store):
     def workbench_settings():
         settings_owner()
         with settings.lock:
-            return jsonify(**settings.public(), capabilities=settings.current.capabilities())
+            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            return jsonify(**settings.public(), meeting_defaults=defaults,
+                           capabilities={**settings.current.capabilities(), "meeting_defaults": defaults})
 
     @app.post("/live/v2/settings/speech/tests")
     def workbench_start_speech_test():
@@ -222,7 +224,14 @@ def register_workbench(app, store):
             candidate = speech_tests.save(settings.current, body(SpeechSettingsUpdate), g.member['id'])
             settings.commit(candidate)
             caps.update(candidate.capabilities())
-            return jsonify(**settings.public(), capabilities=candidate.capabilities())
+            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            return jsonify(**settings.public(), meeting_defaults=defaults,
+                           capabilities={**candidate.capabilities(), "meeting_defaults": defaults})
+
+    @app.put("/live/v2/settings/meeting-defaults")
+    def workbench_save_meeting_defaults():
+        settings_owner()
+        return jsonify(meeting_defaults=ask.save_meeting_defaults(g.member, body(MeetingDefaultsUpdate)))
 
     @app.put("/live/v2/settings/archive")
     def workbench_save_archive():
@@ -260,7 +269,9 @@ def register_workbench(app, store):
             else:
                 caps.update(candidate.capabilities())
             ask.sync_recipient()
-            return jsonify(**settings.public(), capabilities=dict(caps))
+            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            return jsonify(**settings.public(), meeting_defaults=defaults,
+                           capabilities={**dict(caps), "meeting_defaults": defaults})
 
     @app.post("/live/v2/settings/test/<kind>")
     def workbench_test_settings(kind):

@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ExternalLink,
   FileAudio2,
   MessageSquarePlus,
   Mic,
@@ -38,7 +39,7 @@ import type {
   SpeakerLocalProfile,
   TranscriptSegment,
 } from '../../lib/types'
-import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { formatShortClock, safeURL, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import { TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
 
 export interface TranscriptPaneProps {
@@ -294,10 +295,61 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     }
   }, [openSpeakerSegId, segments, speakerLocalView])
 
+  // Map segment_id -> attached current questions (deduplicated by (meeting_id, question_id))
+  const questionsBySegment = useMemo(() => {
+    const currentQuestions = selectCurrentQuestions(questions)
+    const map = new Map<string, QuestionRecord[]>()
+    for (const q of currentQuestions) {
+      const anchor = q.anchor_ref
+      if (
+        !anchor ||
+        q.meeting_id !== meeting.id ||
+        q.basis_stale ||
+        (anchor.meeting_id !== undefined && anchor.meeting_id !== meeting.id) ||
+        !Number.isSafeInteger(anchor.revision) ||
+        !anchor.revision ||
+        anchor.revision < 1 ||
+        !q.source_refs?.some(
+          (r) =>
+            r.segment_id === anchor.segment_id &&
+            r.revision === anchor.revision &&
+            (r.meeting_id === undefined || r.meeting_id === meeting.id),
+        )
+      ) {
+        continue
+      }
+      const list = map.get(anchor.segment_id) ?? []
+      list.push(q)
+      map.set(anchor.segment_id, list)
+    }
+    return map
+  }, [questions, meeting.id])
+
   const lastSegment = segments.length > 0 ? segments[segments.length - 1] : null
   const lastSegmentSig = lastSegment
     ? `${lastSegment.segment_id || lastSegment.id || ''}:${lastSegment.revision ?? 0}:${lastSegment.text.length}`
     : ''
+  const lastSegmentCardsSig = useMemo(() => {
+    if (
+      !lastSegment ||
+      lastSegment.meeting_id !== meeting.id ||
+      lastSegment.type !== 'transcript.final' ||
+      lastSegment.transcript_disputed
+    ) {
+      return ''
+    }
+    const segId = lastSegment.segment_id || lastSegment.id || ''
+    const attachedTail = (questionsBySegment.get(segId) ?? []).filter(
+      (q) => q.anchor_ref?.revision === lastSegment.revision,
+    )
+    if (attachedTail.length === 0) return ''
+    return attachedTail
+      .map((q) => {
+        const p = questionPresentation(evidenceContext, q)
+        return `${q.id}:${p.state}:${p.canCollapse ? 1 : 0}:${p.shortAnswer?.length ?? 0}`
+      })
+      .join('|')
+  }, [lastSegment, meeting.id, questionsBySegment, evidenceContext])
   const focusKey = focusedSegmentId ? `${focusedSegmentId}:${focusRequestSeq}` : null
 
   const activeLocateId = pendingLocateSegmentId || focusedSegmentId
@@ -390,11 +442,11 @@ export const TranscriptPane = React.memo(function TranscriptPane({
     return () => el.removeEventListener('vera-scroll-to-segment', onScrollToSegment)
   }, [])
 
-  // Auto-scroll when following latest
+  // Auto-scroll when following latest (including when a high-value card surfaces on the last turn)
   useEffect(() => {
     if (!followLatest || showingOlderPage || focusedSegmentId || pendingLocateSegmentId || openSpeakerSegIdRef.current || speakerFilterKey !== 'all') return
     virtual.scrollToEnd()
-  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, pendingLocateSegmentId, speakerFilterKey, virtual.scrollToEnd])
+  }, [segments.length, lastSegmentSig, lastSegmentCardsSig, followLatest, showingOlderPage, focusedSegmentId, pendingLocateSegmentId, speakerFilterKey, virtual.scrollToEnd])
 
   // Two-phase convergent locate for focusedSegmentId:
   // Phase 1 runs synchronously via one-shot locateIndex/locateKey in useVirtualWindow.
@@ -452,36 +504,6 @@ export const TranscriptPane = React.memo(function TranscriptPane({
       }
     }
   }, [focusKey, focusedSegmentId, segments, virtual.isVirtualized])
-
-  // Map segment_id -> attached current questions (deduplicated by (meeting_id, question_id))
-  const questionsBySegment = useMemo(() => {
-    const currentQuestions = selectCurrentQuestions(questions)
-    const map = new Map<string, QuestionRecord[]>()
-    for (const q of currentQuestions) {
-      const anchor = q.anchor_ref
-      if (
-        !anchor ||
-        q.meeting_id !== meeting.id ||
-        q.basis_stale ||
-        (anchor.meeting_id !== undefined && anchor.meeting_id !== meeting.id) ||
-        !Number.isSafeInteger(anchor.revision) ||
-        !anchor.revision ||
-        anchor.revision < 1 ||
-        !q.source_refs?.some(
-          (r) =>
-            r.segment_id === anchor.segment_id &&
-            r.revision === anchor.revision &&
-            (r.meeting_id === undefined || r.meeting_id === meeting.id),
-        )
-      ) {
-        continue
-      }
-      const list = map.get(anchor.segment_id) ?? []
-      list.push(q)
-      map.set(anchor.segment_id, list)
-    }
-    return map
-  }, [questions, meeting.id])
 
   const toggleSegmentCollapsed = (
     segId: string,
@@ -817,8 +839,6 @@ export const TranscriptPane = React.memo(function TranscriptPane({
                   }))
                   const visibleAttached = presented.filter((row) => !row.canCollapse)
                   const collapsedAttached = presented.filter((row) => row.canCollapse)
-                  const collapsedFailed = collapsedAttached.filter((row) => row.state === 'failed').length
-                  const collapsedNeedsQuery = collapsedAttached.filter((row) => row.state === 'needs_query').length
                   const autoTriggers = computeAutoExpandTriggers(
                     `${meeting.id}:${segId}`,
                     collapsedAttached,
@@ -833,46 +853,86 @@ export const TranscriptPane = React.memo(function TranscriptPane({
                   const segExpanded = manualExpanded || tempExpanded
 
                   const renderInlineCard = (row: PresentedQuestionRow) => {
-                    const { q, state, shortAnswer, feishuPendingJobs } = row
+                    const { q, state, shortAnswer, feishuPendingJobs, answer } = row
                     const active = selectedQuestionId === q.id
                     const hasFeishuUnknown = feishuPendingJobs.some((job) => job.state === 'unknown')
+                    const summaryLine =
+                      shortAnswer?.trim() ||
+                      answer?.uncertainty?.find((item) => typeof item === 'string' && item.trim())?.trim() ||
+                      ''
+                    const primaryHref =
+                      safeURL(answer?.original_evidence?.url)?.href ||
+                      answer?.sources?.map((s) => safeURL(s.url)?.href).find(Boolean)
+                    const primaryLabel = answer?.original_evidence?.label?.trim() || '原文'
+                    const showCompactState =
+                      state !== 'completed' || (isOwner && feishuPendingJobs.length > 0)
+
                     return (
-                      <button
+                      <div
                         key={`${q.meeting_id ?? ''}:${q.id}`}
-                        type="button"
+                        role="group"
+                        aria-label={q.title}
                         data-transcript-question-id={q.id}
+                        data-question-state={state}
                         onClick={() => onSelectQuestion(q.id)}
-                        className={`w-full text-left rounded-[10px] border p-3 transition-colors duration-150 cursor-pointer ${
+                        className={`w-full text-left rounded-[10px] border px-3 py-2.5 transition-colors duration-150 cursor-pointer ${
                           active
                             ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                            : 'border-[var(--line)] bg-[var(--panel)] hover:border-[var(--border)]'
+                            : 'border-[var(--line)] bg-[var(--panel)]/85 hover:border-[var(--border)]'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2 mb-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <QuestionStateBadge state={state} />
-                            {isOwner && feishuPendingJobs.length > 0 && (
-                              <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] whitespace-nowrap">
-                                {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
-                              </span>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            {showCompactState && (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <QuestionStateBadge state={state} />
+                                {isOwner && feishuPendingJobs.length > 0 && (
+                                  <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] whitespace-nowrap">
+                                    {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
+                              {q.title}
+                            </div>
+                            {summaryLine && (
+                              <p className="text-[12.5px] text-[var(--body-ink)] line-clamp-2 leading-relaxed">
+                                {summaryLine}
+                              </p>
                             )}
                           </div>
-                          <span className="text-[12px] text-[var(--accent-ink)]">
-                            {active ? '右侧已展开案卷' : '查看案卷 →'}
-                          </span>
+                          <div className="shrink-0 flex items-center gap-2 pt-0.5">
+                            {primaryHref && (
+                              <a
+                                href={primaryHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-ink)] hover:underline whitespace-nowrap"
+                              >
+                                <span>{primaryLabel}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onSelectQuestion(q.id)
+                              }}
+                              className="text-[12px] font-medium text-[var(--accent-ink)] hover:underline whitespace-nowrap cursor-pointer"
+                            >
+                              {active ? '已展开' : '看详情'}
+                            </button>
+                          </div>
                         </div>
-                        <div className="text-[13px] font-medium text-[var(--text)]">{q.title}</div>
-                        {shortAnswer && (
-                          <p className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-1">
-                            {shortAnswer}
-                          </p>
-                        )}
-                      </button>
+                      </div>
                     )
                   }
 
                   return (
-                    <div className="mt-3 space-y-2">
+                    <div className="mt-2.5 space-y-2">
                       {visibleAttached.map(renderInlineCard)}
                       {collapsedAttached.length > 0 && (
                         <div
@@ -893,21 +953,11 @@ export const TranscriptPane = React.memo(function TranscriptPane({
                                 <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                               )}
                               <span>
-                                系统推断查证{' '}
+                                后台处理记录{' '}
                                 <span className="mono-num tabular-nums">{collapsedAttached.length}</span>
                               </span>
-                              {collapsedFailed > 0 && (
-                                <span className="inline-flex items-center rounded-full border border-[var(--danger-line)] bg-[var(--danger-bg)] px-1.5 py-0.5 text-[11px] text-[var(--danger)] mono-num tabular-nums">
-                                  失败 {collapsedFailed}
-                                </span>
-                              )}
-                              {collapsedNeedsQuery > 0 && (
-                                <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-1.5 py-0.5 text-[11px] text-[var(--warning)] mono-num tabular-nums">
-                                  待填词 {collapsedNeedsQuery}
-                                </span>
-                              )}
                             </span>
-                            <span className="text-[11.5px] text-[var(--accent-ink)] shrink-0">
+                            <span className="text-[11.5px] text-[var(--muted)] shrink-0">
                               {segExpanded
                                 ? tempExpanded && !manualExpanded
                                   ? '已临时展开 · 收起'

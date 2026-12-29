@@ -99,13 +99,15 @@ describe('meeting preparation', () => {
     expect(app.request()).not.toHaveProperty('expectedSpeechProvider')
     app.answer('signal')
     await click('准备转写')
-    expect(button('选择智能功能')).toBeDisabled()
+    // Installed local engine no longer hard-blocks Step 2; sample probe remains optional on-demand
+    expect(button('选择智能功能')).toBeEnabled()
     await click('验证内置样本')
     expect(app.request()).toMatchObject({ speechPurpose: 'live', expectedSpeechProvider: 'apple_local' })
     app.answer('passed', '合成样本')
     await click('选择智能功能')
     await click('先用本地转写')
-    expect(button('前往开始会议')).toBeDisabled()
+    // Sufficient free disk space no longer hard-blocks Step 4; write check remains optional on-demand
+    expect(button('前往开始会议')).toBeEnabled()
     await click('测试写入并清理')
     await click('运行检查')
     expect(screen.queryByRole('button', { name: /导入录音/ })).toBeNull()
@@ -129,11 +131,12 @@ describe('meeting preparation', () => {
     expect(app.send.mock.calls.some(([m]) => m.action === 'startCapture')).toBe(false)
   })
 
-  it('requires explicit acknowledgment for silence and forgets proof after device changes', async () => {
+  it('keeps sound check non-blocking by default, requires explicit acknowledgment for detected silence, and forgets proof after device changes', async () => {
     const app = mount({ page: 'source', mode: 'both' })
+    // Untested tracks do not hard-block proceeding to transcription
+    expect(button('准备转写')).toBeEnabled()
     await click('试音 · 麦克风')
     app.answer('signal')
-    expect(button('明确改用单路')).toBeVisible()
     await click('试音 · 电脑声音')
     app.answer('silent')
     expect(button('先准备转写')).toBeVisible()
@@ -142,7 +145,8 @@ describe('meeting preparation', () => {
     })
     expect(button('准备转写')).toBeVisible()
     app.update({ inputDeviceID: 'two' })
-    expect(button('先准备转写')).toBeVisible()
+    // Device change clears old mic proof (reverts to untested/off) while silent system track still stays acknowledged
+    expect(screen.queryByText('有声音')).toBeNull()
     app.update({ microphonePermission: 'denied' })
     expect(screen.getByText('没有权限')).toBeVisible()
     expect(screen.getAllByRole('checkbox')).toHaveLength(1)
@@ -208,8 +212,9 @@ describe('meeting preparation', () => {
     await click('重新试音 · 电脑声音')
     app.answer('signal')
     expect(button('准备转写')).toBeEnabled()
+    expect(screen.getByText('有声音')).toBeVisible()
     app.update({ systemAudioGeneration: 1 })
-    expect(button('先准备转写')).toBeVisible()
+    expect(screen.queryByText('有声音')).toBeNull()
     expect(app.send.mock.calls.some(([m]) => m.action === 'cancelReadinessProbe')).toBe(false)
   })
 
@@ -285,9 +290,10 @@ describe('meeting preparation', () => {
     expect(app.api).not.toHaveBeenCalled()
   })
 
-  it('distinguishes a model from a verified sample, and only exports known vocabulary', () => {
+  it('treats installed local model as ready without forcing sample verification, and only exports known vocabulary', () => {
     const rows = checksFor('both', native, settings, data, {}, null, {}, false, false)
-    expect(rows.find((row) => row.id === 'speech')?.grade).toBe('block')
+    expect(rows.find((row) => row.id === 'speech')?.grade).toBe('pass')
+    expect(rows.find((row) => row.id === 'microphone')?.grade).toBe('off')
     expect(rows.find((row) => row.id === 'model')?.grade).toBe('off')
     expect(trackCheck('microphone', { ...native, microphonePermission: 'restricted' }).code).toBe('A01')
     expect(

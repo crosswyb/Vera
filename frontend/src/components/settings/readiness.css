@@ -5,8 +5,18 @@
   padding: 0 !important;
   gap: 0 !important;
 }
+.prep-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: calc(100dvh - 2rem);
+  min-height: 0;
+  overflow: hidden;
+  border-radius: inherit;
+}
 .prep-header,
 .prep-footer {
+  flex-shrink: 0;
   padding: 15px 25px;
 }
 .prep-header {
@@ -17,6 +27,7 @@
   border-top: 1px solid var(--line);
 }
 .prep-body {
+  flex: 1 1 auto;
   padding: 24px 28px 26px;
   min-height: 0;
   overflow-y: auto;

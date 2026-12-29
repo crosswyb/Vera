@@ -278,7 +278,7 @@ describe('P1-V1 & P2-03: MinutesWorkspace basis_stale decoupling and MinuteCard 
     )
     expect(await screen.findByText('周五前完成甲区合成联调验收。')).toBeVisible()
     expect(screen.getByText(/原文已变更/)).toBeVisible()
-    expect(screen.getByText(/转写或查证依据已更新；原有纪要仍可在下方查看/)).toBeVisible()
+    expect(screen.getByText(/转写或查证有新变化，当前纪要仍可直接编辑与导出/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '生成新版纪要' }))
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith('/live/v2/meetings/m-stale/minutes/runs', {

@@ -178,3 +178,13 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(self.client.put(URL + "/progress", headers=self.headers, json=PROGRESS).status_code, 200)
         self.open_app(VERA_FIRST_RUN_ENABLED="0", VERA_READINESS_ENABLED="0")
         self.assertEqual(self.probe().status_code, 403)
+
+    def test_saving_meeting_defaults_marks_workspace_configured(self):
+        self.assertTrue(self.check()["new_workspace"])
+        resp = self.client.put("/live/v2/settings/meeting-defaults", headers=self.headers, json={
+            "audio_source": "both", "model": False, "search": False, "auto_search": False, "auto_summary": False,
+        })
+        self.assertEqual(resp.status_code, 200, resp.json)
+        after = self.check()
+        self.assertTrue(after["has_configuration"])
+        self.assertFalse(after["new_workspace"])

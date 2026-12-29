@@ -7,6 +7,7 @@ export interface SpeechUploadScope {
   sources: string[]
   destination: string
   revision: number
+  leaseRevision: number
   requiresConsent: boolean
   customHotwords: string[]
   customHotwordCount: number
@@ -67,6 +68,13 @@ export function computeSpeechUploadScope(
         ? 'https://api.deepseek.com/v1/tools/asr'
         : speech?.providers?.[provider]?.base_url || '')
   const revision = typeof settings?.revision === 'number' ? settings.revision : 0
+  const scopedLease = speech?.lease_revisions?.[provider]?.[kind]
+  const leaseRevision =
+    typeof scopedLease === 'number'
+      ? scopedLease
+      : typeof speech?.revision === 'number'
+        ? speech.revision
+        : revision
   const normalizedSources = [...new Set(sources)].sort()
   const syncsCustomHotwords =
     provider === 'dashscope' &&
@@ -115,6 +123,7 @@ export function computeSpeechUploadScope(
     sources: normalizedSources,
     destination,
     revision,
+    leaseRevision,
     requiresConsent,
     customHotwords,
     customHotwordCount,
@@ -159,4 +168,14 @@ export function matchesAuthorizedSpeechScope(
     return false
   }
   return (speechAuth?.vocabulary_destination ?? '') === scope.hotwordDestination
+}
+
+export function isAuthorizedSpeechRevisionValid(
+  speechAuth: SpeechAuthorizationInfo | null | undefined,
+  scope: SpeechUploadScope,
+): boolean {
+  if (!scope.requiresConsent) return true
+  const grantedRev = speechAuth?.settings_revision
+  if (typeof grantedRev !== 'number' || !Number.isFinite(grantedRev)) return false
+  return grantedRev >= scope.leaseRevision && grantedRev <= scope.revision
 }

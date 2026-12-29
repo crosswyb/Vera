@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRightLeft,
+  ChevronDown,
+  ChevronUp,
   FileAudio2,
   Mic,
   Pencil,
@@ -11,7 +13,6 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import { GlassSlideToConfirm } from '../liquid-glass'
 import {
   GlassDialog,
   GlassDialogContent,
@@ -20,6 +21,7 @@ import {
 } from '../liquid-glass/glass-dialog'
 import type {
   AudioSourceKind,
+  MeetingDefaultsInfo,
   MeetingPermissions,
   ModelConsent,
   MeetingRecord,
@@ -170,6 +172,7 @@ function StartMeetingDialogInner({
   effectiveTheme = 'light',
   onOpenChange,
   settings,
+  meetingDefaults,
   recipient,
   searchRecipient,
   nativeAvailable,
@@ -183,6 +186,7 @@ function StartMeetingDialogInner({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
+  meetingDefaults?: MeetingDefaultsInfo | null
   recipient?: ModelConsent
   searchRecipient?: ModelConsent
   nativeAvailable: boolean
@@ -201,15 +205,49 @@ function StartMeetingDialogInner({
     searchRecipient?: string
     allowSearch: boolean
     allowResearch: boolean
+    autoSummary?: boolean
+    saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
   }) => Promise<void>
 }) {
+  const effectiveDefaults = meetingDefaults ?? settings?.meeting_defaults ?? null
+  const computeDefaultModel = () =>
+    Boolean(
+      effectiveDefaults?.configured &&
+        effectiveDefaults.model &&
+        !effectiveDefaults.model_recipient_changed &&
+        recipient?.recipient_id &&
+        effectiveDefaults.model_recipient === recipient.recipient_id,
+    )
+      ? recipient?.recipient_id
+      : undefined
+  const computeDefaultSearch = (modelOk: boolean) =>
+    modelOk &&
+    effectiveDefaults?.configured &&
+    effectiveDefaults.search &&
+    !effectiveDefaults.search_recipient_changed &&
+    searchRecipient?.recipient_id &&
+    effectiveDefaults.search_recipient === searchRecipient.recipient_id
+      ? searchRecipient?.recipient_id
+      : undefined
+
   const [title, setTitle] = useState('')
   const [scope, setScope] = useState<'real' | 'synthetic'>('real')
   const [speakerMode,setSpeakerMode]=useState<NewSpeakerMode>('off')
-  const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
-  const [approved, setApproved] = useState<string>()
-  const [approvedSearch, setApprovedSearch] = useState<string>()
+  const [audioSource, setAudioSource] = useState<AudioSourceKind>(
+    effectiveDefaults?.configured && effectiveDefaults.audio_source
+      ? effectiveDefaults.audio_source
+      : defaultAudioSource,
+  )
+  const [approved, setApproved] = useState<string | undefined>(() => computeDefaultModel())
+  const [approvedSearch, setApprovedSearch] = useState<string | undefined>(() =>
+    computeDefaultSearch(Boolean(computeDefaultModel())),
+  )
+  const [autoSummary, setAutoSummary] = useState<boolean>(() =>
+    Boolean(computeDefaultModel()) && (effectiveDefaults?.auto_summary ?? true),
+  )
+  const [saveAsDefault, setSaveAsDefault] = useState<boolean>(true)
+  const [adjustOpen, setAdjustOpen] = useState<boolean>(false)
   const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
   const allowResearch = Boolean(approved && approved === recipient?.recipient_id)
   const [uploadAgreed, setUploadAgreed] = useState(false)
@@ -223,6 +261,13 @@ function StartMeetingDialogInner({
   const needsConsent = scope === 'real' && speechScope.requiresConsent
   const unavailable = scope === 'real' && cloudSettingsMissing(settings, speechScope)
 
+  const recipientChangedNotice =
+    scope === 'real' &&
+    Boolean(
+      effectiveDefaults?.configured &&
+        (effectiveDefaults.model_recipient_changed || effectiveDefaults.search_recipient_changed),
+    )
+
   // Reset each consent draft before its controls become interactive. A passive
   // reset can run after the first click and undo a grant or a revocation.
   useLayoutEffect(() => {
@@ -232,34 +277,67 @@ function StartMeetingDialogInner({
       setTitle(
         `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
       )
-      setScope('real');setSpeakerMode('off')
-      setApproved(undefined)
-      setApprovedSearch(undefined)
+      setScope('real')
+      setSpeakerMode('off')
+      const nextAudioSource =
+        effectiveDefaults?.configured && effectiveDefaults.audio_source
+          ? effectiveDefaults.audio_source
+          : defaultAudioSource
+      setAudioSource(nextAudioSource)
+      const nextModel = computeDefaultModel()
+      const nextSearch = computeDefaultSearch(Boolean(nextModel))
+      setApproved(nextModel)
+      setApprovedSearch(nextSearch)
+      setAutoSummary(Boolean(nextModel) ? (effectiveDefaults?.auto_summary ?? true) : true)
+      setSaveAsDefault(true)
+      const needsFirstSetup = Boolean(!effectiveDefaults?.configured && recipient)
+      const needsReconfirm = Boolean(
+        effectiveDefaults?.configured &&
+          (effectiveDefaults.model_recipient_changed || effectiveDefaults.search_recipient_changed),
+      )
+      setAdjustOpen(needsFirstSetup || needsReconfirm)
       setUploadAgreed(false)
       setError('')
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   useLayoutEffect(() => {
-    setAudioSource(defaultAudioSource)
-  }, [defaultAudioSource])
+    if (!effectiveDefaults?.configured) {
+      setAudioSource(defaultAudioSource)
+    }
+  }, [defaultAudioSource, effectiveDefaults?.configured])
 
   useLayoutEffect(() => {
-    setApproved(undefined)
-    setApprovedSearch(undefined)
+    if (scope !== 'real') {
+      setApproved(undefined)
+      setApprovedSearch(undefined)
+      return
+    }
+    const nextModel = computeDefaultModel()
+    setApproved((prev) => (prev && prev === recipient?.recipient_id ? prev : nextModel))
+    if (!recipient?.recipient_id) {
+      setApprovedSearch(undefined)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recipient?.recipient_id])
 
   useLayoutEffect(() => {
-    setApprovedSearch(undefined)
+    if (scope !== 'real') {
+      setApprovedSearch(undefined)
+      return
+    }
+    const nextSearch = computeDefaultSearch(Boolean(approved && approved === recipient?.recipient_id))
+    setApprovedSearch((prev) => (prev && prev === searchRecipient?.recipient_id ? prev : nextSearch))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchRecipient?.recipient_id])
 
-  // Clear consent whenever speech destination or source changes
+  // Clear cloud audio upload consent only when speech scope or lease revision changes
   useLayoutEffect(() => {
     setUploadAgreed(false)
-  }, [speechScope.signature, speechScope.revision, inputVersion, scope])
+  }, [speechScope.signature, speechScope.leaseRevision, inputVersion, scope])
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const submitMeeting = async (localOnly: boolean) => {
     if (!title.trim() || busy || unavailable) return
     if (Array.from(title.trim()).length > 120 || /[\u0000-\u001f\u007f]/.test(title.trim())) {
       setError('会议名称需为 1～120 个字符，不能包含换行或控制字符。')
@@ -271,16 +349,21 @@ function StartMeetingDialogInner({
     }
     setBusy(true)
     setError('')
+    const useModel = !localOnly && allowResearch
+    const useSearch = !localOnly && allowResearch && allowSearch
+    const useAutoSummary = !localOnly && allowResearch && autoSummary
     try {
       await onCreate({
         title: title.trim(),
         dataScope: scope,
         ...(syntheticSpeaker && scope==='synthetic' && speakerMode!=='off'?{speakerMode}:{}),
         audioSource,
-        allowResearch,
-        modelRecipient: allowResearch ? approved : undefined,
-        searchRecipient: allowResearch && allowSearch ? approvedSearch : undefined,
-        allowSearch: allowResearch && allowSearch,
+        allowResearch: useModel,
+        modelRecipient: useModel ? approved : undefined,
+        searchRecipient: useSearch ? approvedSearch : undefined,
+        allowSearch: useSearch,
+        autoSummary: useAutoSummary,
+        saveAsDefault: !localOnly && scope === 'real' && !created && saveAsDefault,
         speechScope: needsConsent ? speechScope : null,
       })
       onOpenChange(false)
@@ -290,6 +373,26 @@ function StartMeetingDialogInner({
       setBusy(false)
     }
   }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    await submitMeeting(false)
+  }
+
+  const speechModeLabel = speechScope.requiresConsent
+    ? `${SPEECH_PROVIDER_LABELS[speechScope.provider] || speechScope.provider} · 云端转写`
+    : `${SPEECH_PROVIDER_LABELS[speechScope.provider] || '本机识别'} · 本机转写`
+  const aiSummaryLine = allowResearch
+    ? [
+        '智能辅助已选择',
+        allowSearch ? '自动查证' : null,
+        autoSummary ? '会后纪要' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : recipient
+      ? '仅本机记录 · 本场不发送文字到云端'
+      : '纯本机记录 · 未启用文字模型'
 
   return (
     <GlassDialog open={open} onOpenChange={onOpenChange}>
@@ -304,10 +407,10 @@ function StartMeetingDialogInner({
           <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
-              title={created ? '会议已创建' : '开始一场会议'}
+              title={created ? '会议已创建' : '开始会议'}
               description={created
                 ? scope === 'synthetic' ? '可重试进入示例会议，无需再次授权。' : '可继续收听，取消后仍可从会议列表进入。'
-                : scope === 'synthetic' ? '不录音，可手动加入讨论。播放内置示例请保留两项授权关闭。' : '自动收音转写，同步识别待查证问题'}
+                : scope === 'synthetic' ? '不录音，可手动加入讨论。播放内置示例请保留两项授权关闭。' : '按常用模式一键开会，随时可调整本场设置'}
               onClose={() => onOpenChange(false)}
             />
 
@@ -326,52 +429,49 @@ function StartMeetingDialogInner({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="meeting-scope" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
-                    会议类型
-                  </label>
-                  <select
-                    id="meeting-scope"
-                    disabled={created}
-                    value={scope}
-                    onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setSpeakerMode('off');setScope(e.target.value as 'real' | 'synthetic') }}
-                    className="mac-select w-full"
-                  >
-                    <option value="real">正式会议</option>
-                    <option value="synthetic">示例体验 · 无需录音</option>
-                  </select>
-                </div>
-                {scope === 'real' && (
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="meeting-audio-source"
-                      className="block text-[12.5px] font-medium text-[var(--body-ink)]"
-                    >
-                      收听音源
-                    </label>
-                    <select
-                      id="meeting-audio-source"
-                      value={audioSource}
-                      onChange={(e) => setAudioSource(e.target.value as AudioSourceKind)}
-                      className="mac-select w-full"
-                    >
-                      <option value="system">电脑声音</option>
-                      <option value="microphone">麦克风</option>
-                      <option value="both">电脑声音＋麦克风</option>
-                    </select>
+              {/* Minimal default summary card */}
+              {scope === 'real' && (
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-3 flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5">
+                      {!speechScope.requiresConsent && (
+                        <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)] shrink-0" strokeWidth={1.8} />
+                      )}
+                      <span className="truncate">
+                        {SPEECH_SOURCE_LABELS[audioSource] || audioSource} · {speechModeLabel}
+                      </span>
+                    </div>
+                    <div className="text-[12px] text-[var(--muted)]">{aiSummaryLine}</div>
+                    {!speechScope.requiresConsent &&
+                      nativeAvailable &&
+                      ((speechScope.provider === 'qwen_local' &&
+                        nativeState?.qwenModel?.status &&
+                        nativeState.qwenModel.status !== 'installed') ||
+                        (speechScope.provider !== 'qwen_local' && nativeState?.modelState === 'downloadable')) && (
+                        <div className="text-[11.5px] text-[var(--warning)]">
+                          {speechScope.provider === 'qwen_local'
+                            ? '实时转写已选 Qwen3-ASR，创建会议后可前往设置下载或导入模型。'
+                            : '实时转写需要 Apple 中文识别模型，创建会议后可前往设置安装。'}
+                        </div>
+                      )}
                   </div>
-                )}
-              </div>
+                  <button
+                    type="button"
+                    aria-expanded={adjustOpen}
+                    onClick={() => setAdjustOpen((v) => !v)}
+                    className="mac-btn-ghost !h-7 !px-2 text-[12px] shrink-0"
+                  >
+                    <span>{adjustOpen ? '收起' : '调整'}</span>
+                    {adjustOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              )}
 
-              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset disabled={created} className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
-                <label>声音用途 <select className="mac-select" value={speakerMode} onChange={e=>setSpeakerMode(e.target.value as NewSpeakerMode)}>
-                  <option value="off">关闭，不读声音库</option><option value="groups">仅本场匿名分组</option><option value="live">本场分组，并允许实时比对</option>
-                </select></label>
-                <p className="text-xs text-[var(--muted)]">{speakerMode==='live'?'仅同意未来 '+liveMinutes+' 分钟内，在本场对内置数字输入比对另行授权给本场的样本。建议须人工确认，不授权会后归档比对。':speakerMode==='groups'?'只分组，不查声音库，不自动认人。':'不会创建本场发言人授权。'} 不使用真实麦克风。</p>
-              </fieldset>}
+              {/* Cloud audio upload consent is ALWAYS explicit & top-level */}
               {scope === 'real' &&
-                (unavailable ? <SpeechSettingsUnavailable /> : speechScope.requiresConsent ? (
+                (unavailable ? (
+                  <SpeechSettingsUnavailable />
+                ) : speechScope.requiresConsent ? (
                   <CloudUploadConsentBox
                     speechScope={speechScope}
                     checkboxId="meeting-upload-agree"
@@ -380,47 +480,119 @@ function StartMeetingDialogInner({
                     onChange={setUploadAgreed}
                     checkboxLabel="同意上传上述音源进行实时转写"
                   />
-                ) : (
-                  <div className="rounded-[12px] border border-[var(--border)] bg-[var(--panel)] px-3.5 py-2.5 flex items-center gap-2.5 text-[13px] text-[var(--body-ink)]">
-                    <ShieldCheck className="w-4 h-4 text-[var(--success)] shrink-0" strokeWidth={1.75} />
-                    <span>
-                      {speechScope.provider === 'qwen_local'
-                        ? nativeAvailable &&
-                          nativeState?.qwenModel?.status &&
-                          nativeState.qwenModel.status !== 'installed'
-                          ? '实时转写已选 Qwen3-ASR，创建会议后可前往设置下载或导入模型。'
-                          : '当前使用 Qwen3-ASR，音频全程在本机离线处理，不上传外部服务。'
-                        : nativeAvailable && nativeState?.modelState === 'downloadable'
-                          ? '实时转写需要 Apple 中文识别模型，创建会议后可前往设置安装。'
-                          : '当前使用 Apple 中文识别，音频仅在本机处理，不上传外部服务。'}
-                    </span>
-                  </div>
-                ))}
+                ) : null)}
 
               {scope === 'real' && !created && readinessAction?.(audioSource)}
-              <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={allowResearch}
-                  disabled={created || !recipient}
-                  onChange={(e) => {
-                    setApproved(e.target.checked ? recipient?.recipient_id : undefined)
-                    if (!e.target.checked) setApprovedSearch(undefined)
-                  }}
-                  className="mac-checkbox"
-                />
-                <span>{scope === 'synthetic' ? '允许将手工输入的讨论发送到文字模型，识别问题并在会后生成纪要' : '允许本场转写发送到文字模型，查证并会后自动生成纪要'}</span>
-              </label>
-              <div className="space-y-3.5">
-                <ModelDestination recipient={recipient} />
-                <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
-                  <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
-                    disabled={created || !allowResearch || !searchRecipient}
-                    onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
-                  <span>允许向搜索服务发送公开检索词，本场由模型拟词并自动查证</span>
-                </label>
-                <SearchDestination recipient={searchRecipient} />
-              </div>
+
+              {(adjustOpen || scope === 'synthetic') && (
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-3.5 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label htmlFor="meeting-scope" className="block text-[12px] font-medium text-[var(--body-ink)]">
+                        会议类型
+                      </label>
+                      <select
+                        id="meeting-scope"
+                        disabled={created}
+                        value={scope}
+                        onChange={(e) => {
+                          setApproved(undefined)
+                          setApprovedSearch(undefined)
+                          setSpeakerMode('off')
+                          setScope(e.target.value as 'real' | 'synthetic')
+                        }}
+                        className="mac-select w-full"
+                      >
+                        <option value="real">正式会议</option>
+                        <option value="synthetic">示例体验 · 无需录音</option>
+                      </select>
+                    </div>
+                    {scope === 'real' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="meeting-audio-source"
+                          className="block text-[12px] font-medium text-[var(--body-ink)]"
+                        >
+                          收听音源
+                        </label>
+                        <select
+                          id="meeting-audio-source"
+                          value={audioSource}
+                          onChange={(e) => setAudioSource(e.target.value as AudioSourceKind)}
+                          className="mac-select w-full"
+                        >
+                          <option value="system">电脑声音</option>
+                          <option value="microphone">麦克风</option>
+                          <option value="both">电脑声音＋麦克风</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset disabled={created} className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
+                    <label>声音用途 <select className="mac-select" value={speakerMode} onChange={e=>setSpeakerMode(e.target.value as NewSpeakerMode)}>
+                      <option value="off">关闭，不读声音库</option><option value="groups">仅本场匿名分组</option><option value="live">本场分组，并允许实时比对</option>
+                    </select></label>
+                    <p className="text-xs text-[var(--muted)]">{speakerMode==='live'?'仅同意未来 '+liveMinutes+' 分钟内，在本场对内置数字输入比对另行授权给本场的样本。建议须人工确认，不授权会后归档比对。':speakerMode==='groups'?'只分组，不查声音库，不自动认人。':'不会创建本场发言人授权。'} 不使用真实麦克风。</p>
+                  </fieldset>}
+
+                  {recipientChangedNotice && (
+                    <p className="text-[12px] text-[var(--warning)]">
+                      常用模式的模型或搜索服务商已变更，请核对接收方后重新勾选。
+                    </p>
+                  )}
+
+                  <div className="space-y-2.5">
+                    <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={allowResearch}
+                        disabled={created || !recipient}
+                        onChange={(e) => {
+                          setApproved(e.target.checked ? recipient?.recipient_id : undefined)
+                          if (!e.target.checked) setApprovedSearch(undefined)
+                        }}
+                        className="mac-checkbox"
+                      />
+                      <span>{scope === 'synthetic' ? '允许将手工输入的讨论发送到文字模型，识别问题并查证' : '允许本场转写发送到文字模型，识别问题并查证'}</span>
+                    </label>
+                    <ModelDestination recipient={recipient} />
+
+                    {scope === 'real' && (
+                      <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none pl-6">
+                        <input
+                          type="checkbox"
+                          className="mac-checkbox"
+                          checked={allowResearch && autoSummary}
+                          disabled={created || !allowResearch}
+                          onChange={(e) => setAutoSummary(e.target.checked)}
+                        />
+                        <span>会后自动生成纪要</span>
+                      </label>
+                    )}
+
+                    <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
+                      <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
+                        disabled={created || !allowResearch || !searchRecipient}
+                        onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
+                      <span>允许向搜索服务发送公开检索词，本场由模型拟词并自动查证</span>
+                    </label>
+                    <SearchDestination recipient={searchRecipient} />
+
+                    {scope === 'real' && !created && (
+                      <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          className="mac-checkbox"
+                          checked={saveAsDefault}
+                          onChange={(e) => setSaveAsDefault(e.target.checked)}
+                        />
+                        <span>记住为常用模式（下次直接沿用，不含云端音频上传）</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
@@ -429,22 +601,34 @@ function StartMeetingDialogInner({
               )}
             </fieldset>
 
-            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+            <div className="flex items-center justify-between gap-2.5 pt-3 border-t border-[var(--line)]">
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                className="mac-btn-secondary !px-4"
+                className="mac-btn-ghost !px-3"
               >
                 取消
               </button>
-              <button
-                type="submit"
-                disabled={busy || !title.trim() || unavailable || (needsConsent && !uploadAgreed)}
-                className="mac-btn-primary !px-4"
-              >
-                {busy ? (created ? '准备中…' : '创建中…') : scope === 'real' && nativeAvailable
-                  ? (created ? '开始收听' : '创建并开始收听') : (created ? '进入会议' : '创建会议')}
-              </button>
+              <div className="flex items-center gap-2">
+                {scope === 'real' && !created && allowResearch && (
+                  <button
+                    type="button"
+                    disabled={busy || !title.trim() || unavailable || (needsConsent && !uploadAgreed)}
+                    onClick={() => void submitMeeting(true)}
+                    className="mac-btn-secondary !px-3.5"
+                  >
+                    仅本机
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={busy || !title.trim() || unavailable || (needsConsent && !uploadAgreed)}
+                  className="mac-btn-primary !px-4"
+                >
+                  {busy ? (created ? '准备中…' : '创建中…') : scope === 'real' && nativeAvailable
+                    ? (created ? '开始收听' : '开始会议') : (created ? '进入会议' : '开始会议')}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -463,6 +647,7 @@ function ImportAudioDialogInner({
   effectiveTheme = 'light',
   onOpenChange,
   settings,
+  meetingDefaults,
   recipient,
   searchRecipient,
   initialPermissions,
@@ -480,6 +665,7 @@ function ImportAudioDialogInner({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
+  meetingDefaults?: MeetingDefaultsInfo | null
   recipient?: ModelConsent
   searchRecipient?: ModelConsent
   initialPermissions?: MeetingPermissions | null
@@ -499,31 +685,61 @@ function ImportAudioDialogInner({
     searchRecipient?: string
     allowModel: boolean
     allowSearch: boolean
+    autoSummary?: boolean
+    saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     retranscribeMeetingId?: string | null
   }) => Promise<void>
 }) {
   const isRetranscribe = Boolean(retranscribeMeetingId)
-  const priorApproved =
-    !isRetranscribe &&
-    initialPermissions?.model &&
-    !initialPermissions.model_recipient_changed &&
-    recipient?.recipient_id &&
-    initialPermissions.model_recipient === recipient.recipient_id
-      ? recipient.recipient_id
-      : undefined
-  const priorApprovedSearch =
-    priorApproved &&
-    initialPermissions?.search &&
-    searchRecipient?.recipient_id &&
-    initialPermissions.search_recipient === searchRecipient.recipient_id
-      ? searchRecipient.recipient_id
-      : undefined
+  const effectiveDefaults = meetingDefaults ?? settings?.meeting_defaults ?? null
+  const useSavedDefaults = !isRetranscribe && !initialPermissions && Boolean(effectiveDefaults?.configured)
+  const priorApproved = !isRetranscribe
+    ? initialPermissions
+      ? initialPermissions.model &&
+        !initialPermissions.model_recipient_changed &&
+        recipient?.recipient_id &&
+        initialPermissions.model_recipient === recipient.recipient_id
+        ? recipient.recipient_id
+        : undefined
+      : useSavedDefaults &&
+          effectiveDefaults?.model &&
+          !effectiveDefaults.model_recipient_changed &&
+          recipient?.recipient_id &&
+          effectiveDefaults.model_recipient === recipient.recipient_id
+        ? recipient.recipient_id
+        : undefined
+    : undefined
+  const priorApprovedSearch = priorApproved
+    ? initialPermissions
+      ? initialPermissions.search &&
+        !initialPermissions.search_recipient_changed &&
+        searchRecipient?.recipient_id &&
+        initialPermissions.search_recipient === searchRecipient.recipient_id
+        ? searchRecipient.recipient_id
+        : undefined
+      : useSavedDefaults &&
+          effectiveDefaults?.search &&
+          !effectiveDefaults.search_recipient_changed &&
+          searchRecipient?.recipient_id &&
+          effectiveDefaults.search_recipient === searchRecipient.recipient_id
+        ? searchRecipient.recipient_id
+        : undefined
+    : undefined
+  const priorAutoSummary = initialPermissions
+    ? initialPermissions.auto_summary ?? true
+    : useSavedDefaults
+      ? effectiveDefaults?.auto_summary ?? true
+      : true
+
   const [title, setTitle] = useState('')
   const [approved, setApproved] = useState<string | undefined>(priorApproved)
   const allowModel = Boolean(approved && approved === recipient?.recipient_id)
   const [approvedSearch, setApprovedSearch] = useState<string | undefined>(priorApprovedSearch)
   const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
+  const [autoSummary, setAutoSummary] = useState<boolean>(priorAutoSummary)
+  const [saveAsDefault, setSaveAsDefault] = useState<boolean>(true)
+  const [adjustOpen, setAdjustOpen] = useState<boolean>(false)
   const [approvedUpload, setApprovedUpload] = useState<string>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -582,7 +798,8 @@ function ImportAudioDialogInner({
     }
   }, [open, audioFile?.id, retranscribeMeetingTitle])
 
-  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature, speechScope.revision, inputVersion])
+  // Clear cloud audio upload consent only when audio file, speech scope, or lease revision changes
+  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature, speechScope.leaseRevision, inputVersion])
   const uploadAgreed = approvedUpload === uploadKey
   useLayoutEffect(() => {
     setApprovedUpload(undefined)
@@ -591,10 +808,22 @@ function ImportAudioDialogInner({
   useLayoutEffect(() => {
     setApproved(priorApproved)
     setApprovedSearch(priorApprovedSearch)
-  }, [open, priorApproved, recipient?.recipient_id, retranscribeMeetingId])
+    setAutoSummary(priorAutoSummary)
+    if (open && !isRetranscribe) {
+      const needsFirstSetup = Boolean(!initialPermissions && !effectiveDefaults?.configured && recipient)
+      const needsReconfirm = Boolean(
+        !initialPermissions &&
+          effectiveDefaults?.configured &&
+          (effectiveDefaults.model_recipient_changed || effectiveDefaults.search_recipient_changed),
+      )
+      setAdjustOpen(needsFirstSetup || needsReconfirm || Boolean(initialPermissions))
+      setSaveAsDefault(!initialPermissions)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, priorApproved, priorAutoSummary, recipient?.recipient_id, retranscribeMeetingId])
 
-  // Replacing the file clears new grants, but never restores a meeting
-  // permission that the user explicitly unchecked in this draft.
+  // Replacing the file clears new grants when no prior permission/default was active,
+  // but never restores a permission that the user explicitly unchecked in this draft.
   useLayoutEffect(() => {
     if (!priorApproved) setApproved(undefined)
     if (!priorApprovedSearch) setApprovedSearch(undefined)
@@ -611,8 +840,7 @@ function ImportAudioDialogInner({
     }
   }, [open])
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const submitImport = async (localOnly: boolean) => {
     if (!audioFile || busy || !chosenReady || !nativeAvailable || differentRecording) return
     if (!isRetranscribe && (!title.trim() || Array.from(title.trim()).length > 120 || /[\u0000-\u001f\u007f]/.test(title.trim()))) {
       setError('会议名称需为 1～120 个字符，不能包含换行或控制字符。')
@@ -624,15 +852,20 @@ function ImportAudioDialogInner({
     }
     setBusy(true)
     setError('')
+    const useModel = !localOnly && allowModel
+    const useSearch = !localOnly && allowModel && allowSearch
+    const useAutoSummary = !localOnly && allowModel && autoSummary
     try {
       await onImport({
         title: title.trim() || retranscribeMeetingTitle || audioFile.name,
         fileId: audioFile.id,
         audioDigest: audioFile.digest,
-        modelRecipient: allowModel ? approved : undefined,
-        searchRecipient: allowModel && allowSearch ? approvedSearch : undefined,
-        allowModel,
-        allowSearch: allowModel && allowSearch,
+        modelRecipient: useModel ? approved : undefined,
+        searchRecipient: useSearch ? approvedSearch : undefined,
+        allowModel: useModel,
+        allowSearch: useSearch,
+        autoSummary: useAutoSummary,
+        saveAsDefault: !localOnly && !isRetranscribe && !initialPermissions && saveAsDefault,
         speechScope: speechScope.requiresConsent ? speechScope : null,
         retranscribeMeetingId: retranscribeMeetingId ?? null,
       })
@@ -643,6 +876,19 @@ function ImportAudioDialogInner({
       setBusy(false)
     }
   }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    await submitImport(false)
+  }
+
+  const aiSummaryLine = allowModel
+    ? ['智能辅助已选择', allowSearch ? '自动查证' : null, autoSummary ? '会后纪要' : null]
+        .filter(Boolean)
+        .join(' · ')
+    : recipient
+      ? '仅本机转写 · 本场不发送文字到云端'
+      : '纯本机转写 · 未启用文字模型'
 
   return (
     <GlassDialog open={open} onOpenChange={onOpenChange}>
@@ -741,33 +987,81 @@ function ImportAudioDialogInner({
               )}
 
               {!busy && !isRetranscribe && readinessAction}
-              {!isRetranscribe && <div className="space-y-2.5 pt-0.5 text-[12.5px] text-[var(--body-ink)]">
-                <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={allowModel}
-                    disabled={busy || !recipient}
-                    onChange={(e) => {
-                      setApproved(e.target.checked ? recipient?.recipient_id : undefined)
-                      if (!e.target.checked) setApprovedSearch(undefined)
-                    }}
-                    className="mac-checkbox"
-                  />
-                  <span>允许本场转写发送到文字模型，识别待查证问题并自动生成纪要</span>
-                </label>
-                <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    disabled={busy || !allowModel || !searchRecipient}
-                    checked={allowModel && allowSearch}
-                    onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)}
-                    className="mac-checkbox"
-                  />
-                  <span>允许自动检索公开资料，本次由模型拟词并发送给搜索服务</span>
-                </label>
-                <ModelDestination recipient={recipient} />
-                <SearchDestination recipient={searchRecipient} />
-              </div>}
+
+              {!isRetranscribe && (
+                <>
+                  <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                    <span className="text-[12.5px] text-[var(--body-ink)] truncate">{aiSummaryLine}</span>
+                    <button
+                      type="button"
+                      aria-expanded={adjustOpen}
+                      onClick={() => setAdjustOpen((v) => !v)}
+                      className="mac-btn-ghost !h-7 !px-2 text-[12px] shrink-0"
+                    >
+                      <span>{adjustOpen ? '收起' : '调整'}</span>
+                      {adjustOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+
+                  {adjustOpen && (
+                    <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-3.5 space-y-2.5 text-[12.5px] text-[var(--body-ink)]">
+                      {!initialPermissions &&
+                        effectiveDefaults?.configured &&
+                        (effectiveDefaults.model_recipient_changed || effectiveDefaults.search_recipient_changed) && (
+                          <p className="text-[12px] text-[var(--warning)]">
+                            常用模式的模型或搜索服务商已变更，请核对接收方后重新勾选。
+                          </p>
+                        )}
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={allowModel}
+                          disabled={busy || !recipient}
+                          onChange={(e) => {
+                            setApproved(e.target.checked ? recipient?.recipient_id : undefined)
+                            if (!e.target.checked) setApprovedSearch(undefined)
+                          }}
+                          className="mac-checkbox"
+                        />
+                        <span>允许本场转写发送到文字模型，识别待查证问题并自动生成纪要</span>
+                      </label>
+                      <ModelDestination recipient={recipient} />
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none pl-6">
+                        <input
+                          type="checkbox"
+                          disabled={busy || !allowModel}
+                          checked={allowModel && autoSummary}
+                          onChange={(e) => setAutoSummary(e.target.checked)}
+                          className="mac-checkbox"
+                        />
+                        <span>转写完成后自动生成纪要</span>
+                      </label>
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={busy || !allowModel || !searchRecipient}
+                          checked={allowModel && allowSearch}
+                          onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)}
+                          className="mac-checkbox"
+                        />
+                        <span>允许自动检索公开资料，本次由模型拟词并发送给搜索服务</span>
+                      </label>
+                      <SearchDestination recipient={searchRecipient} />
+                      {!initialPermissions && (
+                        <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            className="mac-checkbox"
+                            checked={saveAsDefault}
+                            onChange={(e) => setSaveAsDefault(e.target.checked)}
+                          />
+                          <span>记住为常用模式（不含云端音频上传）</span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
 
               {busy && !isRetranscribe && (
                 <p role="status" className="text-[12.5px] text-[var(--muted)]">
@@ -781,29 +1075,49 @@ function ImportAudioDialogInner({
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+            <div className="flex items-center justify-between gap-2.5 pt-3 border-t border-[var(--line)]">
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                className="mac-btn-secondary !px-4"
+                className="mac-btn-ghost !px-3"
               >
                 取消
               </button>
-              <button
-                type="submit"
-                disabled={
-                  busy ||
-                  !audioFile ||
-                  (!isRetranscribe && !title.trim()) ||
-                  !nativeAvailable ||
-                  !chosenReady ||
-                  differentRecording ||
-                  (speechScope.requiresConsent && !uploadAgreed)
-                }
-                className="mac-btn-primary !px-4"
-              >
-                {busy ? '正在启动…' : isRetranscribe ? '开始重新转写' : '导入并转写'}
-              </button>
+              <div className="flex items-center gap-2">
+                {!isRetranscribe && allowModel && (
+                  <button
+                    type="button"
+                    disabled={
+                      busy ||
+                      !audioFile ||
+                      !title.trim() ||
+                      !nativeAvailable ||
+                      !chosenReady ||
+                      differentRecording ||
+                      (speechScope.requiresConsent && !uploadAgreed)
+                    }
+                    onClick={() => void submitImport(true)}
+                    className="mac-btn-secondary !px-3.5"
+                  >
+                    仅本机
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    !audioFile ||
+                    (!isRetranscribe && !title.trim()) ||
+                    !nativeAvailable ||
+                    !chosenReady ||
+                    differentRecording ||
+                    (speechScope.requiresConsent && !uploadAgreed)
+                  }
+                  className="mac-btn-primary !px-4"
+                >
+                  {busy ? '正在启动…' : isRetranscribe ? '开始重新转写' : '导入并转写'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -841,7 +1155,7 @@ function SpeechConsentDialogInner({
       setAgreed(false)
       setError('')
     }
-  }, [open, scope?.signature, scope?.revision])
+  }, [open, scope?.signature, scope?.leaseRevision])
 
   const handleConfirm = async () => {
     if (!agreed || busy) return
@@ -950,6 +1264,8 @@ function PermissionsDialogInner({
   const [approvedSearch, setApprovedSearch] = useState(priorSearch)
   const search = Boolean(approvedSearch && approvedSearch === searchToken)
   const [autoSearch, setAutoSearch] = useState(Boolean(priorSearch && initial.auto_search))
+  const [autoSummary, setAutoSummary] = useState(initial.auto_summary ?? true)
+  const [autoSummaryTouched, setAutoSummaryTouched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
@@ -959,18 +1275,27 @@ function PermissionsDialogInner({
       setApproved(prior)
       setApprovedSearch(priorSearch)
       setAutoSearch(Boolean(priorSearch && initial.auto_search))
+      setAutoSummary(initial.auto_summary ?? true)
+      setAutoSummaryTouched(false)
       setError('')
     }
-  }, [open, token, prior, searchToken, priorSearch, initial.auto_search])
+  }, [open, token, prior, searchToken, priorSearch, initial.auto_search, initial.auto_summary])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setBusy(true)
     setError('')
     try {
-      await onSave({ model, model_recipient: model ? approved : undefined,
-        search: model && search, search_recipient: model && search ? approvedSearch : undefined,
-        auto_search: model && search && autoSearch })
+      await onSave({
+        model,
+        model_recipient: model ? approved : undefined,
+        search: model && search,
+        search_recipient: model && search ? approvedSearch : undefined,
+        auto_search: model && search && autoSearch,
+        ...(autoSummaryTouched || initial.auto_summary !== undefined
+          ? { auto_summary: model && autoSummary }
+          : {}),
+      })
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存授权失败')
@@ -1013,6 +1338,19 @@ function PermissionsDialogInner({
               </label>
               <ModelDestination recipient={recipient} />
               {initial.model_recipient_changed && <p className="text-xs text-[var(--warning)]">原授权不适用于当前接收方，请核对后重新勾选。</p>}
+              <label className="flex items-center gap-2.5 cursor-pointer select-none pl-6">
+                <input
+                  type="checkbox"
+                  disabled={!model}
+                  checked={model && autoSummary}
+                  onChange={(e) => {
+                    setAutoSummary(e.target.checked)
+                    setAutoSummaryTouched(true)
+                  }}
+                  className="mac-checkbox"
+                />
+                <span>会议结束后自动整理纪要</span>
+              </label>
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1058,7 +1396,7 @@ function PermissionsDialogInner({
   )
 }
 
-/* 5. End Meeting Dialog (with Liquid Glass Slide-to-Confirm) */
+/* 5. End Meeting Dialog */
 export function PermissionsDialog(props: React.ComponentProps<typeof PermissionsDialogInner>) {
   return props.open ? <PermissionsDialogInner {...props} /> : null
 }
@@ -1117,28 +1455,24 @@ function EndMeetingDialogInner({
               onClose={() => onOpenChange(false)}
             />
 
-            <div className="vera-slide-end pt-1 space-y-2.5">
-              <GlassSlideToConfirm
-                size="sm"
-                shimmer={false}
-                fillClassName="bg-[#d93829] text-white"
-                pendingLabel="正在封存会议…"
-                successLabel="会议已结束"
-                onConfirm={handleConfirm}
-                className="w-full"
-              >
-                滑动结束本场会议
-              </GlassSlideToConfirm>
-              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
-            </div>
+            {error && <p role="alert" className="text-[12.5px] text-[var(--danger)]">{error}</p>}
 
-            <div className="flex items-center justify-end pt-2.5 border-t border-[var(--line)]">
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => onOpenChange(false)}
                 className="mac-btn-secondary !px-4"
               >
                 继续会议
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirm()}
+                className="mac-btn-danger !px-4"
+              >
+                {busy ? '正在封存…' : '确认结束会议'}
               </button>
             </div>
           </div>

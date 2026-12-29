@@ -291,8 +291,13 @@ it.each([
   expect(Boolean(screen.queryByText('尚未核对的原答'))).toBe(confirmed)
   expect(Boolean(screen.queryByText('修改与操作'))).toBe(confirmed)
   const panel = document.getElementById('results-panel')
-  expect(panel).not.toHaveTextContent('原始内部细节')
-  if (status !== 404) expect(panel).toHaveTextContent(confirmed ? '未提交' : '未确认')
+  expect(document.body).not.toHaveTextContent('原始内部细节')
+  if (status === 404) {
+    expect(panel).toBeNull()
+  } else {
+    expect(panel).not.toHaveTextContent('原始内部细节')
+    expect(panel).toHaveTextContent(confirmed ? '未提交' : '未确认')
+  }
   expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(1)
 })
 

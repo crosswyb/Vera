@@ -961,3 +961,66 @@ class SpeechSessionTest(unittest.TestCase):
         self.assertEqual(gaps_by_epoch['sleep-r1']['recording_state'], 'partial')
         self.assertEqual(gaps_by_epoch['sleep-r2']['epoch_state'], 'no_audio')
         self.assertEqual(gaps_by_epoch['sleep-r2']['recording_state'], 'missing')
+
+    def test_unrelated_caf_and_model_saves_preserve_cloud_and_local_speech_restart_including_concurrent_hotword_sync(self):
+        from live.provider_settings import ProviderSettings
+
+        settings = self.wb.provider_settings
+        settings.commit(settings.current.model_copy(update={
+            'revision': settings.current.revision + 1,
+            'speech': settings.current.speech.model_copy(update={'custom_hotwords': ('合成云杉',)}),
+        }))
+        self.assertEqual(self.authorize(source_revision=0).status_code, 200)
+        self.assertEqual(self.client.post(self.url('recordings', internal=True), headers=self.native_headers, json={
+            'provider': 'dashscope', 'recording_id': 'run-1', 'sources': ['system'],
+            'settings_revision': settings.current.revision, 'source_revision': 0,
+        }).status_code, 200)
+        self.confirm_recording('system', epoch='run-1')
+        self.assertEqual(self.seal(epoch='run-1').get_json()['state'], 'complete')
+
+        # Save unrelated CAF archive setting and model timeout setting.
+        caf_resp = self.client.put('/live/v2/settings/archive', headers=self.owner_headers, json={
+            'revision': settings.current.revision, 'keep_original_caf': True,
+        })
+        self.assertEqual(caf_resp.status_code, 200, caf_resp.get_json())
+        model_draft = settings.current.model_dump()
+        model_draft['model']['api_key'] = None
+        model_draft['search']['api_key'] = None
+        model_draft['model']['timeout_seconds'] = 240
+        save_resp = self.client.put('/live/v2/settings', headers=self.owner_headers, json=model_draft)
+        self.assertEqual(save_resp.status_code, 200, save_resp.get_json())
+        self.assertEqual(save_resp.get_json()['speech']['lease_revisions']['dashscope']['live'], 2)
+        self.assertEqual(settings.current.revision, 4)
+
+        # Simulate process restart with persisted .speech-state.json; restart capture without re-authorizing.
+        reopened = ProviderSettings(settings.path)
+        self.assertEqual(reopened.speech_lease_revisions[('dashscope', 'live')], 2)
+        self.wb.provider_settings = reopened
+        self.assertEqual(self.client.post(self.url('recordings', internal=True), headers=self.native_headers, json={
+            'provider': 'dashscope', 'recording_id': 'run-2', 'sources': ['system'],
+            'settings_revision': reopened.current.revision, 'source_revision': 0,
+        }).status_code, 200)
+
+        # Concurrent CAF flip while DashScope hotword sync runs outside locks must not 409 speech_session.
+        def sync_with_concurrent_caf(_base, _key, _model, _terms):
+            reopened.commit(reopened.current.model_copy(update={
+                'revision': reopened.current.revision + 1, 'keep_original_caf': False,
+            }))
+            return 'vocab-synthetic-1'
+
+        with patch.object(self.wb._get_vocab_sync(), 'sync', side_effect=sync_with_concurrent_caf):
+            sess = self.session(epoch='run-2')
+        self.assertEqual(sess.status_code, 200, sess.get_json())
+        self.assertEqual(sess.get_json()['vocabulary_id'], 'vocab-synthetic-1')
+        self.confirm_recording('system', epoch='run-2', seq=2)
+        self.assertEqual(self.seal(epoch='run-2').get_json()['state'], 'complete')
+
+        # Simulate N-1 rollback advancing providers.json revision on disk without .speech-state.json update.
+        raw_disk = json.loads(reopened.path.read_text(encoding='utf-8'))
+        raw_disk['revision'] = reopened.current.revision + 1
+        reopened.path.write_text(json.dumps(raw_disk), encoding='utf-8')
+        self.wb.provider_settings = ProviderSettings(reopened.path)
+        self.assertEqual(self.client.post(self.url('recordings', internal=True), headers=self.native_headers, json={
+            'provider': 'dashscope', 'recording_id': 'run-3', 'sources': ['system'],
+            'settings_revision': self.wb.provider_settings.current.revision, 'source_revision': 0,
+        }).status_code, 409)
