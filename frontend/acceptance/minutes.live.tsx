@@ -152,8 +152,20 @@ it('keeps a single document series from private vault connection through a manua
     const status = () => rpc({ path: base + '/exports' })
     const document = () => rpc({ path: base + '/minutes?section=focus' })
     const localCopy = () => rpc({ path: base + '/files/summary' })
-    function preview() {
-      const content = screen.getByRole('dialog').querySelector('pre')?.textContent
+    function preview(expected: string) {
+      const sheet = screen.getByRole('dialog')
+      const raw = sheet.querySelector('pre')
+      expect(raw).toBeInTheDocument()
+      expect(raw).not.toBeVisible()
+      expect(sheet.querySelector('article')).toBeVisible()
+      expect(sheet.querySelector('article')).toHaveTextContent(expected)
+      expect(sheet.querySelector('article')).not.toHaveTextContent(/vera_id:|vera_writer:|vera:\/\//)
+      const details = sheet.querySelector('details')!
+      expect(details.open).toBe(false)
+      fireEvent.click(details.querySelector('summary')!)
+      expect(raw).toBeVisible()
+      const content = raw!.textContent
+      fireEvent.click(details.querySelector('summary')!)
       expect(content).toBeTruthy()
       return content!
     }
@@ -165,6 +177,7 @@ it('keeps a single document series from private vault connection through a manua
     expect((await document()).draft).toMatchObject({ markdown: original, manual: false, revision: 1 })
     await click('存入 Obsidian')
     expect(button('选择 Obsidian 笔记库…')).toBeVisible()
+    expect(screen.getByRole('dialog').querySelectorAll('h1,h2,h3')).toHaveLength(1)
 
     // Simulate a native selection of the fixture's sole temporary directory, not write consent.
     const { vault } = await rpc({ fixture: 'select-private-vault' })
@@ -175,7 +188,7 @@ it('keeps a single document series from private vault connection through a manua
     fireEvent.click(screen.getByLabelText(/我确认这是本机私人库/))
     expect(exports).toHaveLength(0)
     await click('连接并预览')
-    const firstPreview = preview()
+    const firstPreview = preview('周五提交报告。')
     expect(firstPreview).toContain(original)
     expect(firstPreview).toContain('自动整理，未经逐条核对')
     expect(exports).toEqual([{ vault_id: vault.id, mode: 'preview', kinds: ['minutes'], draft_revision: 1 }])
@@ -221,7 +234,7 @@ it('keeps a single document series from private vault connection through a manua
     expect((await status()).documents).toMatchObject([{ id: first.id, state: 'outdated' }])
 
     await click('更新笔记')
-    const secondPreview = preview()
+    const secondPreview = preview('下周一提交报告。')
     expect(secondPreview).toContain(revised)
     expect(secondPreview).not.toContain('周五提交报告。')
     expect(secondPreview).toContain('本机修订稿')

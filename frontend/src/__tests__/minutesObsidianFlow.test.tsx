@@ -632,7 +632,9 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
           const state = publishing ? 'written' : scenario === 'unchanged' ? 'unchanged' : 'preview'
           const item = {
             kind: 'minutes', state, path: '专用目录/合成纪要.md', source_revision: 9,
-            content: scenario === 'legacy-marker' ? '# 纪要\n> 上版有库内编辑，保留在原页，未自动合入。\n正文' : '修订后的纪要',
+            content: scenario === 'clean'
+              ? '---\nvera_id: "synthetic"\n---\n\n# 合成周会 · 会议纪要\n\n> 本页记录发布时的内容与分工。\n> 本机修订稿。\n> 转写或录音存在缺口，仅涵盖已保存的发言。\n\n进度 &#60; 50%，改期需确认。\n'
+              : scenario === 'legacy-marker' ? '# 纪要\n> 上版有库内编辑，保留在原页，未自动合入。\n正文' : '修订后的纪要',
             ...(scenario === 'edited' ? { edited: true, previous_path: '专用目录/原稿.md' } : {}),
           }
           if (scenario === 'partial' && publishing) return {
@@ -659,7 +661,14 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
         }
         const sheet = within(screen.getByRole('dialog'))
         expect(sheet.getByText(/合成库 \/ 专用目录/)).toBeVisible()
-        if (scenario === 'clean') expect(sheet.getByText('合成转写')).toBeVisible()
+        if (scenario === 'clean') {
+          expect(sheet.getByText('合成转写')).toBeVisible()
+          expect(sheet.getByText(/包含完整定稿转写/)).toBeVisible()
+          expect(sheet.getByRole('article', { name: '将存入的纪要正文' })).toHaveTextContent('进度 < 50%，改期需确认。')
+          expect(sheet.getByText(/^本机修订稿。转写或录音存在缺口/)).toBeVisible()
+          expect(sheet.getByText(/vera_id:/)).not.toBeVisible()
+        }
+        if (scenario === 'legacy-marker') expect(sheet.getByText(/上版有库内编辑/)).toBeVisible()
         const edited = scenario === 'edited' || scenario === 'legacy-marker'
         if (edited) expect(sheet.getByText(/保留库内手改/)).toBeVisible()
         if (scenario === 'edited') expect(sheet.getByText(/专用目录\/原稿.md/)).toBeVisible()

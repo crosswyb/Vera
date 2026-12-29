@@ -207,7 +207,8 @@ export function MinutesDraft({
         </> : <>
           {draft && !readOnly && <button className={button} disabled={busy || draft.stale} onClick={() => start(draft.markdown)}>编辑</button>}
           {native && !readOnly && <MinutesExport key={JSON.stringify([base, !!draft, revision])} api={api} base={base}
-            revision={revision} draft={!!draft} disabled={busy || exportDisabled || !!draft?.stale} onHint={setHint} />}
+            revision={revision} draft={!!draft} disabled={busy || exportDisabled || !!draft?.stale}
+            renderBody={value => <Body value={value} />} onHint={setHint} />}
           {menu}
         </>}
       </div>

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { message, type Vault, type VaultDocument, type VaultIndex } from '../../lib/vaultTypes'
 import { postNative } from '../../lib/nativeBridge'
 import { VaultSettings } from '../settings/VaultSettings'
@@ -29,6 +29,7 @@ interface Props {
   revision: number
   draft: boolean
   disabled: boolean
+  renderBody: (markdown: string) => ReactNode
   onHint: (text: string) => void
 }
 
@@ -57,9 +58,42 @@ function targetHint(target: Target | undefined, revision: number, draft: boolean
   return ''
 }
 
+// Read the sealed file, including its warnings. Unknown or older layouts
+// fall back to the original preview and never borrow text from the editor.
+function filePreview(item: ExportItem, renderBody?: Props['renderBody']) {
+  const source = item.content
+  const raw = source && <pre className="max-h-[35vh] overflow-auto vera-scroll whitespace-pre-wrap break-words rounded-xl bg-[var(--panel)] p-4 font-sans text-[14px] leading-6">{source}</pre>
+  const file = <p className="text-[13px] font-medium">{item.kind === 'minutes' ? '会议纪要' : '定稿转写'} · {item.path}
+    {item.state === 'unchanged' && ' · 已存入，无需重复写入'}</p>
+  if (!renderBody || !source || item.kind !== 'minutes') return <>{file}{raw}</>
+
+  const [properties, heading, notices, ...paragraphs] = source.split('\n\n')
+  if (!properties.startsWith('---\nvera_id: ') || !properties.endsWith('\n---') ||
+      !heading?.startsWith('# ') || !notices?.startsWith('> 本页记录发布时') || !paragraphs.join('').trim()) {
+    return <>{file}{raw}</>
+  }
+  // The file writer escapes Markdown punctuation. Decode only printable
+  // numbers for React text nodes, never as HTML or executable links.
+  const readable = (value: string) => value.replace(/&#(\d{2,3});/g, (raw, digits) =>
+    +digits >= 32 && +digits <= 126 ? String.fromCharCode(+digits) : raw)
+  const warnings = notices.split('\n').slice(1).filter(line => !line.startsWith('> 上一版：') &&
+    !line.startsWith('> 上版有库内编辑，')).map(line => line.replace(/^> /, ''))
+  return <>
+    <p className="font-medium">{readable(heading.slice(2))}</p>
+    {warnings.length > 0 && <p className="text-[13px] text-[var(--muted)]">{warnings.join('')}</p>}
+    <article aria-label="将存入的纪要正文" className="max-h-[35vh] overflow-auto vera-scroll rounded-xl bg-[var(--panel)] p-4">
+      {renderBody(readable(paragraphs.join('\n\n')))}
+    </article>
+    <details className="pt-1">
+      <summary className="cursor-pointer text-[13px] text-[var(--accent-ink)]">查看文件名和完整 Markdown</summary>
+      {file}{raw}
+    </details>
+  </>
+}
+
 // Only the authenticated document status can establish that a note is current.
 // The history may include older or separately authorized files from this meeting.
-export function MinutesExport({ api, base, revision, draft, disabled, onHint }: Props) {
+export function MinutesExport({ api, base, revision, draft, disabled, renderBody, onHint }: Props) {
   const [targets, setTargets] = useState<Target[]>([])
   const [selected, setSelected] = useState('')
   const [sheet, setSheet] = useState<'connect' | 'choose' | 'preview' | null>(null)
@@ -243,7 +277,6 @@ export function MinutesExport({ api, base, revision, draft, disabled, onHint }: 
     </button>
     {error && <span role="alert" className="max-w-xs text-[12.5px] text-[var(--warning)] [overflow-wrap:anywhere]">{error}</span>}
     {sheet === 'connect' && <MinutesSheet title="连接 Obsidian" wide onClose={close}>
-      <p>纪要仅可存入本机私人库。连接后先预览，再确认写入。</p>
       <VaultSettings api={api} onConnected={id => {
         active.current?.abort()
         active.current = null
@@ -267,12 +300,15 @@ export function MinutesExport({ api, base, revision, draft, disabled, onHint }: 
     </MinutesSheet>}
     {sheet === 'preview' && preview && <MinutesSheet wide busy={busy}
       title={edited ? '笔记库中已有修改' : update ? '更新笔记' : '存入 Obsidian'} onClose={close} actions={<>
+        <p className="mr-auto text-[12.5px] leading-5 text-[var(--muted)]">
+          {preview.kinds.includes('transcript') ? '包含完整定稿转写' : '仅含当前纪要'}，不含录音和个人手记。笔记以明文保存，插件也可能读取。
+        </p>
         <button className="mac-btn-secondary" disabled={busy} onClick={close}>取消</button>
         <button className="mac-btn-primary" disabled={busy || (!!confirmShare && !shareConfirmed)} onClick={() => publish(preview)}>
           {busy ? '正在写入…' : edited ? '另存新版' : update ? '确认更新' : '确认存入'}
         </button>
       </>}>
-      <p>{destination(preview.target.vault)} · {preview.target.vault.id.slice(-6)}</p>
+      <p>{destination(preview.target.vault)}{targets.length > 1 && ' · ' + preview.target.vault.id.slice(-6)}</p>
       {confirmShare && <label className="flex gap-2 items-start text-[13px] text-[var(--warning)]">
         <input type="checkbox" className="mt-1 shrink-0" checked={shareConfirmed} disabled={busy}
           onChange={event => setShareConfirmed(event.target.checked)} />
@@ -281,14 +317,9 @@ export function MinutesExport({ api, base, revision, draft, disabled, onHint }: 
       {edited ? <p className="text-[var(--warning)]">保留库内手改的原笔记，另存下方的 Vera 新版。</p>
         : update && <p>保留历史版本，写入当前内容。</p>}
       {preview.items.map(item => <section key={item.kind} className="space-y-1">
-        <p className="text-[13px] font-medium">{item.kind === 'minutes' ? '会议纪要' : '定稿转写'} · {item.path}
-          {item.state === 'unchanged' && ' · 已存入，无需重复写入'}</p>
         {item.edited && item.previous_path && <p className="text-[12px] text-[var(--muted)]">原笔记 · {item.previous_path}</p>}
-        {item.content && <pre className="max-h-[35vh] overflow-auto vera-scroll whitespace-pre-wrap break-words rounded-xl bg-[var(--panel)] p-4 font-sans text-[14px] leading-6">{item.content}</pre>}
+        {filePreview(item, draft ? renderBody : undefined)}
       </section>)}
-      <p className="text-[12.5px] text-[var(--muted)]">
-        {preview.kinds.includes('transcript') ? '包含完整定稿转写' : '仅含当前纪要'}，不含录音和个人手记。笔记以明文保存，插件也可能读取。
-      </p>
     </MinutesSheet>}
   </>
 }

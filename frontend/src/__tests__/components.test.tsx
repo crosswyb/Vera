@@ -790,6 +790,13 @@ describe('meeting model consent', () => {
         expect(props.onRegenerateSummary).not.toHaveBeenCalled()
         view.rerender(<MeetingView {...props} meetingTab="summary" />)
       }
+      // Refreshing the meeting must not imply that local edits have been saved.
+      expect(screen.queryByText('已同步')).toBeNull()
+      view.rerender(<MeetingView {...props} meetingTab="summary" syncStatus="正在补齐历史发言…" />)
+      expect(screen.getByText('正在补齐历史发言…')).toBeVisible()
+      view.rerender(<MeetingView {...props} meetingTab="summary" snapshotFailed />)
+      expect(screen.getByText('同步失败，正在显示上次内容')).toBeVisible()
+      view.rerender(<MeetingView {...props} meetingTab="summary" />)
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新生成' })) })
       expect(props.onRegenerateSummary).toHaveBeenCalledWith(true, { meetingId: 'example', confirmResend: false })
       const uncertain = { ...snapshot, meeting: { ...snapshot.meeting,

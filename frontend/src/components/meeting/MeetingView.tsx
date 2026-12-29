@@ -1932,7 +1932,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               {syncStatus}，重试补齐发言
             </button>
           ) : (
-            !props.snapshotFailed && (
+            !props.snapshotFailed && !(effectiveTab === 'summary' && syncStatus.startsWith('已同步')) && (
               <span className="text-[11.5px] text-[var(--muted)] hidden md:inline">{syncStatus}</span>
             )
           )}

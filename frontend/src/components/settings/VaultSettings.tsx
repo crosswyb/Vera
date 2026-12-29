@@ -186,6 +186,17 @@ export function VaultSettings({
   }
 
   if (!activeVault) {
+    const picker = <div className="pt-2">
+      <button type="button" className="mac-btn-primary !h-[36px] !px-4" onClick={chooseVault}>
+        <FolderOpen className="w-4 h-4" />
+        选择 Obsidian 笔记库…
+      </button>
+      {pickerError && <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">{pickerError}</p>}
+    </div>
+    if (onConnected) return <section aria-label="Obsidian 笔记库">
+      <p>选择本机私人笔记库。连接后先预览，确认后才会写入。</p>
+      {picker}
+    </section>
     return (
       <section
         aria-label="Obsidian 笔记库"
@@ -199,17 +210,7 @@ export function VaultSettings({
           <p className="text-[13px] text-[var(--muted)] leading-relaxed">
             选择已有的私人笔记库。连接后可把当前纪要存为 Markdown，库内已有内容会保留。
           </p>
-          <div className="pt-2">
-            <button
-              type="button"
-              className="mac-btn-primary !h-[36px] !px-4"
-              onClick={chooseVault}
-            >
-              <FolderOpen className="w-4 h-4" />
-              选择 Obsidian 笔记库…
-            </button>
-            {pickerError && <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">{pickerError}</p>}
-          </div>
+          {picker}
         </div>
       </section>
     )
@@ -509,7 +510,7 @@ function VaultEditor({
               存入文件夹
             </label>
             <p className="text-[12px] text-[var(--muted)] mt-0.5 leading-relaxed">
-              {folderOK ? '每场会议保存一篇 Markdown 纪要。' : '请填写有效的库内子目录，例如 Vera/会议。'}
+              {folderOK ? '纪要保存为 Markdown，更新时保留旧版。' : '请填写有效的库内子目录，例如 Vera/会议。'}
             </p>
           </div>
           <div className="shrink-0 w-full sm:w-auto">
