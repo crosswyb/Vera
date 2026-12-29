@@ -412,6 +412,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const summaryScrollRef = useRef<HTMLDivElement | null>(null)
   const [readingVisible, setReadingVisible] = useState(false)
   const [draftVisible, setDraftVisible] = useState(false)
+  const [showAllNotices, setShowAllNotices] = useState(false)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -432,6 +433,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   useEffect(() => {
     setEvidencePinnedSegmentId(null)
     setPendingLocate(null)
+    setShowAllNotices(false)
   }, [snapMeetingId])
 
   useEffect(() => {
@@ -1155,6 +1157,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   if (meeting.scene_gate?.mode === 'listen') activeNoticeKeys.push('scene_gate')
   const primaryNoticeKey: MeetingNoticeKey | null = activeNoticeKeys[0] ?? null
   const extraNoticeCount = Math.max(0, activeNoticeKeys.length - 1)
+  if (showAllNotices && extraNoticeCount === 0) {
+    setShowAllNotices(false)
+  }
+  const noticesExpanded = showAllNotices && extraNoticeCount > 0
+  const isNoticeVisible = (key: MeetingNoticeKey) =>
+    primaryNoticeKey === key || (noticesExpanded && activeNoticeKeys.includes(key))
 
   const handleDetectionAction = async (taskId: string, action: 'retry' | 'dismiss') => {
     setDetectionBusy(`${taskId}:${action}`)
@@ -1404,7 +1412,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         </div>
       </header>
 
-      {/* Single converged status notice slot (at most 1 active notice at a time) */}
+      {/* Single converged status notice slot (defaults to at most 1 active notice; expandable in-place) */}
       <div className="px-5 space-y-2 empty:hidden pt-2 shrink-0">
         {isEnded && isOwner && props.localApi && snapshot.capabilities?.memory_learning_quality_trial && (
           <MeetingLearning
@@ -1418,7 +1426,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             meetingId={meeting.id}
           />
         )}
-        {primaryNoticeKey === 'background_live' && props.backgroundLiveMeeting && (
+        {isNoticeVisible('background_live') && props.backgroundLiveMeeting && (
           <div
             id="background-live-banner"
             role="status"
@@ -1446,7 +1454,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'import_progress' && audioImport && (
+        {isNoticeVisible('import_progress') && audioImport && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <div className="space-y-1 min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1537,7 +1545,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'unstarted_import' && (
+        {isNoticeVisible('unstarted_import') && (
           <div
             className={`rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px] ${
               preRegistrationImportError
@@ -1574,13 +1582,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'speaker_live_warning' && speakerLiveWarning && (
+        {isNoticeVisible('speaker_live_warning') && speakerLiveWarning && (
           <p role="status" className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px] text-[var(--warning)]">
             {speakerLiveWarning}
           </p>
         )}
 
-        {primaryNoticeKey === 'live_native_error' && (
+        {isNoticeVisible('live_native_error') && (
           <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--danger)] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1616,7 +1624,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'interrupted' && interruptedBannerText && (
+        {isNoticeVisible('interrupted') && interruptedBannerText && (
           <div
             id="capture-interrupted-banner"
             className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]"
@@ -1726,7 +1734,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </LazyDetails>
         )}
 
-        {primaryNoticeKey === 'research_warning' && (
+        {isNoticeVisible('research_warning') && (
           <div className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--warning)] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1757,7 +1765,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'detection_notice' && detection.notice && (
+        {isNoticeVisible('detection_notice') && detection.notice && (
           <div
             role="status"
             className={`rounded-xl border px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px] ${badgeStyles[detection.tone]}`}
@@ -1866,7 +1874,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </LazyDetails>
         )}
 
-        {primaryNoticeKey === 'scene_gate' && meeting.scene_gate?.mode === 'listen' && (
+        {isNoticeVisible('scene_gate') && meeting.scene_gate?.mode === 'listen' && (
           <div
             role="status"
             data-testid="scene-gate-listen-banner"
@@ -1887,7 +1895,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {primaryNoticeKey === 'synthetic' && isSynthetic && (
+        {isNoticeVisible('synthetic') && isSynthetic && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--body-ink)]">
               {snapIsDemo ? '内置演示 · 仅回看预置内容，不调用文字模型或搜索服务'
@@ -1932,10 +1940,11 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           {extraNoticeCount > 0 && (
             <button
               type="button"
-              onClick={props.onOpenActivityDialog}
+              aria-expanded={noticesExpanded}
+              onClick={() => setShowAllNotices((v) => !v)}
               className="text-[11.5px] text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
             >
-              另有 {extraNoticeCount} 条状态提示
+              {noticesExpanded ? `收起其他 ${extraNoticeCount} 条提示` : `另有 ${extraNoticeCount} 条状态提示`}
             </button>
           )}
           {canControlResearchAutomation && (

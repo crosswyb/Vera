@@ -1707,6 +1707,17 @@ def _finalize_projection_from_facts(
     return result, cur_digest
 
 
+def _is_source_ref_current(seg_rev_map, ref):
+    if not isinstance(ref, dict):
+        return False
+    seg = seg_rev_map.get(ref.get("segment_id"))
+    return bool(
+        seg is not None
+        and seg[0] == ref.get("revision")
+        and seg[1] == bool(ref.get("disputed"))
+    )
+
+
 def _build_projection_from_parts(
     wb,
     db,
@@ -1726,14 +1737,7 @@ def _build_projection_from_parts(
     run, _rev = h
 
     def _ref_is_current(ref):
-        if not isinstance(ref, dict):
-            return False
-        seg = seg_rev_map.get(ref.get("segment_id"))
-        return bool(
-            seg is not None
-            and seg[0] == ref.get("revision")
-            and seg[1] == bool(ref.get("disputed"))
-        )
+        return _is_source_ref_current(seg_rev_map, ref)
 
     fs = [json.loads(raw) for raw in raw_facts]
     fs_without_local = None
@@ -2722,6 +2726,11 @@ def register_minutes(app, wb):
                         type(idx) is int and 0 <= idx < len(matched["source_refs"]),
                         "须选择具体原话",
                         400,
+                    )
+                    require(
+                        _is_source_ref_current(seg_rev_map, matched["source_refs"][idx]),
+                        "该段原话已更新，请重新核对原话后再确认发言人",
+                        409,
                     )
                 else:
                     require("source_index" not in body, "仅说话人确认接受原话位置", 400)

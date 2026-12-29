@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { App } from '../App'
 import { StartMeetingDialog, EndMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import { questionPresentation } from '../components/meeting/questionPresentation'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
@@ -218,6 +219,181 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
     expect(screen.queryByText(/滑动结束/)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '确认结束会议' }))
     await waitFor(() => expect(onConfirmEnd).toHaveBeenCalledOnce())
+  })
+
+  it('syncs home and immediately forces StartMeetingDialog re-confirmation when PUT /live/v2/settings changes recipient at same updated_at (Carbon P0-2 Path C)', async () => {
+    const prevHash = location.hash
+    const prevAccess = window.__ZSJH_WORKBENCH_ACCESS__
+    const prevNative = window.__ZSJH_NATIVE__
+    const prevWebkit = window.webkit
+    const oldModelConsent = {
+      recipient_id: 'c'.repeat(64),
+      name: '合成旧文字模型',
+      base_url: 'https://old-model.example.invalid/v1',
+    }
+    const newModelConsent = {
+      recipient_id: 'd'.repeat(64),
+      name: '合成新文字模型',
+      base_url: 'https://new-model.example.invalid/v1',
+    }
+    const fixedUpdatedAt = 1700000000
+    const initialDefaults: MeetingDefaultsInfo = {
+      configured: true,
+      audio_source: 'both',
+      model: true,
+      search: false,
+      auto_search: false,
+      auto_summary: true,
+      model_recipient: oldModelConsent.recipient_id,
+      search_recipient: null,
+      model_recipient_changed: false,
+      search_recipient_changed: false,
+      updated_at: fixedUpdatedAt,
+    }
+    const changedDefaults: MeetingDefaultsInfo = {
+      ...initialDefaults,
+      model: false,
+      auto_summary: false,
+      model_recipient: null,
+      model_recipient_changed: true,
+      updated_at: fixedUpdatedAt,
+    }
+    let homeCalls = 0
+    let putSettingsCalls = 0
+    let releaseSecondHome!: () => void
+    const secondHomeGate = new Promise<void>((resolve) => {
+      releaseSecondHome = resolve
+    })
+    try {
+      location.hash = '#settings/ai'
+      window.__ZSJH_WORKBENCH_ACCESS__ = 'synthetic-path-c'
+      window.__ZSJH_NATIVE__ = {
+        ready: true,
+        captureState: 'idle',
+        canStart: true,
+        canSelectSource: true,
+        modelState: 'installed',
+        audioSource: 'both',
+        speechLiveProvider: 'apple_local',
+      }
+      window.webkit = { messageHandlers: { workbench: { postMessage: vi.fn() } } }
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL | Request, init: RequestInit = {}) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith('/home')) {
+            homeCalls += 1
+            if (homeCalls >= 2) {
+              await secondHomeGate
+              return Response.json({
+                member: { id: 'owner', role: 'owner' },
+                meetings: [],
+                materials: [],
+                capabilities: {
+                  settings_revision: 2,
+                  model_enabled: true,
+                  search_enabled: false,
+                  model_consent: newModelConsent,
+                  meeting_defaults: changedDefaults,
+                },
+              })
+            }
+            return Response.json({
+              member: { id: 'owner', role: 'owner' },
+              meetings: [],
+              materials: [],
+              capabilities: {
+                settings_revision: 1,
+                model_enabled: true,
+                search_enabled: false,
+                model_consent: oldModelConsent,
+                meeting_defaults: initialDefaults,
+              },
+            })
+          }
+          if (url.endsWith('/settings') && init.method === 'PUT') {
+            putSettingsCalls += 1
+            return Response.json({
+              revision: 2,
+              editable: true,
+              search_addresses: { tavily: 'https://search.example.invalid' },
+              model: {
+                enabled: true,
+                provider: 'deepseek',
+                api_key_configured: true,
+                base_url: newModelConsent.base_url,
+                name: 'm-new',
+              },
+              search: {
+                enabled: false,
+                provider: 'tavily',
+                api_key_configured: false,
+                base_url: 'https://search.example.invalid',
+              },
+              meeting_defaults: changedDefaults,
+              capabilities: {
+                settings_revision: 2,
+                model_enabled: true,
+                search_enabled: false,
+                model_consent: newModelConsent,
+                meeting_defaults: changedDefaults,
+              },
+            })
+          }
+          if (url.endsWith('/settings')) {
+            return Response.json({
+              revision: 1,
+              editable: true,
+              search_addresses: { tavily: 'https://search.example.invalid' },
+              model: {
+                enabled: true,
+                provider: 'deepseek',
+                api_key_configured: true,
+                base_url: oldModelConsent.base_url,
+                name: 'm-old',
+              },
+              search: {
+                enabled: false,
+                provider: 'tavily',
+                api_key_configured: false,
+                base_url: 'https://search.example.invalid',
+              },
+              meeting_defaults: initialDefaults,
+              capabilities: {
+                settings_revision: 1,
+                model_enabled: true,
+                search_enabled: false,
+                meeting_defaults: initialDefaults,
+              },
+            })
+          }
+          if (url.includes('/readiness')) return Response.json({ checks: {} })
+          return Response.json({})
+        }),
+      )
+
+      render(<App />)
+      const saveBtn = await screen.findByRole('button', { name: '保存模型与搜索设置' })
+      fireEvent.click(saveBtn)
+      await waitFor(() => expect(putSettingsCalls).toBe(1))
+      await waitFor(() => expect(homeCalls).toBeGreaterThanOrEqual(2))
+
+      // Even before the triggered /home refresh settles, opening StartMeetingDialog must immediately
+      // show recipient-changed re-confirmation with the NEW recipient instead of stale model=true
+      fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
+      const dialog = await screen.findByRole('dialog')
+      expect(within(dialog).getByText(/常用模式的模型或搜索服务商已变更，请核对接收方后重新勾选/)).toBeVisible()
+      expect(within(dialog).getByText(/合成新文字模型/)).toBeVisible()
+      expect(within(dialog).getByLabelText('允许本场转写发送到文字模型，识别问题并查证')).not.toBeChecked()
+    } finally {
+      releaseSecondHome()
+      cleanup()
+      vi.unstubAllGlobals()
+      location.hash = prevHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = prevAccess
+      window.__ZSJH_NATIVE__ = prevNative
+      window.webkit = prevWebkit
+    }
   })
 })
 
@@ -480,6 +656,150 @@ describe('Vera Lighten UX: MeetingView shell, Bug ③c & auto-collapse DossierPa
     expect(onSelectQuestion).toHaveBeenCalledWith(null)
     expect(onMeetingTabChange).not.toHaveBeenCalled()
   })
+
+  it('converges multiple notices to 1 by default and expands secondary interactive banners in-place with auto-reset (Carbon P1-2)', () => {
+    const onOpenActivityDialog = vi.fn()
+    const onOpenPermissionsDialog = vi.fn()
+    const onOverrideSceneGate = vi.fn().mockResolvedValue(undefined)
+    const makeSnapshot = (id: string, withExtra: boolean): MeetingSnapshot => ({
+      meeting: {
+        id,
+        title: `合成多提示会议-${id}`,
+        state: 'active',
+        mode: 'live',
+        created_at: 1700000000,
+        capture: { interrupted_code: 'system_sleep' },
+        permissions: {
+          model: !withExtra,
+          search: false,
+          auto_search: false,
+          model_recipient_changed: withExtra,
+        },
+        scene_gate: withExtra ? { mode: 'listen' } : { mode: 'work' },
+        coordinator_state: 'idle',
+      } as MeetingSnapshot['meeting'],
+      questions: [],
+      segments: [],
+      documents: [],
+      capabilities: { model_enabled: true, search_enabled: false },
+    })
+    const propsFor = (id: string, withExtra: boolean) => ({
+      snapshot: makeSnapshot(id, withExtra),
+      loading: false,
+      isOwner: true,
+      nativeAvailable: true,
+      nativeState: { ready: true, captureState: 'idle', canStart: true } as never,
+      layout: 'a' as const,
+      effectiveTheme: 'light' as const,
+      serverOffsetMs: 0,
+      nowMs: 1700000000000,
+      meetingTab: 'transcript' as const,
+      detailTab: 'answer' as const,
+      queueFilter: 'all' as const,
+      selectedQuestionId: null,
+      summaryContent: '',
+      summaryLoading: false,
+      filePreviewKind: null,
+      filePreviewContent: '',
+      filePreviewLoading: false,
+      segments: [],
+      hasMoreOlder: false,
+      showingOlderPage: false,
+      loadingOlder: false,
+      followLatest: true,
+      focusedSegmentId: null,
+      fullSearchOpen: false,
+      searchQuery: '',
+      searchFilter: 'all' as const,
+      searchResult: null,
+      searchLoading: false,
+      syncStatus: '已同步',
+      onMeetingTabChange: vi.fn(),
+      onDetailTabChange: vi.fn(),
+      onQueueFilterChange: vi.fn(),
+      onSelectQuestion: vi.fn(),
+      onFollowLatestChange: vi.fn(),
+      onLoadOlderSegments: vi.fn(),
+      onReturnToLatestSegments: vi.fn(),
+      onInspectSegment: vi.fn(),
+      onLocateSegment: vi.fn(),
+      onAddUtterance: vi.fn().mockResolvedValue(undefined),
+      onOpenQuestionDialog: vi.fn(),
+      onOpenPublicQueryDialog: vi.fn(),
+      onQuestionAction: vi.fn().mockResolvedValue(undefined),
+      onMemoryEntryAction: vi.fn().mockResolvedValue(undefined),
+      onStartListening: vi.fn(),
+      onStopListening: vi.fn(),
+      onToggleResearchAutomation: vi.fn().mockResolvedValue(undefined),
+      onRetryCoordinator: vi.fn().mockResolvedValue(undefined),
+      onDetectionTaskAction: vi.fn().mockResolvedValue(undefined),
+      onRunDemo: vi.fn().mockResolvedValue(undefined),
+      onRevokeSpeech: vi.fn().mockResolvedValue(undefined),
+      onOpenPermissionsDialog,
+      onOpenMeetingInfoDialog: vi.fn(),
+      onOpenActivityDialog,
+      onOpenEndMeetingDialog: vi.fn(),
+      onOpenSummaryRevisionDialog: vi.fn(),
+      onOpenSummaryFeedbackDialog: vi.fn(),
+      onOpenMeetingFolder: vi.fn(),
+      onOpenAudioSettings: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenFilePreview: vi.fn(),
+      onCloseFilePreview: vi.fn(),
+      onDownloadTranscript: vi.fn().mockResolvedValue(undefined),
+      onRetryArchive: vi.fn().mockResolvedValue(undefined),
+      onRegenerateSummary: vi.fn().mockResolvedValue(undefined),
+      onMergeAudio: vi.fn().mockResolvedValue(undefined),
+      onOpenRecording: vi.fn(),
+      onRetranscribeRecording: vi.fn(),
+      onContinueImport: vi.fn(),
+      onRestartImport: vi.fn(),
+      onSearchFilterChange: vi.fn(),
+      onLoadMoreSearch: vi.fn(),
+      onCloseFullSearch: vi.fn(),
+      onOverrideSceneGate,
+    })
+
+    const { rerender } = render(<MeetingView {...propsFor('m-n1', true)} />)
+    // Default: strictly 1 primary notice visible; secondary interactive notices collapsed
+    expect(document.getElementById('capture-interrupted-banner')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: '重新确认本场授权' })).toBeNull()
+    expect(screen.queryByTestId('scene-gate-listen-banner')).toBeNull()
+    const expandBtn = screen.getByRole('button', { name: '另有 2 条状态提示' })
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false')
+
+    // Clicking expands secondary interactive banners in-place (never jumps to ActivityDialog)
+    fireEvent.click(expandBtn)
+    expect(onOpenActivityDialog).not.toHaveBeenCalled()
+    const collapseBtn = screen.getByRole('button', { name: '收起其他 2 条提示' })
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: '重新确认本场授权' }))
+    expect(onOpenPermissionsDialog).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: '按工作会议处理' }))
+    expect(onOverrideSceneGate).toHaveBeenCalledOnce()
+
+    // Collapse back to 1 banner
+    fireEvent.click(collapseBtn)
+    expect(screen.queryByTestId('scene-gate-listen-banner')).toBeNull()
+    expect(screen.getByRole('button', { name: '另有 2 条状态提示' })).toHaveAttribute('aria-expanded', 'false')
+
+    // Expand again, then switch meeting.id -> auto-resets to collapsed
+    fireEvent.click(screen.getByRole('button', { name: '另有 2 条状态提示' }))
+    expect(screen.getByTestId('scene-gate-listen-banner')).toBeVisible()
+    rerender(<MeetingView {...propsFor('m-n2', true)} />)
+    expect(screen.queryByTestId('scene-gate-listen-banner')).toBeNull()
+    expect(screen.getByRole('button', { name: '另有 2 条状态提示' })).toHaveAttribute('aria-expanded', 'false')
+
+    // Expand again, drop extraNoticeCount to 0, then return to >0 -> stays collapsed
+    fireEvent.click(screen.getByRole('button', { name: '另有 2 条状态提示' }))
+    expect(screen.getByTestId('scene-gate-listen-banner')).toBeVisible()
+    rerender(<MeetingView {...propsFor('m-n2', false)} />)
+    expect(screen.queryByRole('button', { name: /状态提示|收起其他/ })).toBeNull()
+    rerender(<MeetingView {...propsFor('m-n2', true)} />)
+    expect(screen.queryByTestId('scene-gate-listen-banner')).toBeNull()
+    expect(screen.getByRole('button', { name: '另有 2 条状态提示' })).toHaveAttribute('aria-expanded', 'false')
+  })
 })
 
 describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawer', () => {
@@ -578,6 +898,9 @@ describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawe
     const api = vi.fn(async (path: string) => {
       if (path === '/live/v2/vaults') return { vaults: [] }
       if (path.endsWith('/exports')) return { items: [] }
+      if (path.includes('/minutes') && !path.includes('section=focus')) {
+        return { ...stalePage, reading: undefined, draft: undefined }
+      }
       return stalePage
     })
     const onClaimAuditActiveChange = vi.fn()

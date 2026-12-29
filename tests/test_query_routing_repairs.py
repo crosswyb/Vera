@@ -164,6 +164,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             'pplx-online-llm pricing',
             'flask-sqlalchemy tutorial',
             'spark-kubernetes-operator',
+            'SG.gov.singapore open api',
         )
         for query in public_terms:
             with self.subTest(allowed=query):
@@ -189,6 +190,10 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             'AK' + 'IA' + 'IOSFODNN7EXAMPLE',
             'LT' + 'AI' + '5tSyntheticKey1234',
             'ey' + 'J' + 'hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+            'S' + 'G.' + 'a8F3k9Lp2Qx7Wm' + '.' + '4Zn1R0bC3dF6hJ',
+            's' + 'k_live_' + '4eC39HqLyjWDarjtT1zdp7dc',
+            'p' + 'k_test_' + '51AbCdEfGhIjKlMnOpQrStUv',
+            'r' + 'k_live_' + '9mP2xK8vL4nQ7wR3zT6yAbCd',
         )
         for secret in vendor_secrets:
             with self.subTest(manual_blocked=secret):

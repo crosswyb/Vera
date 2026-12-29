@@ -4343,9 +4343,12 @@ export function App() {
                 storageRefreshSeq={storageRefreshSeq}
                 settings={serviceSettings}
                 onTabChange={(tab) => navigateTo('settings', tab)}
-                onSettingsUpdated={setServiceSettings}
+                onSettingsUpdated={(next) => {
+                  setServiceSettings(next)
+                  void loadHome().catch(() => setHomeRefreshFailed(true))
+                }}
                 onReloadSettings={async () => {
-                  await loadSettings()
+                  await Promise.all([loadSettings(), loadHome().catch(() => setHomeRefreshFailed(true))])
                 }}
                 onFeishuSettingsSaved={() => {
                   void loadHome().catch(() => setHomeRefreshFailed(true))
@@ -4367,12 +4370,46 @@ export function App() {
 
       {/* All 15 Dialogs — mounted only when open to avoid idle root-render overhead */}
       {(() => {
-        const homeDefaults = home?.capabilities?.meeting_defaults
+        const homeCaps = home?.capabilities
+        const settingsCaps = serviceSettings?.capabilities
+        const settingsRev =
+          typeof serviceSettings?.revision === 'number'
+            ? serviceSettings.revision
+            : typeof settingsCaps?.settings_revision === 'number'
+              ? settingsCaps.settings_revision
+              : -1
+        const homeRev = typeof homeCaps?.settings_revision === 'number' ? homeCaps.settings_revision : null
+        const useSettingsCaps = Boolean(settingsCaps && homeRev !== null && settingsRev > homeRev)
+        const effectiveModelEnabled = useSettingsCaps ? settingsCaps?.model_enabled : homeCaps?.model_enabled
+        const effectiveSearchEnabled = useSettingsCaps ? settingsCaps?.search_enabled : homeCaps?.search_enabled
+        const effectiveRecipient = effectiveModelEnabled
+          ? useSettingsCaps && settingsCaps?.model_consent !== undefined
+            ? settingsCaps.model_consent
+            : homeCaps?.model_consent
+          : undefined
+        const effectiveSearchRecipient = effectiveSearchEnabled
+          ? useSettingsCaps && settingsCaps?.search_consent !== undefined
+            ? settingsCaps.search_consent
+            : homeCaps?.search_consent
+          : undefined
+        const homeDefaults = homeCaps?.meeting_defaults
         const settingsDefaults = serviceSettings?.meeting_defaults
+        const settingsUpdatedAt = settingsDefaults?.updated_at ?? 0
+        const homeUpdatedAt = homeDefaults?.updated_at ?? 0
+        const homeNewerByRev = homeRev !== null && settingsRev >= 0 && homeRev > settingsRev
+        const sameTimestampSettingsChanged =
+          Boolean(homeDefaults && settingsDefaults) &&
+          !homeNewerByRev &&
+          settingsUpdatedAt === homeUpdatedAt &&
+          (Boolean(settingsDefaults?.model_recipient_changed) !== Boolean(homeDefaults?.model_recipient_changed) ||
+            Boolean(settingsDefaults?.search_recipient_changed) !== Boolean(homeDefaults?.search_recipient_changed) ||
+            Boolean(settingsDefaults?.model) !== Boolean(homeDefaults?.model) ||
+            Boolean(settingsDefaults?.search) !== Boolean(homeDefaults?.search))
         const latestMeetingDefaults =
           homeDefaults && settingsDefaults
-            ? (settingsDefaults.updated_at ?? 0) > (homeDefaults.updated_at ?? 0) ||
-              (settingsDefaults.configured && !homeDefaults.configured)
+            ? settingsUpdatedAt > homeUpdatedAt ||
+              (settingsDefaults.configured && !homeDefaults.configured) ||
+              sameTimestampSettingsChanged
               ? settingsDefaults
               : homeDefaults
             : settingsDefaults ?? homeDefaults ?? null
@@ -4386,8 +4423,8 @@ export function App() {
           created={meetingCreated}
           inputVersion={speechInputs.live}
           meetingDefaults={latestMeetingDefaults}
-          recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
-          searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
+          recipient={effectiveRecipient}
+          searchRecipient={effectiveSearchRecipient}
           effectiveTheme={effectiveTheme}
           onOpenChange={open => {
             if (liveStartGeneration.current !== newMeetingGeneration) return
@@ -4420,8 +4457,8 @@ export function App() {
           inputVersion={speechInputs.file}
           expectedAudioDigest={retranscribeTarget?.digest}
           meetingDefaults={latestMeetingDefaults}
-          recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
-          searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
+          recipient={effectiveRecipient}
+          searchRecipient={effectiveSearchRecipient}
           initialPermissions={
             bindImportTarget
               ? activeSnapshot?.meeting.id === bindImportTarget.meetingId

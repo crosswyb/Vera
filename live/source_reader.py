@@ -437,6 +437,8 @@ _PRIVATE_VENDOR_TOKEN_RE = re.compile(
     r'|eyJ[A-Za-z0-9_-]{10}'
     r'|AIza[A-Za-z0-9_-]{16}'
     r'|sk-[A-Za-z0-9_-]{16}'
+    r'|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}'
+    r'|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}'
     r'|(?:tvly-(?:dev-|prod-)?|pplx-|fc-|jina_)(?=[A-Za-z0-9]*(?:\d|[a-z][A-Z]|[A-Z][a-z]))[A-Za-z0-9]{16,}'
     r')'
 )

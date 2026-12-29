@@ -774,3 +774,54 @@ class MinutesServiceTests(unittest.TestCase):
             200, self.client.get(self.base + path, headers=self.h).status_code
         )
         self.assertNotIn("本机纸条", str(self.get("/minutes?section=materials")))
+
+    def test_stale_segment_speaker_confirmation_fails_closed_without_writing_noop_event(self):
+        self.build()
+        before = self.get("/minutes?section=actions")
+        fid = before["items"][0]["id"]
+        rev0 = before["revision"]
+        self.wb.utterance(
+            self.owner,
+            self.mid,
+            Utterance(text="你牵头，下周三交方案。", segment_id="s1", revision=2),
+        )
+        stale_spk = self.client.post(
+            self.base + "/minutes/events",
+            headers=self.h,
+            json={
+                "action": "confirm",
+                "key": "stale-speaker-confirm",
+                "expected_revision": rev0,
+                "fact_id": fid,
+                "field": "speaker",
+                "source_index": 0,
+                "value": "张工",
+            },
+        )
+        self.assertEqual(409, stale_spk.status_code, stale_spk.json)
+        self.assertIn("原话已更新", stale_spk.json["error"])
+        with self.wb.store.read_transaction(fenced=True) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM wb_minutes_edit WHERE mid=? AND id='stale-speaker-confirm'",
+                    (self.mid,),
+                ).fetchone()
+            )
+            head_rev = db.execute(
+                "SELECT rev FROM wb_minutes_head WHERE mid=?", (self.mid,)
+            ).fetchone()[0]
+            self.assertEqual(rev0, head_rev)
+        ok_text = self.client.post(
+            self.base + "/minutes/events",
+            headers=self.h,
+            json={
+                "action": "confirm",
+                "key": "stale-text-confirm",
+                "expected_revision": rev0,
+                "fact_id": fid,
+                "field": "text",
+                "value": "下周三提交合成评审方案",
+            },
+        )
+        self.assertEqual(200, ok_text.status_code, ok_text.json)
+        self.assertEqual(rev0 + 1, ok_text.json["revision"])
