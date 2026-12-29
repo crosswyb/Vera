@@ -496,7 +496,7 @@ function SummaryRevisionDialogInner({
   const selectedItem = editableByAnchor.get(anchor)
   const originalText = selectedItem?.originalText ?? ''
   const baselineText = selectedItem?.currentText ?? originalText
-  const isStale = Boolean(selectedItem?.stale)
+  const isReadOnly = Boolean(selectedItem?.stale || listing?.history_only)
   const existingRev = selectedItem?.hasRevision ? selectedItem : undefined
   const hasChangedFromBaseline = draft.trim() !== baselineText.trim()
   const hasChangedFromOriginal = draft.trim() !== originalText.trim()
@@ -515,7 +515,7 @@ function SummaryRevisionDialogInner({
     const related = onlyThis ? [] : preview
       .filter((item) => checked.includes(item.anchor))
       .map(({ anchor, expected_revision, preview_id }) => ({ anchor, expected_revision, preview_id }))
-    if (!anchor || !draft.trim() || !hasChangedFromBaseline || isStale || busy) return
+    if (!anchor || !draft.trim() || !hasChangedFromBaseline || isReadOnly || busy) return
     setBusy(true)
     setError('')
     try {
@@ -583,8 +583,8 @@ function SummaryRevisionDialogInner({
           <form id="summary-revision-form" onSubmit={(e) => { e.preventDefault(); void handleSave() }} className="flex min-h-0 flex-col gap-4">
             <SheetHeader
               icon={<PencilLine className="w-5 h-5" strokeWidth={1.75} />}
-              title={preview.length ? '核对关联段落' : '修订纪要'}
-              description={preview.length
+              title={listing?.history_only ? '旧版人工修订' : preview.length ? '核对关联段落' : '修订纪要'}
+              description={listing?.history_only ? '旧版修订可以查看和撤回。当前纪要请在正文中编辑。' : preview.length
                 ? '尚未保存。这些段落引用了同一段原话，请确认是否指同一事物。只同步你勾选的段落。'
                 : '原始转写不变。首次更正讨论要点中的术语时，可核对同源的决定和行动。已授权的会后学习会使用修订。'}
               onClose={() => onOpenChange(false)}
@@ -647,15 +647,14 @@ function SummaryRevisionDialogInner({
                     id="summary-revision-text"
                     rows={4}
                     maxLength={1200}
-                    readOnly={isStale || busy}
+                    readOnly={isReadOnly || busy}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
                     className="mac-textarea"
                   />
                 </div>
 
-                {/* Live diff panel */}
-                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-1.5">
+                {!listing?.history_only && <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-1.5">
                   <div className="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
                     <span>改动对比</span>
                     <span>{hasChangedFromOriginal ? '已修改' : '未改动'}</span>
@@ -663,7 +662,7 @@ function SummaryRevisionDialogInner({
                   <div className="text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--body-ink)] max-h-36 overflow-y-auto vera-scroll">
                     <RevisionDiff before={originalText} after={deferredDraft} />
                   </div>
-                </div>
+                </div>}
               </div>
             )}
             {error && <p role="alert" className="text-[12.5px] text-[var(--danger)]">{error}</p>}
@@ -683,7 +682,7 @@ function SummaryRevisionDialogInner({
               </div>
             ) : (
               <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
-                {!isStale && (
+                {!isReadOnly && (
                   <button
                     type="button"
                     disabled={!hasChangedFromOriginal || busy}
@@ -711,7 +710,7 @@ function SummaryRevisionDialogInner({
                 >
                   关闭
                 </button>
-                {!isStale && (
+                {!isReadOnly && (
                   <button
                     type="submit"
                     disabled={busy || !hasChangedFromBaseline || !draft.trim()}
@@ -1423,7 +1422,7 @@ function MemoryFeedbackDialogInner({
             <SheetHeader
               icon={<SlidersHorizontal className="w-5 h-5" strokeWidth={1.75} />}
               title="反馈写法"
-              description="反馈仅保留在本机，收到多次同类反馈后可在「设置 → 输出样式」确认生效。"
+              description="反馈只保存在本机。多次反馈同一偏好后，可到「设置 → 记忆 → 写作偏好与习惯」确认。"
               onClose={() => onOpenChange(false)}
             />
             <div className="space-y-1.5">

@@ -130,6 +130,12 @@ export interface SummaryTermCorrectionRecord {
 export interface SummaryStatusInfo {
   error_details?: { code?: string } | null
   minutes_v2_revision?: number
+  minutes_v2_requested?: boolean
+  legacy_revisions?: boolean
+  has_result?: boolean
+  minutes_mode?: 'draft' | 'verify'
+  document_revision?: number
+  document_epoch?: number
   state?: string
   generation?: number
   path?: string
@@ -803,6 +809,7 @@ export interface SummaryRevisionRecord {
 }
 
 export interface SummaryRevisionsResponse {
+  history_only?: boolean
   summary_version?: string
   points: SummaryPointItem[]
   revisions: SummaryRevisionRecord[]

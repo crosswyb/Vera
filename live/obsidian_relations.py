@@ -9,7 +9,7 @@ from live.obsidian_files import (
     frontmatter_vera_id,
 )
 from live.obsidian_render import opaque
-from live.obsidian_vault import ART, REL, EXCLUDE, scoped, tags
+from live.obsidian_vault import ART, REL, EXCLUDE, artifact_allowed, scoped, tags
 from live.store import LiveError, WB_OBS_BIND_REUSABLE_WHERE, require
 
 RELATION = {
@@ -22,6 +22,33 @@ RELATION = {
 
 def enclosed(folders, path):
     return any(path.startswith(f + "/") for f in folders)
+
+
+def restricted_documents(db, p, v):
+    """Private exports cannot become public links via ordinary entity matching."""
+    from live.obsidian_suppression import load
+
+    rows = db.execute(
+        "SELECT id, json_extract(data,'$.path'), json_extract(data,'$.kind'), json_extract(data,'$.meeting_id') "
+        "FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? "
+        "AND json_extract(data,'$.owner')=? AND json_extract(data,'$.vault_id')=? "
+        "AND (json_extract(data,'$.draft') OR json_extract(data,'$.document_token') IS NOT NULL)",
+        (ART, p["project_id"], p["id"], v["id"]),
+    )
+    documents = [{"id": aid, "meeting_id": mid, "kind": kind, "path": path, "draft": True}
+                 for aid, path, kind, mid in rows]
+    denied = load(db, p, v, documents)
+    hidden = set()
+    for item in documents:
+        if not artifact_allowed(v, item) or denied.has("page", item["id"]):
+            hidden.update((item["id"], item["path"]))
+    return hidden, denied
+
+
+def hidden_document(r, restricted):
+    hidden, denied = restricted
+    return (r["path"] in hidden or r.get("artifact") in hidden
+            or any(aid in hidden or denied.has("page", aid) for aid in r.get("document_ids", ())))
 
 
 def accessible(s, db, p, mid, v):
@@ -39,7 +66,7 @@ def accessible(s, db, p, mid, v):
     return m
 
 
-def live(s, db, p, v, r):
+def live(s, db, p, v, r, restricted=None):
     if (
         not v["match_folders"]
         or not enclosed(v["match_folders"], r["path"])
@@ -48,6 +75,8 @@ def live(s, db, p, v, r):
         or r["project_id"] != p["project_id"]
         or v["paused"]
     ):
+        return False
+    if hidden_document(r, restricted if restricted is not None else restricted_documents(db, p, v)):
         return False
     try:
         for mid in {r["meeting_id"], r.get("source_mid", r["meeting_id"])}:
@@ -64,8 +93,9 @@ def live(s, db, p, v, r):
         if r.get("relation"):
             a = s.store._get(db, ART, r["artifact"])
             require(
-                v["enabled"]
-                and a["kind"] in v["outputs"]
+                artifact_allowed(v, a)
+                and a["owner"] == p["id"] and a["project_id"] == p["project_id"]
+                and a["vault_id"] == v["id"]
                 and a["state"] == "written"
                 and a["meeting_id"] == r["source_mid"]
                 and a["path"] == r["path"],
@@ -98,6 +128,7 @@ def bindings(s, p, mid, vid):
         accessible(s, db, p, mid, v)
         own = []
         reusable = []
+        restricted = restricted_documents(db, p, v)
         own_rows = db.execute(
             "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?"
             " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
@@ -107,12 +138,14 @@ def bindings(s, p, mid, vid):
         own_rows.sort(key=lambda row: row[0])
         for _, raw in own_rows:
             r = json.loads(raw)
+            if hidden_document(r, restricted):
+                continue
             if r.get("source_mid") and r["source_mid"] != mid:
                 try:
                     accessible(s, db, p, r["source_mid"], v)
                 except LiveError:
                     continue
-            own.append(view(r, live(s, db, p, v, r)))
+            own.append(view(r, live(s, db, p, v, r, restricted)))
         reusable_rows = db.execute(
             f"SELECT data FROM records WHERE {WB_OBS_BIND_REUSABLE_WHERE}"
             " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
@@ -121,7 +154,7 @@ def bindings(s, p, mid, vid):
         ).fetchall()
         for (raw,) in reusable_rows:
             r = json.loads(raw)
-            if r["meeting_id"] != mid and live(s, db, p, v, r):
+            if r["meeting_id"] != mid and live(s, db, p, v, r, restricted):
                 reusable.append(view(r))
         return {"items": own, "reusable": reusable, "epoch": v["epoch"]}
 
@@ -164,7 +197,8 @@ def _newest(db, p, v, mid):
         "SELECT id, json_extract(data,'$.meeting_id'), json_extract(data,'$.kind'), "
         "json_extract(data,'$.path'), json_extract(data,'$.clock'), "
         "json_extract(data,'$.rev'), CASE WHEN json_type(data,'$.file_id')='array' "
-        "THEN json_extract(data,'$.file_id') END "
+        "THEN json_extract(data,'$.file_id') END, "
+        "json_extract(data,'$.draft'), json_extract(data,'$.document_token') "
         "FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? "
         "AND json_extract(data,'$.owner')=? AND json_extract(data,'$.vault_id')=? "
         f"AND json_extract(data,'$.state')='written' "
@@ -173,8 +207,10 @@ def _newest(db, p, v, mid):
         (ART, p["project_id"], p["id"], vid, *allowed_kinds, mid),
     )
     folders = v["match_folders"]
-    for aid, other, kind, path, clock, rev, file_id_raw in rows:
+    for aid, other, kind, path, clock, rev, file_id_raw, draft, token in rows:
         if not isinstance(path, str) or not enclosed(folders, path):
+            continue
+        if not artifact_allowed(v, {"kind": kind, "draft": draft, "document_token": token}):
             continue
         old = newest.get(other)
         if old is None or (clock, rev, kind == "minutes") > (
@@ -389,9 +425,7 @@ def moved_note(s, p, mid, vid, aid, inp=None):
             and a["meeting_id"] == mid
             and a["state"] == "written"
             and a["kind"] != "audio"
-            and v["enabled"]
-            and not v["paused"]
-            and a["kind"] in v["outputs"]
+            and artifact_allowed(v, a)
             and v["match_folders"],
             "没有该页和元数据重连许可",
             403,
@@ -516,7 +550,8 @@ def projected(s, db, p, mid, v):
     own_rows = scoped(db, REL, p, v["id"], meeting_id=mid)
     if not own_rows:
         return []
-    own_live = [row for row in own_rows if live(s, db, p, v, row)]
+    restricted = restricted_documents(db, p, v)
+    own_live = [row for row in own_rows if live(s, db, p, v, row, restricted)]
     if not own_live:
         return []
     target_map = {row["id"]: row for row in own_live}

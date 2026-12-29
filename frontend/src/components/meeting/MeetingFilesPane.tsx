@@ -13,7 +13,9 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
+import { LazyDetails } from '../common/LazyDetails'
 import { SummaryAction } from './SummaryAction'
+import { VaultMeetingTools } from './VaultMeetingTools'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { CapabilitiesInfo, MeetingRecord, MergedAudioInfo, RecordingInfo } from '../../lib/types'
 import {
@@ -125,10 +127,16 @@ function resolveArchiveError(
       '完整会议音频合成未完成，请检查文件夹权限和可用空间后重试。',
     )
   }
-  if (meeting.base_files?.summary?.state === 'save_failed') {
+  if (meeting.base_files?.minutes_document?.state === 'outdated') {
+    return '会议已改名。重试保存会按新标题另存本机副本，原文件会保留。'
+  }
+  if (['pending', 'save_failed'].includes(meeting.base_files?.minutes_document?.state ?? '')) {
+    return '最新纪要保存在 Vera 中，尚未写入会议文件夹。请检查目录权限和可用空间。'
+  }
+  if (meeting.base_files?.summary?.state === 'save_failed' && !meeting.summary?.document_revision) {
     return '纪要文件未写入，请检查文件夹权限和可用空间。'
   }
-  if (meeting.base_files?.minutes_v2?.state === 'save_failed') {
+  if (meeting.base_files?.minutes_v2?.state === 'save_failed' && !meeting.summary?.document_revision) {
     return '新版纪要文件未写入，请检查文件夹权限和可用空间。'
   }
   if (meeting.base_files?.transcript?.state === 'save_failed') {
@@ -167,6 +175,7 @@ export interface MeetingFilesPaneProps {
   onRetranscribeRecording: (fileId: string) => void
   onOpenSummaryRevision: () => void
   onOpenSummaryFeedback: () => void
+  onReadDocument?: () => void
 }
 
 const RECORDINGS_VIRTUAL_THRESHOLD = 40
@@ -199,6 +208,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
   onRetranscribeRecording,
   onOpenSummaryRevision,
   onOpenSummaryFeedback,
+  onReadDocument,
 }: MeetingFilesPaneProps) {
   const [merging, setMerging] = useState(false)
   const [retryingArchive, setRetryingArchive] = useState(false)
@@ -283,6 +293,15 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
     merged?.state !== 'pending' &&
     playableLiveCount >= 2
   const summary = useMemo(() => summaryPresentation(meeting, capabilities), [meeting, capabilities])
+  const documentState = meeting.base_files?.minutes_document?.state
+  const documentLabel = !onReadDocument ? summary.label
+    : meeting.summary?.basis_stale ? '转写已更新'
+    : meeting.summary?.document_revision
+      ? (documentState === 'saved' ? '已写入本机会议文件夹' : '已保存在 Vera')
+      : meeting.summary?.minutes_v2_revision ? '已保存的核对结果'
+      : meeting.summary?.has_result ? '已保留原纪要'
+      : ['pending', 'running'].includes(meeting.summary?.state ?? '') ? '正在整理'
+      : meeting.summary?.state === 'failed' ? '本次整理未完成' : '尚未生成'
   const archiveError = useMemo(
     () => resolveArchiveError(meeting, recordings, merged, isOwner),
     [meeting, recordings, merged, isOwner],
@@ -325,7 +344,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
             会议文件与纪要
           </h2>
           <p className="text-[12.5px] text-[var(--muted)] mt-0.5">
-            {localizedMessage(
+            {onReadDocument ? '在本机查看会议文件和保存状态。' : localizedMessage(
               meeting.archive_state,
               '转写、纪要、录音与查证文档会自动归档到本场会议文件夹。',
             )}
@@ -381,10 +400,10 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
               <span className="text-[14px] font-semibold text-[var(--text)] whitespace-nowrap">会议纪要</span>
             </div>
             <span className="text-[11.5px] text-[var(--muted)] text-right">
-              {summary.label}
+              {documentLabel}
             </span>
           </div>
-          {summary.message && (
+          {!onReadDocument && summary.message && (
             <p className="text-[12px] text-[var(--danger)] bg-[var(--danger-bg)] rounded-lg px-2.5 py-1.5">
               {summary.message}
             </p>
@@ -392,14 +411,18 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               type="button"
-              aria-pressed={previewKind === 'summary' && !previewFailed}
-              disabled={previewKind === 'summary' && !previewFailed}
-              onClick={() => void onOpenPreview('summary')}
+              aria-pressed={onReadDocument ? undefined : previewKind === 'summary' && !previewFailed}
+              disabled={!onReadDocument && previewKind === 'summary' && !previewFailed}
+              onClick={onReadDocument ?? (() => void onOpenPreview('summary'))}
               className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
             >
               阅读纪要
             </button>
-            {isOwner && (
+            {isOwner && onReadDocument && meeting.summary?.legacy_revisions && (
+              <button type="button" onClick={onOpenSummaryRevision}
+                className="mac-btn-secondary !h-[28px] !px-3 text-[12px]">旧版人工修订</button>
+            )}
+            {isOwner && !onReadDocument && (
               <button
                 id="summary-revision-open"
                 type="button"
@@ -410,7 +433,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
                 修订纪要
               </button>
             )}
-            {isOwner && (
+            {isOwner && !onReadDocument && (
               <button
                 id="summary-memory-feedback"
                 type="button"
@@ -421,7 +444,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
                 反馈写法
               </button>
             )}
-            {isOwner && (
+            {isOwner && !onReadDocument && (
               <SummaryAction
                 key={summary.confirmationKey ?? meeting.id}
                 action={summary.action}
@@ -587,6 +610,14 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
         </div>
       )}
 
+      {isOwner && localApi && meetingEnded && meeting.mode !== 'demo' && nativeAvailable && capabilities?.minutes_v2 && (
+        <LazyDetails key={`vault:${meeting.id}`} className="border-t border-[var(--line)] pt-3"
+          summary="Obsidian 写入记录与关联资料"
+          summaryClassName="cursor-pointer text-[13px] text-[var(--body-ink)] mb-3">
+          {() => <VaultMeetingTools api={localApi} meetingId={meeting.id} />}
+        </LazyDetails>
+      )}
+
       {/* Inline File Preview */}
       {previewKind && (
         <div
@@ -596,7 +627,7 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
           <div className="px-4 py-3 border-b border-[var(--line)] bg-[var(--panel)]/65 flex items-center justify-between gap-2">
             <h3 className="text-[13.5px] font-semibold text-[var(--text)]">{previewTitle}</h3>
             <div className="flex items-center gap-2">
-              {previewKind === 'summary' && isOwner && (
+              {previewKind === 'summary' && isOwner && !onReadDocument && (
                 <>
                   <button
                     type="button"

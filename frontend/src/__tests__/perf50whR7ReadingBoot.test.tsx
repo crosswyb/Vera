@@ -729,21 +729,21 @@ describe('50WH R7-3: In-memory ETag 304 on /minutes?section=... and /claim-audit
     )
 
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     expect(await screen.findByText('合成风险条目一')).toBeInTheDocument()
     expect(auditCalls[0]).toEqual({ inm: null, cache: 'no-store', cc: 'no-store' })
 
-    // Collapse and re-expand -> repeat GET /claim-audit sends If-None-Match and honors 304!
-    fireEvent.click(screen.getByRole('button', { name: /深度核对 · 风险审校/ }))
-    fireEvent.click(screen.getByRole('button', { name: /深度核对 · 风险审校/ }))
+    // Switch away and back -> repeat GET /claim-audit sends If-None-Match and honors 304!
+    fireEvent.click(screen.getByRole('tab', { name: '纪要正文' }))
+    fireEvent.click(screen.getByRole('tab', { name: /风险审校/ }))
     await waitFor(() => expect(auditCalls.length).toBeGreaterThanOrEqual(2))
     expect(auditCalls[1]).toEqual({ inm: '"audit:m-ca:v1"', cache: 'no-store', cc: 'no-store' })
     expect(screen.getByText('合成风险条目一')).toBeInTheDocument()
 
     // Error + explicit retry button forces fresh: true (no If-None-Match)
     failAuditOnce = true
-    fireEvent.click(screen.getByRole('button', { name: /深度核对 · 风险审校/ }))
-    fireEvent.click(screen.getByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(screen.getByRole('tab', { name: '纪要正文' }))
+    fireEvent.click(screen.getByRole('tab', { name: /风险审校/ }))
     expect(await screen.findByText(/审校临时不可用/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
     expect(await screen.findByText('合成风险条目一')).toBeInTheDocument()

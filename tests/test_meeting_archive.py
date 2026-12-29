@@ -621,6 +621,93 @@ class MeetingArchiveTest(unittest.TestCase):
         self.assertIn("## 明确决定\n\n- " + original_text, restored_file["content"])
         self.assertNotIn(revised_text, restored_file["content"])
 
+    def test_current_legacy_correction_cannot_be_shadowed_by_document_generation(self):
+        self.saved_revision()
+        self.wb.capabilities["minutes_v2"] = True
+        for draft_only in (True, False):
+            with self.assertRaises(LiveError):
+                self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=draft_only)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertIn("人工核订的范围", saved["content"])
+        record, = self.wb.summary_revisions(self.owner, self.mid)["revisions"]
+        url = f"/live/v2/meetings/{self.mid}/summary-revisions/{record['anchor']}"
+        withdrawn = self.client.delete(url, headers=self.owner_headers, json={"expected_revision": 1})
+        self.assertEqual(200, withdrawn.status_code)
+        self.assertFalse(self.wb.summary_revisions(self.owner, self.mid)["revisions"])
+
+    def reopen_with_documents(self):
+        self.wb.store.close()
+        self.app = create_app(self.root / "state.sqlite3", {
+            "TESTING": True, "WORKBENCH_ROOT": self.root / "meetings",
+            "WORKBENCH_CAPABILITIES": {
+                "audio_enabled": True, "model_enabled": True, "search_enabled": True, "minutes_v2": True,
+            },
+        })
+        self.wb = self.app.extensions["workbench"]
+        self.addCleanup(self.wb.store.close)
+        self.client = self.app.test_client()
+
+    def test_mixed_history_allows_withdrawal_but_has_only_one_editable_document(self):
+        _, url, edit = self.saved_revision()
+        self.reopen_with_documents()
+        from live.minutes_service import transcript_digest
+        with self.wb.store.transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid, True)
+            db.execute(
+                "INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual) VALUES(?,?,?,1,?,?,1)",
+                (meeting["project_id"], self.mid, self.owner["id"],
+                 transcript_digest(self.wb, db, meeting), "当前正文仍为人工稿。"),
+            )
+            meeting["summary"].update(minutes_v2_requested=True, document_revision=1)
+            self.wb._save(db, meeting)
+        summary = self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"]
+        self.assertTrue(summary["legacy_revisions"])
+        self.assertNotIn("legacy_revisions", self.wb.snapshot(self.member, self.mid)["meeting"]["summary"])
+        history = self.wb.summary_revisions(self.owner, self.mid)
+        self.assertTrue(history["history_only"])
+        self.assertFalse(history["points"])
+        self.assertEqual(1, len(history["revisions"]))
+        self.assertEqual(409, self.client.put(url, headers=self.owner_headers,
+                                              json={**edit, "expected_revision": 1}).status_code)
+        self.assertEqual(200, self.client.delete(url, headers=self.owner_headers,
+                                                 json={"expected_revision": 1}).status_code)
+        self.assertNotIn("legacy_revisions", self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"])
+        self.assertIn("当前正文仍为人工稿", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+
+    def test_queued_old_upgrade_cannot_hide_an_active_legacy_edit(self):
+        self.saved_revision()
+        self.reopen_with_documents()
+        with self.wb.store.transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid, True)
+            summary = meeting["summary"]
+            summary.update(minutes_v2_requested=True, minutes_mode="draft", regenerate=True)
+            self.wb._queue_summary(db, meeting, summary["fingerprint"], self.owner["id"])
+            self.wb._save(db, meeting)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        status = self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"]
+        self.assertFalse(status.get("minutes_v2_requested"))
+        self.assertIn("人工核订的范围", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+
+    def test_legacy_manual_edit_during_first_generation_wins_before_publication(self):
+        _, url, edit = self.saved_revision()
+        self.assertEqual(200, self.client.delete(url, headers=self.owner_headers,
+                                                json={"expected_revision": 1}).status_code)
+        self.reopen_with_documents()
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True, draft_only=True)
+        work = self.wb.summary_work(self.agent)
+        self.assertTrue(work["draft_only"])
+        response = self.client.put(url, headers=self.owner_headers, json={**edit, "expected_revision": 2})
+        self.assertEqual(200, response.status_code, response.json)
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, work, {"draft": "不应写出"})
+        status = self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"]
+        self.assertFalse(status.get("minutes_v2_requested"))
+        self.assertNotIn("document_revision", status)
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertIn("人工核订的范围", saved["content"])
+        self.assertNotIn("不应写出", saved["content"])
+
     def saved_revision(self):
         self.wb.audio(self.agent, self.mid, self.event())
         self.wb.control(self.owner, self.mid, "end")

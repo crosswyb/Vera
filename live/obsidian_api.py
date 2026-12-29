@@ -13,7 +13,7 @@ from flask import Blueprint, g, jsonify, request
 from live.obsidian_files import frontmatter_vera_id
 from live.obsidian_query import VaultQuery
 from live.obsidian_render import opaque
-from live.obsidian_vault import ART, VaultService, public, scoped
+from live.obsidian_vault import ART, EXCLUDE, GRANT, VaultService, artifact_allowed, public, scoped
 from live.store import (
     LiveError,
     WB_OBS_ART_MTOK_WHERE,
@@ -140,16 +140,36 @@ def register_obsidian(app, wb, project_minutes):
 
     @api.get("/meetings/<mid>/exports")
     def jobs(mid):
+        from live.minutes_service import read_draft
+        from live.obsidian_retry import KIND as RETRY
+
         with wb.store.read_transaction(fenced=True) as db:
             service.owner(db, g.member)
-            wb._meeting(db, g.member, mid)
-            rows = [
-                visible_record(r)
-                for r in scoped(db, ART, g.member, meeting_id=mid)
-            ]
-            from live.obsidian_retry import KIND as RETRY
-            retries=[{k:r.get(k) for k in ("id","kind","state","attempts","due")} for r in scoped(db,RETRY,g.member,meeting_id=mid)]
-        return jsonify(items=rows,retries=retries)
+            m = wb._meeting(db, g.member, mid)
+            rows, retries, documents = [], [], []
+            if m["state"] != "ended":
+                return jsonify(items=rows, retries=retries, documents=documents)
+            grants = [v for v in scoped(db, GRANT, g.member) if v["enabled"] and not v["paused"]]
+            excluded = {r["vault_id"] for r in scoped(db, EXCLUDE, g.member, meeting_id=mid)
+                        if r["excluded"]}
+            draft = (read_draft(wb, db, m, g.member["id"])
+                     if service._has_draft(db, g.member, mid) else None)
+            for v in grants:
+                vid = v["id"]
+                if vid in excluded:
+                    if "minutes" in v["outputs"]:
+                        documents.append({"vault_id": vid, "state": "excluded"})
+                    continue
+
+                history = [r for r in scoped(db, ART, g.member, vid, meeting_id=mid) if artifact_allowed(v, r)]
+                pending = [r for r in scoped(db, RETRY, g.member, vid, meeting_id=mid)
+                           if artifact_allowed(v, r) and r["epoch"] == v["epoch"]]
+                rows.extend(visible_record(r) for r in history)
+                retries.extend({k: r.get(k) for k in ("id", "vault_id", "kind", "state", "attempts", "due")}
+                               for r in pending)
+                if "minutes" in v["outputs"]:
+                    documents.append(service.document_status(g.member, mid, v, history, pending, draft))
+        return jsonify(items=rows, retries=retries, documents=documents)
 
     @api.get("/meetings/<mid>/exports/<jid>")
     def job(mid, jid):
@@ -164,6 +184,8 @@ def register_obsidian(app, wb, project_minutes):
                 "导出记录不存在",
                 404,
             )
+            service._scope(db, g.member, mid, record["vault_id"], record["kind"], False,
+                           document=bool(record.get("draft") or record.get("document_token")))
             return jsonify(visible_record(record))
 
     @api.post("/vaults/<vid>/search")
@@ -341,14 +363,14 @@ def register_obsidian(app, wb, project_minutes):
             require(
                 r["vault_id"] == vid
                 and r["owner"] == g.member["id"]
+                and r["project_id"] == g.member["project_id"]
                 and r["state"] == "written"
-                and v["enabled"]
-                and r["kind"] in v["outputs"]
-                and not v["paused"],
+                and artifact_allowed(v, r),
                 "导出不存在或授权已关闭",
                 404,
             )
-            wb._meeting(db, g.member, r["meeting_id"])
+            service._scope(db, g.member, r["meeting_id"], vid, r["kind"], False,
+                           document=bool(r.get("draft") or r.get("document_token")))
             require(
                 params["file"][0] in (r["path"], r["path"].removesuffix(".md")),
                 "链接不对应这份已知文件",
@@ -411,7 +433,8 @@ def register_obsidian(app, wb, project_minutes):
                     return None
                 try:
                     _, v = service._scope(
-                        db, g.member, r["meeting_id"], r["vault_id"], r["kind"], False
+                        db, g.member, r["meeting_id"], r["vault_id"], r["kind"], False,
+                        document=bool(r.get("draft") or r.get("document_token")),
                     )
                     for origin in r.get("knowledge_sources", []):
                         accessible(service, db, g.member, origin, v)
@@ -512,7 +535,8 @@ def register_obsidian(app, wb, project_minutes):
                 "导出不存在",
                 404,
             )
-            _, v = service._scope(db, g.member, r["meeting_id"], vid, r["kind"], False)
+            _, v = service._scope(db, g.member, r["meeting_id"], vid, r["kind"], False,
+                                  document=bool(r.get("draft") or r.get("document_token")))
             from live.obsidian_relations import accessible
 
             for origin in r.get("knowledge_sources", []):

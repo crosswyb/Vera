@@ -2606,7 +2606,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         choosingVault = true
         let panel = NSOpenPanel()
         panel.title = "选择已有 Obsidian 库"
-        panel.message = "仅登记此库。不会自动查看笔记或写入文件，请在设置中分别授权。"
+        panel.message = "选择后仅登记此库，不会自动查看或写入笔记。返回 Vera 后再确认权限。"
         panel.prompt = "选择此库"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true

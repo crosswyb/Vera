@@ -975,14 +975,17 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertEqual(item5["fields"]["due"], "下周一")
         self.assertEqual(item5["field_revisions"]["due"]["original_value"], "周五")
 
-    def test_draft_export_is_manual_private_inert_and_bound_to_preview(self):
+    def test_draft_export_is_private_inert_and_bound_to_preview(self):
         mid = self.wb.create(self.owner, NewMeeting(title="合成评审", data_scope="synthetic"))["id"]
         self.wb.utterance(self.owner, mid, Utterance(text="待确认", segment_id="s1"))
         self.wb.control(self.owner, mid, "end")
         work = self.wb.summary_work(self.agent)
         self._configure_vault(enabled=True, outputs=["minutes"], ack_local_visibility=True)
         raw = "## 后续工作\n- [ ] 待确认\n![[嵌入]]\n![外部](https://example.invalid/img)\n<img src=x>"
-        self.assertIsNone(self.wb.finish_summary(self.agent, work, {"draft": raw}))
+        accepted = self.wb.finish_summary(self.agent, work, {"draft": raw})
+        self.assertEqual(accepted["id"], self.owner["id"])
+        self.assertEqual([], self.wb.obsidian.after_document(accepted, mid))
+        self.assertEqual([], list(self.vault.rglob("*.md")))
         base = f"/live/v2/meetings/{mid}"
         req = {"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"], "draft_revision": 1}
         preview = self.client.post(base + "/exports", headers=self.h, json=req)
@@ -1001,57 +1004,33 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
                                   json={**req, "mode": "publish", "receipt": fresh["receipt"]})
         self.assertEqual(200, actual.status_code, actual.json)
         self.assertEqual(fresh["items"][0]["content"], (self.vault / actual.json["items"][0]["path"]).read_text())
-        # Manual export of edited/stale draft remains allowed even on cloud-synced (shared=True) vaults.
+        self._configure_vault(shared=True, ack_local_visibility=True)
+        self.assertEqual(403, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
+        self._configure_vault(shared=False, ack_local_visibility=True)
         with self.wb.store.transaction() as db:
             db.execute("UPDATE wb_minutes_draft SET input='older' WHERE mid=?", (mid,))
-        stale_same_rev = self.client.post(base + "/exports", headers=self.h, json=req)
-        self.assertEqual(200, stale_same_rev.status_code, stale_same_rev.json)
-        self.assertEqual("unchanged", stale_same_rev.json["items"][0]["state"])
+        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=req).status_code)
 
-        # Re-saving manual draft and bumping to rev=3, then staling transcript again -> preview succeeds on shared=True vault too.
-        self.assertEqual(200, self.client.put(base + "/minutes/draft", headers=self.h,
-                         json={"revision": 2, "markdown": "二次修订后的合成结论"}).status_code)
-        with self.wb.store.transaction() as db:
-            db.execute("UPDATE wb_minutes_draft SET input='older-2' WHERE mid=?", (mid,))
-        req3 = {**req, "draft_revision": 3}
-        self._configure_vault(shared=True, ack_local_visibility=True)
-        shared_prev = self.client.post(base + "/exports", headers=self.h, json=req3)
-        self.assertEqual(200, shared_prev.status_code, shared_prev.json)
-        self.assertIn("本机修订稿", shared_prev.json["items"][0]["content"])
-        self.assertIn("转写或查证依据在生成后有更新", shared_prev.json["items"][0]["content"])
-        self._configure_vault(shared=False, ack_local_visibility=True)
-
-        # A later review writes its own series, leaving the manual page alone;
-        # if transcript later drifts (basis_stale=True), manual structured export still works without minting stale checkboxes, while automatic sync stays fenced.
+        # A later review cannot silently replace even a stale manual document.
         self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
         review = self.wb.summary_work(self.agent)
-        def one_action(system, data, contract, validate, **kw):
-            if contract is ScanPage:
-                return validate(contract.model_validate({
-                    "coverage": [1],
-                    "claims": [{"kind": "action", "text": "完成合成校验", "status": "assigned",
-                                "roles": {"assigned": "李工"}, "sources": [{"span": 1, "quote": "待确认"}]}],
-                }))
-            return validate(contract.model_validate({"coverage": [1], "claims": data.get("claims", [])}))
+        def no_claims(system, data, contract, validate, **kw):
+            return validate(contract.model_validate({"coverage": [1], "claims": []}))
 
-        self.wb.finish_summary(self.agent, review, generate(one_action, review))
-        verified = self.wb.obsidian.export(
-            self.owner, mid, {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
-        )["items"][0]
+        self.wb.finish_summary(self.agent, review, generate(no_claims, review))
+        legacy = {"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"]}
+        self.assertEqual(409, self.client.post(base + "/exports", headers=self.h, json=legacy).status_code)
         original = self.vault / actual.json["items"][0]["path"]
-        self.assertNotEqual(original, self.vault / verified["path"])
+        self.assertEqual([original], list(self.vault.rglob("*.md")))
         self.assertEqual(fresh["items"][0]["content"], original.read_text())
-        self.assertNotIn("修订后的合成结论", (self.vault / verified["path"]).read_text())
 
-        # Mutate transcript after verified run -> basis_stale=True; manual export succeeds without new checkbox anchors, automatic fails closed.
+        # Mutate transcript after legacy verified-only run -> basis_stale=True; manual export succeeds without new checkbox anchors, automatic fails closed.
         self._configure_vault(auto=True, outputs=["minutes", "personal"], ack_local_visibility=True)
         mid2 = self.wb.create(self.owner, NewMeeting(title="陈旧结构化手动导出", data_scope="synthetic"))["id"]
         quote2 = "请李工整理合成台账。"
         self.wb.utterance(self.owner, mid2, Utterance(text=quote2, segment_id="s1"))
         self.wb.utterance(self.owner, mid2, Utterance(text="补充一条无关背景。", segment_id="s2"))
         self.wb.control(self.owner, mid2, "end")
-        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "初稿"})
-        self.wb.retry_summary(self.owner, mid2, regenerate=True, v2=True)
         w2 = self.wb.summary_work(self.agent)
 
         def action_mid2(system, data, contract, validate, **kw):

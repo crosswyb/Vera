@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BookOpen, ChevronDown, FolderOpen, RefreshCw } from 'lucide-react'
 import { postNative } from '../../lib/nativeBridge'
 import {
@@ -21,17 +21,11 @@ type VaultListResponse = Partial<VaultIndex> & {
   vaults?: ExtendedVault[]
 }
 
-function buildSelectedOutputs(includeNote: boolean, includeTranscript: boolean): string[] {
-  const out = ['minutes']
-  if (includeNote) out.push('note')
-  if (includeTranscript) out.push('transcript')
-  return out
-}
-
-function sameStringSet(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false
-  const setB = new Set(b)
-  return a.every((x) => setB.has(x))
+function validFolder(folder: string) {
+  const parts = folder.split('/')
+  return folder.length <= 1024 && parts.length <= 14 &&
+    parts.every(part => part.length > 0 && part.trim() === part && !part.startsWith('.') && !part.endsWith('.') &&
+      !/[\x00-\x1f\x7f\\:*?"<>|#^\[\]]/.test(part) && new TextEncoder().encode(part).length <= 240)
 }
 
 function sameStringList(a: string[], b: string[]): boolean {
@@ -99,9 +93,11 @@ function SettingToggleRow({
 
 export function VaultSettings({
   api,
+  onConnected,
 }: {
   api: VaultApi
   effectiveTheme?: 'light' | 'dark'
+  onConnected?: (vaultId: string) => void
 }) {
   const [vaults, setVaults] = useState<ExtendedVault[]>([])
   const [templates, setTemplates] = useState<VaultTemplate[]>([])
@@ -111,7 +107,19 @@ export function VaultSettings({
   const [loading, setLoading] = useState(true)
   const [loaded, setLoaded] = useState(false)
 
+  const known = useRef<Set<string> | null>(null)
+  const [notice, setNotice] = useState('')
+  const [pickerError, setPickerError] = useState('')
   const refresh = () => setVersion((n) => n + 1)
+
+  function chooseVault() {
+    setPickerError('')
+    setNotice('')
+    try {
+      if (postNative({ action: 'chooseObsidianVault' })) return
+    } catch { /* The native window may have closed. */ }
+    setPickerError('未能打开笔记库选择窗口，请在桌面应用中重试。')
+  }
 
   useEffect(() => {
     let live = true
@@ -121,10 +129,13 @@ export function VaultSettings({
       .then((res) => {
         if (!live) return
         const list = res.vaults ?? res.items ?? []
+        const added = known.current && list.filter(v => !known.current!.has(v.id))
+        known.current = new Set(list.map(v => v.id))
         setVaults(list)
         setTemplates(res.templates ?? [])
         setLoaded(true)
         setSelectedId((prev) => {
+          if (added?.length === 1) return added[0].id
           if (prev && list.some((v) => v.id === prev)) return prev
           return list.find((v) => v.enabled)?.id ?? list[0]?.id ?? ''
         })
@@ -175,6 +186,17 @@ export function VaultSettings({
   }
 
   if (!activeVault) {
+    const picker = <div className="pt-2">
+      <button type="button" className="mac-btn-primary !h-[36px] !px-4" onClick={chooseVault}>
+        <FolderOpen className="w-4 h-4" />
+        选择 Obsidian 笔记库…
+      </button>
+      {pickerError && <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">{pickerError}</p>}
+    </div>
+    if (onConnected) return <section aria-label="Obsidian 笔记库">
+      <p>选择本机私人笔记库。连接后先预览，确认后才会写入。</p>
+      {picker}
+    </section>
     return (
       <section
         aria-label="Obsidian 笔记库"
@@ -186,18 +208,9 @@ export function VaultSettings({
           </div>
           <h2 className="text-[16px] font-semibold text-[var(--text)]">连接你的 Obsidian 笔记库</h2>
           <p className="text-[13px] text-[var(--muted)] leading-relaxed">
-            开完会后，Vera 可把结构化会议纪要写入你指定的文件夹，支持一键跳回原话，并保留你在 Obsidian 中的手写修改。
+            选择已有的私人笔记库。连接后可把当前纪要存为 Markdown，库内已有内容会保留。
           </p>
-          <div className="pt-2">
-            <button
-              type="button"
-              className="mac-btn-primary !h-[36px] !px-4"
-              onClick={() => postNative({ action: 'chooseObsidianVault' })}
-            >
-              <FolderOpen className="w-4 h-4" />
-              选择 Obsidian 笔记库…
-            </button>
-          </div>
+          {picker}
         </div>
       </section>
     )
@@ -211,51 +224,67 @@ export function VaultSettings({
             <button
               key={v.id}
               type="button"
-              onClick={() => setSelectedId(v.id)}
+              aria-pressed={activeVault.id === v.id}
+              onClick={() => { setNotice(''); setSelectedId(v.id) }}
               className={`h-[32px] px-3 rounded-lg border text-[12.5px] font-medium transition-colors cursor-pointer ${
                 v.id === activeVault.id
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
                   : 'border-[var(--border)] bg-[var(--raised)] text-[var(--body-ink)] hover:border-[var(--border-strong)]'
               }`}
             >
-              {v.name || v.label || '笔记库'}
+              {v.name || v.label || '笔记库'} · {v.short_id || v.id.slice(-6)}
             </button>
           ))}
         </div>
       )}
 
-      <VaultTwoCardEditor
+      {notice && <p role="status" className="text-[13px] text-[var(--success)]">{notice}</p>}
+      {pickerError && <p role="alert" className="text-[13px] text-[var(--danger)]">{pickerError}</p>}
+      <VaultEditor
         key={`${activeVault.id}:${activeVault.epoch}`}
         api={api}
         vault={activeVault}
         templates={templates}
-        onChanged={() => window.dispatchEvent(new Event('vera-vaults-changed'))}
+        onChoose={chooseVault}
+        inline={Boolean(onConnected)}
+        onChanged={id => {
+          setNotice(id ? '笔记库设置已保存。' : '已断开连接，笔记库中的文件保留。')
+          window.dispatchEvent(new Event('vera-vaults-changed'))
+          if (id) onConnected?.(id)
+        }}
       />
-
-      <p className="text-[12px] text-[var(--muted)] px-1">
-        写入前核对文件指纹，保留外部手改不覆盖；断开连接仅移除本机授权记录，不删除库内已导出文件。
-      </p>
     </div>
   )
 }
 
-function VaultTwoCardEditor({
+function VaultEditor({
   api,
   vault: v,
   templates,
+  inline,
+  onChoose,
   onChanged,
 }: {
   api: VaultApi
   vault: ExtendedVault
   templates: VaultTemplate[]
-  onChanged: () => void
+  inline: boolean
+  onChoose: () => void
+  onChanged: (id?: string) => void
 }) {
-  const [folder, setFolder] = useState(v.folder || 'Vera')
-  const [shared, setShared] = useState(Boolean(v.shared))
-  const [auto, setAuto] = useState(v.shared ? false : Boolean(v.auto))
+  const originalFolder = v.folders?.minutes ?? v.folder
+  const [folder, setFolder] = useState(originalFolder || 'Vera')
+  const [shared, setShared] = useState(Boolean(v.shared || v.sync_location))
+  const [auto, setAuto] = useState(Boolean(v.document_auto))
+  const [includeTranscript, setIncludeTranscript] = useState(Boolean(v.document_transcript))
+  const [legacyAuto, setLegacyAuto] = useState(Boolean(v.auto && v.enabled))
   const [quotes, setQuotes] = useState(Boolean(v.quotes))
   const [includeNote, setIncludeNote] = useState((v.outputs ?? []).includes('note'))
-  const [includeTranscript, setIncludeTranscript] = useState((v.outputs ?? []).includes('transcript'))
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const [template, setTemplate] = useState(v.template || 'project')
   const [templateLayout, setTemplateLayout] = useState<VaultLayout | undefined>(
     v.template_layout && Object.keys(v.template_layout).length > 0 ? v.template_layout : undefined,
@@ -269,30 +298,35 @@ function VaultTwoCardEditor({
 
   const displayName = v.name || v.label || 'Obsidian 笔记库'
   const shortId = v.short_id || v.id.slice(-6)
-  const folderTrimmed = folder.trim() || 'Vera'
-  const effectiveAuto = shared ? false : auto
-  const rawNextOutputs = buildSelectedOutputs(includeNote, includeTranscript)
+  const folderTrimmed = folder.trim()
+  const folderOK = validFolder(folderTrimmed)
+  const effectiveAuto = !shared && auto
+  const withTranscript = !shared && includeTranscript
+  const effectiveLegacyAuto = !shared && legacyAuto
+  // Keep independent output, read and relation grants untouched. Only an
+  // explicit change to a category can add or remove that category.
   const savedOutputs = v.outputs ?? []
-  const submittedOutputs =
-    sameStringSet(rawNextOutputs, savedOutputs) && new Set(savedOutputs).size === savedOutputs.length
-      ? [...savedOutputs]
-      : rawNextOutputs
-
-  const hasLegacyExtraGrants =
-    (v.read_folders?.length ?? 0) > 0 ||
-    (v.match_folders?.length ?? 0) > 0 ||
-    (v.purposes?.length ?? 0) > 0 ||
-    Object.keys(v.folders ?? {}).length > 0 ||
-    savedOutputs.some((k) => !['minutes', 'note', 'transcript'].includes(k))
-
+  // Preserve the destination of every independently granted file. The folder
+  // field is shared by all categories that have no per-category override.
+  const separateFolder = !!v.folders?.minutes || savedOutputs.some(k => k !== 'minutes')
+  const transcriptFolder = v.folders?.transcript ?? (
+    separateFolder && savedOutputs.includes('transcript') ? v.folder : folderTrimmed
+  )
+  const submitted = new Set(savedOutputs)
+  submitted.add('minutes')
+  if (includeNote) submitted.add('note')
+  else submitted.delete('note')
+  if (withTranscript) submitted.add('transcript')
+  else if (v.document_transcript && !v.independent_transcript) submitted.delete('transcript')
+  const submittedOutputs = [...submitted]
+  const restricted = inline && shared
+  const hasLegacyExtraGrants = Boolean(v.read_folders?.length || v.match_folders?.length ||
+    v.purposes?.length || savedOutputs.some(k => !['minutes', 'note', 'transcript'].includes(k)))
   const writeScopeChanged =
-    !v.enabled ||
-    Boolean(v.paused) ||
-    folderTrimmed !== (v.folder ?? '') ||
-    shared !== Boolean(v.shared) ||
-    effectiveAuto !== Boolean(v.auto) ||
-    quotes !== Boolean(v.quotes) ||
-    !sameStringList(submittedOutputs, savedOutputs)
+    !v.enabled || Boolean(v.paused) || folderTrimmed !== originalFolder ||
+    shared !== Boolean(v.shared) || effectiveLegacyAuto !== Boolean(v.auto) ||
+    effectiveAuto !== Boolean(v.document_auto) || withTranscript !== Boolean(v.document_transcript) ||
+    quotes !== Boolean(v.quotes) || !sameStringList(submittedOutputs, savedOutputs)
 
   const savedLayoutJson = JSON.stringify(
     v.template_layout && Object.keys(v.template_layout).length > 0 ? v.template_layout : null,
@@ -301,7 +335,7 @@ function VaultTwoCardEditor({
   const templateChanged =
     template !== (v.template || 'project') || draftLayoutJson !== savedLayoutJson
 
-  const needsVisibilityAck = writeScopeChanged || hasLegacyExtraGrants
+  const needsVisibilityAck = writeScopeChanged
   const isDirty = needsVisibilityAck || templateChanged
   const taskMode: 'checkbox' | 'plain' = templateLayout?.tasks ?? v.template_layout?.tasks ?? 'checkbox'
   const url = '/live/v2/vaults/' + encodeURIComponent(v.id)
@@ -326,7 +360,7 @@ function VaultTwoCardEditor({
   }
 
   async function handleSave() {
-    if (busy || !isDirty || (needsVisibilityAck && !ack)) return
+    if (busy || restricted || !folderOK || !isDirty || (needsVisibilityAck && !ack)) return
     setBusy(true)
     setFeedback(null)
     try {
@@ -334,26 +368,37 @@ function VaultTwoCardEditor({
         expected_epoch: v.epoch,
         enabled: true,
         paused: false,
-        folder: folderTrimmed,
-        folders: {},
-        knowledge_modes: {},
+        ...(!separateFolder ? { folder: folderTrimmed } :
+          (folderTrimmed !== originalFolder || (withTranscript && !savedOutputs.includes('transcript'))) ? {
+            folders: { ...v.folders, minutes: folderTrimmed, ...(withTranscript ? { transcript: transcriptFolder } : {}) },
+          } : {}),
         shared,
-        auto: effectiveAuto,
+        auto: effectiveLegacyAuto,
+        document_auto: effectiveAuto,
+        document_transcript: withTranscript,
         outputs: submittedOutputs,
         quotes,
         template,
         ...(templateLayout ? { template_layout: templateLayout } : {}),
         template_sections:
           template !== (v.template || 'project') ? [] : (v.template_sections ?? []),
-        read_folders: [],
-        match_folders: [],
-        purposes: [],
         ack_local_visibility: needsVisibilityAck ? ack : false,
       }
-      await api(url, { method: 'PUT', body })
+      const saved = await api<{ vault: Vault }>(url, { method: 'PUT', body })
+      if (!mounted.current) return
+      const updated = saved.vault
+      if (!updated || updated.id !== v.id || !updated.enabled || updated.paused ||
+          !Number.isInteger(updated.epoch) || updated.epoch <= v.epoch ||
+          !sameStringList(updated.outputs ?? [], submittedOutputs) ||
+          (updated.folders?.minutes ?? updated.folder) !== folderTrimmed ||
+          (withTranscript && (updated.folders?.transcript ?? updated.folder) !== transcriptFolder) ||
+          (!shared && updated.sync_location) || Boolean(updated.auto) !== effectiveLegacyAuto ||
+          Boolean(updated.shared) !== shared || Boolean(updated.document_auto) !== effectiveAuto ||
+          Boolean(updated.document_transcript) !== withTranscript) {
+        throw Error('未确认设置已保存，请刷新后核对目标。')
+      }
       setAck(false)
-      setFeedback({ tone: 'ok', text: 'Obsidian 导出设置已保存。' })
-      onChanged()
+      onChanged(updated.id)
     } catch (e) {
       setFeedback({ tone: 'err', text: message(e) })
     } finally {
@@ -367,6 +412,7 @@ function VaultTwoCardEditor({
     setFeedback(null)
     try {
       await api(url, { method: 'DELETE', body: { expected_epoch: v.epoch } })
+      if (!mounted.current) return
       setConfirmDisconnect(false)
       onChanged()
     } catch (e) {
@@ -377,11 +423,11 @@ function VaultTwoCardEditor({
   }
 
   return (
-    <div className="space-y-4">
+    <div className={inline ? 'space-y-2 leading-5 [&>section>div]:py-2.5' : 'space-y-4'}>
       {/* Card 1: Connection Status */}
       <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden">
         <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
+          <div className={inline ? 'min-w-0 flex items-center gap-2 flex-wrap' : 'min-w-0'}>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-[15px] font-semibold text-[var(--text)]">{displayName}</h2>
               {v.enabled && !v.paused ? (
@@ -396,7 +442,7 @@ function VaultTwoCardEditor({
               )}
             </div>
             <p className="text-[12px] text-[var(--muted)] mt-0.5 tabular">
-              标识 · {shortId} · 存入路径 {v.folder || 'Vera'}
+              {shortId}{!inline && ` · ${originalFolder || 'Vera'}`}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -404,24 +450,24 @@ function VaultTwoCardEditor({
               type="button"
               disabled={busy}
               className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
-              onClick={() => postNative({ action: 'chooseObsidianVault' })}
+              onClick={onChoose}
             >
-              更换库…
+              选择其他库…
             </button>
-            <button
+            {!inline && <button
               type="button"
               disabled={busy}
               className="mac-btn-ghost !h-[30px] !px-2.5 text-[12.5px]"
               onClick={() => setConfirmDisconnect((x) => !x)}
             >
               断开
-            </button>
+            </button>}
           </div>
         </div>
 
         {v.paused && (
           <div className="px-5 py-3 border-t border-[var(--line)] bg-[var(--warning-bg)] text-[var(--warning)] text-[12.5px]">
-            此笔记库当前已暂停写入；如目录位置已移动，请点右上角「更换库…」重新定位，或在下方核对设置后恢复启用。
+            此库已暂停。若目录已移动，请重新选择原库。恢复前请核对笔记库和存放目录。
           </div>
         )}
 
@@ -464,7 +510,7 @@ function VaultTwoCardEditor({
               存入文件夹
             </label>
             <p className="text-[12px] text-[var(--muted)] mt-0.5 leading-relaxed">
-              填写库内相对目录；每场会议写入结构化 Markdown 纪要，不改动库内其他既有知识页。
+              {folderOK ? '纪要保存为 Markdown，更新时保留旧版。' : '请填写有效的库内子目录，例如 Vera/会议。'}
             </p>
           </div>
           <div className="shrink-0 w-full sm:w-auto">
@@ -474,6 +520,7 @@ function VaultTwoCardEditor({
               disabled={busy}
               value={folder}
               placeholder="Vera"
+              aria-invalid={!folderOK}
               onChange={(e) => {
                 setFolder(e.target.value)
                 markEdited()
@@ -483,85 +530,49 @@ function VaultTwoCardEditor({
           </div>
         </div>
 
-        {/* Row 2: Shared / Cloud-Sync Manual Lock */}
-        <SettingToggleRow
-          id="obsidian-shared-toggle"
-          title="此库使用云盘或多设备同步（仅允许手动同步）"
-          description="适用于 iCloud、Dropbox、Obsidian Sync 等同步目录；开启后禁用后台自动写入，避免多端并发冲突。"
-          checked={shared}
-          disabled={busy}
-          onChange={(next) => {
-            setShared(next)
-            if (next) setAuto(false)
-            markEdited()
-          }}
-        />
-
-        {/* Row 3: Auto Sync */}
         <SettingToggleRow
           id="obsidian-auto-toggle"
-          title="会后自动同步"
-          description={
-            shared
-              ? '已开启云盘/多设备同步保护，仅允许在会议纪要页手动点击同步。'
-              : '仅对新结束且已核对完整的会议生效；检测到外部手改时不会自动覆盖。'
-          }
+          title="会后自动存入纪要"
+          description={shared ? '共享或同步目录无法存放私人正文。' :
+            '仅对启用后新建的会议生效。只写自动生成的正文，手动修订后由你更新笔记。'}
           checked={effectiveAuto}
           disabled={busy || shared}
-          onChange={(next) => {
-            setAuto(next)
-            markEdited()
-          }}
+          onChange={next => { setAuto(next); markEdited() }}
         />
 
-        {/* Row 4: Short Quotes */}
-        <SettingToggleRow
-          id="obsidian-quotes-toggle"
-          title="附带原话短引文"
-          description="在导出的纪要事项下附带核验过的原话短摘录；关闭时仅保留回链定位锚点。"
-          checked={quotes}
-          disabled={busy}
-          onChange={(next) => {
-            setQuotes(next)
-            markEdited()
-          }}
-        />
-
-        {/* Row 5: Personal Notes */}
-        <SettingToggleRow
-          id="obsidian-note-toggle"
-          title="附带我的手记"
-          description="默认关闭；开启后将你本人的会中手记单独导出为独立笔记，不混入他人发言。"
-          checked={includeNote}
-          disabled={busy}
-          onChange={(next) => {
-            setIncludeNote(next)
-            markEdited()
-          }}
-        />
-
-        {/* Row 6: Full Transcript */}
         <SettingToggleRow
           id="obsidian-transcript-toggle"
-          title="附带完整逐字稿"
-          description="默认关闭；长会议逐字稿体积较大，通常从纪要回链跳回 Vera 查看原话即可。"
-          checked={includeTranscript}
-          disabled={busy}
-          onChange={(next) => {
-            setIncludeTranscript(next)
+          title="同时存入完整转写"
+          description={withTranscript && transcriptFolder !== folderTrimmed
+            ? '定稿转写单独存入 ' + transcriptFolder + '。'
+            : '完整转写单独存放，不含录音和个人手记。'}
+          checked={withTranscript}
+          disabled={busy || shared}
+          onChange={next => { setIncludeTranscript(next); markEdited() }}
+        />
+
+        <SettingToggleRow
+          id="obsidian-shared-toggle"
+          title="共享或多设备同步库"
+          description={v.sync_location ? '检测到同步目录。请另选本机私人库。' :
+            '使用 Obsidian Sync、云盘或多人共用时请打开。私人正文仅能写入本机私人库。'}
+          checked={shared}
+          disabled={busy || v.sync_location === true}
+          onChange={next => {
+            setShared(next)
+            if (next) { setAuto(false); setIncludeTranscript(false); setLegacyAuto(false) }
             markEdited()
           }}
         />
 
-        {/* Advanced Drawer: Template & Task Format */}
-        <div className="px-5 py-3.5">
+        {!inline && <div className="px-5 py-3.5">
           <button
             type="button"
             aria-expanded={advancedOpen}
             onClick={() => setAdvancedOpen((x) => !x)}
             className="w-full flex items-center justify-between gap-3 text-left text-[13px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] transition-colors cursor-pointer"
           >
-            <span>模板与任务格式</span>
+            <span>其他归档选项</span>
             <ChevronDown
               className={`w-4 h-4 text-[var(--muted)] shrink-0 transition-transform duration-150 ${
                 advancedOpen ? 'rotate-180' : ''
@@ -571,6 +582,31 @@ function VaultTwoCardEditor({
 
           {advancedOpen && (
             <div className="mt-3.5 pt-3.5 border-t border-[var(--line)] space-y-3.5 text-[13px]">
+              <p className="text-[12px] text-[var(--muted)]">
+                以下选项用于单独归档和历史核对稿。当前纪要按阅读时的内容保存，使用普通列表。
+              </p>
+              {v.auto && <SettingToggleRow
+                id="obsidian-legacy-auto"
+                title="沿用旧版自动归档"
+                description="只保留此前获准的类别，不会自动存入新正文。"
+                checked={effectiveLegacyAuto}
+                disabled={busy || shared}
+                onChange={next => { setLegacyAuto(next); markEdited() }}
+              />}
+              <SettingToggleRow
+                id="obsidian-quotes-toggle"
+                title="附带原话短引文"
+                description="在历史核对稿中附加核验过的原话摘录。"
+                checked={quotes} disabled={busy}
+                onChange={next => { setQuotes(next); markEdited() }}
+              />
+              <SettingToggleRow
+                id="obsidian-note-toggle"
+                title="允许单独存入个人手记"
+                description="可在会议文件中单独选择手记，正文中不会附带。"
+                checked={includeNote} disabled={busy}
+                onChange={next => { setIncludeNote(next); markEdited() }}
+              />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {templates.length > 0 && (
                   <div className="space-y-1.5">
@@ -630,15 +666,17 @@ function VaultTwoCardEditor({
               />
             </div>
           )}
-        </div>
+        </div>}
 
-        {/* Informed Consent Gate & Save Footer */}
+        {/* Confirm the actual destination and scope before enabling writes. */}
         <div className="px-5 py-4 bg-[var(--panel)]/55 space-y-3">
-          {needsVisibilityAck && (
+          {restricted ? (
+            <p role="status" className="text-[13px] text-[var(--warning)]">请选择本机私人笔记库以存入正文。</p>
+          ) : needsVisibilityAck && (
             <div className="space-y-1.5">
               {hasLegacyExtraGrants && (
                 <p className="text-[12px] text-[var(--warning)]">
-                  检测到旧版库内读取或额外导出类别授权；本次保存将收敛为仅向所选文件夹导出当前勾选的纪要内容。
+                  已有的库内读取和其他归档权限会保留。
                 </p>
               )}
               <label className="flex items-start gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
@@ -650,7 +688,8 @@ function VaultTwoCardEditor({
                   className="mac-checkbox mt-0.5 shrink-0"
                 />
                 <span className="leading-relaxed">
-                  我已核对存入文件夹与导出范围；若该库开启云盘或多设备同步，写入的笔记可能同步至第三方服务
+                  {shared ? '我已核对存入文件夹与导出范围。共享库不能存入私人正文。' :
+                    '我确认这是本机私人库，已核对目录和写入范围。笔记以明文保存，插件或同步服务可能读取。'}
                 </span>
               </label>
             </div>
@@ -659,11 +698,11 @@ function VaultTwoCardEditor({
           <div className="flex items-center justify-end gap-2.5">
             <button
               type="button"
-              disabled={busy || !isDirty || (needsVisibilityAck && !ack)}
+              disabled={busy || restricted || !folderOK || !isDirty || (needsVisibilityAck && !ack)}
               onClick={() => void handleSave()}
               className="mac-btn-primary !h-[32px] !px-4 text-[12.5px]"
             >
-              {busy ? '保存中…' : !v.enabled ? '启用并保存' : '保存设置'}
+              {busy ? '保存中…' : inline ? '连接并预览' : !v.enabled ? '启用并保存' : '保存设置'}
             </button>
           </div>
         </div>

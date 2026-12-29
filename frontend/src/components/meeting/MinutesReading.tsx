@@ -1,10 +1,10 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  AudioLines, BookOpen, ChartNoAxesColumn, CircleHelp, ClipboardList, FileText,
-  ListChecks, MessagesSquare, PencilLine, UserRound, X,
+  AudioLines, ChartNoAxesColumn, CircleHelp, ClipboardList,
+  ListChecks, PencilLine, UserRound, X,
 } from 'lucide-react'
 import { audioTime } from '../../lib/format'
-import { input, message, type Vault } from '../../lib/vaultTypes'
+import { input, message } from '../../lib/vaultTypes'
 import type { LocalApi } from './LocalMeetingMaterials'
 import type { MinuteItem, MinuteSource } from './MinutesWorkspace'
 
@@ -19,16 +19,13 @@ export interface Reading {
 }
 
 interface Props {
-  title?: string
   reading: Reading
   api: LocalApi
   base: string
   revision: number
-  vault: Vault | null
   readOnly: boolean
   onChange: () => void
   onLocate: (id: string, revision?: number) => void
-  onDetails: (target: 'focus' | 'materials') => void
 }
 
 const heading = 'flex items-center gap-2 text-[15px] font-semibold text-[var(--text)] [&>svg]:size-[17px] [&>svg]:text-[var(--accent-ink)]'
@@ -138,48 +135,6 @@ function TopicReview({ topics, onLocate }: { topics: Topic[]; onLocate: Props['o
   )
 }
 
-// Request the actual Markdown only on demand. This never consumes a publish receipt.
-function MarkdownPreview({ api, base, vault, revision }: Pick<Props, 'api' | 'base' | 'revision'> & { vault: Vault }) {
-  const [content, setContent] = useState('')
-  const [notice, setNotice] = useState('')
-  const [busy, setBusy] = useState(false)
-  const controller = useRef<AbortController | null>(null)
-  useLayoutEffect(() => () => controller.current?.abort(), [])
-  async function preview() {
-    if (busy) return
-    const ctrl = new AbortController()
-    controller.current = ctrl
-    setNotice('')
-    setBusy(true)
-    try {
-      const kinds = vault.outputs.filter(k => k === 'minutes' || k === 'transcript')
-      const { items } = await api<{items: { kind: string; state: string; source_revision?: number; content?: string; message?: string }[]}>(
-        base + '/exports',
-        { method: 'POST', body: { vault_id: vault.id, kinds, mode: 'preview' }, signal: ctrl.signal },
-      )
-      if (ctrl.signal.aborted) return
-      const note = items.find(i => i.kind === 'minutes')
-      if (note?.state === 'preview' && note.content && note.source_revision === revision) setContent(note.content)
-      else if (note?.state === 'unchanged') setNotice('该版本已在目标库中，可从上方打开原笔记。')
-      else setNotice(note?.message || '无法预览当前版，刷新纪要后重试。')
-    } catch (error) {
-      if (!ctrl.signal.aborted) setNotice(message(error))
-    } finally {
-      if (!ctrl.signal.aborted) setBusy(false)
-    }
-  }
-  return (
-    <div className="mb-4">
-      <button type="button" className="mac-btn-secondary !text-[12px] !h-7"
-        disabled={busy} onClick={() => content ? setContent('') : void preview()}>
-        {busy ? '正在预览…' : content ? '收起 Markdown' : '预览导出 Markdown'}
-      </button>
-      {notice && <p className={secondary} role="status">{notice}</p>}
-      {content && <pre className="mt-3 p-3 bg-[var(--panel)] rounded-lg text-[12px] whitespace-pre-wrap break-all overflow-auto vera-scroll max-h-[50vh]">{content}</pre>}
-    </div>
-  )
-}
-
 function ownerField(item: MinuteItem) {
   return ['lead', 'assigned', 'accepted', 'team'].find(field => text(item.roles?.[field])) ?? 'assigned'
 }
@@ -238,10 +193,26 @@ function WorkItem({ item, citation, busy, disabled, onEdit }: {
   )
 }
 
+function useTopics(reading: Reading) {
+  const questions = reading.questions
+  // A disputed assignment in the source ledger is not an active task.
+  return useMemo(() => {
+    const pending = new Set(questions.map(item => item.id))
+    return reading.topics.map(topic => ({
+      title: topic.title,
+      items: topic.items.map(item => pending.has(item.id) ? { ...item, status: 'pending' } : item),
+    }))
+  }, [reading.topics, questions])
+}
+
+export function ReviewTopics({ reading, onLocate }: Pick<Props, 'reading' | 'onLocate'>) {
+  const topics = useTopics(reading)
+  return <TopicReview topics={topics} onLocate={onLocate} />
+}
+
 export function MinutesReading({
-  reading, title, api, base, revision, onChange, readOnly, vault, onLocate, onDetails,
+  reading, api, base, revision, onChange, readOnly, onLocate,
 }: Props) {
-  const [view, setView] = useState<'page' | 'topics' | 'note'>('page')
   const [expanded, setExpanded] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [status, setStatus] = useState('')
@@ -252,18 +223,10 @@ export function MinutesReading({
     return () => { live.current = false }
   }, [])
   const { focus, metrics, decisions, actions, questions } = reading
-  // A disputed assignment in the source ledger is not an active task.
-  const topics = useMemo(() => {
-    const pending = new Set(questions.map(item => item.id))
-    return reading.topics.map(topic => ({
-      title: topic.title,
-      items: topic.items.map(item => pending.has(item.id) ? { ...item, status: 'pending' } : item),
-    }))
-  }, [reading.topics, questions])
+  const topics = useTopics(reading)
   const topic = selected === null ? null : topics.find(t => t.items.some(f => f.id === selected))
   const columns = metrics.some(row => row.cells[1] !== '—') ? [0, 1, 2, 3] : [0, 2]
   const columnNames = ['指标', '原值', '记录值', '变化']
-  const note = view === 'note'
   const workCount = actions.filter(item => item.status === 'done').length
   async function edit(item: MinuteItem, field: string, value: string) {
     if (readOnly || busy || item.requires_rebind) return false
@@ -321,81 +284,59 @@ export function MinutesReading({
   }
   return (
     <div className="@container text-[14px] text-[var(--body-ink)] leading-6 [overflow-wrap:anywhere]">
-      <div className="flex flex-wrap items-center gap-1 px-4 py-2.5 border-b border-[var(--line)]">
-        <button className={nav} type="button" aria-pressed={view === 'page'} onClick={() => setView('page')}><FileText />一页纪要</button>
-        <button className={nav} type="button" aria-pressed={view === 'topics'} onClick={() => setView('topics')}><MessagesSquare />议题核对</button>
-        <button className={nav} type="button" aria-pressed={note} onClick={() => setView('note')}><BookOpen />Obsidian 预览</button>
-        <button className={nav + ' ml-auto'} type="button" onClick={() => onDetails('focus')}>全部事实</button>
-        <button className={nav} type="button" onClick={() => onDetails('materials')}>资料</button>
-      </div>
-      {view === 'topics' ? (
-        <div className="p-5"><TopicReview topics={topics} onLocate={onLocate} /></div>
-      ) : (
-        <div className={note ? 'mx-auto max-w-[750px] px-5 py-6' : 'grid gap-5 p-5 ' + (actions.length || questions.length ? '@[740px]:grid-cols-[minmax(0,1.8fr)_minmax(266px,1fr)]' : '')}>
-          <article className="min-w-0 space-y-5">
-            {note && (
-              <div>
-                <p className={secondary + ' mb-2'}>本机内容预览 · 实际写入以目标库模板和授权范围为准</p>
-                {vault?.outputs?.includes('minutes') && !readOnly && (
-                  <MarkdownPreview key={vault.id + ':' + vault.epoch} vault={vault} api={api} base={base} revision={revision} />
-                )}
-              </div>
-            )}
-            {title && <h3 className="text-[20px] leading-7 font-semibold text-[var(--text)]">{title}</h3>}
-            {!!focus.length && <div className="border-l-[3px] border-[var(--accent)] pl-3.5 space-y-2 text-[15px] leading-7">{focus.map(statement)}</div>}
-            {!!metrics.length && (
-              <div>
-                <h4 className={heading}><ChartNoAxesColumn />关键数据</h4>
-                <div className="mt-2 overflow-x-auto vera-scroll">
-                  <table className="w-full text-left text-[13px] tabular-nums [&_th]:px-2 [&_td]:px-2 [&_td]:py-2 [&_th]:font-medium">
-                    <thead className="text-[12px] text-[var(--muted)] bg-[var(--panel)]">
-                      <tr>{[...columns.map(i => columnNames[i]), '原话'].map(h => <th key={h} scope="col" className="whitespace-nowrap py-1">{h}</th>)}</tr>
-                    </thead>
-                    <tbody>
-                      {metrics.map(item => (
-                        <tr key={item.id} className="border-b border-[var(--line)]">
-                          {columns.map(i => <td key={i} className={i === 2 ? 'font-medium text-[var(--text)]' : ''}>{item.cells[i]}</td>)}
-                          <td>{cite(item)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-            {!!decisions.length && <div className="space-y-3"><h4 className={heading}><ClipboardList />会议结论</h4>{decisions.map(statement)}</div>}
-            {!focus.length && !decisions.length && !metrics.length && (
-              <p className={secondary}>暂未提取到明确结论，可在全部事实中核对讨论内容。</p>
-            )}
-          </article>
-          <div className={note ? 'space-y-5 mt-5' : 'min-w-0 space-y-4'}>
-            {!!actions.length && (
-              <section className={note ? '' : 'rounded-xl border border-[var(--line)] p-4'}>
-                <div className="flex flex-wrap items-center justify-between gap-1 mb-3">
-                  <h4 className={heading}><ListChecks />后续工作</h4>
-                  <span className={secondary}>已完成 {workCount} / {actions.length}</span>
-                </div>
-                {status && <div role="status" className="text-[12px] text-[var(--warning)]">{status}</div>}
-                <div className="divide-y divide-[var(--line)]">
-                  {actions.map(item => <WorkItem key={item.id} item={item} citation={cite(item)}
-                    disabled={readOnly || busy || note} busy={busy} onEdit={(field, value) => edit(item, field, value)} />)}
-                </div>
-              </section>
-            )}
-            {!!questions.length && (
-              <section className={'space-y-3 ' + (note ? '' : 'rounded-xl border border-[var(--line)] p-4')}>
-                <h4 className={heading}><CircleHelp className="!text-[var(--warning)]" />待确认</h4>
-                {(expanded ? questions : questions.slice(0, 6)).map(statement)}
-                {questions.length > 6 && (
-                  <button type="button" className={nav} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-                    {expanded ? '收起待确认事项' : '展开其余 ' + (questions.length - 6) + ' 项待确认'}
-                  </button>
-                )}
-              </section>
-            )}
+      <div className="space-y-5">
+        {!!focus.length && <div className="border-l-[3px] border-[var(--accent)] pl-3.5 space-y-2 text-[15px] leading-7">{focus.map(statement)}</div>}
+        {!!metrics.length && (
+          <div>
+            <h4 className={heading}><ChartNoAxesColumn />关键数据</h4>
+            <div className="mt-2 overflow-x-auto vera-scroll">
+              <table className="w-full text-left text-[13px] tabular-nums [&_th]:px-2 [&_td]:px-2 [&_td]:py-2 [&_th]:font-medium">
+                <thead className="text-[12px] text-[var(--muted)] bg-[var(--panel)]">
+                  <tr>{[...columns.map(i => columnNames[i]), '原话'].map(h => <th key={h} scope="col" className="whitespace-nowrap py-1">{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {metrics.map(item => (
+                    <tr key={item.id} className="border-b border-[var(--line)]">
+                      {columns.map(i => <td key={i} className={i === 2 ? 'font-medium text-[var(--text)]' : ''}>{item.cells[i]}</td>)}
+                      <td>{cite(item)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
+        )}
+        {!!decisions.length && <div className="space-y-3"><h4 className={heading}><ClipboardList />会议结论</h4>{decisions.map(statement)}</div>}
+        {!focus.length && !decisions.length && !metrics.length && (
+          <p className={secondary}>暂未提取到明确结论，可在全部事实中核对讨论内容。</p>
+        )}
+        <div className="min-w-0 space-y-5">
+          {!!actions.length && (
+            <section>
+              <div className="flex flex-wrap items-center justify-between gap-1 mb-3">
+                <h4 className={heading}><ListChecks />后续工作</h4>
+                <span className={secondary}>已完成 {workCount} / {actions.length}</span>
+              </div>
+              {status && <div role="status" className="text-[12px] text-[var(--warning)]">{status}</div>}
+              <div className="divide-y divide-[var(--line)]">
+                {actions.map(item => <WorkItem key={item.id} item={item} citation={cite(item)}
+                  disabled={readOnly || busy} busy={busy} onEdit={(field, value) => edit(item, field, value)} />)}
+              </div>
+            </section>
+          )}
+          {!!questions.length && (
+            <section className="space-y-3">
+              <h4 className={heading}><CircleHelp className="!text-[var(--warning)]" />待确认</h4>
+              {(expanded ? questions : questions.slice(0, 6)).map(statement)}
+              {questions.length > 6 && (
+                <button type="button" className={nav} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+                  {expanded ? '收起待确认事项' : '展开其余 ' + (questions.length - 6) + ' 项待确认'}
+                </button>
+              )}
+            </section>
+          )}
         </div>
-      )}
+      </div>
       {topic && selected && <EvidenceDialog topic={topic} selected={selected} onDismiss={() => setSelected(null)} onLocate={onLocate} />}
     </div>
   )

@@ -337,20 +337,24 @@ def render(
             + ": "
             + yaml_value(safe_wikilink(entity_link["path"]))
         )
+    heading = text((layout.get("title_prefix", "") + " " + title).strip()) + " · " + OUTPUT_NAMES[kind]
+    notice = "本页记录发布时的内容与分工。"
+    if kind == "minutes" and note.get("draft"):
+        # A page may outlive the version that was current when we wrote it.
+        # Never rewrite prior pages to mark them obsolete.
+        heading += f" · 第 {rev} 版"
+        notice = "本页记录发布时的安排，后续可能有更新。执行前请"
     lines += [
         "---",
         "",
-        "# "
-        + text((layout.get("title_prefix", "") + " " + title).strip())
-        + " · "
-        + OUTPUT_NAMES[kind],
+        "# " + heading,
         "",
-        "> 本页记录发布时的内容与分工。[在 Vera 看当前版](" + current + ")",
+        f"> {notice}[在 Vera 看当前版]({current})",
     ]
     if previous:
         lines.append("> 上一版：" + safe_wikilink(previous))
     if kind == "minutes" and note.get("draft"):
-        lines.append("> 本机修订稿。" if note.get("manual") else "> 纪要正文，未经逐条核对。工作安排请以原话为准。")
+        lines.append("> 本机修订稿。" if note.get("document_manual") else "> 自动整理，未经逐条核对。")
     elif kind == "minutes":
         lines.append("> 本页为摘要，完整讨论和修订记录见 Vera 的「全部事实」。")
     if kind in ("minutes", "personal", "verification") and note.get("basis_stale"):

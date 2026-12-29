@@ -1,4 +1,5 @@
-"""Synthetic Flask WSGI transport over stdin, no network listener, genuine selected local state/routes."""
+"""Isolated file transport for a genuine Flask WSGI client. No network listener."""
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -7,11 +8,35 @@ import tempfile
 
 source = Path(os.environ.get("VERA_TEST_SOURCE", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(source))
+channel = Path(sys.argv.pop(1))
+responses = count()
+
+
+def requests():
+    for index, _ in enumerate(sys.stdin):
+        path = channel / f"request-{index}.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+        yield request
+
+
+def reply(value):
+    path = channel / f"response-{next(responses)}.json"
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False)
+    os.write(3, b"\n")
+
+
 with tempfile.TemporaryDirectory(prefix="vera-ui-contract-",dir="/tmp") as isolation:
     os.environ["VERA_WORKBENCH_STATE_DIR"] = isolation + "/state"
     os.environ["VERA_WORKBENCH_OUTPUT_ROOT"] = isolation + "/out"
     os.environ["VERA_MINUTES_V2"] = "1"
     tempfile.tempdir = isolation
+    if sys.argv[1:] == ["--document"]:
+        from minutes_document_fixture import serve_document
+
+        serve_document(Path(isolation).resolve(), requests(), reply)
+        sys.exit(0)
     if sys.argv[1:] == ["--core"]:
         from io import BytesIO
         from tests.test_minutes_service import MinutesServiceTests
@@ -24,10 +49,8 @@ with tempfile.TemporaryDirectory(prefix="vera-ui-contract-",dir="/tmp") as isola
             if sent.status_code != 201:
                 raise RuntimeError("Could not register the synthetic reference")
             locator = case.get("/minutes?section=materials")["items"][-1]["document_locator"]
-            print(json.dumps({"mid":case.mid}), flush=True)
-            for line in sys.stdin:
-                req=json.loads(line)
-                if req.get("fixture")=="close": break
+            reply({"mid": case.mid})
+            for req in requests():
                 if req.get("fixture")=="revoke":
                     response=case.client.delete(case.base+"/references/"+locator["doc_id"],headers=case.h,json={})
                 else:
@@ -36,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="vera-ui-contract-",dir="/tmp") as isola
                         raise ValueError("Only this disposable meeting and owner control can be used")
                     response=case.client.open(path,method=method,headers=case.h,
                         **({"json":req["body"]} if "body" in req else {}))
-                print(json.dumps({"status":response.status_code,"data":response.get_json()},ensure_ascii=False),flush=True)
+                reply({"status": response.status_code, "data": response.get_json()})
         finally:
             case.doCleanups()
         sys.exit(0)
@@ -48,10 +71,8 @@ with tempfile.TemporaryDirectory(prefix="vera-ui-contract-",dir="/tmp") as isola
         original=b'---\naliases: ["DemoLead"]\norganization: "Alpha"\n---\nHandwritten original.\n'
         path=t.root/'人物'/'demo.md';target=t.root/'归档'/'renamed.md'
         path.write_bytes(original)
-        print(json.dumps({"vault":t.s.list(t.p)["vaults"][0]}),flush=True)
-        for line in sys.stdin:
-            req=json.loads(line)
-            if req.get("fixture")=="close": break
+        reply({"vault": t.s.list(t.p)["vaults"][0]})
+        for req in requests():
             if req.get("fixture")=="move":
                 path.rename(target)
                 path.write_bytes(original.replace(b'Alpha',b'Beta'))
@@ -64,6 +85,6 @@ with tempfile.TemporaryDirectory(prefix="vera-ui-contract-",dir="/tmp") as isola
                     raise ValueError("Only this disposable Flask application can be used.")
                 resp=t.c.open(route,method=method,**({"json":req['body']} if 'body' in req else {}))
                 result={"status":resp.status_code,"data":resp.get_json()}
-            print(json.dumps(result,ensure_ascii=False),flush=True)
+            reply(result)
     finally:
         t.doCleanups()

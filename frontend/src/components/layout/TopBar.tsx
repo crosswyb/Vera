@@ -225,7 +225,7 @@ export const TopBar = React.memo(function TopBar({
   return (
     <header className="vera-topbar-wash h-[56px] px-4 border-b border-[var(--line)] flex items-center justify-between gap-4 shrink-0 z-30 relative select-none">
       {/* Leading context: ONLY navigation back button on meeting detail; quiet on top-level views to avoid double H1 */}
-      <div className="flex items-center gap-2 min-w-0 flex-1">
+      <div className="flex items-center gap-2 flex-1 min-w-max">
         {route === 'meeting' ? (
           <button
             id="back-library"
@@ -247,7 +247,7 @@ export const TopBar = React.memo(function TopBar({
       </div>
 
       {/* Center: 40px GlassInput search matching EVERY other 40px control in this row */}
-      <div ref={searchBoxRef} className="relative w-full max-w-[360px] shrink-0">
+      <div ref={searchBoxRef} className="relative min-w-0 w-full max-w-[360px]">
         <GlassInput
           ref={searchInputRef}
           id="library-search"

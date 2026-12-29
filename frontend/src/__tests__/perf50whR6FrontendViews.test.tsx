@@ -984,7 +984,6 @@ describe('50WH Round 6: Frontend Untouched Giants (MarkdownView, MeetingView, Fi
           />
         </div>,
       )
-      fireEvent.click(await screen.findByRole('button', { name: /深度核对/ }))
       const briefTab = await screen.findByRole('button', { name: /个人会议笔记/ })
       fireEvent.click(briefTab)
       await screen.findByText('个人要点-1')
@@ -1338,7 +1337,6 @@ describe('50WH Round 6: Frontend Untouched Giants (MarkdownView, MeetingView, Fi
           />
         </div>,
       )
-      fireEvent.click(await screen.findByRole('button', { name: /深度核对/ }))
       fireEvent.click(await screen.findByRole('button', { name: /个人会议笔记/ }))
       await screen.findByText('无滚槽要点-1')
       expect(screen.getByText('无滚槽要点-120')).toBeInTheDocument()
@@ -1357,7 +1355,6 @@ describe('50WH Round 6: Frontend Untouched Giants (MarkdownView, MeetingView, Fi
           />
         </div>,
       )
-      fireEvent.click(await screen.findByRole('button', { name: /深度核对/ }))
       fireEvent.click(await screen.findByRole('button', { name: /个人会议笔记/ }))
       await screen.findByText('无滚槽要点-1')
       const inlineCites = Array.from(inlineScrollBrief.querySelectorAll('button')).filter((b) => b.textContent === '出处')

@@ -17,6 +17,7 @@ from live.obsidian_files import (
     VaultFS,
     components,
     fingerprint,
+    frontmatter_all_vera_ids,
     is_vera_generated_header,
     parse_yaml_scalar,
     split_frontmatter,
@@ -314,6 +315,8 @@ class EntityIndex:
     def _put_entry(self, path, stamp, raw, seal):
         self._remove_path(path)
         meta = markdown_metadata(path, raw)
+        if b"vera_id" in raw:
+            meta["document_ids"] = frontmatter_all_vera_ids(raw)
         norm_name = normalize(meta["name"])
         keys = frozenset((norm_name, *(normalize(a) for a in meta["aliases"])))
         entry = _EntityEntry(stamp, meta, fingerprint(raw), seal, norm_name, keys)
@@ -469,10 +472,14 @@ class VaultQuery:
         self.service = service
         self.store = service.store
 
-    def _snapshot(self, principal, vid):
+    def _snapshot(self, principal, vid, *, entities=False):
         with self.store.read_transaction(fenced=True) as db:
             v = self.service.grant(db, principal, vid)
             require(not v["paused"], "库连接已暂停", 409)
+            if entities:
+                from live.obsidian_relations import restricted_documents
+
+                v = {**v, "restricted": restricted_documents(db, principal, v)}
             return v
 
     @staticmethod
@@ -499,6 +506,7 @@ class VaultQuery:
         require(v["match_folders"], "未授权匹配目录", 403)
         fs = VaultFS(v["root"], v["identity"])
         pool = getattr(self.service, "entity_indexes", None)
+        document_ids = {}
         if pool is not None and self._can_use_fast_entity_scan(fs):
             idx = pool.get(
                 vid, v["root"], v["identity"], v["epoch"], v["match_folders"]
@@ -508,6 +516,9 @@ class VaultQuery:
             with idx.lock:
                 idx.sync(fs, v["match_folders"])
                 found = idx.lookup(vid, v["epoch"], query)
+                for row in found:
+                    path = row["path"]
+                    document_ids[path] = idx.entries[path].meta.get("document_ids", ())
         else:
             found = []
             match = normalize(query)
@@ -523,6 +534,7 @@ class VaultQuery:
                     *(normalize(a) for a in meta["aliases"]),
                 ]:
                     continue
+                document_ids[path] = frontmatter_all_vera_ids(raw)
                 found.append(
                     {
                         **meta,
@@ -533,9 +545,15 @@ class VaultQuery:
                         ),
                     }
                 )
-        require(
-            self._snapshot(p, vid)["epoch"] == v["epoch"], "授权已变化，重新查询", 409
-        )
+        current = self._snapshot(p, vid, entities=bool(found))
+        require(current["epoch"] == v["epoch"], "授权已变化，重新查询", 409)
+        restricted = current.get("restricted")
+        if restricted:
+            from live.obsidian_relations import hidden_document
+
+            found = [row for row in found if not hidden_document(
+                {"path": row["path"], "document_ids": document_ids[row["path"]]}, restricted
+            )]
         return {"candidates": found, "ambiguous": len(found) != 1, "epoch": v["epoch"]}
 
     def bind(self, p, mid, vid, value):
@@ -601,6 +619,7 @@ class VaultQuery:
                     "meeting_id": mid,
                     "vault_id": vid,
                     "id": rid,
+                    "document_ids": sorted(frontmatter_all_vera_ids(raw_header)),
                     "path": choice["path"],
                     "entity": choice["name"],
                     "scope": value.get("scope", "meeting"),

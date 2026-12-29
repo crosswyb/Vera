@@ -192,7 +192,12 @@ class MemoryPreferences:
             require(meeting["state"] in {"active", "ended"}, "会议不可用", 409)
             if surface == "summary":
                 summary = meeting.get("summary", {})
-                require(summary.get("result") or summary.get("has_result"), "暂无可反馈的纪要", 409)
+                if not (summary.get("result") or summary.get("has_result")):
+                    from live.minutes_document import has_document
+                    from live.minutes_restore import check_current
+
+                    require(has_document(db, meeting, principal["id"]), "暂无可反馈的纪要", 409)
+                    check_current(self.store, db)
             active = next((rule for rule in state["rules"] if rule["kind"] == "style" and rule["key"] == key), {})
             signals = state["signals"].setdefault(key, {})
             previous = signals.get(mid)

@@ -146,22 +146,29 @@ class MinutesSliceRecoveryTests(TestCase):
 
     def test_reading_resumes_only_unfinished_segments_and_does_not_send_saved_prose(self):
         saved = {}
-        self.work.update(draft_only=True, segments=[{"text": "甲" * 18000}, {"text": "乙" * 18000}],
+        self.work.update(draft_only=True, segments=[{"text": "周五交初稿。"}, {"text": "甲" * 18000},
+                                                  {"text": "乙" * 18000}, {"text": "前面那个改下周一。"}],
                          load_page=lambda phase, index: saved.get((phase, index)),
                          save_page=lambda phase, index, value: saved.update({(phase, index): value}))
+        saved["reading-v1", 1] = {"markdown": "旧版分段草稿，禁止发出"}
         calls = []
         def reply(_system, data, **kwargs):
-            calls.append(data["transcript"][0])
+            self.assertNotIn("旧版分段草稿", str(data))
+            calls.append(self.model._usage_local.stage)
             if len(calls) == 2:
                 raise RequestOutcomeUnknown()
-            self.assertNotIn("初段提议", str(data))
-            return {"markdown": "初段提议" if len(calls) == 1 else "后段撤回"}
+            if calls[-1] == "summary_extract":
+                if len(calls) == 3:
+                    self.assertNotIn("周五交初稿", data["transcript"])
+                return {"evidence_ids": [1]}
+            self.assertIn("周五交初稿", data["transcript"])
+            self.assertIn("前面那个改下周一", data["transcript"])
+            return {"markdown": "改到下周一交初稿。"}
         with self.assertRaises(RequestOutcomeUnknown):
             self.run_model(reply)
         result = self.run_model(reply)
-        self.assertEqual(["甲", "乙", "乙"], calls)
-        self.assertIn("初段提议", result["draft"])
-        self.assertIn("后段撤回", result["draft"])
+        self.assertEqual(["summary_extract"] * 3 + ["summary_overview"], calls)
+        self.assertEqual("改到下周一交初稿。", result["draft"])
         self.assertNotIn("facts", result)
 
     def test_truncated_draft_has_one_shorter_correction_only_after_receipt(self):

@@ -7,7 +7,6 @@ import { questionPresentation } from '../components/meeting/questionPresentation
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { QuestionsPane } from '../components/meeting/QuestionsPane'
 import { MeetingView } from '../components/meeting/MeetingView'
-import { MinutesDraft } from '../components/meeting/MinutesDraft'
 import { MinutesReading } from '../components/meeting/MinutesReading'
 import { MinutesWorkspace } from '../components/meeting/MinutesWorkspace'
 import { Sidebar } from '../components/layout/Sidebar'
@@ -808,40 +807,7 @@ describe('Vera Lighten UX: MeetingView shell, Bug ③c & auto-collapse DossierPa
   })
 })
 
-describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawer', () => {
-  it('allows editing stale MinutesDraft and manual preview export to shared iCloud vault', async () => {
-    const api = vi.fn(async (path: string) => {
-      if (path === '/live/v2/vaults') {
-        return {
-          vaults: [
-            { id: 'v-icloud', name: '个人同步库', enabled: true, paused: false, shared: true, outputs: ['minutes'] },
-          ],
-        }
-      }
-      if (path.endsWith('/exports')) {
-        return {
-          receipt: 'r-1',
-          items: [{ state: 'preview', content: '# 合成纪要', path: '会议/合成.md' }],
-        }
-      }
-      return { revision: 2 }
-    })
-    render(
-      <MinutesDraft
-        draft={{ markdown: '# 合成纪要\n\n要点一', revision: 1, manual: false, stale: true }}
-        api={api as unknown as LocalApi}
-        base="/live/v2/meetings/m1"
-        native={true}
-        readOnly={false}
-        onChange={vi.fn()}
-        onSettings={vi.fn()}
-      />,
-    )
-    expect(screen.getByRole('button', { name: '编辑正文' })).toBeEnabled()
-    fireEvent.click(screen.getByRole('button', { name: '预览导出到 Obsidian' }))
-    expect(await screen.findByText(/仅写入正文到「个人同步库」/)).toBeVisible()
-  })
-
+describe('Vera Lighten UX: Unified Minutes single-document view & basis_stale task editing', () => {
   it('allows editing basis_stale tasks in MinutesReading while still locking requires_rebind', async () => {
     const api = vi.fn().mockResolvedValue({ event_id: 'ev-1' })
     render(
@@ -860,11 +826,9 @@ describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawe
         api={api as unknown as LocalApi}
         base="/live/v2/meetings/m1"
         revision={3}
-        vault={null}
         readOnly={false}
         onChange={vi.fn()}
         onLocate={vi.fn()}
-        onDetails={vi.fn()}
       />,
     )
     const staleCheckbox = screen.getByRole('checkbox', { name: '旧依据可勾待办' })
@@ -880,138 +844,45 @@ describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawe
     )
   })
 
-  it('keeps MinutesReading visible on basis_stale, folds audit & 14 sections into 深度核对, and auto-expands when claimAuditActive flips true', async () => {
-    const stalePage = {
+  it('surfaces PR #201 single-document MinutesWorkspace with inline 风险审校 trigger and quiet empty state without unsolicited vault calls', async () => {
+    const onRiskAudit = vi.fn()
+    const docPage = {
       enabled: true,
-      complete: false,
+      complete: true,
       editable: true,
-      basis_stale: true,
-      state: 'stale',
-      revision: 4,
-      run: 'run-4',
-      total: 1,
-      stale_summary: { transcript_facts: 2, verification_cards: 1 },
-      reading: {
-        focus: [],
-        decisions: [{ id: 'd1', kind: 'decision', text: '合成决定一' }],
-        actions: [{ id: 'a1', kind: 'action', text: '合成待办一', status: 'assigned', basis_stale: true }],
-        questions: [],
-        metrics: [],
-        topics: [],
+      revision: 3,
+      total: 0,
+      draft: {
+        markdown: '## 结论概述\n合成结论一行。\n\n## 后续工作\n- 甲负责周三复核。',
+        revision: 3,
+        manual: false,
+        stale: false,
       },
-      items: [{ id: 'd1', kind: 'decision', text: '合成决定一' }],
+      items: [],
     }
     const api = vi.fn(async (path: string) => {
       if (path === '/live/v2/vaults') return { vaults: [] }
       if (path.endsWith('/exports')) return { items: [] }
-      if (path.includes('/minutes') && !path.includes('section=focus')) {
-        return { ...stalePage, reading: undefined, draft: undefined }
-      }
-      return stalePage
+      return docPage
     })
-    const onClaimAuditActiveChange = vi.fn()
-    const { rerender } = render(
-      <MinutesWorkspace
-        api={api as unknown as LocalApi}
-        meetingId="m-stale"
-        native={true}
-        onLocate={vi.fn()}
-        claimAuditSlot={<div>合成风险审校面板</div>}
-        claimAuditBadgeCount={2}
-        claimAuditActive={false}
-        onClaimAuditActiveChange={onClaimAuditActiveChange}
-      />,
-    )
-
-    expect(await screen.findByText('合成决定一')).toBeVisible()
-    expect(screen.getByText(/原话变动 2 处，查证更新 1 条/)).toBeVisible()
-    expect(screen.getByRole('checkbox', { name: '合成待办一' })).toBeEnabled()
-    expect(screen.getByText('2 项高风险待核')).toBeVisible()
-    expect(screen.queryByText('合成风险审校面板')).toBeNull()
-
-    // Flipping claimAuditActive=true (e.g. via returnToClaimAudit) auto-expands 深度核对 → 风险审校
-    rerender(
-      <MinutesWorkspace
-        api={api as unknown as LocalApi}
-        meetingId="m-stale"
-        native={true}
-        onLocate={vi.fn()}
-        claimAuditSlot={<div>合成风险审校面板</div>}
-        claimAuditBadgeCount={2}
-        claimAuditActive={true}
-        onClaimAuditActiveChange={onClaimAuditActiveChange}
-      />,
-    )
-    expect(await screen.findByText('合成风险审校面板')).toBeVisible()
-  })
-
-  it('keeps top MinutesReading & deep-check tabs intact when switching to non-focus fact sections (P0-1) and hides Obsidian sync on empty editable-only meetings (P0-2)', async () => {
-    // P0-1: non-focus backend responses omit reading/draft; top MinutesReading and deep-check tabs must stay intact
-    const focusResponse = {
-      enabled: true,
-      complete: true,
-      editable: true,
-      revision: 2,
-      run: 'run-2',
-      total: 1,
-      reading: {
-        focus: [],
-        decisions: [{ id: 'd1', kind: 'decision', text: '顶层一页决定常驻' }],
-        actions: [],
-        questions: [],
-        metrics: [],
-        topics: [],
-      },
-      items: [{ id: 'd1', kind: 'decision', text: '顶层一页决定常驻' }],
-    }
-    const api = vi.fn(async (path: string) => {
-      if (path.includes('section=materials')) {
-        return {
-          enabled: true,
-          complete: true,
-          revision: 2,
-          run: 'run-2',
-          total: 1,
-          items: [{ id: 'mat-1', kind: 'material', text: '独立拉取的资料分区条目' }],
-        }
-      }
-      if (path.includes('section=decisions')) {
-        return {
-          enabled: true,
-          complete: true,
-          revision: 2,
-          run: 'run-2',
-          total: 1,
-          items: [{ id: 'dec-1', kind: 'decision', text: '独立拉取的决定分区条目' }],
-        }
-      }
-      return focusResponse
-    })
-
     render(
       <MinutesWorkspace
         api={api as unknown as LocalApi}
-        meetingId="m-sec"
-        native={false}
+        meetingId="m-doc"
+        native={true}
         onLocate={vi.fn()}
+        onRiskAudit={onRiskAudit}
+        riskCount={2}
       />,
     )
-    expect(await screen.findByText('顶层一页决定常驻')).toBeVisible()
-
-    // Click「资料」from MinutesReading -> opens deep-check facts on materials while keeping top reading intact
-    fireEvent.click(screen.getByRole('button', { name: '资料' }))
-    expect(await screen.findByText('独立拉取的资料分区条目')).toBeVisible()
-    expect(screen.getByText('顶层一页决定常驻')).toBeVisible()
-    expect(screen.getByRole('button', { name: '事实账本与原话' })).toHaveAttribute('aria-pressed', 'true')
-
-    // Switch to「决定」inside deep-check -> top reading & deep-check tabs remain intact
-    fireEvent.click(screen.getByRole('button', { name: '决定' }))
-    expect(await screen.findByText('独立拉取的决定分区条目')).toBeVisible()
-    expect(screen.getByText('顶层一页决定常驻')).toBeVisible()
-    expect(screen.getByRole('button', { name: '事实账本与原话' })).toHaveAttribute('aria-pressed', 'true')
+    expect(await screen.findByText('合成结论一行。')).toBeVisible()
+    expect(screen.getByRole('button', { name: '编辑' })).toBeEnabled()
+    const riskBtn = screen.getByRole('button', { name: '风险审校 · 2 项待处理' })
+    fireEvent.click(riskBtn)
+    expect(onRiskAudit).toHaveBeenCalledTimes(1)
     cleanup()
 
-    // P0-2: empty ended meeting has editable=true but complete=false & run=undefined -> NO Obsidian button or /vaults fetch
+    // Empty ended meeting has editable=true but no draft/run -> no unsolicited /vaults or /exports fetch
     const emptyApi = vi.fn(async (_path: string) => ({
       enabled: true,
       editable: true,
@@ -1030,7 +901,6 @@ describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawe
       />,
     )
     expect(await screen.findByText('尚无可展示的已核对条目。')).toBeVisible()
-    expect(screen.queryByRole('button', { name: /同步到 Obsidian|连接 Obsidian/ })).toBeNull()
     expect(emptyApi.mock.calls.some(([p]) => String(p).includes('/vaults') || String(p).includes('/exports'))).toBe(false)
   })
 })

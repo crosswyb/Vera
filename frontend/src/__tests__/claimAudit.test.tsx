@@ -509,10 +509,10 @@ describe('MeetingView listen banner & owner-only summary sub-switch', () => {
     expect(screen.queryByRole('button', { name: /暂停自动查证|恢复自动查证/ })).toBeNull()
   })
 
-  it('hides deep-check claim audit for non-owner and renders claim audit inside deep-check when active', () => {
+  it('hides summary sub-switch for non-owner and hides summary actions when claim_audit sub-tab is active', () => {
     const snap = baseSnapshot({ state: 'ended' })
     const { rerender } = render(<MeetingView {...viewProps(snap, { isOwner: false })} />)
-    expect(screen.queryByRole('button', { name: /深度核对 · 风险审校/ })).toBeNull()
+    expect(screen.queryByRole('tab', { name: /风险审校/ })).toBeNull()
 
     rerender(
       <MeetingView
@@ -523,7 +523,8 @@ describe('MeetingView listen banner & owner-only summary sub-switch', () => {
         })}
       />,
     )
-    expect(screen.getByRole('button', { name: /深度核对 · 风险审校/ })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('tab', { name: /风险审校/ })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '反馈写法' })).toBeNull()
     expect(screen.getByText('星桥网关延迟低于10毫秒缺少压测依据')).toBeTruthy()
   })
 })
@@ -633,7 +634,7 @@ describe('App claim-audit integration', () => {
     )
 
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     await waitFor(() => expect(signals['m-a']).toBeDefined())
 
     // Switch to meeting B while meeting A's GET /claim-audit is still in flight
@@ -642,7 +643,7 @@ describe('App claim-audit integration', () => {
       fireEvent(window, new HashChangeEvent('hashchange'))
     })
     await screen.findByRole('heading', { name: '合成会议乙' })
-    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     await waitFor(() => expect(auditBCalls.length).toBeGreaterThan(0))
     expect(signals['m-a']?.aborted).toBe(true)
 
@@ -733,7 +734,7 @@ describe('App claim-audit integration', () => {
     )
 
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     await screen.findByText('已加载原话审校项')
 
     // 1. Loaded segment -> jump to transcript with return bar, then return back
@@ -752,8 +753,7 @@ describe('App claim-audit integration', () => {
 
     // 3. Jump again, leave meeting route to #meetings, return to same meeting -> ghost return bar cleared
     fireEvent.click(screen.getByRole('radio', { name: '会议纪要' }))
-    const auditToggle3 = await screen.findByRole('button', { name: /深度核对 · 风险审校/ })
-    if (auditToggle3.getAttribute('aria-expanded') !== 'true') fireEvent.click(auditToggle3)
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     await screen.findByText('已加载原话审校项')
     fireEvent.click(screen.getAllByRole('button', { name: '查看转写' })[0])
     expect(await screen.findByTestId('return-to-claim-audit-bar')).toBeTruthy()
@@ -770,8 +770,7 @@ describe('App claim-audit integration', () => {
 
     // 4. Unloaded (>120) segment -> falls back to TranscriptSourceDialog
     fireEvent.click(screen.getByRole('radio', { name: '会议纪要' }))
-    const auditToggle4 = await screen.findByRole('button', { name: /深度核对 · 风险审校/ })
-    if (auditToggle4.getAttribute('aria-expanded') !== 'true') fireEvent.click(auditToggle4)
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     await screen.findByText('已加载原话审校项')
     fireEvent.click(screen.getAllByRole('button', { name: '查看转写' })[1])
     expect(await screen.findByDisplayValue('超120段早期原话正文内容')).toBeTruthy()
@@ -819,7 +818,7 @@ describe('App claim-audit integration', () => {
     )
 
     render(<App />)
-    fireEvent.click(await screen.findByRole('button', { name: /深度核对 · 风险审校/ }))
+    fireEvent.click(await screen.findByRole('tab', { name: /风险审校/ }))
     fireEvent.click(await screen.findByRole('button', { name: '转为查证' }))
     expect(await screen.findByText('转为查证问题')).toBeTruthy()
 
