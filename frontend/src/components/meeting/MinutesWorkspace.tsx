@@ -427,7 +427,14 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const [filter, setFilter] = useState('all')
   const [role, setRole] = useState('')
   const [reload, setReload] = useState(0)
+  const [ledgerReload, setLedgerReload] = useState(0)
+  const [focusReturnSeq, setFocusReturnSeq] = useState(0)
   const [page, setPage] = useState<Page | null>(null)
+  const [ledgerPage, setLedgerPage] = useState<Page | null>(null)
+  const [ledgerLoading, setLedgerLoading] = useState(false)
+  const [ledgerError, setLedgerError] = useState('')
+  const prevSectionRef = useRef<Section>('focus')
+  const ledgerForceFreshRef = useRef(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -441,6 +448,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0)
   const claimAuditSectionRef = useRef<HTMLDivElement | null>(null)
   const seq = useRef(0)
+  const ledgerSeq = useRef(0)
   const hydrateSeqRef = useRef(0)
   const syncActionSeqRef = useRef(0)
   const latestPageRef = useRef<{
@@ -450,12 +458,12 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }>({
     meetingId,
     revision: page?.revision,
-    hasExportableMinutes: Boolean(page?.complete || page?.run || page?.editable),
+    hasExportableMinutes: Boolean(page?.complete === true || page?.run),
   })
   latestPageRef.current = {
     meetingId,
     revision: page?.revision,
-    hasExportableMinutes: Boolean(page?.complete || page?.run || page?.editable),
+    hasExportableMinutes: Boolean(page?.complete === true || page?.run),
   }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const preserveErrorNextReloadRef = useRef(false)
@@ -483,6 +491,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       active.current = false
       clearPollTimer()
       ++seq.current
+      ++ledgerSeq.current
       ++hydrateSeqRef.current
       ++syncActionSeqRef.current
     }
@@ -490,13 +499,19 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
 
   // Reset sync state immediately when meetingId changes
   useEffect(() => {
+    ++ledgerSeq.current
     ++hydrateSeqRef.current
     ++syncActionSeqRef.current
     setShowFacts(false)
     setShowReview(false)
     setDeepCheckOpen(Boolean(claimAuditActive))
     setDeepCheckTab(claimAuditActive ? 'audit' : 'facts')
+    prevSectionRef.current = 'focus'
     setSection('focus')
+    setFocusReturnSeq(0)
+    setLedgerPage(null)
+    setLedgerLoading(false)
+    setLedgerError('')
     preserveErrorNextReloadRef.current = false
     setSyncBusy(false)
     setSyncedArtifact(null)
@@ -513,19 +528,20 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }, [claimAuditActive])
 
-  const query = new URLSearchParams({ section })
+  const focusPath = base + '/minutes?section=focus'
+  const ledgerQuery = new URLSearchParams({ section })
   if (section === 'actions') {
-    query.set('filter', filter)
-    if (role) query.set('role', role)
+    ledgerQuery.set('filter', filter)
+    if (role) ledgerQuery.set('role', role)
   }
-  const path = base + '/minutes?' + query.toString()
+  const ledgerPath = base + '/minutes?' + ledgerQuery.toString()
 
-  // Response-chained single 3,000 ms poll timer (Review #14)
+  // Response-chained single 3,000 ms poll timer (Review #14) on stable focusPath
   useEffect(() => {
     clearPollTimer()
     const id = ++seq.current
     const ctrl = new AbortController()
-    const pathChanged = lastPath.current !== path
+    const pathChanged = lastPath.current !== focusPath
     const keepError = !pathChanged && preserveErrorNextReloadRef.current
     preserveErrorNextReloadRef.current = false
     if (!keepError) setError('')
@@ -533,23 +549,23 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       setPage(null)
       setExpanded(false)
     }
-    lastPath.current = path
+    lastPath.current = focusPath
     setBusy(false)
     let settled = false
     const forceFresh = forceFreshNextRef.current
     forceFreshNextRef.current = false
-    const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
+    const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(focusPath) : null
     const requestPromise = prefetched
       ? (prefetched as Promise<Page>).catch((err) => {
           const isAbort =
             (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError'
           const isUnauthorized = err instanceof ApiError && err.status === 401
           if ((isAbort || isUnauthorized) && !ctrl.signal.aborted && id === seq.current && active.current) {
-            return api<Page>(path, { signal: ctrl.signal })
+            return api<Page>(focusPath, { signal: ctrl.signal })
           }
           throw err
         })
-      : api<Page>(path, forceFresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
+      : api<Page>(focusPath, forceFresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
     requestPromise
       .then((data) => {
         settled = true
@@ -583,10 +599,74 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (!settled) ctrl.abort()
       ++seq.current
     }
-  }, [api, path, reload, forceReadOnly, generation])
+  }, [api, focusPath, reload, focusReturnSeq, forceReadOnly, generation])
+
+  // Clear preserved load-more mismatch banner on section change; returning non-focus -> focus performs conditional ETag revalidation
+  useEffect(() => {
+    const prev = prevSectionRef.current
+    prevSectionRef.current = section
+    if (prev !== section) {
+      preserveErrorNextReloadRef.current = false
+      setError('')
+      if (section === 'focus') {
+        setFocusReturnSeq((n) => n + 1)
+      }
+    }
+  }, [section])
+
+  // Independent non-focus fact ledger fetch so browsing sections inside「深度核对」never wipes top reading/draft
+  useEffect(() => {
+    if (section === 'focus') {
+      ++ledgerSeq.current
+      setLedgerPage(null)
+      setLedgerLoading(false)
+      setLedgerError('')
+      return
+    }
+    const id = ++ledgerSeq.current
+    const ctrl = new AbortController()
+    const forceFresh = ledgerForceFreshRef.current
+    ledgerForceFreshRef.current = false
+    setLedgerPage(null)
+    setLedgerLoading(true)
+    setLedgerError('')
+    let settled = false
+    api<Page>(ledgerPath, forceFresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
+      .then((data) => {
+        settled = true
+        if (id !== ledgerSeq.current || ctrl.signal.aborted || !active.current) return
+        setLedgerPage(data)
+        setLedgerLoading(false)
+        // Propagate observed server revision bump immediately so header badge & in-flight sync abort stay accurate
+        setPage((prev) =>
+          prev && data.revision !== prev.revision
+            ? {
+                ...prev,
+                revision: data.revision,
+                complete: data.complete ?? prev.complete,
+                basis_stale: data.basis_stale ?? prev.basis_stale,
+                state: data.state ?? prev.state,
+              }
+            : prev,
+        )
+      })
+      .catch((e) => {
+        settled = true
+        if (!ctrl.signal.aborted && id === ledgerSeq.current && active.current) {
+          setLedgerPage(null)
+          setLedgerLoading(false)
+          setLedgerError(errorMessage(e))
+        }
+      })
+    return () => {
+      if (!settled) ctrl.abort()
+      ++ledgerSeq.current
+    }
+  }, [api, section, ledgerPath, reload, ledgerReload, generation])
 
   // Hydrate connected vault and exported artifact revision on mount & vera-vaults-changed
-  const hasExportableMinutes = Boolean(page?.complete === true || page?.run || page?.editable)
+  // Export eligibility strictly requires an actual generated projection (complete or run), never bare editable=true
+  const hasExportableMinutes = Boolean(page?.complete === true || page?.run)
   const canUseObsidian = Boolean(
     native &&
       !forceReadOnly &&
@@ -680,6 +760,8 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
 
   // A card may unmount while an edit is in flight. Reuse the same draft and
   // pending flag on return, but never across sections, meetings or revisions.
+  const activeLedger = section === 'focus' ? page : ledgerPage
+  const activeRevision = activeLedger?.revision ?? page?.revision
   const editorFor = useMemo(() => {
     const drafts = new Map<string, ReturnType<typeof createMinuteEditor>>()
     return (id: string) => {
@@ -690,16 +772,17 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       }
       return editor
     }
-  }, [path, page?.run, page?.revision, page?.read_only, forceReadOnly])
+  }, [ledgerPath, page?.run, activeRevision, page?.read_only, forceReadOnly])
   const handleCardChange = useCallback(() => {
     forceFreshNextRef.current = true
     setReload((n) => n + 1)
   }, [])
   const items = page?.items ?? []
+  const ledgerItems = activeLedger?.items ?? []
   const clipped = section === 'focus' && !expanded
   const displayItems = useMemo(
-    () => (clipped ? items.slice(0, 2) : items),
-    [clipped, items],
+    () => (clipped ? ledgerItems.slice(0, 2) : ledgerItems),
+    [clipped, ledgerItems],
   )
   const getFactItemKey = useCallback(
     (index: number) => displayItems[index]?.id ?? String(index),
@@ -735,13 +818,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     }
   }, [meetingId, pageState, readOnly, submitting, onGenerationChanged])
 
-  const showDraft = !!page?.draft && !showReview && !showFacts && section === 'focus'
+  const showDraft = !!page?.draft && !showReview && !showFacts
   useLayoutEffect(() => {
     if (!showDraft || !onDraftVisibleChange) return
     onDraftVisibleChange(true)
     return () => onDraftVisibleChange(false)
   }, [showDraft, onDraftVisibleChange])
-  const showReading = Boolean(!showDraft && page?.enabled && page.reading && section === 'focus' && !showFacts)
+  const showReading = Boolean(!showDraft && page?.enabled && page.reading && !showFacts)
   useLayoutEffect(() => {
     if ((!showReading && !showDraft) || !onReadingVisibleChange) return
     onReadingVisibleChange(true)
@@ -776,14 +859,17 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }
 
   function loadMore() {
-    if (!page?.next_cursor) return
-    const cursor = page.next_cursor
-    const revision = page.revision
-    const digest = page.basis_digest
+    if (!activeLedger?.next_cursor) return
+    const cursor = activeLedger.next_cursor
+    const revision = activeLedger.revision
+    const digest = activeLedger.basis_digest
+    const targetSection = section
+    const targetPath = ledgerPath
     const id = seq.current
+    const lId = ledgerSeq.current
     void run(async () => {
-      const next = await api<Page>(path + '&cursor=' + encodeURIComponent(cursor), { fresh: true })
-      if (!active.current || id !== seq.current) return
+      const next = await api<Page>(targetPath + '&cursor=' + encodeURIComponent(cursor), { fresh: true })
+      if (!active.current || id !== seq.current || (targetSection !== 'focus' && lId !== ledgerSeq.current)) return
       const digestChanged =
         digest !== undefined && next.basis_digest !== undefined && next.basis_digest !== digest
       if (next.revision !== revision || digestChanged) {
@@ -794,15 +880,21 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (next.next_cursor === cursor) {
         throw new Error('纪要已变化，请刷新后查看，未拼接不同版本。')
       }
-      setPage((prev) =>
+      const merge = (prev: Page | null) =>
         prev &&
         prev.revision === next.revision &&
         (prev.basis_digest === undefined ||
           next.basis_digest === undefined ||
           prev.basis_digest === next.basis_digest)
-          ? { ...next, reading: prev.reading, items: [...(prev.items ?? []), ...(next.items ?? [])] }
-          : prev,
-      )
+          ? {
+              ...next,
+              reading: prev.reading,
+              draft: prev.draft,
+              items: [...(prev.items ?? []), ...(next.items ?? [])],
+            }
+          : prev
+      if (targetSection === 'focus') setPage(merge)
+      else setLedgerPage(merge)
     }, false)
   }
 
@@ -1164,7 +1256,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   const showMainFactLedger =
     !showDraft &&
     !showReading &&
-    !(page?.mode === 'draft' && !page?.run && !showFacts && section === 'focus')
+    !(page?.mode === 'draft' && !page?.run && !showFacts)
+  const activeDeepTab: 'audit' | 'facts' | 'tools' =
+    claimAuditSlot && deepCheckTab === 'audit'
+      ? 'audit'
+      : hasOnePageView && deepCheckTab === 'facts'
+        ? 'facts'
+        : 'tools'
 
   const renderFactLedger = (embeddedInDeepCheck: boolean) => (
     <>
@@ -1268,10 +1366,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         <h4 className="font-semibold text-[13.5px] text-[var(--text)]">
           {sections[section]}{' '}
           <span className="text-[12px] font-normal text-[var(--muted)] tabular">
-            共 {page?.total ?? items.length} 项
+            共 {activeLedger?.total ?? ledgerItems.length} 项
           </span>
         </h4>
-        {typeof page?.coverage?.expected === 'number' && (
+        {typeof activeLedger?.coverage?.expected === 'number' && (
           <LazyDetails
             className="text-[12px] text-[var(--muted)]"
             summaryClassName="cursor-pointer hover:text-[var(--text)]"
@@ -1279,10 +1377,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           >
             {() => (
               <p className="mt-1">
-                共 {readable(page.coverage?.segments)} 个定稿段，拆为{' '}
-                {readable(page.coverage?.expected)} 个核对单元。已提取{' '}
-                {readable(page.coverage?.extract)}，独立查漏已覆盖{' '}
-                {readable(page.coverage?.review)}。覆盖统计不等同于事实准确率。
+                共 {readable(activeLedger.coverage?.segments)} 个定稿段，拆为{' '}
+                {readable(activeLedger.coverage?.expected)} 个核对单元。已提取{' '}
+                {readable(activeLedger.coverage?.extract)}，独立查漏已覆盖{' '}
+                {readable(activeLedger.coverage?.review)}。覆盖统计不等同于事实准确率。
               </p>
             )}
           </LazyDetails>
@@ -1297,9 +1395,32 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
             : 'divide-y divide-[var(--line)]'
         }
       >
-        {!items.length && (
+        {section !== 'focus' && ledgerLoading && (
+          <p role="status" className="px-5 py-6 text-[13px] text-[var(--muted)]">
+            正在读取{sections[section]}…
+          </p>
+        )}
+        {section !== 'focus' && !ledgerLoading && ledgerError && (
+          <div
+            role="alert"
+            className="px-5 py-3 bg-[var(--danger-bg)] text-[var(--danger)] flex flex-wrap items-center justify-between gap-2 text-[13px]"
+          >
+            <span>{ledgerError}</span>
+            <button
+              type="button"
+              className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+              onClick={() => {
+                ledgerForceFreshRef.current = true
+                setLedgerReload((n) => n + 1)
+              }}
+            >
+              刷新纪要
+            </button>
+          </div>
+        )}
+        {!(section !== 'focus' && (ledgerLoading || ledgerError)) && !ledgerItems.length && (
           <p className="px-5 py-6 text-[13px] text-[var(--muted)]">
-            {page?.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
+            {activeLedger?.complete ? '本版没有符合条件的条目。' : '尚无可展示的已核对条目。'}
           </p>
         )}
         {factVirtual.paddingTop > 0 && (
@@ -1312,7 +1433,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
               editor={editorFor(f.id)}
               readOnly={readOnly}
               fact={f}
-              revision={page?.revision ?? 0}
+              revision={activeLedger?.revision ?? page?.revision ?? 0}
               api={api}
               base={base}
               onLocate={onLocate}
@@ -1325,18 +1446,18 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
         )}
       </div>
 
-      {(clipped && items.length > 2) || page?.next_cursor ? (
+      {(clipped && ledgerItems.length > 2) || activeLedger?.next_cursor ? (
         <div className="px-5 py-3 border-t border-[var(--line)]">
-          {clipped && items.length > 2 ? (
+          {clipped && ledgerItems.length > 2 ? (
             <button
               type="button"
               className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
               onClick={() => setExpanded(true)}
             >
-              展开其余 {items.length - 2} 项重点
+              展开其余 {ledgerItems.length - 2} 项重点
             </button>
           ) : (
-            page?.next_cursor && (
+            activeLedger?.next_cursor && (
               <button
                 type="button"
                 className="mac-btn-secondary !h-[30px] !px-3 text-[12.5px]"
@@ -1675,7 +1796,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
             </div>
           )}
 
-          {showDraft || (page.mode === 'draft' && !page.run && !showFacts && section === 'focus') ? null : showReading && page.reading ? (
+          {showDraft || (page.mode === 'draft' && !page.run && !showFacts) ? null : showReading && page.reading ? (
             <MinutesReading
               key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
               reading={page.reading}
@@ -1711,7 +1832,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                 setDeepCheckOpen(next)
                 if (!next && claimAuditActive) {
                   onClaimAuditActiveChange?.(false)
-                } else if (next && deepCheckTab === 'audit' && claimAuditSlot && !claimAuditActive) {
+                } else if (next && activeDeepTab === 'audit' && claimAuditSlot && !claimAuditActive) {
                   onClaimAuditActiveChange?.(true)
                 }
               }}
@@ -1750,13 +1871,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   {claimAuditSlot && (
                     <button
                       type="button"
-                      aria-pressed={deepCheckTab === 'audit'}
+                      aria-pressed={activeDeepTab === 'audit'}
                       onClick={() => {
                         setDeepCheckTab('audit')
                         onClaimAuditActiveChange?.(true)
                       }}
                       className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                        deepCheckTab === 'audit'
+                        activeDeepTab === 'audit'
                           ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
                           : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
                       }`}
@@ -1772,13 +1893,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   {hasOnePageView && (
                     <button
                       type="button"
-                      aria-pressed={deepCheckTab === 'facts'}
+                      aria-pressed={activeDeepTab === 'facts'}
                       onClick={() => {
                         setDeepCheckTab('facts')
                         if (claimAuditActive) onClaimAuditActiveChange?.(false)
                       }}
                       className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                        deepCheckTab === 'facts'
+                        activeDeepTab === 'facts'
                           ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
                           : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
                       }`}
@@ -1788,13 +1909,13 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   )}
                   <button
                     type="button"
-                    aria-pressed={deepCheckTab === 'tools' || (!hasOnePageView && !claimAuditSlot)}
+                    aria-pressed={activeDeepTab === 'tools'}
                     onClick={() => {
                       setDeepCheckTab('tools')
                       if (claimAuditActive) onClaimAuditActiveChange?.(false)
                     }}
                     className={`h-[28px] px-2.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                      deepCheckTab === 'tools' || (!hasOnePageView && !claimAuditSlot)
+                      activeDeepTab === 'tools'
                         ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
                         : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)]'
                     }`}
@@ -1803,19 +1924,19 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
                   </button>
                 </div>
 
-                {claimAuditSlot && deepCheckTab === 'audit' && (
+                {claimAuditSlot && activeDeepTab === 'audit' && (
                   <div ref={claimAuditSectionRef} className="p-5">
                     {claimAuditSlot}
                   </div>
                 )}
 
-                {hasOnePageView && deepCheckTab === 'facts' && (
+                {hasOnePageView && activeDeepTab === 'facts' && (
                   <div>
                     {renderFactLedger(true)}
                   </div>
                 )}
 
-                {(deepCheckTab === 'tools' || (!hasOnePageView && (!claimAuditSlot || deepCheckTab !== 'audit'))) && (
+                {activeDeepTab === 'tools' && (
                   <div className="px-5 py-3.5 space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
                       {!readOnly && (

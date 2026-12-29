@@ -1,7 +1,15 @@
+import base64
+import random
 import unittest
 from unittest.mock import Mock
 
-from live.source_reader import PublicQueryRequired, Researcher, requires_web_evidence
+from live.source_reader import (
+    PublicQueryRequired,
+    Researcher,
+    _is_opaque_secret_token,
+    requires_web_evidence,
+    restrict_public_query,
+)
 
 
 class QueryRoutingRepairsTest(unittest.TestCase):
@@ -135,11 +143,31 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             'Qwen2_5_72B_Instruct benchmark',
             'Llama_3_1_70B_Instruct_FP8 vllm',
             'SwinTransformerV2 paper',
+            'TLSv1_3CipherSuite openssl',
+            'httpsProxyAgentConfig nodejs',
+            'ViT_B_16_Weights torchvision',
+            'Ipv6NeighborDiscovery linux',
+            'LibstdcAbiVersion gcc',
             'application/javascript MIME',
             'multipart/form-data boundary',
+            'default ai assistant architecture',
+            'result ai evaluation benchmark',
+            'built ai infrastructure guide',
+            'key json schema specification',
+            'survey java framework comparison',
+            'peak iam policy configuration',
+            'rfc-specification http2',
+            'nfc-controller android docs',
+            'ifc-specification bim schema',
+            'jina-embeddings-v3 benchmark',
+            'jina-reranker-v2-base-multilingual',
+            'pplx-online-llm pricing',
+            'flask-sqlalchemy tutorial',
+            'spark-kubernetes-operator',
         )
         for query in public_terms:
             with self.subTest(allowed=query):
+                self.assertFalse(restrict_public_query(query))
                 self.engine.run(self.meeting, {
                     'title': '公开技术规格', 'evidence_need': 'public',
                     'public_query_origin': 'model', 'public_query': query,
@@ -148,7 +176,7 @@ class QueryRoutingRepairsTest(unittest.TestCase):
                 self.search.search.assert_called_once_with(query)
                 self.search.search.reset_mock()
 
-        secret_queries = (
+        vendor_secrets = (
             'tv' + 'ly-' + 'a8F3k9Lp2Qx7Wm4Zn1R0',
             'pp' + 'lx-' + '9bK4mN2vQ8xL5wP1zR7t',
             'ji' + 'na_' + '4fH8kL2pQ9xM3vN7wR1z',
@@ -161,9 +189,21 @@ class QueryRoutingRepairsTest(unittest.TestCase):
             'AK' + 'IA' + 'IOSFODNN7EXAMPLE',
             'LT' + 'AI' + '5tSyntheticKey1234',
             'ey' + 'J' + 'hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+        )
+        for secret in vendor_secrets:
+            with self.subTest(manual_blocked=secret):
+                self.assertTrue(restrict_public_query(secret))
+
+        secret_queries = (
+            *vendor_secrets,
             'bXktaW50' + 'ZXJuYWwtcGFzcw',
+            'bXktcGFzc' + '3dvcmQtaGVyZQ',
             'YWJjZGVm' + 'Z2hpamtsbW5vcA',
             'a8F3k9Lp' + '2Qx7Wm4Zn1R0',
+            'OhbVrpoi' + 'VgRV5IfL',
+            'BcbfnoGM' + 'bJmTPSIA',
+            '9Wvgfygw' + '2wMqZcUD',
+            '5hl3MSla' + 'JCZuhciKnPkf',
             'xK9mPq2vWl7z_' + 'nR4tY8bC3dF6_' + 'hJ1kL5mN9pQ2',
         )
         for secret in secret_queries:
@@ -177,3 +217,18 @@ class QueryRoutingRepairsTest(unittest.TestCase):
                         'title': '公开技术规格', 'evidence_need': 'public', **fields,
                     }, lambda _: None)
         self.search.search.assert_not_called()
+
+    def test_opaque_secret_detector_blocks_seeded_high_entropy_and_unpadded_base64(self):
+        rng = random.Random(42)
+        alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        for length, min_blocked in ((16, 492), (20, 498), (24, 498), (32, 500)):
+            samples = [''.join(rng.choice(alphabet) for _ in range(length)) for _ in range(500)]
+            blocked = sum(_is_opaque_secret_token(s) for s in samples)
+            self.assertGreaterEqual(blocked, min_blocked, f'len={length} blocked={blocked}/500')
+        for nbytes, min_blocked in ((12, 492), (16, 498)):
+            samples = [
+                base64.urlsafe_b64encode(bytes(rng.getrandbits(8) for _ in range(nbytes))).decode().rstrip('=')
+                for _ in range(500)
+            ]
+            blocked = sum(_is_opaque_secret_token(s) for s in samples)
+            self.assertGreaterEqual(blocked, min_blocked, f'b64={nbytes}B blocked={blocked}/500')

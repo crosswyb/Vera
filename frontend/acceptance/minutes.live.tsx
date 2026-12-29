@@ -81,6 +81,7 @@ it('starts at the full minutes work area, inspects and revokes a registered loca
   await rpc({fixture:'revoke'})
   await waitFor(()=>expect(screen.queryByText('只供阅读器查看的合成附件片段')).toBeNull(),{timeout:3500})
   fireEvent.click(button('查看已登记的本机附件位置'));await screen.findByText(/没有沿用旧文/)
+  fireEvent.click(button('笔记、预算与导出回执'))
   fireEvent.click(button('本场生成预算与用量'));const cap=await screen.findByLabelText('本场费用上限')
   fireEvent.change(cap,{target:{value:'4.5'}});fireEvent.change(screen.getByLabelText('每百万输入 token 费率'),{target:{value:'0'}})
   fireEvent.click(button('只保存预算，不启动生成'));await screen.findByText(/预算已保存/)

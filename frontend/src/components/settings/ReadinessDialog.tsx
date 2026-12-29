@@ -179,7 +179,7 @@ export default function ReadinessDialog(props: Props) {
   const guide = entry.page !== 'checks'
   const isLinked = !!entry.source
   const selected = rows.find((item) => item.id === detail)
-  const enginePassed = row('speech').grade === 'pass'
+  const enginePassed = row('speech').grade !== 'block'
   const scope = computeSpeechUploadScope(
     settings,
     engine.kind,

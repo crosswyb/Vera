@@ -1044,35 +1044,77 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertNotIn("修订后的合成结论", (self.vault / verified["path"]).read_text())
 
         # Mutate transcript after verified run -> basis_stale=True; manual export succeeds without new checkbox anchors, automatic fails closed.
-        self._configure_vault(auto=True, ack_local_visibility=True)
+        self._configure_vault(auto=True, outputs=["minutes", "personal"], ack_local_visibility=True)
         mid2 = self.wb.create(self.owner, NewMeeting(title="陈旧结构化手动导出", data_scope="synthetic"))["id"]
-        self.wb.utterance(self.owner, mid2, Utterance(text="请李工整理合成台账", segment_id="s1"))
+        quote2 = "请李工整理合成台账。"
+        self.wb.utterance(self.owner, mid2, Utterance(text=quote2, segment_id="s1"))
+        self.wb.utterance(self.owner, mid2, Utterance(text="补充一条无关背景。", segment_id="s2"))
         self.wb.control(self.owner, mid2, "end")
         self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent), {"draft": "初稿"})
         self.wb.retry_summary(self.owner, mid2, regenerate=True, v2=True)
         w2 = self.wb.summary_work(self.agent)
+
         def action_mid2(system, data, contract, validate, **kw):
+            src = {"span": 1, "quote": quote2}
             if contract is ScanPage:
                 return validate(contract.model_validate({
-                    "coverage": [1],
-                    "claims": [{"kind": "action", "text": "整理合成台账", "status": "assigned",
-                                "roles": {"assigned": "李工"}, "sources": [{"span": 1, "quote": "请李工整理合成台账"}]}],
+                    "coverage": [1, 2],
+                    "claims": [{
+                        "kind": "action",
+                        "text": "整理合成台账",
+                        "state": "assigned",
+                        "topic": "台账",
+                        "refs": [src],
+                        "fields": [{"field": "assigned", "value": "李工", "refs": [src]}],
+                    }],
                 }))
-            return validate(contract.model_validate({"coverage": [1], "claims": data.get("claims", [])}))
+            return validate(contract.model_validate({
+                "verdicts": [{
+                    "candidate": 1,
+                    "disposition": "retain",
+                    "supported_text": "整理合成台账",
+                    "supported_fields": ["assigned"],
+                    "verified_state": "assigned",
+                    "evidence": [src],
+                    "emphasis": True,
+                }],
+            }))
+
         self.wb.finish_summary(self.agent, w2, generate(action_mid2, w2))
-        self.wb.utterance(self.owner, mid2, Utterance(text="请李工整理合成台账（补充说明）", segment_id="s1", revision=2))
+        # Mutate s2 WITHOUT modifying s1: projection becomes basis_stale=True while A1.basis_stale stays False.
+        self.wb.utterance(self.owner, mid2, Utterance(text="补充：刚才那项台账先暂停。", segment_id="s2", revision=2))
+        stale_note = self.client.get(
+            f"/live/v2/meetings/{mid2}/minutes?section=actions", headers=self.h
+        ).json
+        self.assertTrue(stale_note["basis_stale"])
+        self.assertFalse(stale_note["items"][0]["basis_stale"])
         self.assertEqual([{"state": "blocked", "vault_id": self.vid}], self.wb.obsidian.after_minutes(self.owner, mid2))
-        stale_struct_prev = self.client.post(f"/live/v2/meetings/{mid2}/exports", headers=self.h,
-                                             json={"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"]})
-        self.assertEqual(200, stale_struct_prev.status_code, stale_struct_prev.json)
-        stale_md = stale_struct_prev.json["items"][0]["content"]
-        self.assertIn("转写或查证依据在生成后有更新", stale_md)
-        self.assertNotIn("- [ ]", stale_md)
-        stale_struct_pub = self.client.post(
-            f"/live/v2/meetings/{mid2}/exports", headers=self.h,
-            json={"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"], "receipt": stale_struct_prev.json["receipt"]},
+        for export_kinds in (["minutes"], ["personal"]):
+            stale_prev = self.client.post(
+                f"/live/v2/meetings/{mid2}/exports",
+                headers=self.h,
+                json={"vault_id": self.vid, "mode": "preview", "kinds": export_kinds},
+            )
+            self.assertEqual(200, stale_prev.status_code, stale_prev.json)
+            stale_md = stale_prev.json["items"][0]["content"]
+            self.assertIn("转写或查证依据在生成后有更新", stale_md)
+            self.assertIn("整理合成台账", stale_md)
+            self.assertNotIn("- [ ]", stale_md)
+            stale_pub = self.client.post(
+                f"/live/v2/meetings/{mid2}/exports",
+                headers=self.h,
+                json={"vault_id": self.vid, "mode": "publish", "kinds": export_kinds, "receipt": stale_prev.json["receipt"]},
+            )
+            self.assertEqual(200, stale_pub.status_code, stale_pub.json)
+        # Also mutate s1 directly and confirm manual export remains free of newly minted checkboxes.
+        self.wb.utterance(self.owner, mid2, Utterance(text="请李工整理合成台账（补充说明）。", segment_id="s1", revision=2))
+        stale_struct_prev = self.client.post(
+            f"/live/v2/meetings/{mid2}/exports",
+            headers=self.h,
+            json={"vault_id": self.vid, "mode": "preview", "kinds": ["minutes"]},
         )
-        self.assertEqual(200, stale_struct_pub.status_code, stale_struct_pub.json)
+        self.assertEqual(200, stale_struct_prev.status_code, stale_struct_prev.json)
+        self.assertNotIn("- [ ]", stale_struct_prev.json["items"][0]["content"])
 
     def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
         mid = self.wb.create(

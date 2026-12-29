@@ -274,64 +274,96 @@ export function checksFor(
   const engine = speechState(mode, native, settings)
   const sample = evidence.sample
   const sampleFailed = Boolean(engine.local && sample && sample.status !== 'passed')
-  const passed = engine.installed && !sampleFailed
+  const sampleVerified = Boolean(sample?.status === 'passed')
+  const ready = engine.installed && !sampleFailed
+  const speechConfirmed = ready && (!engine.local || sampleVerified)
   const interrupted = transcriptionInterrupted(native)
   checks.push({
     id: 'speech',
     title: engine.name,
-    grade: interrupted ? 'limited' : passed ? 'pass' : 'block',
+    grade: interrupted ? 'limited' : !ready ? 'block' : speechConfirmed ? 'pass' : 'off',
     code: interrupted
       ? 'T04'
-      : passed
-        ? 'OK'
-        : engine.state === 'unsupported' || sampleFailed
+      : !ready
+        ? engine.state === 'unsupported' || sampleFailed
           ? 'T02'
-          : 'T01',
+          : 'T01'
+        : speechConfirmed
+          ? 'OK'
+          : 'UNTESTED',
     label: interrupted
       ? '识别中断'
-      : passed
-        ? sample?.status === 'passed'
-          ? '样本通过'
-          : '已就绪'
-        : !engine.installed
+      : !ready
+        ? !engine.installed
           ? '未就绪'
-          : '样本未通过',
+          : '样本未通过'
+        : speechConfirmed
+          ? sampleVerified
+            ? '样本通过'
+            : '已配置'
+          : '已安装 · 未验证',
     detail: interrupted
       ? '请先核对音频保存状态，结束后可用已保存的录音重新转写。'
-      : passed
-        ? sample?.status === 'passed'
-          ? '内置样本已通过，可直接开始转写。'
-          : '引擎已就绪，可直接开始会议；如有异常可按需验证内置样本。'
-        : !engine.installed
+      : !ready
+        ? !engine.installed
           ? '请检查模型、剩余空间及当前用途是否受支持。'
-          : '请检查内存和本机模型，空闲时用固定样本重新载入并验证。',
+          : '请检查内存和本机模型，空闲时用固定样本重新载入并验证。'
+        : speechConfirmed
+          ? sampleVerified
+            ? '内置样本已通过，可直接开始转写。'
+            : '云端转写服务已配置，可直接开始会议。'
+          : '本机引擎已安装，可直接开始会议；如需确认出字效果可按需验证内置样本。',
     action: '准备转写',
     at: sample?.at,
     attempts: sample?.attempts,
   })
   const disk = storage ?? data
+  const MIN_FREE_BYTES = 256 * 1024 * 1024
   const verified = disk.storage_status === 'verified'
-  const sufficientUnchecked =
+  const uncheckedLowSpace =
     disk.storage_status === 'unchecked' &&
-    (disk.free_bytes == null || disk.free_bytes >= 500_000_000)
-  const diskOk = verified || sufficientUnchecked
+    disk.free_bytes != null &&
+    disk.free_bytes < MIN_FREE_BYTES
+  const uncheckedUnknownSpace = disk.storage_status === 'unchecked' && disk.free_bytes == null
+  const uncheckedOkSpace =
+    disk.storage_status === 'unchecked' &&
+    disk.free_bytes != null &&
+    disk.free_bytes >= MIN_FREE_BYTES
+  const diskGrade: Grade = verified
+    ? 'pass'
+    : uncheckedOkSpace || uncheckedUnknownSpace
+      ? 'off'
+      : 'block'
+  const diskCode = verified
+    ? 'OK'
+    : uncheckedOkSpace || uncheckedUnknownSpace
+      ? 'UNTESTED'
+      : 'F01'
+  const diskLabel = verified
+    ? '读写通过'
+    : uncheckedOkSpace
+      ? '未测写入 · 空间充足'
+      : uncheckedUnknownSpace
+        ? '未测写入'
+        : disk.storage_status === 'low' || uncheckedLowSpace
+          ? '空间不足'
+          : '目录不可用'
+  const diskDetail = verified
+    ? '已写入、读回并清理测试文件。请为整场录音预留空间。'
+    : uncheckedOkSpace
+      ? '可直接保存会议；如需验证目录写权限可按需测试写入。'
+      : uncheckedUnknownSpace
+        ? '可直接开始会议；如需确认目录权限可按需测试写入。'
+        : disk.storage_status === 'low' || uncheckedLowSpace
+          ? '可用磁盘空间不足 256 MB，请清理空间或另选目录。不会移动原有会议。'
+          : '请检查磁盘连接和剩余空间，或另选目录。不会移动原有会议。'
   checks.push({
     id: 'storage',
     title: '会议保存',
-    grade: diskOk ? 'pass' : 'block',
-    code: diskOk ? 'OK' : 'F01',
-    label: verified
-      ? '读写通过'
-      : sufficientUnchecked
-        ? '空间充足'
-        : disk.storage_status === 'low'
-          ? '空间不足'
-          : '目录不可用',
-    detail: verified
-      ? '已写入、读回并清理测试文件。请为整场录音预留空间。'
-      : sufficientUnchecked
-        ? '当前磁盘空间充足，可直接保存会议；如有权限异常可按需测试写入。'
-        : '请检查磁盘连接和剩余空间，或另选目录。不会移动原有会议。',
+    grade: diskGrade,
+    code: diskCode,
+    label: diskLabel,
+    detail: diskDetail,
     action: '检查保存位置',
   })
   for (const id of ['model', 'search'] as const) {

@@ -297,6 +297,7 @@ def render(
         409,
     )
     var = note.get("sections", {})
+    note_fresh = note.get("complete") is True and not note.get("basis_stale")
     actionable = set()
     if kind in ("minutes", "personal"):
         reading = reading_sections(var)
@@ -304,7 +305,8 @@ def render(
         # for a claim routed to review, merged into a different task, or stale.
         actionable = {
             row.get("id") for row in reading["actions"]
-            if not row.get("basis_stale")
+            if note_fresh
+            and not row.get("basis_stale")
             and (task_eligible(row) or ("kind" not in row and "status" not in row))
         }
         if kind == "minutes":
@@ -547,7 +549,7 @@ def render(
                         line += " · " + safe_wikilink(
                             anchor["path"], anchor["block"], "原任务位置（关系待确认）"
                         )
-                elif allow_new_tasks and sec == "actions" and anchor is None and row["id"] in actionable and not row.get("basis_stale"):
+                elif allow_new_tasks and note_fresh and sec == "actions" and anchor is None and row["id"] in actionable and not row.get("basis_stale"):
                     if layout.get("tasks", "checkbox") == "checkbox":
                         new_anchors[tid] = {"path": path, "block": tid}
                         line = "- [ ] " + description + " ^" + tid

@@ -133,7 +133,11 @@ export function GeneralSettingsTab({
           <div>
             <div className="text-[14px] font-medium text-[var(--text)]">
               真实交互 · Vera{' '}
-              {updates?.currentVersion ? `${updates.currentVersion} (build ${updates.currentBuild ?? ''})` : ''}
+              {updates?.currentVersion
+                ? updates.currentBuild
+                  ? `${updates.currentVersion} (build ${updates.currentBuild})`
+                  : updates.currentVersion
+                : ''}
             </div>
             <p role="status" className="text-[12.5px] text-[var(--body-ink)] mt-0.5">
               {describeUpdateStatus(updates)}
@@ -339,7 +343,9 @@ export function GeneralSettingsTab({
               <p className="text-[12px] text-[var(--muted)]">
                 真实交互 · Vera{' '}
                 {updates?.currentVersion
-                  ? `${updates.currentVersion} (build ${updates.currentBuild ?? ''})`
+                  ? updates.currentBuild
+                    ? `${updates.currentVersion} (build ${updates.currentBuild})`
+                    : updates.currentVersion
                   : ''}
               </p>
             </div>

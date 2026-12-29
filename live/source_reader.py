@@ -420,14 +420,25 @@ _PRIVATE_CORE_RE = re.compile(
     r'(?:内部|保密|未公开|密钥|令牌)|'
     r'\bapi_key\b|'
     r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*+[:=]\s*+\S|'
-    r'(?:bearer\s++[A-Za-z0-9._-]{8}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8}'
-    r'|gh[posru]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9_]{16}|glpat-[A-Za-z0-9_-]{12}'
-    r'|hf_[A-Za-z0-9]{16}|(?:tvly|pplx|jina|fc)[-_][A-Za-z0-9_-]{10}|xapp-\d-[A-Za-z0-9_-]{10}'
-    r'|AKIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12}|eyJ[A-Za-z0-9_-]{10}'
-    r'|AIza[A-Za-z0-9_-]{16}|sk-[A-Za-z0-9_-]{16})|'
+    r'(?<![A-Za-z0-9])(?:bearer\s++[A-Za-z0-9._-]{8}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8})|'
     r'(?:人民币|[￥¥$])\s*+\d|'
     r'(?<!\d)1[3-9]\d{9}(?!\d)',
     re.I,
+)
+_PRIVATE_VENDOR_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:'
+    r'gh[posru]_[A-Za-z0-9]{16}'
+    r'|github_pat_[A-Za-z0-9_]{16}'
+    r'|glpat-[A-Za-z0-9_-]{12}'
+    r'|hf_[A-Za-z0-9]{16}'
+    r'|xapp-\d-[A-Za-z0-9_-]{10}'
+    r'|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])'
+    r'|LTAI[A-Za-z0-9]{12}'
+    r'|eyJ[A-Za-z0-9_-]{10}'
+    r'|AIza[A-Za-z0-9_-]{16}'
+    r'|sk-[A-Za-z0-9_-]{16}'
+    r'|(?:tvly-(?:dev-|prod-)?|pplx-|fc-|jina_)(?=[A-Za-z0-9]*(?:\d|[a-z][A-Z]|[A-Z][a-z]))[A-Za-z0-9]{16,}'
+    r')'
 )
 _PRIVATE_EMAIL_RE = re.compile(r'(?<![\w.+-])[\w.+-]++@[\w.-]+\.[a-z]{2}', re.I)
 _PRIVATE_AMOUNT_RE = re.compile(
@@ -436,8 +447,10 @@ _PRIVATE_AMOUNT_RE = re.compile(
 )
 
 
-def restrict_public_query(query):
+def restrict_public_query(query, *, _compact=False):
     if _PRIVATE_CORE_RE.search(query):
+        return True
+    if not _compact and _PRIVATE_VENDOR_TOKEN_RE.search(query):
         return True
     if "@" in query and _PRIVATE_EMAIL_RE.search(query):
         return True
@@ -454,48 +467,191 @@ _PRIVATE_NAME = re.compile(
     r'(?:项目代号|代号|项目名称|客户名称|客户名|客户是|客户为|项目叫|项目名|code\s*name|client name)'
     r'[\s:：是为叫“「"]*([\w.-]{2,40})', re.I)
 _ENCODED_QUERY = re.compile(r'\\|%[0-9a-fA-F]{2}|&#|[A-Za-z0-9+/_-]{6,}={1,2}')
-_CAMEL_SUBWORDS_RE = re.compile(r'[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+')
-_LOWER_CONSONANT_RUN_RE = re.compile(r'[bcdfghjklmnpqrstvwxz]{5,}')
+_VOWELS = frozenset("aeiouyAEIOUY")
+_CAMEL_SUBWORDS_RE = re.compile(r'[A-Z]+(?=[a-z]\d|[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+')
+_SUBWORD_CONSONANT_5_RE = re.compile(r'[bcdfghjklmnpqrstvwxz]{5,}', re.I)
+_ENGLISH_5CONSONANT_STEMS = (
+    "https", "http", "stdc", "xml", "sql", "html", "grpc", "pkcs", "pdf",
+    "postgre", "transform", "background", "stream",
+    "compress", "encrypt", "decrypt", "lightn", "ghts", "bitstream", "script",
+    "struct", "strict", "prompt", "length", "strength", "switch", "dispatch",
+    "match", "watch", "patch", "batch", "catch", "fetch", "latch", "scratch",
+    "stretch", "system", "crystal", "crypto", "glyph", "rhythm", "synth",
+)
+_VOWELLESS_TECH_SUBWORDS = frozenset({
+    "http", "https", "grpc", "impl", "sync", "ctrl", "str", "ptr", "ctx", "cfg",
+    "vllm", "nvme", "pkcs", "zstd", "zlib", "src", "dst", "msg", "pkg", "cmd",
+    "btn", "img", "lbl", "txt", "num", "cnt", "len", "idx", "fmt", "err", "req",
+    "resp", "conn", "srv", "clt", "mgr", "hdl", "cb", "fn", "pv", "tv", "cv",
+    "gl", "vk", "mt", "av", "ns", "wk", "cg", "cf", "cm", "ct", "tcp", "udp",
+    "ssl", "tls", "ssh", "dns", "jwt", "xml", "html", "css", "sql", "rpc",
+    "sdk", "cli", "cpu", "gpu", "npu", "ssd", "crc", "sha", "rsa", "gcm",
+    "rtc", "rt", "ql", "db", "fs", "vm", "gc", "jit", "llm", "nlp", "asr",
+    "tts", "ocr", "vlm", "cnn", "rnn", "mlp", "svm", "fft", "rms", "wer",
+    "cer", "fp", "bf", "rgb", "bgr", "hsv", "hsl", "pdf", "png", "jpg",
+    "svg", "vp", "pcm", "csv", "tsv", "stdc",
+})
+_ENGLISH_4CONSONANT_RE = re.compile(
+    r'(?:stgr|stdc|ghtn|ghts|tstr|ngth|atch|itch|etch|utch|nstr|nscr|bscr|xpr|'
+    r'bstr|dstr|pstr|cstr|lstr|mstr|rstr|sstr|kstr|fstr|gstr|hstr|wstr|'
+    r'mpil|mpr|mpl|ndsh|ndpo|ckgr|cksp|cktr|xtbr)'
+)
+_RARE_END_BIGRAM_RE = re.compile(
+    r'(?:vb|vj|vk|vm|vp|vq|vt|vw|vx|vz|gj|gk|gp|gq|gv|gw|gx|gz|'
+    r'bk|bp|bq|bv|bw|bx|bz|dk|dp|dq|dv|dx|dz|fk|fp|fq|fv|fw|fx|fz|'
+    r'hk|hp|hq|hv|hw|hx|hz|jk|jp|jq|jv|jw|jx|jz|kq|kv|kx|kz|'
+    r'mk|mq|mv|mw|mx|mz|pk|pq|pv|pw|px|pz|qk|qp|qv|qw|qx|qz|'
+    r'tk|tp|tq|tv|tx|tz|wk|wp|wq|wv|wx|wz|xk|xp|xq|xv|xw|xz|'
+    r'zk|zp|zq|zv|zw|zx|cg|cj|cp|cq|cv|cw|cx|cz|fg|fj|fm|fn|'
+    r'hg|hj|hm|hn|jg|jh|jl|jm|jn|jr|lg|lj|lq|lr|mg|mj|mr|'
+    r'pg|pj|pm|pn|qg|qj|qm|qn|qr|tg|tj|tm|tn|'
+    r'vg|vh|vl|vn|wg|wj|wm|wn|xg|xj|xm|xn|zg|zj|zm|zn)$',
+    re.I,
+)
+_NON_QU_TECH = frozenset({
+    "qwen", "pyqt", "qt", "qkv", "graphql", "mysql", "nosql",
+    "sqlite", "seq", "req", "irq", "faq", "iq", "eq", "aq", "hq",
+})
 
 
 def _is_opaque_secret_token(token):
     """Distinguish random credentials / unpadded Base64 from CamelCase or snake_case technical terms."""
-    if '+' in token or ('/' in token and not token.islower() and not token.isupper()):
+    if '+' in token:
         return True
-    parts = [p for p in re.split(r'[_-]+', token) if p]
+    if '/' in token:
+        slash_parts = [sp for sp in token.split('/') if sp]
+        if len(slash_parts) >= 3:
+            return True
+        return any(_is_opaque_secret_token(sp) for sp in slash_parts)
+
+    parts = [p for p in re.split(r'[_.-]+', token) if p]
     for p in parts:
         digit_runs = re.findall(r'\d+', p)
-        if len(digit_runs) >= 3 or (len(digit_runs) >= 2 and not re.search(r'[A-Z]?[a-z]{4,}', p)):
+        if len(digit_runs) >= 3:
             return True
+        if len(digit_runs) == 2 and not re.search(r'[A-Za-z]{4,}', p):
+            if not re.fullmatch(r'(?:IPv[46]|UTF\d+|H26[45]|AV1|VP[89]|FP\d+|INT\d+|To)+', p):
+                return True
+        if (p.islower() or p.isupper()) and not p.isdigit():
+            if _SUBWORD_CONSONANT_5_RE.search(p) and not any(w in p.lower() for w in _ENGLISH_5CONSONANT_STEMS):
+                return True
+            if digit_runs and len(p) >= 12 and re.search(r'\d[a-z]{2,}\d|\d[A-Z]{2,}\d', p):
+                return True
+
+    if token.islower() or token.isupper() or token.isdigit():
+        return False
+
+    bad_subwords = 0
+    isolated_single = 0
+    digit_letter_jumps = 0
+    mid_acronyms = 0
+    clean_words = 0
+
+    for p in parts:
+        if p.isdigit():
+            continue
         if not p.islower() and not p.isupper():
-            if _LOWER_CONSONANT_RUN_RE.search(p):
-                return True
-            if len(p) >= 12:
-                subs = _CAMEL_SUBWORDS_RE.findall(p)
-                has_clean_word = any(len(s) >= 6 and s[0].isupper() and s[1:].islower() for s in subs)
-                short_noisy = sum(
-                    len(s) <= 2 and not s.isdigit() and not (len(s) == 2 and s.isupper())
-                    for s in subs
+            for m in re.finditer(r'(\d+)([a-z]+)([A-Z]|$)', p):
+                prefix, low_after, up_after = p[:m.start()], m.group(2), m.group(3)
+                if prefix in {"i", "l", "k", "a"} and low_after in {"n", "s", "y"}:
+                    continue
+                if low_after in {"e", "d", "f", "b", "bit", "bits"} and (not up_after or up_after.isupper()):
+                    if len(low_after) == 1 and not prefix:
+                        bad_subwords += 2
+                    continue
+                bad_subwords += 2
+
+        if p.islower() or p.isupper():
+            low_p = re.sub(r'\d+', '', p.lower())
+            if len(low_p) >= 4 and any(ch in _VOWELS for ch in low_p):
+                clean_words += 1
+            elif len(low_p) >= 2 and p.islower() and not any(ch in _VOWELS for ch in low_p) and low_p not in _VOWELLESS_TECH_SUBWORDS:
+                bad_subwords += 1
+            elif len(low_p) == 1 and p.islower() and len(parts) >= 3:
+                isolated_single += 1
+            continue
+
+        subs = _CAMEL_SUBWORDS_RE.findall(p)
+        digit_letter_jumps += len(re.findall(r'[A-Za-z]\d|\d[A-Za-z]', p))
+        for idx, s in enumerate(subs):
+            if s.isdigit():
+                continue
+            low = s.lower()
+            if (
+                low not in _VOWELLESS_TECH_SUBWORDS
+                and _SUBWORD_CONSONANT_5_RE.search(s)
+                and not any(w in low for w in _ENGLISH_5CONSONANT_STEMS)
+            ):
+                bad_subwords += 2
+                continue
+            if len(s) == 1:
+                prv = subs[idx - 1] if idx > 0 else ""
+                nxt = subs[idx + 1] if idx + 1 < len(subs) else ""
+                if s.islower():
+                    if idx == 0 or nxt.isdigit() or (prv.isdigit() and (not nxt or nxt[0].isupper())):
+                        continue
+                    isolated_single += 1
+                    bad_subwords += 1
+                else:
+                    if nxt.isdigit() or (len(prv) == 2 and prv[0].isupper() and prv[1].islower()):
+                        continue
+                    isolated_single += 1
+            elif s.isupper():
+                acro = (
+                    s[:-1].lower()
+                    if (idx + 1 < len(subs) and subs[idx + 1].islower() and len(s) >= 3 and s[-2] == s[-1])
+                    else low
                 )
-                if not has_clean_word and len(subs) >= 6 and short_noisy >= 5:
-                    return True
-    if not token.islower() and not token.isupper():
-        if any(_LOWER_CONSONANT_RUN_RE.search(p) for p in parts):
-            return True
-        noisy_parts = sum(
-            len(re.findall(r'[a-z][A-Z]|[a-zA-Z]\d|\d[a-zA-Z]', p)) >= 2
-            for p in parts
-        )
-        if noisy_parts >= 2:
-            return True
-        if len(parts) > 1:
-            all_subs = [s for p in parts for s in _CAMEL_SUBWORDS_RE.findall(p)]
-            short_non_pure = sum(
-                len(s) <= 2 and not s.isdigit() and not (len(s) == 2 and s.isupper())
-                for s in all_subs
-            )
-            if len(all_subs) >= 6 and short_non_pure >= 5:
-                return True
+                if idx > 0:
+                    mid_acronyms += 1
+                if (
+                    len(acro) >= 4
+                    and not any(ch in _VOWELS for ch in acro)
+                    and acro not in _VOWELLESS_TECH_SUBWORDS
+                    and not any(
+                        stem in acro
+                        for stem in ("xml", "sql", "http", "html", "grpc", "pkcs", "pdf", "ssl", "tls", "tcp", "udp", "ssh", "dns", "jwt", "rpc", "llm")
+                    )
+                ):
+                    bad_subwords += 1
+            else:
+                eff_low = (
+                    subs[idx - 1][-1].lower() + low
+                    if (idx > 0 and subs[idx - 1].isupper() and s.islower())
+                    else low
+                )
+                nxt = subs[idx + 1] if idx + 1 < len(subs) else ""
+                if not any(ch in _VOWELS for ch in eff_low):
+                    if eff_low not in _VOWELLESS_TECH_SUBWORDS:
+                        bad_subwords += 1
+                elif re.search(r'^(?!(?:str|spr|scr|spl|shr|thr|chr|phr|sch|thw|skw))[bcdfghjklmnpqrstvwxz]{3}', eff_low):
+                    bad_subwords += 1
+                elif re.search(r'[bcdfghjklmnpqrstvwxz]{4}', eff_low) and not _ENGLISH_4CONSONANT_RE.search(eff_low):
+                    bad_subwords += 1
+                elif re.search(r'q(?!u)', eff_low) and eff_low not in _NON_QU_TECH:
+                    bad_subwords += 1
+                elif (
+                    _RARE_END_BIGRAM_RE.search(eff_low)
+                    and eff_low not in _VOWELLESS_TECH_SUBWORDS
+                    and eff_low not in {"llvm", "nvme", "webm", "wasm", "dkms", "dbms"}
+                    and not (eff_low == "ipv" and nxt.isdigit())
+                ):
+                    bad_subwords += 1
+                elif len(eff_low) >= 4:
+                    clean_words += 1
+
+    if bad_subwords >= 2:
+        return True
+    if bad_subwords == 1 and (isolated_single >= 1 or digit_letter_jumps >= 1 or mid_acronyms >= 1 or clean_words <= 1):
+        return True
+    if isolated_single >= 2:
+        return True
+    if isolated_single == 1 and (digit_letter_jumps >= 2 or mid_acronyms >= 1) and clean_words <= 1:
+        return True
+    if mid_acronyms >= 2 and clean_words == 0:
+        return True
+    if digit_letter_jumps >= 4 and clean_words == 0:
+        return True
     return False
 
 
@@ -511,7 +667,7 @@ def _check_automatic_query(query, meeting, question):
     fragments = re.findall(r'(?:[A-Za-z0-9+/]{2,4} ){3,}[A-Za-z0-9+/]{2,4}(?:==?)?(?!\w)', normalized)
     if (not meeting.get('permissions', {}).get('auto_search') or question.get('restricted_context')
             or not compact or len(query) > 128 or any(unicodedata.category(c).startswith('C') for c in normalized)
-            or restrict_public_query(normalized) or restrict_public_query(compact)
+            or restrict_public_query(normalized) or restrict_public_query(compact, _compact=True)
             or restricted_speech(compact) or _ENCODED_QUERY.search(normalized)
             or any(sum(ch.isdigit() for ch in hit) >= 2 for hit in re.findall(r'[0-9a-f]{12,}', compact))
             or any(_is_opaque_secret_token(token) for token in opaque)

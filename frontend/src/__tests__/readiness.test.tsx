@@ -290,11 +290,27 @@ describe('meeting preparation', () => {
     expect(app.api).not.toHaveBeenCalled()
   })
 
-  it('treats installed local model as ready without forcing sample verification, and only exports known vocabulary', () => {
+  it('treats installed local model and unchecked storage as non-blocking neutral (off/UNTESTED) without faking green pass, aligns 256 MiB threshold, and avoids null-space contradiction', () => {
     const rows = checksFor('both', native, settings, data, {}, null, {}, false, false)
-    expect(rows.find((row) => row.id === 'speech')?.grade).toBe('pass')
+    const speech = rows.find((row) => row.id === 'speech')
+    const storage = rows.find((row) => row.id === 'storage')
+    expect(speech?.grade).toBe('off')
+    expect(speech?.code).toBe('UNTESTED')
+    expect(storage?.grade).toBe('off')
+    expect(storage?.code).toBe('UNTESTED')
     expect(rows.find((row) => row.id === 'microphone')?.grade).toBe('off')
     expect(rows.find((row) => row.id === 'model')?.grade).toBe('off')
+
+    // 300 MiB (>= 256 MiB) is non-blocking; 100 MiB (< 256 MiB) blocks as 空间不足 (never 目录不可用); null avoids 空间充足 contradiction
+    const midRows = checksFor('microphone', native, settings, { ...data, free_bytes: 300 * 1024 * 1024 }, {}, null, {}, false, false)
+    expect(midRows.find((r) => r.id === 'storage')?.grade).toBe('off')
+    const lowRows = checksFor('microphone', native, settings, { ...data, free_bytes: 100 * 1024 * 1024 }, {}, null, {}, false, false)
+    expect(lowRows.find((r) => r.id === 'storage')).toMatchObject({ grade: 'block', label: '空间不足' })
+    const nullRows = checksFor('microphone', native, settings, { ...data, free_bytes: null }, {}, null, {}, false, false)
+    expect(nullRows.find((r) => r.id === 'storage')).toMatchObject({ grade: 'off', label: '未测写入' })
+    expect(nullRows.find((r) => r.id === 'storage')?.label).not.toContain('空间充足')
+    expect(nullRows.find((r) => r.id === 'storage')?.detail).not.toContain('空间充足')
+
     expect(trackCheck('microphone', { ...native, microphonePermission: 'restricted' }).code).toBe('A01')
     expect(
       safeReport(

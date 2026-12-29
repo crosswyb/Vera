@@ -1948,7 +1948,11 @@ class VaultService:
                 previous=latest["path"] if latest else None,
                 edited=edited,
                 task_anchors=anchors,
-                allow_new_tasks=kind in ("minutes", "personal"),
+                allow_new_tasks=(
+                    kind in ("minutes", "personal")
+                    and note.get("complete") is True
+                    and not note.get("basis_stale")
+                ),
                 sections_order=v["template_sections"],
                 only_fact=item,
                 bindings=bindings,

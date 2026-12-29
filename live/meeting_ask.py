@@ -227,11 +227,13 @@ class MeetingAsk:
                 key = json.loads(row[0])["key"]
         self.recipient_key = bytes.fromhex(key)
         self._meeting_mode_lock = threading.Lock()
+        self._meeting_mode_gen = 0
         self._meeting_mode_cache: dict[str, dict | None] = {}
         self.store.add_invalidation_listener(lambda _external=False: self.invalidate_meeting_mode_cache())
 
     def invalidate_meeting_mode_cache(self):
         with self._meeting_mode_lock:
+            self._meeting_mode_gen += 1
             self._meeting_mode_cache.clear()
 
     @staticmethod
@@ -372,6 +374,7 @@ class MeetingAsk:
         with self._meeting_mode_lock:
             if project_id in self._meeting_mode_cache:
                 return self._meeting_mode_cache[project_id]
+            gen_before = self._meeting_mode_gen
         ver_before = self.store.write_version
         with self.store.read_transaction() as db:
             row = db.execute(
@@ -379,8 +382,8 @@ class MeetingAsk:
                 (project_id,),
             ).fetchone()
         parsed = json.loads(row[0]) if row else None
-        if self.store.write_version == ver_before:
-            with self._meeting_mode_lock:
+        with self._meeting_mode_lock:
+            if self._meeting_mode_gen == gen_before and self.store.write_version == ver_before:
                 self._meeting_mode_cache.setdefault(project_id, parsed)
         return parsed
 

@@ -4047,7 +4047,9 @@ export function App() {
         <NativeRecoveryBanner nativeState={nativeState} />
         {checks && route === 'meeting' && (captureIssue || interrupted) &&
           (checks.meetingId || checks.captureFinishMeetingId || checks.lastMeetingId) === activeMeetingId &&
-          !(activeSnapshot?.meeting.id === activeMeetingId && activeSnapshot.meeting.state === 'active' && nativeState?.captureState === 'error') && (
+          !(activeSnapshot?.meeting.id === activeMeetingId &&
+            activeSnapshot.meeting.state === 'active' &&
+            (nativeState?.captureState === 'error' || Boolean(activeSnapshot.meeting.capture?.interrupted_code))) && (
           <section role="alert" className="prep-between mx-5 mt-2 px-4 py-2 rounded-xl bg-[var(--danger-bg)] text-[var(--danger)] text-[13px]">
             <span>{captureIssue ? '收听或保存异常，请核对最后一段转写和录音状态。' : '实时文字暂停。请先确认录音保存状态，结束后可用已保存的音频补转。'}</span>
             <button type="button" className="prep-link" onClick={() => setPreparation({
@@ -4364,6 +4366,18 @@ export function App() {
       </div>
 
       {/* All 15 Dialogs — mounted only when open to avoid idle root-render overhead */}
+      {(() => {
+        const homeDefaults = home?.capabilities?.meeting_defaults
+        const settingsDefaults = serviceSettings?.meeting_defaults
+        const latestMeetingDefaults =
+          homeDefaults && settingsDefaults
+            ? (settingsDefaults.updated_at ?? 0) > (homeDefaults.updated_at ?? 0) ||
+              (settingsDefaults.configured && !homeDefaults.configured)
+              ? settingsDefaults
+              : homeDefaults
+            : settingsDefaults ?? homeDefaults ?? null
+        return (
+          <>
       {newMeetingOpen && (
         <StartMeetingDialog
           readinessAction={prepareAction}
@@ -4371,7 +4385,7 @@ export function App() {
           open={newMeetingOpen}
           created={meetingCreated}
           inputVersion={speechInputs.live}
-          meetingDefaults={home?.capabilities?.meeting_defaults ?? serviceSettings?.meeting_defaults ?? null}
+          meetingDefaults={latestMeetingDefaults}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           effectiveTheme={effectiveTheme}
@@ -4392,6 +4406,7 @@ export function App() {
           nativeAvailable={nativeAvailable}
           nativeState={nativeState}
           defaultAudioSource={handoff && handoff.mode !== 'file' ? handoff.mode : nativeState?.audioSource || 'system'}
+          preferDefaultAudioSource={Boolean(handoff && handoff.mode !== 'file')}
           onCreate={handleStartMeeting}
         />
       )}
@@ -4404,7 +4419,7 @@ export function App() {
           selectionRequestId={importSession.requestId}
           inputVersion={speechInputs.file}
           expectedAudioDigest={retranscribeTarget?.digest}
-          meetingDefaults={home?.capabilities?.meeting_defaults ?? serviceSettings?.meeting_defaults ?? null}
+          meetingDefaults={latestMeetingDefaults}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           initialPermissions={
@@ -4426,6 +4441,9 @@ export function App() {
           onImport={handleImportAudio}
         />
       )}
+          </>
+        )
+      })()}
 
       {preparation && setup && nativeState && <Suspense fallback={<div role="status">正在读取准备状态…</div>}>
         <ReadinessDialog key={authGeneration} entry={preparation} api={api} data={setup}
@@ -4434,7 +4452,9 @@ export function App() {
           refresh={readiness.refresh}
           speakerAvailable={home?.capabilities?.speaker_local_available === true && !homeRefreshFailed}
           speakerEnabled={home?.capabilities?.speaker_local_enabled === true}
-          reloadSettings={async () => { await loadSettings() }}
+          reloadSettings={async () => {
+            await Promise.all([loadSettings(), loadHome().catch(() => setHomeRefreshFailed(true))])
+          }}
           updated={value => {
             if (authGeneration !== authGenRef.current) return
             setServiceSettings(value)

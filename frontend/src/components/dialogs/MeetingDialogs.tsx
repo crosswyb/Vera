@@ -178,6 +178,7 @@ function StartMeetingDialogInner({
   nativeAvailable,
   nativeState,
   defaultAudioSource,
+  preferDefaultAudioSource = false,
   syntheticSpeaker=false,
   readinessAction,
   onCreate,
@@ -192,6 +193,7 @@ function StartMeetingDialogInner({
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
+  preferDefaultAudioSource?: boolean
   created?: boolean
   inputVersion?: number
   syntheticSpeaker?:boolean
@@ -231,14 +233,17 @@ function StartMeetingDialogInner({
       ? searchRecipient?.recipient_id
       : undefined
 
+  const resolveInitialAudioSource = (): AudioSourceKind =>
+    preferDefaultAudioSource
+      ? defaultAudioSource
+      : effectiveDefaults?.configured && effectiveDefaults.audio_source
+        ? effectiveDefaults.audio_source
+        : defaultAudioSource
+
   const [title, setTitle] = useState('')
   const [scope, setScope] = useState<'real' | 'synthetic'>('real')
   const [speakerMode,setSpeakerMode]=useState<NewSpeakerMode>('off')
-  const [audioSource, setAudioSource] = useState<AudioSourceKind>(
-    effectiveDefaults?.configured && effectiveDefaults.audio_source
-      ? effectiveDefaults.audio_source
-      : defaultAudioSource,
-  )
+  const [audioSource, setAudioSource] = useState<AudioSourceKind>(() => resolveInitialAudioSource())
   const [approved, setApproved] = useState<string | undefined>(() => computeDefaultModel())
   const [approvedSearch, setApprovedSearch] = useState<string | undefined>(() =>
     computeDefaultSearch(Boolean(computeDefaultModel())),
@@ -279,10 +284,7 @@ function StartMeetingDialogInner({
       )
       setScope('real')
       setSpeakerMode('off')
-      const nextAudioSource =
-        effectiveDefaults?.configured && effectiveDefaults.audio_source
-          ? effectiveDefaults.audio_source
-          : defaultAudioSource
+      const nextAudioSource = resolveInitialAudioSource()
       setAudioSource(nextAudioSource)
       const nextModel = computeDefaultModel()
       const nextSearch = computeDefaultSearch(Boolean(nextModel))
@@ -303,10 +305,10 @@ function StartMeetingDialogInner({
   }, [open])
 
   useLayoutEffect(() => {
-    if (!effectiveDefaults?.configured) {
+    if (preferDefaultAudioSource || !effectiveDefaults?.configured) {
       setAudioSource(defaultAudioSource)
     }
-  }, [defaultAudioSource, effectiveDefaults?.configured])
+  }, [defaultAudioSource, preferDefaultAudioSource, effectiveDefaults?.configured])
 
   useLayoutEffect(() => {
     if (scope !== 'real') {

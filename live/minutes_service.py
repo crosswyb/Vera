@@ -645,7 +645,7 @@ def verified_cards(wb, db, m, segments):
         supported = bool(links and result.get("evidence_status") == "supported")
         fields = {
             "question": q.get("title", ""),
-            "limitation": brief.get("caveat")
+            "limitation": (brief.get("caveat") or "").strip()
             or (
                 "仅代表所列公开来源在核验时的结果"
                 if supported

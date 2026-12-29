@@ -160,7 +160,7 @@ class AnswerBriefTest(unittest.TestCase):
         for count in (1, 3):
             value = {**BRIEF, "key_points": [point] * count, "follow_up_questions": ["合成追问？"] * count}
             self.assertEqual(len(AnswerBrief.model_validate(value).key_points), count)
-        for empty_caveat in ("", None):
+        for empty_caveat in ("", "   \n\t  ", None):
             parsed = AnswerBrief.model_validate({**BRIEF, "caveat": empty_caveat})
             self.assertEqual(parsed.caveat, "")
         for field, value in (

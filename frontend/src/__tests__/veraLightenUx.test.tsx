@@ -172,6 +172,39 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
     expect(isAuthorizedSpeechRevisionValid({ settings_revision: undefined }, scope)).toBe(false)
   })
 
+  it('honors wizard handoff defaultAudioSource over saved meetingDefaults when preferDefaultAudioSource is true (P0-3)', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    const defaults: MeetingDefaultsInfo = {
+      configured: true,
+      audio_source: 'both',
+      model: true,
+      search: false,
+      auto_search: false,
+      auto_summary: true,
+      model_recipient: synthModel.recipient_id,
+      model_recipient_changed: false,
+      search_recipient_changed: false,
+    }
+    render(
+      <StartMeetingDialog
+        open
+        onOpenChange={vi.fn()}
+        settings={null}
+        meetingDefaults={defaults}
+        recipient={synthModel}
+        nativeAvailable
+        defaultAudioSource="microphone"
+        preferDefaultAudioSource
+        onCreate={onCreate}
+      />,
+    )
+    expect(screen.getByText(/麦克风 · /)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
+    await waitFor(() =>
+      expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ audioSource: 'microphone' })),
+    )
+  })
+
   it('EndMeetingDialog uses direct confirmation button instead of slide-to-confirm', async () => {
     const onConfirmEnd = vi.fn().mockResolvedValue(undefined)
     render(
@@ -582,6 +615,95 @@ describe('Vera Lighten UX: Minutes 1-page editable on stale & 深度核对 drawe
     )
     expect(await screen.findByText('合成风险审校面板')).toBeVisible()
   })
+
+  it('keeps top MinutesReading & deep-check tabs intact when switching to non-focus fact sections (P0-1) and hides Obsidian sync on empty editable-only meetings (P0-2)', async () => {
+    // P0-1: non-focus backend responses omit reading/draft; top MinutesReading and deep-check tabs must stay intact
+    const focusResponse = {
+      enabled: true,
+      complete: true,
+      editable: true,
+      revision: 2,
+      run: 'run-2',
+      total: 1,
+      reading: {
+        focus: [],
+        decisions: [{ id: 'd1', kind: 'decision', text: '顶层一页决定常驻' }],
+        actions: [],
+        questions: [],
+        metrics: [],
+        topics: [],
+      },
+      items: [{ id: 'd1', kind: 'decision', text: '顶层一页决定常驻' }],
+    }
+    const api = vi.fn(async (path: string) => {
+      if (path.includes('section=materials')) {
+        return {
+          enabled: true,
+          complete: true,
+          revision: 2,
+          run: 'run-2',
+          total: 1,
+          items: [{ id: 'mat-1', kind: 'material', text: '独立拉取的资料分区条目' }],
+        }
+      }
+      if (path.includes('section=decisions')) {
+        return {
+          enabled: true,
+          complete: true,
+          revision: 2,
+          run: 'run-2',
+          total: 1,
+          items: [{ id: 'dec-1', kind: 'decision', text: '独立拉取的决定分区条目' }],
+        }
+      }
+      return focusResponse
+    })
+
+    render(
+      <MinutesWorkspace
+        api={api as unknown as LocalApi}
+        meetingId="m-sec"
+        native={false}
+        onLocate={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText('顶层一页决定常驻')).toBeVisible()
+
+    // Click「资料」from MinutesReading -> opens deep-check facts on materials while keeping top reading intact
+    fireEvent.click(screen.getByRole('button', { name: '资料' }))
+    expect(await screen.findByText('独立拉取的资料分区条目')).toBeVisible()
+    expect(screen.getByText('顶层一页决定常驻')).toBeVisible()
+    expect(screen.getByRole('button', { name: '事实账本与原话' })).toHaveAttribute('aria-pressed', 'true')
+
+    // Switch to「决定」inside deep-check -> top reading & deep-check tabs remain intact
+    fireEvent.click(screen.getByRole('button', { name: '决定' }))
+    expect(await screen.findByText('独立拉取的决定分区条目')).toBeVisible()
+    expect(screen.getByText('顶层一页决定常驻')).toBeVisible()
+    expect(screen.getByRole('button', { name: '事实账本与原话' })).toHaveAttribute('aria-pressed', 'true')
+    cleanup()
+
+    // P0-2: empty ended meeting has editable=true but complete=false & run=undefined -> NO Obsidian button or /vaults fetch
+    const emptyApi = vi.fn(async (_path: string) => ({
+      enabled: true,
+      editable: true,
+      complete: false,
+      state: 'idle',
+      revision: 0,
+      total: 0,
+      items: [],
+    }))
+    render(
+      <MinutesWorkspace
+        api={emptyApi as unknown as LocalApi}
+        meetingId="m-empty"
+        native={true}
+        onLocate={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText('尚无可展示的已核对条目。')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /同步到 Obsidian|连接 Obsidian/ })).toBeNull()
+    expect(emptyApi.mock.calls.some(([p]) => String(p).includes('/vaults') || String(p).includes('/exports'))).toBe(false)
+  })
 })
 
 describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & VeraChat forgotten re-ask', () => {
@@ -699,11 +821,38 @@ describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & Vera
     fireEvent.click(screen.getByRole('button', { name: '运行检查' }))
     expect(onOpenChecks).toHaveBeenCalledOnce()
     expect(screen.getByText('第三方模型与开源许可')).toBeVisible()
+    cleanup()
+
+    // P1-3: missing currentBuild must never render malformed "(build )"
+    render(
+      <GeneralSettingsTab
+        api={vi.fn().mockResolvedValue({}) as never}
+        isOwner={true}
+        settings={null}
+        storageRefreshSeq={0}
+        onSettingsUpdated={vi.fn()}
+        effectiveTheme="light"
+        themePreference="system"
+        layoutPreference="a"
+        densityPreference="comfortable"
+        nativeAvailable={true}
+        nativeState={{ updates: { currentVersion: '0.2.0', channel: 'stable' } } as never}
+        onThemePreferenceChange={vi.fn()}
+        onLayoutPreferenceChange={vi.fn()}
+        onDensityPreferenceChange={vi.fn()}
+      />,
+    )
+    expect(await screen.findAllByText(/0\.2\.0/)).toHaveLength(2)
+    expect(document.body.textContent).not.toContain('(build )')
   })
 
-  it('VeraChatView renders 按新版原话重问 on forgotten turns and resubmits the question', async () => {
+  it('VeraChatView renders 按新版原话重问 on forgotten turns, resubmits once, and ignores double-clicks while in flight (P1-1)', async () => {
     const posted: Array<{ path: string; body: unknown }> = []
     let asked = false
+    let releaseAsk!: () => void
+    const askGate = new Promise<void>((resolve) => {
+      releaseAsk = resolve
+    })
     const api = vi.fn(async (path: string, opts?: { method?: string; body?: unknown }) => {
       if (opts?.method === 'POST') posted.push({ path, body: opts.body })
       if (path === '/live/v2/ask/models') return { models: [] }
@@ -732,6 +881,7 @@ describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & Vera
         return { session_id: 's1', meeting_id: 'm1', turns: baseTurns }
       }
       if (path === '/live/v2/ask') {
+        await askGate
         asked = true
         return {
           turn_id: 't2',
@@ -758,9 +908,16 @@ describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & Vera
     )
 
     const reaskBtn = await screen.findByRole('button', { name: '按新版原话重问' })
+    // Rapid double-click must only dispatch a single POST /live/v2/ask
     fireEvent.click(reaskBtn)
+    fireEvent.click(reaskBtn)
+    releaseAsk()
     await waitFor(() =>
-      expect(posted.some((p) => p.path === '/live/v2/ask' && (p.body as { question?: string })?.question === '上次合成项目的交付口径是什么？')).toBe(true),
+      expect(
+        posted.filter(
+          (p) => p.path === '/live/v2/ask' && (p.body as { question?: string })?.question === '上次合成项目的交付口径是什么？',
+        ),
+      ).toHaveLength(1),
     )
     expect(await screen.findByText('按新版原话：下周三交付。')).toBeVisible()
   })

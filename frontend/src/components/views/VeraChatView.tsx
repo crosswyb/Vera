@@ -1447,6 +1447,7 @@ export function VeraChatView({
     extra: Record<string, unknown>,
     opts: { isFollowupAction?: boolean; questionText?: string; followupTurnId?: string } = {},
   ) => {
+    if (busyRef.current) return
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
     setBusyState(true)
@@ -1554,6 +1555,10 @@ export function VeraChatView({
 
   const handleSubmitQuestion = useCallback(async (question: string) => {
     await sendAskPayloadRef.current({ question }, { isFollowupAction: false, questionText: question })
+  }, [])
+
+  const handleReaskQuestion = useCallback((question: string) => {
+    void sendAskPayloadRef.current({ question }, { isFollowupAction: false, questionText: question })
   }, [])
 
   const handleFollowupAction = useCallback(
@@ -1805,7 +1810,7 @@ export function VeraChatView({
                       scopeMeetingId={scopeMeetingId ?? ''}
                       onFollowupAction={handleFollowupAction}
                       onReaskQuestion={
-                        !scopeUnavailable ? (q) => void handleSubmitQuestion(q) : undefined
+                        !scopeUnavailable ? handleReaskQuestion : undefined
                       }
                       onCitationClick={handleCitationClick}
                       onOpenAnswerFeedback={handleAnswerFeedback}

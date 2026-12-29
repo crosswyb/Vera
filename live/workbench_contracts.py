@@ -354,7 +354,9 @@ class AnswerBrief(Contract):
     @field_validator("caveat", mode="before")
     @classmethod
     def optional_caveat(cls, value):
-        return "" if value is None else value
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
 
 
 class SearchDecision(Contract):

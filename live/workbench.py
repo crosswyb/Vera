@@ -3070,7 +3070,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m.update(generation=m["generation"] + 1, coordinator_error=None, coordinator_continuations=0)
             m["coordinator_state"] = "pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle"
             from live.meeting_archive import runtime_identity
-            perm_event = value.model_dump()
+            perm_event = value.model_dump(exclude_none=True)
             if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") != "1":
                 perm_event["phase"] = "permissions_updated"
                 perm_event["runtime"] = runtime_identity(include_backend=True)

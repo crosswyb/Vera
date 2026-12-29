@@ -218,7 +218,12 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
                         wb.speech_authorize(owner, s_mid, SpeechAuthorization(revoke=True))
                     elif scenario == "settings_changed":
                         cur = wb.provider_settings.current
-                        wb.provider_settings.commit(cur.model_copy(update={"revision": cur.revision + 1}))
+                        speech = cur.speech.model_copy(
+                            update={"custom_hotwords": (*cur.speech.custom_hotwords, "在途热词变更")}
+                        )
+                        wb.provider_settings.commit(
+                            cur.model_copy(update={"revision": cur.revision + 1, "speech": speech})
+                        )
                     elif scenario == "already_claimed":
                         with wb.store.transaction() as db:
                             m = wb.store._get(db, "wb_meeting", s_mid)

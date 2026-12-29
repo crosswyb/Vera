@@ -1,5 +1,6 @@
 """Regressions from the November 16 meeting; all content stays offline."""
 
+import contextlib
 import sqlite3
 import tempfile
 import unittest
@@ -445,6 +446,20 @@ class DailyUseTest(unittest.TestCase):
         d_switched = home_switched.get_json()["capabilities"]["meeting_defaults"]
         self.assertFalse(d_switched["model"])
         self.assertTrue(d_switched["model_recipient_changed"])
+
+        # Concurrent invalidation during _load_saved_meeting_mode must not repopulate _meeting_mode_cache with stale data.
+        wb.meeting_ask.invalidate_meeting_mode_cache()
+        orig_read_tx = store.read_transaction
+
+        @contextlib.contextmanager
+        def _invalidating_read_tx():
+            with orig_read_tx() as db:
+                yield db
+            wb.meeting_ask.invalidate_meeting_mode_cache()
+
+        with patch.object(store, "read_transaction", side_effect=_invalidating_read_tx):
+            wb.meeting_ask._load_saved_meeting_mode(owner_principal["project_id"])
+        self.assertNotIn(owner_principal["project_id"], wb.meeting_ask._meeting_mode_cache)
 
 
 if __name__ == "__main__":
