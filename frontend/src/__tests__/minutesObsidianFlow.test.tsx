@@ -670,7 +670,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
         }
         if (scenario === 'legacy-marker') expect(sheet.getByText(/上版有库内编辑/)).toBeVisible()
         const edited = scenario === 'edited' || scenario === 'legacy-marker'
-        if (edited) expect(sheet.getByText(/保留库内手改/)).toBeVisible()
+        if (edited) expect(sheet.getByText(/保留库内手改.*不会自动合并/)).toBeVisible()
         if (scenario === 'edited') expect(sheet.getByText(/专用目录\/原稿.md/)).toBeVisible()
         const publish = button(edited ? '另存新版' : '确认存入')
         await act(async () => { fireEvent.click(publish); fireEvent.click(publish) })

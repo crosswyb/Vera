@@ -314,7 +314,7 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
           onChange={event => setShareConfirmed(event.target.checked)} />
         确认将这份历史核对稿写入共享或同步库。其他人可能看到当前内容。
       </label>}
-      {edited ? <p className="text-[var(--warning)]">保留库内手改的原笔记，另存下方的 Vera 新版。</p>
+      {edited ? <p className="text-[var(--warning)]">保留库内手改的原笔记。新版不会自动合并这些改动。</p>
         : update && <p>保留历史版本，写入当前内容。</p>}
       {preview.items.map(item => <section key={item.kind} className="space-y-1">
         {item.edited && item.previous_path && <p className="text-[12px] text-[var(--muted)]">原笔记 · {item.previous_path}</p>}

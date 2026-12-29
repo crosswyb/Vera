@@ -80,6 +80,7 @@ it('requires a fresh private choice after native selection, rejects cloud and un
     rows = [...rows, { ...v, id: 'second', enabled: false, sync_location: false, folder: '新库' }]
     await act(async () => { window.dispatchEvent(new Event('vera-vaults-changed')) })
     expect(screen.getByLabelText('存入文件夹')).toHaveValue('新库')
+    expect(ack()).toHaveAccessibleName(/已核对目录和写入范围/)
     expect(ack()).not.toBeChecked()
     fireEvent.click(ack())
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '连接并预览' })) })
