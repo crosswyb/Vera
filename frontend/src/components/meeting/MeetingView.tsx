@@ -86,6 +86,42 @@ import {
   summaryPresentation,
 } from '../../lib/format'
 
+const DISMISSED_SPEECH_GAPS_STORAGE_KEY = 'vera:dismissed-speech-gaps:v1'
+const DISMISSED_SPEECH_GAPS_MAX_KEYS = 200
+const ENDED_BENIGN_STOP_TAIL_MS = 15_000
+const ACTIVE_BENIGN_STOP_TAIL_MS = 1_000
+
+function readDismissedSpeechGapsMap(): Record<string, string> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {}
+    const raw = window.localStorage.getItem(DISMISSED_SPEECH_GAPS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'string') out[key] = val
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writeDismissedSpeechGapsMap(map: Record<string, string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    const entries = Object.entries(map)
+    const bounded =
+      entries.length > DISMISSED_SPEECH_GAPS_MAX_KEYS
+        ? Object.fromEntries(entries.slice(entries.length - DISMISSED_SPEECH_GAPS_MAX_KEYS))
+        : map
+    window.localStorage.setItem(DISMISSED_SPEECH_GAPS_STORAGE_KEY, JSON.stringify(bounded))
+  } catch {
+    // Ignore storage quota or restricted WebView errors; in-memory dismissal remains active.
+  }
+}
+
 const AUDIO_IMPORT_STATE_LABELS: Record<string, string> = {
   processing: '正在转写',
   importing: '正在转写',
@@ -862,6 +898,18 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const handleRetryClaimAuditLoad = useCallback(() => {
     claimAuditCallbacksRef.current.onRetryClaimAuditLoad?.()
   }, [])
+  const [dismissedSpeechGapsByMeeting, setDismissedSpeechGapsByMeeting] = useState<Record<string, string>>(
+    () => readDismissedSpeechGapsMap(),
+  )
+  const dismissSpeechGapsFor = useCallback((meetingId: string, signature: string) => {
+    if (!meetingId || !signature) return
+    setDismissedSpeechGapsByMeeting((prev) => {
+      if (prev[meetingId] === signature) return prev
+      const next = { ...prev, [meetingId]: signature }
+      writeDismissedSpeechGapsMap(next)
+      return next
+    })
+  }, [])
   const snapshotRecordings = snapshot?.meeting.recordings
   const recordingsByEpochSource = useMemo(() => {
     const map = new Map<string, RecordingInfo>()
@@ -969,13 +1017,38 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     const endMs = gap.end_ms ?? gap.audio_end_ms
     const durationMs =
       typeof startMs === 'number' && typeof endMs === 'number' ? Math.max(0, endMs - startMs) : null
+    const isStopTailCode =
+      gap.code === 'speech_finalization_interrupted' || gap.code === 'speech_finalization_incomplete'
+    const benignThresholdMs =
+      meeting.state === 'ended' ? ENDED_BENIGN_STOP_TAIL_MS : ACTIVE_BENIGN_STOP_TAIL_MS
     const isBenignStopTail =
-      (gap.code === 'speech_finalization_interrupted' || gap.code === 'speech_finalization_incomplete') &&
+      isStopTailCode &&
       (!gap.causes || gap.causes.length === 0) &&
       durationMs !== null &&
-      durationMs < 1000
+      durationMs <= benignThresholdMs
     return !isBenignStopTail
   })
+  const speechGapsSignature = speechGaps
+    .map((gap) =>
+      [
+        gap.id || '',
+        gap.capture_epoch || '',
+        gap.source || '',
+        gap.code || '',
+        gap.start_ms ?? gap.audio_start_ms ?? '',
+        gap.end_ms ?? gap.audio_end_ms ?? '',
+      ].join('|'),
+    )
+    .join(';')
+  const isSpeechGapsDismissed =
+    speechGaps.length > 0 && dismissedSpeechGapsByMeeting[meeting.id] === speechGapsSignature
+  const showSpeechGapsBanner = speechGaps.length > 0 && !isSpeechGapsDismissed
+  const handleDismissSpeechGaps = () => {
+    dismissSpeechGapsFor(meeting.id, speechGapsSignature)
+  }
+  const hasPlayableRecording = (meeting.recordings ?? []).some(
+    (rec) => rec.state === 'saved' || rec.state === 'partial',
+  )
   const hasSpeechServiceError = speechGaps.some(
     (gap) =>
       Boolean(gap.causes?.length) ||
@@ -1645,93 +1718,105 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {speechGaps.length > 0 && (
-          <LazyDetails
-            eager={speechGaps.length <= 3}
-            className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px]"
-            summaryClassName="cursor-pointer font-medium text-[var(--warning)] select-none"
-            summary={`有 ${speechGaps.length} 段音频未能完成实时转写（点击查看时段与原因）`}
-          >
-            {() => (
-              <>
-                <ul className="mt-2 space-y-1.5 text-[var(--body-ink)]">
-                  {speechGaps.map((gap, idx) => {
-                    const startMs = gap.start_ms ?? gap.audio_start_ms
-                    const endMs = gap.end_ms ?? gap.audio_end_ms
-                    const hasRange = typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
-                    const durationSec = hasRange ? Math.max(0.1, (endMs - startMs) / 1000) : null
-                    const range = hasRange
-                      ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
-                      : ''
-                    const matchedRec =
-                      gap.capture_epoch && gap.source
-                        ? recordingsByEpochSource.get(`${gap.capture_epoch}\0${gap.source}`)
-                        : undefined
-                    const recordingId =
-                      gap.recording_id ||
-                      (matchedRec && (matchedRec.state === 'saved' || matchedRec.state === 'partial')
-                        ? matchedRec.id
-                        : undefined)
-                    const gapRecState = gap.recording_state || matchedRec?.state
-                    const gapEpochState =
-                      gap.epoch_state ||
-                      (gap.capture_epoch ? meeting.capture_epochs?.[gap.capture_epoch]?.state : undefined)
-                    const baseReasonText =
-                      gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
-                        ? '暂停或停止收听时，末尾音频尚未完成实时转写'
-                        : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
-                          gap.reason ||
-                          gap.detail ||
-                          '语音识别短暂中断'
-                    const sleepSaveSuffix = gap.code === 'system_sleep'
-                      ? `（${sleepRecordingMessage(gapRecState, gapEpochState, recordingId)}）`
-                      : ''
-                    const reasonText = `${baseReasonText}${sleepSaveSuffix}`
-                    const formattedCauses = (gap.causes ?? [])
-                      .map(formatSpeechGapCause)
-                      .filter(Boolean)
-                    return (
-                      <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
-                        <span>
-                          {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
-                          {range ? `${range} · ` : ''}
-                          {reasonText}
-                          {formattedCauses.length > 0 ? `（${formattedCauses.join(' → ')}）` : ''}
-                        </span>
-                        {recordingId && nativeAvailable && (
-                          <button
-                            type="button"
-                            onClick={() => props.onOpenRecording(recordingId)}
-                            className="text-[var(--accent-ink)] hover:underline font-medium shrink-0 cursor-pointer"
-                          >
-                            打开原录音
-                          </button>
-                        )}
-                      </li>
-                    )
-                  })}
-                </ul>
-                <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
-                  <button
-                    type="button"
-                    onClick={() => props.onMeetingTabChange('files')}
-                    className="text-[var(--accent-ink)] hover:underline cursor-pointer"
-                  >
-                    前往「会议文件」查看或重新转写录音
-                  </button>
-                  {hasSpeechServiceError && (
+        {showSpeechGapsBanner && (
+          <div className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px] flex items-start justify-between gap-3">
+            <LazyDetails
+              eager={speechGaps.length <= 3}
+              className="flex-1 min-w-0"
+              summaryClassName="cursor-pointer font-medium text-[var(--warning)] select-none"
+              summary={`有 ${speechGaps.length} 段音频未能完成实时转写（点击查看时段与原因）`}
+            >
+              {() => (
+                <>
+                  <ul className="mt-2 space-y-1.5 text-[var(--body-ink)]">
+                    {speechGaps.map((gap, idx) => {
+                      const startMs = gap.start_ms ?? gap.audio_start_ms
+                      const endMs = gap.end_ms ?? gap.audio_end_ms
+                      const hasRange = typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
+                      const durationSec = hasRange ? Math.max(0.1, (endMs - startMs) / 1000) : null
+                      const range = hasRange
+                        ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
+                        : ''
+                      const matchedRec =
+                        gap.capture_epoch && gap.source
+                          ? recordingsByEpochSource.get(`${gap.capture_epoch}\0${gap.source}`)
+                          : undefined
+                      const recordingId =
+                        gap.recording_id ||
+                        (matchedRec && (matchedRec.state === 'saved' || matchedRec.state === 'partial')
+                          ? matchedRec.id
+                          : undefined)
+                      const gapRecState = gap.recording_state || matchedRec?.state
+                      const gapEpochState =
+                        gap.epoch_state ||
+                        (gap.capture_epoch ? meeting.capture_epochs?.[gap.capture_epoch]?.state : undefined)
+                      const baseReasonText =
+                        gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
+                          ? '暂停或停止收听时，末尾音频尚未完成实时转写'
+                          : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
+                            gap.reason ||
+                            gap.detail ||
+                            '语音识别短暂中断'
+                      const sleepSaveSuffix = gap.code === 'system_sleep'
+                        ? `（${sleepRecordingMessage(gapRecState, gapEpochState, recordingId)}）`
+                        : ''
+                      const reasonText = `${baseReasonText}${sleepSaveSuffix}`
+                      const formattedCauses = (gap.causes ?? [])
+                        .map(formatSpeechGapCause)
+                        .filter(Boolean)
+                      return (
+                        <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
+                            {range ? `${range} · ` : ''}
+                            {reasonText}
+                            {formattedCauses.length > 0 ? `（${formattedCauses.join(' → ')}）` : ''}
+                          </span>
+                          {recordingId && nativeAvailable && (
+                            <button
+                              type="button"
+                              onClick={() => props.onOpenRecording(recordingId)}
+                              className="text-[var(--accent-ink)] hover:underline font-medium shrink-0 cursor-pointer"
+                            >
+                              打开原录音
+                            </button>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                  <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
                     <button
                       type="button"
-                      onClick={props.onOpenAudioSettings}
-                      className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                      onClick={() => props.onMeetingTabChange('files')}
+                      className="text-[var(--accent-ink)] hover:underline cursor-pointer"
                     >
-                      检查语音设置
+                      {hasPlayableRecording || isAudioFileMeeting
+                        ? '前往「会议文件」查看或重新转写录音'
+                        : '前往「会议文件」查看录音状态'}
                     </button>
-                  )}
-                </div>
-              </>
-            )}
-          </LazyDetails>
+                    {hasSpeechServiceError && (
+                      <button
+                        type="button"
+                        onClick={props.onOpenAudioSettings}
+                        className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                      >
+                        检查语音设置
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </LazyDetails>
+            <button
+              type="button"
+              onClick={handleDismissSpeechGaps}
+              aria-label="隐藏本场转写提醒"
+              className="shrink-0 self-start rounded-md px-2 py-0.5 text-[12px] font-medium text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface)]/70 transition-colors cursor-pointer"
+            >
+              知道了
+            </button>
+          </div>
         )}
 
         {isNoticeVisible('research_warning') && (

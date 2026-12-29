@@ -2,6 +2,7 @@ import { describe, expect, it, vi, afterEach } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../App'
 import { StartMeetingDialog, EndMeetingDialog } from '../components/dialogs/MeetingDialogs'
+import { MeetingInfoDialog } from '../components/dialogs/ContentDialogs'
 import { questionPresentation } from '../components/meeting/questionPresentation'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { QuestionsPane } from '../components/meeting/QuestionsPane'
@@ -28,6 +29,11 @@ import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  try {
+    window.localStorage.removeItem('vera:dismissed-speech-gaps:v1')
+  } catch {
+    // ignore
+  }
 })
 
 const synthModel = {
@@ -1243,5 +1249,181 @@ describe('Vera Lighten UX: Build 91 3 bugs, Obsidian-style settings cards & Vera
       ).toHaveLength(1),
     )
     expect(await screen.findByText('按新版原话：下周三交付。')).toBeVisible()
+  })
+})
+
+describe('Vera Lighten UX: ended benign stop-tail gap suppression & persistent 知道了 dismissal', () => {
+  const buildGapMeetingProps = (snapshot: MeetingSnapshot) => ({
+    snapshot,
+    loading: false,
+    effectiveTheme: 'light' as const,
+    isOwner: true,
+    nativeAvailable: true,
+    nativeState: { ready: true, captureState: 'idle' as const, audioSource: 'system' as const, canSelectSource: true, canStart: true },
+    layout: 'b' as const,
+    serverOffsetMs: 0,
+    nowMs: 1_765_000_800_000,
+    meetingTab: 'transcript' as const,
+    detailTab: 'answer' as const,
+    queueFilter: 'all' as const,
+    selectedQuestionId: null,
+    summaryContent: null,
+    summaryLoading: false,
+    filePreviewKind: null,
+    filePreviewContent: null,
+    filePreviewLoading: false,
+    segments: [],
+    hasMoreOlder: false,
+    showingOlderPage: false,
+    loadingOlder: false,
+    followLatest: true,
+    focusedSegmentId: null,
+    fullSearchOpen: false,
+    searchQuery: '',
+    searchFilter: 'all' as const,
+    searchResult: null,
+    searchLoading: false,
+    syncStatus: '已同步',
+    onMeetingTabChange: vi.fn(),
+    onDetailTabChange: vi.fn(),
+    onQueueFilterChange: vi.fn(),
+    onSelectQuestion: vi.fn(),
+    onFollowLatestChange: vi.fn(),
+    onLoadOlderSegments: vi.fn(),
+    onReturnToLatestSegments: vi.fn(),
+    onInspectSegment: vi.fn(),
+    onLocateSegment: vi.fn(),
+    onAddUtterance: vi.fn().mockResolvedValue(undefined),
+    onOpenQuestionDialog: vi.fn(),
+    onOpenPublicQueryDialog: vi.fn(),
+    onQuestionAction: vi.fn().mockResolvedValue(undefined),
+    onMemoryEntryAction: vi.fn().mockResolvedValue(undefined),
+    onStartListening: vi.fn(),
+    onStopListening: vi.fn(),
+    onToggleResearchAutomation: vi.fn().mockResolvedValue(undefined),
+    onRetryCoordinator: vi.fn().mockResolvedValue(undefined),
+    onDetectionTaskAction: vi.fn().mockResolvedValue(undefined),
+    onRunDemo: vi.fn().mockResolvedValue(undefined),
+    onRevokeSpeech: vi.fn().mockResolvedValue(undefined),
+    onOpenPermissionsDialog: vi.fn(),
+    onOpenMeetingInfoDialog: vi.fn(),
+    onOpenActivityDialog: vi.fn(),
+    onOpenEndMeetingDialog: vi.fn(),
+    onOpenSummaryRevisionDialog: vi.fn(),
+    onOpenSummaryFeedbackDialog: vi.fn(),
+    onOpenMeetingFolder: vi.fn(),
+    onOpenAudioSettings: vi.fn(),
+    onOpenSettings: vi.fn(),
+    onOpenFilePreview: vi.fn(),
+    onCloseFilePreview: vi.fn(),
+    onDownloadTranscript: vi.fn().mockResolvedValue(undefined),
+    onRetryArchive: vi.fn().mockResolvedValue(undefined),
+    onRegenerateSummary: vi.fn().mockResolvedValue(undefined),
+    onMergeAudio: vi.fn().mockResolvedValue(undefined),
+    onOpenRecording: vi.fn(),
+    onRetranscribeRecording: vi.fn(),
+    onContinueImport: vi.fn(),
+    onRestartImport: vi.fn(),
+    onSearchFilterChange: vi.fn(),
+    onLoadMoreSearch: vi.fn(),
+    onCloseFullSearch: vi.fn(),
+  })
+
+  it('suppresses benign <=15s stop-tail gap on ended meetings while preserving audit details in MeetingInfoDialog', () => {
+    const snap: MeetingSnapshot = {
+      meeting: {
+        id: 'm-ended-tail',
+        title: '合成结束会',
+        state: 'ended',
+        created_at: 1_765_000_000,
+        ended_at: 1_765_003_600,
+        permissions: { model: true, search: true, auto_search: true, auto_summary: true },
+        recordings: [{ id: 'ep-1:system', epoch: 'ep-1', source: 'system', state: 'saved', duration_ms: 3_735_834 }],
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      speech_gaps: [
+        {
+          capture_epoch: 'ep-1',
+          source: 'system',
+          start_ms: 3_727_407,
+          end_ms: 3_735_834,
+          code: 'speech_finalization_incomplete',
+        },
+      ],
+    }
+
+    render(<MeetingView {...buildGapMeetingProps(snap)} />)
+    expect(screen.queryByText(/未能完成实时转写/)).toBeNull()
+
+    render(
+      <MeetingInfoDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        snapshot={snap}
+        serverOffsetMs={0}
+        lastSyncLabel="已同步"
+      />,
+    )
+    expect(screen.getByText('转写记录')).toBeInTheDocument()
+    expect(screen.getByText(/共 1 段未实时完成转写/)).toBeInTheDocument()
+    expect(screen.getByText(/末尾转写未完整保存/)).toBeInTheDocument()
+  })
+
+  it('keeps real outages visible with 知道了 dismissal persisted per meeting, and re-surfaces on new gaps', () => {
+    const baseSnap = (id: string, gaps: NonNullable<MeetingSnapshot['speech_gaps']>, hasRec = true): MeetingSnapshot => ({
+      meeting: {
+        id,
+        title: `合成会-${id}`,
+        state: 'ended',
+        created_at: 1_765_000_000,
+        ended_at: 1_765_003_600,
+        permissions: { model: true, search: true, auto_search: true, auto_summary: true },
+        recordings: hasRec
+          ? [{ id: 'ep-1:system', epoch: 'ep-1', source: 'system', state: 'partial', duration_ms: 600_000 }]
+          : [],
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      speech_gaps: gaps,
+    })
+
+    const sleepGap = {
+      id: 'g-sleep-1',
+      capture_epoch: 'ep-1',
+      source: 'system',
+      start_ms: 120_000,
+      end_ms: 185_000,
+      code: 'system_sleep',
+    }
+    const snapA = baseSnap('m-a', [sleepGap], false)
+    const { rerender, unmount } = render(<MeetingView {...buildGapMeetingProps(snapA)} />)
+
+    expect(screen.getByText(/有 1 段音频未能完成实时转写/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '前往「会议文件」查看录音状态' })).toBeInTheDocument()
+
+    // Dismiss via 知道了
+    fireEvent.click(screen.getByRole('button', { name: '隐藏本场转写提醒' }))
+    expect(screen.queryByText(/有 1 段音频未能完成实时转写/)).toBeNull()
+
+    // Another meeting's gaps remain visible
+    rerender(<MeetingView {...buildGapMeetingProps(baseSnap('m-b', [sleepGap], true))} />)
+    expect(screen.getByText(/有 1 段音频未能完成实时转写/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '前往「会议文件」查看或重新转写录音' })).toBeInTheDocument()
+
+    // Returning to m-a keeps it dismissed, even across full remount
+    unmount()
+    const remounted = render(<MeetingView {...buildGapMeetingProps(snapA)} />)
+    expect(screen.queryByText(/有 1 段音频未能完成实时转写/)).toBeNull()
+
+    // If a brand-new gap arrives on m-a, signature changes and banner re-surfaces
+    const snapAWithNewGap = baseSnap('m-a', [
+      sleepGap,
+      { id: 'g-2', capture_epoch: 'ep-2', source: 'system', start_ms: 300_000, end_ms: 340_000, code: 'speech_input_failed' },
+    ])
+    remounted.rerender(<MeetingView {...buildGapMeetingProps(snapAWithNewGap)} />)
+    expect(screen.getByText(/有 2 段音频未能完成实时转写/)).toBeInTheDocument()
   })
 })

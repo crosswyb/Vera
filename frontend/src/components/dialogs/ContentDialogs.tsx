@@ -27,7 +27,14 @@ import type {
   SummaryRevisionsResponse,
   TranscriptSourceDetail,
 } from '../../lib/types'
-import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import {
+  audioTime,
+  computeTextDiff,
+  formatTime,
+  meetingDurationInfo,
+  SPEECH_GAP_REASONS,
+  SPEECH_SOURCE_LABELS,
+} from '../../lib/format'
 import { hasActiveSummaryTermCorrection } from '../meeting/questionPresentation'
 import { postNative } from '../../lib/nativeBridge'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
@@ -134,6 +141,37 @@ function MeetingInfoDialogInner({
               </dd>
               <dt className="text-[var(--muted)]">同步状态</dt>
               <dd className="text-[var(--body-ink)]">{lastSyncLabel}</dd>
+              {(snapshot?.speech_gaps?.length ?? 0) > 0 && (
+                <>
+                  <dt className="text-[var(--muted)]">转写记录</dt>
+                  <dd className="text-[var(--body-ink)] space-y-1 text-[12px]">
+                    <div>共 {snapshot?.speech_gaps?.length} 段未实时完成转写</div>
+                    {(snapshot?.speech_gaps ?? []).slice(0, 5).map((gap, idx) => {
+                      const startMs = gap.start_ms ?? gap.audio_start_ms
+                      const endMs = gap.end_ms ?? gap.audio_end_ms
+                      const range =
+                        typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
+                          ? `${audioTime(startMs)} - ${audioTime(endMs)}`
+                          : ''
+                      const reason =
+                        (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
+                        gap.reason ||
+                        gap.detail ||
+                        '语音识别短暂中断'
+                      return (
+                        <div key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="text-[var(--muted)]">
+                          {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
+                          {range ? `${range} · ` : ''}
+                          {reason}
+                        </div>
+                      )
+                    })}
+                    {(snapshot?.speech_gaps?.length ?? 0) > 5 && (
+                      <div className="text-[var(--muted)]">其余 {(snapshot?.speech_gaps?.length ?? 0) - 5} 段略</div>
+                    )}
+                  </dd>
+                </>
+              )}
             </dl>
             <div className="flex items-center justify-end pt-3 border-t border-[var(--line)]">
               <button
