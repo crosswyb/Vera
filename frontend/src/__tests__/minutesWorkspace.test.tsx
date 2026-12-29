@@ -225,6 +225,7 @@ describe('会议事实阅读', () => {
     const api=vi.fn(async()=>({...ready,read_only:true,state:'failed',generation_issue:issue}))
     render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={()=>{}}/>)
     expect(await screen.findByText(/上次整理已暂停/)).toBeVisible();expect(screen.queryByText(/价目未知，未发送/)).toBeNull()
+    expect(screen.getByText(/旧版费用上限暂停，未自动继续/)).toBeVisible()
     expect(screen.queryByRole('button',{name:/继续生成|本场生成预算/})).toBeNull();expect(api).toHaveBeenCalledTimes(1)
   })
   it('does not label an older edition as success when the newest send was not acknowledged',async()=>{

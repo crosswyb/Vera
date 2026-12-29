@@ -132,6 +132,7 @@ it('writes only the transcript to the displayed folder once, even with another c
     fireEvent.click(screen.getByText('选择其他内容'))
     toggle('我写的手记')
     await act(async () => { storeTranscript(); storeTranscript() })
+    expect(screen.getByLabelText('我写的手记')).not.toBeChecked()
     const target = { vault_id: v.id, expected_epoch: v.epoch, kinds: ['transcript'] }
     expect(api.mock.calls.slice(1)).toEqual([
       ['/live/v2/meetings/one/exports', { method: 'POST', signal: expect.any(AbortSignal), body: { ...target, mode: 'preview' } }],
@@ -180,6 +181,27 @@ it.each(['shared', 'sync_location', 'edited', 'unchanged', 'missing_receipt', 'b
     } finally { vi.useRealTimers() }
   },
 )
+
+it('lets an owner change the transcript folder without moving other outputs', async () => {
+  vi.useFakeTimers()
+  try {
+    const row = { ...transcript, folders: { minutes: '纪要', transcript: '原话', note: '手记' } }
+    const api = vi.fn(async (_: string, opts?: { method?: string; body?: Partial<Vault> }) =>
+      opts?.method ? { vault: { ...row, ...opts.body, epoch: 2 } } : { vaults: [row] })
+    await act(async () => { render(<VaultSettings api={api as VaultApi} />) })
+    const folder = screen.getByLabelText('完整转写文件夹')
+    expect(folder).toHaveValue('原话')
+    fireEvent.change(folder, { target: { value: '../无效' } })
+    fireEvent.click(ack())
+    expect(save()).toBeDisabled()
+    fireEvent.change(folder, { target: { value: '新目录/原话' } })
+    expect(ack()).not.toBeChecked()
+    fireEvent.click(ack())
+    await act(async () => { fireEvent.click(save()) })
+    expect(api.mock.calls[1][1]?.body?.folders).toEqual({ minutes: '纪要', transcript: '新目录/原话', note: '手记' })
+    expect(screen.getByText('笔记库设置已保存。')).toBeVisible()
+  } finally { vi.useRealTimers() }
+})
 
 it('keeps paired-only transcription separate until manual access is explicitly saved', async () => {
   vi.useFakeTimers()

@@ -687,7 +687,7 @@ function MinutesSession({
         : stale ? <p>{showDraft ? '转写已更新，这是上次保存的内容。可直接编辑，或按最新转写重新生成。' : '转写或查证依据已更新；原有纪要仍可在下方查看。'}</p>
         : showDraft ? <p>{verify ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}</p>
         : <p>{page?.complete || legacySummary ? '这一轮没有生成新纪要，下面保留上次完整版本。' : '这一轮没有生成完整纪要。'}</p>}
-      {paused && !readOnly && <p>旧版费用上限已取消。主动继续后，模型服务商会按实际用量计费。</p>}
+      {paused && <p>{readOnly ? '上次整理因旧版费用上限暂停，未自动继续。' : '旧版费用上限已取消。主动继续后，模型服务商会按实际用量计费。'}</p>}
       {!paused && (span || issue?.message) && <p>{span}{issue?.message}</p>}
       <div className="flex flex-wrap items-center gap-3">
         {issue?.segment_id ? <button className={link} onClick={() => onLocate(issue.segment_id!, issue.revision)}>

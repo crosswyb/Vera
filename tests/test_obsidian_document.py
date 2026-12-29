@@ -206,6 +206,33 @@ class DocumentPublicationTests(TestCase):
         self.assertEqual(["minutes"], [r["kind"] for r in self.status()["items"]])
         self.assertEqual(3, len(list(self.vault.rglob("*.md"))))
 
+    def test_private_attachment_can_be_reused_after_explicit_switch_to_manual_only(self):
+        outputs = ["minutes", "transcript"]
+        self._configure_vault(enabled=True, outputs=outputs, document_transcript=True,
+                              ack_local_visibility=True)
+        self.meeting()
+        result = self.write(1, self.write(1, kinds=outputs)["receipt"], kinds=outputs)
+        saved = next(x for x in result["items"] if x["kind"] == "transcript")
+        self._configure_vault(document_transcript=False, independent_transcript=True,
+                              outputs=outputs, ack_local_visibility=True)
+        self.write(1, kinds=outputs, status=403)
+        item = self.write(None, kinds=["transcript"])["items"][0]
+        self.assertEqual(("unchanged", saved["id"]), (item["state"], item["id"]))
+        self.assertIn(saved["id"], [x["id"] for x in self.status()["items"]])
+        path = self.base + "/exports/" + saved["id"]
+        self.assertEqual(200, self.client.get(path, headers=self.h).status_code)
+        self.client.application.config["WORKBENCH_SPEECH_TOKEN"] = "synthetic-open"
+        def open_file():
+            return self.client.post("/live/v2/vaults/" + self.vid + "/open-target",
+                                    headers={**self.h, "X-ZSJH-Speech-Token": "synthetic-open"},
+                                    json={"artifact_id": saved["id"]})
+        self.assertEqual(200, open_file().status_code)
+        self._configure_vault(shared=True, ack_local_visibility=True)
+        self.write(None, kinds=["transcript"], status=403)
+        self.assertEqual(403, open_file().status_code)
+        self.assertEqual(403, self.client.get(path, headers=self.h).status_code)
+        self.assertNotIn(saved["id"], [x["id"] for x in self.status()["items"]])
+
     def test_manual_transcript_scope_is_separate_and_pins_the_displayed_target(self):
         args = dict(enabled=True, auto=True, outputs=["minutes"], ack_local_visibility=True)
         self._configure_vault(**args)

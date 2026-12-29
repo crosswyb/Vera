@@ -184,8 +184,7 @@ def register_obsidian(app, wb, project_minutes):
                 "导出记录不存在",
                 404,
             )
-            service._scope(db, g.member, mid, record["vault_id"], record["kind"], False,
-                           document=bool(record.get("draft") or record.get("document_token")))
+            service.artifact_scope(db, g.member, record)
             return jsonify(visible_record(record))
 
     @api.post("/vaults/<vid>/search")
@@ -369,8 +368,7 @@ def register_obsidian(app, wb, project_minutes):
                 "导出不存在或授权已关闭",
                 404,
             )
-            service._scope(db, g.member, r["meeting_id"], vid, r["kind"], False,
-                           document=bool(r.get("draft") or r.get("document_token")))
+            service.artifact_scope(db, g.member, r)
             require(
                 params["file"][0] in (r["path"], r["path"].removesuffix(".md")),
                 "链接不对应这份已知文件",
@@ -432,10 +430,7 @@ def register_obsidian(app, wb, project_minutes):
                 ):
                     return None
                 try:
-                    _, v = service._scope(
-                        db, g.member, r["meeting_id"], r["vault_id"], r["kind"], False,
-                        document=bool(r.get("draft") or r.get("document_token")),
-                    )
+                    _, v = service.artifact_scope(db, g.member, r)
                     for origin in r.get("knowledge_sources", []):
                         accessible(service, db, g.member, origin, v)
                     m = accessible(service, db, g.member, target, v)
@@ -535,8 +530,7 @@ def register_obsidian(app, wb, project_minutes):
                 "导出不存在",
                 404,
             )
-            _, v = service._scope(db, g.member, r["meeting_id"], vid, r["kind"], False,
-                                  document=bool(r.get("draft") or r.get("document_token")))
+            _, v = service.artifact_scope(db, g.member, r)
             from live.obsidian_relations import accessible
 
             for origin in r.get("knowledge_sources", []):

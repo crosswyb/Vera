@@ -274,6 +274,7 @@ function VaultEditor({
   onChanged: (id?: string) => void
 }) {
   const originalFolder = v.folders?.minutes ?? v.folder
+  const [transcriptPath, setTranscriptPath] = useState<string | null>(null)
   const [folder, setFolder] = useState(originalFolder || 'Vera')
   const [shared, setShared] = useState(Boolean(v.shared || v.sync_location))
   const [auto, setAuto] = useState(Boolean(v.document_auto))
@@ -313,9 +314,13 @@ function VaultEditor({
   // Preserve the destination of every independently granted file. The folder
   // field is shared by all categories that have no per-category override.
   const separateFolder = !!v.folders?.minutes || savedOutputs.some(k => k !== 'minutes')
-  const transcriptFolder = v.folders?.transcript ?? (
+  const defaultTranscriptFolder = v.folders?.transcript ?? (
     separateFolder && savedOutputs.includes('transcript') ? v.folder : folderTrimmed
   )
+  const transcriptInput = transcriptPath ?? defaultTranscriptFolder
+  const transcriptFolder = transcriptInput.trim()
+  const transcriptOK = !transcriptEnabled || validFolder(transcriptFolder)
+  const transcriptMoved = transcriptEnabled && transcriptFolder !== defaultTranscriptFolder
   const submitted = new Set(savedOutputs)
   submitted.add('minutes')
   if (includeNote) submitted.add('note')
@@ -327,7 +332,7 @@ function VaultEditor({
   const hasLegacyExtraGrants = Boolean(v.read_folders?.length || v.match_folders?.length ||
     v.purposes?.length || savedOutputs.some(k => !['minutes', 'note', 'transcript'].includes(k)))
   const writeScopeChanged =
-    standaloneChanged || !v.enabled || Boolean(v.paused) || folderTrimmed !== originalFolder ||
+    transcriptMoved || standaloneChanged || !v.enabled || Boolean(v.paused) || folderTrimmed !== originalFolder ||
     shared !== Boolean(v.shared) || effectiveLegacyAuto !== Boolean(v.auto) ||
     effectiveAuto !== Boolean(v.document_auto) || withTranscript !== Boolean(v.document_transcript) ||
     quotes !== Boolean(v.quotes) || !sameStringList(submittedOutputs, savedOutputs)
@@ -364,7 +369,7 @@ function VaultEditor({
   }
 
   async function handleSave() {
-    if (busy || restricted || !folderOK || !isDirty || (needsVisibilityAck && !ack)) return
+    if (busy || restricted || !folderOK || !transcriptOK || !isDirty || (needsVisibilityAck && !ack)) return
     setBusy(true)
     setFeedback(null)
     try {
@@ -372,10 +377,12 @@ function VaultEditor({
         expected_epoch: v.epoch,
         enabled: true,
         paused: false,
-        ...(!separateFolder ? { folder: folderTrimmed } :
-          (folderTrimmed !== originalFolder || (transcriptEnabled && !savedOutputs.includes('transcript'))) ? {
-            folders: { ...v.folders, minutes: folderTrimmed, ...(transcriptEnabled ? { transcript: transcriptFolder } : {}) },
-          } : {}),
+        ...(!separateFolder ? { folder: folderTrimmed } : {}),
+        ...(transcriptMoved || (separateFolder && (folderTrimmed !== originalFolder ||
+          (transcriptEnabled && !savedOutputs.includes('transcript')))) ? {
+          folders: { ...v.folders, ...(separateFolder ? { minutes: folderTrimmed } : {}),
+            ...(transcriptEnabled ? { transcript: transcriptFolder } : {}) },
+        } : {}),
         shared,
         auto: effectiveLegacyAuto,
         document_auto: effectiveAuto,
@@ -566,6 +573,20 @@ function VaultEditor({
           onChange={next => { setStandalone(next); markEdited() }}
         />}
 
+        {!inline && transcriptEnabled && <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <label htmlFor="obsidian-transcript-folder" className="block text-[13.5px] font-medium text-[var(--text)]">
+              完整转写文件夹
+            </label>
+            <p className="text-[12px] text-[var(--muted)] mt-0.5 leading-relaxed">
+              {transcriptOK ? '更改后，新写入的转写存到此处，已有文件保留在原处。' : '请填写有效的库内子目录，例如 Vera/转写。'}
+            </p>
+          </div>
+          <input id="obsidian-transcript-folder" type="text" className="vera-field !h-[34px] sm:!w-[216px]"
+            disabled={busy} value={transcriptInput} aria-invalid={!transcriptOK}
+            onChange={e => { setTranscriptPath(e.target.value); markEdited() }} />
+        </div>}
+
         <SettingToggleRow
           id="obsidian-shared-toggle"
           title="共享或多设备同步库"
@@ -713,7 +734,7 @@ function VaultEditor({
           <div className="flex items-center justify-end gap-2.5">
             <button
               type="button"
-              disabled={busy || restricted || !folderOK || !isDirty || (needsVisibilityAck && !ack)}
+              disabled={busy || restricted || !folderOK || !transcriptOK || !isDirty || (needsVisibilityAck && !ack)}
               onClick={() => void handleSave()}
               className="mac-btn-primary !h-[32px] !px-4 text-[12.5px]"
             >

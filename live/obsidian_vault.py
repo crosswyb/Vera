@@ -134,8 +134,14 @@ def artifact_allowed(v, record):
     if not v["enabled"] or v["paused"] or kind not in v["outputs"]:
         return False
     if record.get("draft") or record.get("document_token"):
-        return (private_vault(v) and "minutes" in v["outputs"]
-                and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript") is True)))
+        # A completed attachment is the same transcript in a private vault.
+        # Never infer permission for it from a legacy output or resume an intent.
+        return (private_vault(v) and "minutes" in v["outputs"] and (
+            kind == "minutes" or (kind == "transcript" and (
+                v.get("document_transcript") is True or
+                (record.get("state") == "written" and v.get("independent_transcript") is True)
+            ))
+        ))
     return kind != "transcript" or independent_transcript(v)
 
 
@@ -1212,7 +1218,7 @@ class VaultService:
         self.index_monitor.refresh_registrations()
         return {"excluded": value, "vault": public(v)}
 
-    def _scope(self, db, principal, mid, vid, kind, automatic, *, document=False):
+    def _meeting_scope(self, db, principal, mid, vid, kind):
         m = self.wb._meeting(db, principal, mid)
         v = self.grant(db, principal, vid)
         require(
@@ -1228,6 +1234,15 @@ class VaultService:
             (EXCLUDE, opaque(vid, mid)),
         ).fetchone()
         require(not row or not json.loads(row[0])["excluded"], "本场已排除", 403)
+        return m, v
+
+    def artifact_scope(self, db, principal, record):
+        m, v = self._meeting_scope(db, principal, record["meeting_id"], record["vault_id"], record["kind"])
+        require(artifact_allowed(v, record), "当前授权无法访问这份文件。", 403)
+        return m, v
+
+    def _scope(self, db, principal, mid, vid, kind, automatic, *, document=False):
+        m, v = self._meeting_scope(db, principal, mid, vid, kind)
         if document:
             require(private_vault(v) and "minutes" in v["outputs"]
                     and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript"))),

@@ -210,7 +210,7 @@ def _newest(db, p, v, mid):
     for aid, other, kind, path, clock, rev, file_id_raw, draft, token in rows:
         if not isinstance(path, str) or not enclosed(folders, path):
             continue
-        if not artifact_allowed(v, {"kind": kind, "draft": draft, "document_token": token}):
+        if not artifact_allowed(v, {"kind": kind, "draft": draft, "document_token": token, "state": "written"}):
             continue
         old = newest.get(other)
         if old is None or (clock, rev, kind == "minutes") > (

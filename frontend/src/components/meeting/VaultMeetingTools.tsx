@@ -245,6 +245,7 @@ function MeetingVaultScope({ api, meetingId, onSettings, hasTranscript = true, h
     let receipt = action === 'publish' ? pending?.receipt : undefined
     let publishing = false
     setBusy(true)
+    if (action === 'transcript') setKinds([])
     clearResult()
     try {
       if (action !== 'publish') {
