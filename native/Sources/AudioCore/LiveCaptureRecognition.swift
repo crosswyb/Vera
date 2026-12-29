@@ -1036,6 +1036,13 @@ final class LiveCaptureRecognition {
         cancelRemainingQwenTasks(gapCode: "speech_finalization_incomplete")
     }
 
+    static func hasUnconfirmedOpenTail(_ open: [String: TranscriptChange], confirmedThroughMS: Int) -> Bool {
+        open.values.contains { change in
+            change.endMS > confirmedThroughMS
+                || (confirmedThroughMS == 0 && !change.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
     static func isValidQwenRefinement(rawAppleText: String, refinedText: String, durationMS: Int) -> Bool {
         let trimmed = refinedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1172,7 +1179,14 @@ final class LiveCaptureRecognition {
                 do { try applePCM.drain { try apple.append($0) } }
                 catch { failureCode = "speech_input_failed" }
                 // Finalize the audio already accepted even if the last append failed.
-                completed = await finishApple(apple, deadline: deadline) && open.isEmpty && pausedCode == nil && failureCode == nil
+                // Stale interim drafts strictly before confirmedThroughMS were already
+                // superseded by later finalized speech and will be retracted on teardown;
+                // only an unconfirmed tail beyond confirmedThroughMS indicates a stop gap.
+                let appleFinished = await finishApple(apple, deadline: deadline)
+                completed = appleFinished
+                    && !Self.hasUnconfirmedOpenTail(open, confirmedThroughMS: confirmedThroughMS)
+                    && pausedCode == nil
+                    && failureCode == nil
                 if !completed { failureCode = pausedCode ?? failureCode ?? "speech_finalization_incomplete" }
                 if isQwenRequested && !qwenDegraded {
                     await drainQwenTasks(until: deadline)

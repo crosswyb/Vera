@@ -103,7 +103,7 @@ def target_for(question):
             for _, _, _, aliases in DEFINITION_DOCS
             for alias in aliases
         )
-        if _METHODOLOGY_DEFINITION_RE.search(title) and not has_known_publisher:
+        if not has_known_publisher:
             return None
         if not identifier:
             match = re.search(r"(?:对|关于)\s*([^，。？?]{2,60}?)\s*的(?:正式|官方|规范)定义", title)

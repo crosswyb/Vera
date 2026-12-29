@@ -2127,7 +2127,8 @@ class BusinessMemory:
                       "topics_grouped", "nomination_count", "topics_unreviewed",
                       "collection_failure", "review_incomplete", "collection_counts", "review_repair_counts",
                       "chapter_ranges", "chapter_index", "chapter_drafts",
-                      "direct_done", "direct_results", "direct_rejected"):
+                      "direct_done", "direct_results", "direct_rejected",
+                      "direct_fallback_attempted", "force_chapter"):
             job.pop(field, None)
 
     def _upgrade_legacy_job(self, db, key, job, config, *, explicit=None, paused=False, paused_by_user=None):
@@ -2950,6 +2951,42 @@ class BusinessMemory:
             (mid, lower, upper),
         ).fetchone() is not None
 
+    @staticmethod
+    def _compute_chapter_ranges(lengths, *, force_chapter=False):
+        seg_chars = sum(lengths)
+        limit = CHAPTER_CHARS
+        if force_chapter and seg_chars <= CHAPTER_CHARS:
+            limit = max(1, min(CHAPTER_CHARS, (seg_chars + 1) // 2))
+        ranges, start, size = [], 0, 0
+        for idx, length in enumerate(lengths):
+            if idx > start and size + length > limit:
+                ranges.append([start, idx])
+                start, size = idx, 0
+            size += length
+        if start < len(lengths):
+            ranges.append([start, len(lengths)])
+        if force_chapter and len(lengths) >= 2 and len(ranges) < 2:
+            mid_idx = len(lengths) // 2
+            ranges = [[0, mid_idx], [mid_idx, len(lengths)]]
+        return ranges
+
+    @classmethod
+    def _reslice_oversized_tail_ranges(cls, lengths, ranges, chapter_index):
+        total_len = len(lengths)
+        if not ranges or not (0 <= chapter_index < len(ranges)):
+            return ranges, False
+        start, end = ranges[chapter_index]
+        if not (0 <= start < end <= total_len and end - start > 1):
+            return ranges, False
+        if sum(lengths[start:end]) <= CHAPTER_CHARS:
+            return ranges, False
+        tail = [
+            [start + rel_s, start + rel_e]
+            for rel_s, rel_e in cls._compute_chapter_ranges(lengths[start:], force_chapter=False)
+        ]
+        updated = [*ranges[:chapter_index], *tail]
+        return updated, updated != ranges
+
     def _claim_direct(self, db, project, key, job, meeting, now, archive):
         mid = meeting["id"]
         use_archive = bool(job.get("archive_version"))
@@ -2970,105 +3007,108 @@ class BusinessMemory:
                     self._publish_direct(db, project, key, job, meeting)
                     return None
                 summary_hints, verification_hints = self._direct_hints(archive, use_archive)
-                total_chars = sum(int(r[2] or 0) for r in meta_rows) + sum(len(r["text"]) for r in revisions)
-                if total_chars > DIRECT_MEETING_CHARS:
+                force_chapter = bool(job.get("force_chapter"))
+                meta_lengths = [int(r[2] or 0) for r in meta_rows]
+                total_chars = sum(meta_lengths) + sum(len(r["text"]) for r in revisions)
+                if total_chars > DIRECT_MEETING_CHARS or force_chapter:
                     meta_ranges = job.get("chapter_ranges")
-                    computed_meta_ranges = not meta_ranges
-                    if computed_meta_ranges:
-                        meta_ranges, start, size = [], 0, 0
-                        for idx, row in enumerate(meta_rows):
-                            length = int(row[2] or 0)
-                            if idx > start and size + length > CHAPTER_CHARS:
-                                meta_ranges.append([start, idx])
-                                start, size = idx, 0
-                            size += length
-                        if start < len(meta_rows):
-                            meta_ranges.append([start, len(meta_rows)])
                     meta_chapter_index = job.get("chapter_index", 0)
-                    meta_chapter_drafts = job.get("chapter_drafts", [])
-                    if meta_chapter_index < len(meta_ranges):
-                        start, end = meta_ranges[meta_chapter_index]
-                        if end <= len(meta_rows):
-                            b_start = max(0, start - _LEARNING_CONTEXT_SEGMENTS)
-                            a_end = min(len(meta_rows), end + _LEARNING_CONTEXT_SEGMENTS)
-                            slice_ids = [r[0] for r in meta_rows[b_start:a_end]]
-                            loaded = self._fetch_segments_by_ids(db, slice_ids)
+                    computed_meta_ranges = not meta_ranges
+                    resliced_meta_ranges = False
+                    if computed_meta_ranges:
+                        meta_ranges = self._compute_chapter_ranges(
+                            meta_lengths,
+                            force_chapter=force_chapter,
+                        )
+                    else:
+                        meta_ranges, resliced_meta_ranges = self._reslice_oversized_tail_ranges(
+                            meta_lengths, meta_ranges, meta_chapter_index,
+                        )
+                    if not (force_chapter and len(meta_ranges) < 2):
+                        meta_chapter_drafts = job.get("chapter_drafts", [])
+                        if meta_chapter_index < len(meta_ranges):
+                            start, end = meta_ranges[meta_chapter_index]
+                            if end <= len(meta_rows):
+                                b_start = max(0, start - _LEARNING_CONTEXT_SEGMENTS)
+                                a_end = min(len(meta_rows), end + _LEARNING_CONTEXT_SEGMENTS)
+                                slice_ids = [r[0] for r in meta_rows[b_start:a_end]]
+                                loaded = self._fetch_segments_by_ids(db, slice_ids)
+                                if (
+                                    len(loaded) == len(slice_ids)
+                                    and not any(
+                                        s.get("source") == "file" and s.get("audio_start_ms") is not None
+                                        for s in loaded
+                                    )
+                                ):
+                                    if computed_meta_ranges or resliced_meta_ranges:
+                                        job["chapter_ranges"] = meta_ranges
+                                        job.setdefault("chapter_index", 0)
+                                        job.setdefault("chapter_drafts", [])
+                                    before_raw = loaded[:start - b_start]
+                                    chapter = loaded[start - b_start:end - b_start]
+                                    after_raw = loaded[end - b_start:]
+                                    segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
+                                    next_id = len(segments) + 1
+                                    before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
+                                    after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
+                                    job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
+                                               dispatched=False, deadline=now + _LEASE_SECONDS)
+                                    self.store._put(db, _JOB, key, job)
+                                    return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
+                                            "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                                            "before": before, "segments": segments, "after": after,
+                                            "chapter_index": meta_chapter_index, "chapter_total": len(meta_ranges),
+                                            "summary_hints": summary_hints,
+                                            "verification_hints": verification_hints if meta_chapter_index == 0 else []}
+                        else:
+                            if not meta_chapter_drafts and not revisions:
+                                job.update(direct_done=True, direct_results=[], direct_rejected=[])
+                                self._publish_direct(db, project, key, job, meeting)
+                                return None
+                            cited_ids = {sid for draft in meta_chapter_drafts for sid in draft.get("segment_ids", ())}
+                            prefix_len = len(mid) + 1
+                            primary_pos = [i for i, r in enumerate(meta_rows) if r[0][prefix_len:] in cited_ids]
+                            neighbor_pos = sorted({
+                                j for i in primary_pos for j in range(max(0, i - 1), min(len(meta_rows), i + 2))
+                            })
+                            selected_indices = []
+                            used = sum(len(r["text"]) for r in revisions)
+                            for idx in [*primary_pos, *neighbor_pos]:
+                                if idx in selected_indices:
+                                    continue
+                                length = int(meta_rows[idx][2] or 0)
+                                if used + length <= DIRECT_MEETING_CHARS:
+                                    selected_indices.append(idx)
+                                    used += length
+                            sorted_indices = sorted(selected_indices)
+                            sel_ids = [meta_rows[i][0] for i in sorted_indices]
+                            loaded = self._fetch_segments_by_ids(db, sel_ids)
                             if (
-                                len(loaded) == len(slice_ids)
-                                and not any(
-                                    s.get("source") == "file" and s.get("audio_start_ms") is not None
-                                    for s in loaded
+                                len(loaded) == len(sel_ids)
+                                and all(
+                                    loaded[k].get("segment_id") == sel_ids[k][prefix_len:]
+                                    and not (
+                                        loaded[k].get("source") == "file"
+                                        and loaded[k].get("audio_start_ms") is not None
+                                    )
+                                    for k in range(len(loaded))
                                 )
                             ):
-                                if computed_meta_ranges:
+                                if computed_meta_ranges or resliced_meta_ranges:
                                     job["chapter_ranges"] = meta_ranges
                                     job.setdefault("chapter_index", 0)
                                     job.setdefault("chapter_drafts", [])
-                                before_raw = loaded[:start - b_start]
-                                chapter = loaded[start - b_start:end - b_start]
-                                after_raw = loaded[end - b_start:]
-                                segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
-                                next_id = len(segments) + 1
-                                before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
-                                after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
-                                job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
+                                segments = [{**seg, "id": n} for n, seg in enumerate(loaded, 1)]
+                                segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
+                                    revisions, len(segments) + 1))
+                                job.update(status="running", leased_phase="chapter_reduce", lease=uuid4().hex,
                                            dispatched=False, deadline=now + _LEASE_SECONDS)
                                 self.store._put(db, _JOB, key, job)
-                                return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
+                                return {"phase": "chapter_reduce", "meeting_id": mid, "recipient_id": job["recipient_id"],
                                         "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
-                                        "before": before, "segments": segments, "after": after,
-                                        "chapter_index": meta_chapter_index, "chapter_total": len(meta_ranges),
-                                        "summary_hints": summary_hints,
-                                        "verification_hints": verification_hints if meta_chapter_index == 0 else []}
-                    else:
-                        if not meta_chapter_drafts and not revisions:
-                            job.update(direct_done=True, direct_results=[], direct_rejected=[])
-                            self._publish_direct(db, project, key, job, meeting)
-                            return None
-                        cited_ids = {sid for draft in meta_chapter_drafts for sid in draft.get("segment_ids", ())}
-                        prefix_len = len(mid) + 1
-                        primary_pos = [i for i, r in enumerate(meta_rows) if r[0][prefix_len:] in cited_ids]
-                        neighbor_pos = sorted({
-                            j for i in primary_pos for j in range(max(0, i - 1), min(len(meta_rows), i + 2))
-                        })
-                        selected_indices = []
-                        used = sum(len(r["text"]) for r in revisions)
-                        for idx in [*primary_pos, *neighbor_pos]:
-                            if idx in selected_indices:
-                                continue
-                            length = int(meta_rows[idx][2] or 0)
-                            if used + length <= DIRECT_MEETING_CHARS:
-                                selected_indices.append(idx)
-                                used += length
-                        sorted_indices = sorted(selected_indices)
-                        sel_ids = [meta_rows[i][0] for i in sorted_indices]
-                        loaded = self._fetch_segments_by_ids(db, sel_ids)
-                        if (
-                            len(loaded) == len(sel_ids)
-                            and all(
-                                loaded[k].get("segment_id") == sel_ids[k][prefix_len:]
-                                and not (
-                                    loaded[k].get("source") == "file"
-                                    and loaded[k].get("audio_start_ms") is not None
-                                )
-                                for k in range(len(loaded))
-                            )
-                        ):
-                            if computed_meta_ranges:
-                                job["chapter_ranges"] = meta_ranges
-                                job.setdefault("chapter_index", 0)
-                                job.setdefault("chapter_drafts", [])
-                            segments = [{**seg, "id": n} for n, seg in enumerate(loaded, 1)]
-                            segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
-                                revisions, len(segments) + 1))
-                            job.update(status="running", leased_phase="chapter_reduce", lease=uuid4().hex,
-                                       dispatched=False, deadline=now + _LEASE_SECONDS)
-                            self.store._put(db, _JOB, key, job)
-                            return {"phase": "chapter_reduce", "meeting_id": mid, "recipient_id": job["recipient_id"],
-                                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
-                                    "before": [], "segments": segments, "after": [],
-                                    "summary_hints": summary_hints, "verification_hints": verification_hints,
-                                    "chapter_candidates": [d["draft"] for d in meta_chapter_drafts[:24]]}
+                                        "before": [], "segments": segments, "after": [],
+                                        "summary_hints": summary_hints, "verification_hints": verification_hints,
+                                        "chapter_candidates": [d["draft"] for d in meta_chapter_drafts[:24]]}
 
         ordered = self._ordered_segments(db, mid)
         if not ordered and not revisions:
@@ -3083,8 +3123,10 @@ class BusinessMemory:
             return None
 
         summary_hints, verification_hints = self._direct_hints(archive, use_archive)
-        total_chars = sum(len(s["text"]) for s in ordered) + sum(len(r["text"]) for r in revisions)
-        if total_chars <= DIRECT_MEETING_CHARS:
+        force_chapter = bool(job.get("force_chapter"))
+        ordered_lengths = [len(s["text"]) for s in ordered]
+        total_chars = sum(ordered_lengths) + sum(len(r["text"]) for r in revisions)
+        if total_chars <= DIRECT_MEETING_CHARS and not force_chapter:
             segments = [{**segment, "id": n} for n, segment in enumerate(ordered, 1)]
             segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
                 revisions, len(segments) + 1))
@@ -3096,23 +3138,29 @@ class BusinessMemory:
                     "before": [], "segments": segments, "after": [],
                     "summary_hints": summary_hints, "verification_hints": verification_hints}
 
-        # Long meeting (> DIRECT_MEETING_CHARS): sequential chapter Map-Reduce.
+        # Long meeting (> DIRECT_MEETING_CHARS) or forced chapter fallback: sequential chapter Map-Reduce.
         ranges = job.get("chapter_ranges")
+        chapter_index = job.get("chapter_index", 0)
         if not ranges:
-            ranges, start, size = [], 0, 0
-            for idx, seg in enumerate(ordered):
-                length = len(seg["text"])
-                if idx > start and size + length > CHAPTER_CHARS:
-                    ranges.append([start, idx])
-                    start, size = idx, 0
-                size += length
-            if start < len(ordered):
-                ranges.append([start, len(ordered)])
+            ranges = self._compute_chapter_ranges(
+                ordered_lengths,
+                force_chapter=force_chapter,
+            )
+            if force_chapter and len(ranges) < 2:
+                self._record_quality_failure(db, key, job, "request_failed", phase="direct_extract")
+                return None
             job["chapter_ranges"] = ranges
             job.setdefault("chapter_index", 0)
             job.setdefault("chapter_drafts", [])
-
-        chapter_index = job.get("chapter_index", 0)
+        else:
+            if force_chapter and len(ranges) < 2:
+                self._record_quality_failure(db, key, job, "request_failed", phase="direct_extract")
+                return None
+            ranges, resliced = self._reslice_oversized_tail_ranges(
+                ordered_lengths, ranges, chapter_index,
+            )
+            if resliced:
+                job["chapter_ranges"] = ranges
         if chapter_index < len(ranges):
             start, end = ranges[chapter_index]
             chapter = ordered[start:end]
@@ -3633,13 +3681,34 @@ class BusinessMemory:
         names = {_canonical(word) for word in (draft.get("subject", ""), *draft.get("aliases", []))}
         return {_token(f"topic:{name}:{key}") for name in names if name}
 
-    def _record_quality_failure(self, db, key, job, error, issues=(), *, phase=None):
+    def _record_quality_failure(self, db, key, job, error, issues=(), *, phase=None, allow_chapter_fallback=False):
         phase = phase or job.get("leased_phase", "collect")
+        if (
+            phase == "direct_extract"
+            and error == "request_failed"
+            and allow_chapter_fallback
+            and not job.get("direct_fallback_attempted")
+            and job.get("total", 0) >= 2
+        ):
+            project = key.split(":", 1)[0]
+            paused = bool(self._config(db, project).get("learning_paused"))
+            job["direct_fallback_attempted"] = True
+            job["force_chapter"] = True
+            for field in ("chapter_ranges", "chapter_index", "chapter_drafts", "leased_phase", "collection_failure"):
+                job.pop(field, None)
+            if paused:
+                job["paused_by_user"] = True
+            else:
+                job.pop("paused_by_user", None)
+            job.update(status="paused" if paused else "queued", error=None,
+                       lease="", dispatched=False, after=time.time())
+            self.store._put(db, _JOB, key, job)
+            return "paused" if paused else "queued"
         if phase in {"direct_extract", "chapter_extract", "chapter_reduce"}:
             job["collection_failure"] = {"phase": phase, "reason": error, "issues": list(issues)}
             job.update(status="failed", error=error, lease="", dispatched=False, review_pending=1)
             self.store._put(db, _JOB, key, job)
-            return
+            return None
         if phase == "review":
             at = job["review_index"]
             job["candidates"][at].update(outcome="failed", reason=error,
@@ -4114,74 +4183,83 @@ class BusinessMemory:
             self.store._put(db, _JOB, key, job)
 
     def finish(self, actor, work, recipient_id, *, entries=None, error=None, reviewed=None, issues=(),
-               collection_counts=None, review_repair=None):
-        with self.store.transaction() as db:
-            key = actor["project_id"] + ":" + work["meeting_id"]
-            try:
-                project, key, job = self._check_work(db, actor, work, recipient_id)
-            except LiveError:
-                self.store._acl(db, actor, actor["project_id"], {"agent"})
-                current = self._read(db, _JOB, key)
-                if current and current["status"] == "running" and current["lease"] == work["lease"]:
-                    project, mid = actor["project_id"], work["meeting_id"]
-                    if current.get("learning_revision") == QUALITY_REVISION and error != "outcome_unknown":
-                        config = self._config(db, project)
-                        meeting = self._meeting(db, project, mid)
-                        source = self._read(db, _SOURCE, key)
-                        if current["dispatched"] and error is None and not current.get("scoped_retry"):
-                            # We received a definitive result, but its original
-                            # snapshot no longer matches. No unresolved handoff.
-                            current["dispatched"] = False
-                            self.store._put(db, _JOB, key, current)
-                        self._cancel(db, project, mid, error="request_failed" if current["dispatched"] else None)
-                        if (current["deadline"] > time.time() and self._active(config, recipient_id)
-                                and current["epoch"] == config["epoch"]
-                                and self._source_allowed(source, config, meeting)
-                                and source["grant_id"] == current["grant_id"]):
-                            self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
-                                           explicit=bool(current.get("explicit")))
+               collection_counts=None, review_repair=None, allow_chapter_fallback=False):
+        notify_fallback = False
+        try:
+            with self.store.transaction() as db:
+                key = actor["project_id"] + ":" + work["meeting_id"]
+                try:
+                    project, key, job = self._check_work(db, actor, work, recipient_id)
+                except LiveError:
+                    self.store._acl(db, actor, actor["project_id"], {"agent"})
+                    current = self._read(db, _JOB, key)
+                    if current and current["status"] == "running" and current["lease"] == work["lease"]:
+                        project, mid = actor["project_id"], work["meeting_id"]
+                        if current.get("learning_revision") == QUALITY_REVISION and error != "outcome_unknown":
+                            config = self._config(db, project)
+                            meeting = self._meeting(db, project, mid)
+                            source = self._read(db, _SOURCE, key)
+                            if current["dispatched"] and error is None and not current.get("scoped_retry"):
+                                # We received a definitive result, but its original
+                                # snapshot no longer matches. No unresolved handoff.
+                                current["dispatched"] = False
+                                self.store._put(db, _JOB, key, current)
+                            self._cancel(db, project, mid, error="request_failed" if current["dispatched"] else None)
+                            if (current["deadline"] > time.time() and self._active(config, recipient_id)
+                                    and current["epoch"] == config["epoch"]
+                                    and self._source_allowed(source, config, meeting)
+                                    and source["grant_id"] == current["grant_id"]):
+                                self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
+                                               explicit=bool(current.get("explicit")))
+                        else:
+                            self._cancel(db, project, mid, error="outcome_unknown" if current.get("dispatched") else None)
+                    return False
+                if error:
+                    code = error if error in _MODEL_ERROR else "request_failed"
+                    fallback_state = None
+                    if job.get("review_pipeline") == REVIEW_PIPELINE and (job["dispatched"] or work.get("review_checkpoint")):
+                        fallback_state = self._record_quality_failure(
+                            db, key, job, code, issues, allow_chapter_fallback=allow_chapter_fallback,
+                        )
                     else:
-                        self._cancel(db, project, mid, error="outcome_unknown" if current.get("dispatched") else None)
-                return False
-            if error:
-                code = error if error in _MODEL_ERROR else "request_failed"
-                if job.get("review_pipeline") == REVIEW_PIPELINE and (job["dispatched"] or work.get("review_checkpoint")):
-                    self._record_quality_failure(db, key, job, code, issues)
+                        self._cancel(db, project, work["meeting_id"], error=code)
+                    notify_fallback = fallback_state == "queued"
+                    return notify_fallback
+                if not job["dispatched"]:
+                    self._cancel(db, project, work["meeting_id"])
+                    return False
+                if job.get("learning_revision") == QUALITY_REVISION:
+                    # Persist the definitive reply privately even if a call has
+                    # just started. claim() will defer all dispatch and publication.
+                    return self._finish_quality(db, project, key, job, work, entries, reviewed, collection_counts,
+                                                review_repair)
+                primary = {segment["id"] for segment in work["segments"]}
+                sources = {segment["id"]: segment for segment in (*work["before"], *work["segments"], *work["after"])}
+                meeting = self._meeting(db, project, work["meeting_id"])
+                for entry in entries or ():
+                    if not any(quote.id in primary for quote in entry.sources):
+                        continue
+                    refs, evidence_problem = self._learning_refs(entry, sources, meeting)
+                    if refs:
+                        dependencies = {item["segment_id"]: item["revision"] for item in sources.values()}
+                        self._remember(db, project, entry, refs, meeting, job["grant_id"], not evidence_problem,
+                                       dependencies=dependencies)
+                for segment in work["segments"]:
+                    job.get("recheck", {}).pop(segment["segment_id"], None)
+                if not work.get("rechecking"):
+                    job.update(processed=job["processed"] + len(primary), cursor=work["segments"][-1]["event_seq"])
+                paused = self._config(db, project).get("learning_paused")
+                done = job["processed"] >= job["total"] and not job.get("recheck")
+                if not done and paused:
+                    job["paused_by_user"] = True
                 else:
-                    self._cancel(db, project, work["meeting_id"], error=code)
-                return False
-            if not job["dispatched"]:
-                self._cancel(db, project, work["meeting_id"])
-                return False
-            if job.get("learning_revision") == QUALITY_REVISION:
-                # Persist the definitive reply privately even if a call has
-                # just started. claim() will defer all dispatch and publication.
-                return self._finish_quality(db, project, key, job, work, entries, reviewed, collection_counts,
-                                            review_repair)
-            primary = {segment["id"] for segment in work["segments"]}
-            sources = {segment["id"]: segment for segment in (*work["before"], *work["segments"], *work["after"])}
-            meeting = self._meeting(db, project, work["meeting_id"])
-            for entry in entries or ():
-                if not any(quote.id in primary for quote in entry.sources):
-                    continue
-                refs, evidence_problem = self._learning_refs(entry, sources, meeting)
-                if refs:
-                    dependencies = {item["segment_id"]: item["revision"] for item in sources.values()}
-                    self._remember(db, project, entry, refs, meeting, job["grant_id"], not evidence_problem,
-                                   dependencies=dependencies)
-            for segment in work["segments"]:
-                job.get("recheck", {}).pop(segment["segment_id"], None)
-            if not work.get("rechecking"):
-                job.update(processed=job["processed"] + len(primary), cursor=work["segments"][-1]["event_seq"])
-            paused = self._config(db, project).get("learning_paused")
-            done = job["processed"] >= job["total"] and not job.get("recheck")
-            if not done and paused:
-                job["paused_by_user"] = True
-            else:
-                job.pop("paused_by_user", None)
-            job.update(lease="", dispatched=False, status="done" if done else "paused" if paused else "queued")
-            self.store._put(db, _JOB, key, job)
-            return True
+                    job.pop("paused_by_user", None)
+                job.update(lease="", dispatched=False, status="done" if done else "paused" if paused else "queued")
+                self.store._put(db, _JOB, key, job)
+                return True
+        finally:
+            if notify_fallback and hasattr(self.wb, "_notify_work"):
+                self.wb._notify_work("learning")
 
     @staticmethod
     def _segment(db, mid, sid):

@@ -168,7 +168,30 @@ enum RealtimeASREnhancementSmoke {
         try await qwenResampledStop()
         try await qwenStopReceipt(delayed: false)
         try await qwenStopReceipt(delayed: true)
+
+        // 4. Stale superseded interims (endMS <= confirmedThroughMS) must not fabricate a stop-tail gap,
+        //    while genuine unfinalized tail interims (endMS > confirmedThroughMS or early non-empty draft) must.
+        let staleInterims: [String: TranscriptChange] = [
+            "seg-early-1": TranscriptChange(type: "transcript.interim", segmentID: "seg-early-1", revision: 1, supersedesRevision: nil, text: "旧草稿一", startMS: 120_000, endMS: 120_500),
+            "seg-early-2": TranscriptChange(type: "transcript.interim", segmentID: "seg-early-2", revision: 1, supersedesRevision: nil, text: "旧草稿二", startMS: 240_000, endMS: 240_600),
+        ]
+        precondition(!LiveCaptureRecognition.hasUnconfirmedOpenTail(staleInterims, confirmedThroughMS: 300_000),
+                     "Stale interims before confirmedThroughMS must not trigger speech_finalization_incomplete")
+        precondition(!LiveCaptureRecognition.hasUnconfirmedOpenTail([:], confirmedThroughMS: 0),
+                     "Empty open interims must not trigger gap")
+        let activeTail: [String: TranscriptChange] = [
+            "seg-early": TranscriptChange(type: "transcript.interim", segmentID: "seg-early", revision: 1, supersedesRevision: nil, text: "旧草稿", startMS: 120_000, endMS: 120_500),
+            "seg-tail": TranscriptChange(type: "transcript.interim", segmentID: "seg-tail", revision: 1, supersedesRevision: nil, text: "末尾未定稿", startMS: 300_200, endMS: 302_000),
+        ]
+        precondition(LiveCaptureRecognition.hasUnconfirmedOpenTail(activeTail, confirmedThroughMS: 300_000),
+                     "Unconfirmed tail after confirmedThroughMS must still report speech_finalization_incomplete")
+        let zeroEpochDraft: [String: TranscriptChange] = [
+            "seg-zero": TranscriptChange(type: "transcript.interim", segmentID: "seg-zero", revision: 1, supersedesRevision: nil, text: "刚开口", startMS: 0, endMS: 0),
+        ]
+        precondition(LiveCaptureRecognition.hasUnconfirmedOpenTail(zeroEpochDraft, confirmedThroughMS: 0),
+                     "Non-empty interim before any confirmed transcript must still report gap")
+
         print("Qwen stop passed: timely tail retained, unanswered local tail marked once and late result ignored.")
-        print("RealtimeASREnhancementSmoke passed: VAD, echo-bleed suppression, double-talk preservation, and DashScope vocabulary_id verified.")
+        print("RealtimeASREnhancementSmoke passed: VAD, echo-bleed suppression, double-talk preservation, DashScope vocabulary_id, and stop-tail open-interim check verified.")
     }
 }
