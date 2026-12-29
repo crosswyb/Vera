@@ -34,19 +34,21 @@ class MinutesBudget(TestCase):
             ),
         )
 
-    def test_preflight_unknown_or_over_limit_do_not_start_lease(self):
-        self.assertEqual(200, self.pricing("0.1", None, "2").status_code)
-        self.assertIsNone(self.wb.summary_work(self.agent))
-        self.assertIn("价目", self.get("/minutes/budget")["paused_reason"])
-        self.assertEqual(0, self.get("/minutes/budget")["attempts"])
-        self.pricing("0.000001")
-        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
-        self.assertIsNone(self.wb.summary_work(self.agent))
-        self.assertIn("初始扫描", self.get("/minutes/budget")["paused_reason"])
-        self.assertEqual(0, self.get("/minutes/budget")["attempts"])
-        self.pricing("10")
-        self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
-        self.assertIsNotNone(self.wb.summary_work(self.agent))
+    def test_legacy_zero_cap_and_missing_price_no_longer_block_generation(self):
+        with self.wb.store.transaction() as db:
+            db.execute("INSERT INTO wb_minutes_budget VALUES(?,?,?,?,?)",
+                       (self.owner["project_id"], self.mid, 1, "CNY", 0))
+        status = self.get("/minutes/budget")
+        self.assertIsNone(status["limit"])
+        self.assertIsNone(status["paused_reason"])
+        self.assertEqual(409, self.pricing("1").status_code)
+        work = self.wb.summary_work(self.agent)
+        self.assertIsNotNone(work)
+        model = self.wb.provider_settings.current.model
+        meter = fee.Meter(self.wb, self.agent, work)
+        ticket = meter.reserve(model, model.payload("s", "c", summary=True))
+        self.assertEqual(1, self.get("/minutes/budget")["unpriced_calls"])
+        meter.unused(ticket)
 
     def test_wire_guard_correction_unknown_usage_resume_and_reject_without_send(self):
         packets = []
@@ -90,7 +92,7 @@ class MinutesBudget(TestCase):
         ps.current = ps.current.model_copy(update={"model": model})
         self.wb.meeting_ask.sync_recipient()
         self.wb.permissions(self.owner, self.mid, MeetingPermissions(model=True))
-        self.pricing("10", "1", "2")
+        self.pricing(None, "1", "2")
         self.wb.retry_summary(self.owner, self.mid, regenerate=True, v2=True)
         work = self.wb.summary_work(self.agent)
         meter = fee.Meter(self.wb, self.agent, work)
@@ -112,11 +114,6 @@ class MinutesBudget(TestCase):
             cost = self.get("/minutes/budget")
             self.assertEqual("0.0002", cost["usage_cost"])
             self.assertEqual("0", cost["uncertain_hold"])
-            self.pricing("0.000201", "1", "2")
-            with self.assertRaises(fee.BudgetPause):
-                call()
-            self.assertEqual(1, len(packets))
-            self.pricing("10", "1", "2")
 
             def revoked():
                 raise PermissionError("撤回")
@@ -132,7 +129,7 @@ class MinutesBudget(TestCase):
             self.assertGreater(float(cost["uncertain_hold"]), 0)
             self.assertEqual(2, cost["attempts"])
             self.assertEqual(
-                409, self.pricing("10", "1", "2", currency="USD").status_code
+                409, self.pricing(None, "1", "2", currency="USD").status_code
             )
             self.assertNotEqual(
                 200,
@@ -183,10 +180,11 @@ class MinutesBudget(TestCase):
         new = model.model_copy(update={"name": "other-synthetic"})
         ps = self.wb.provider_settings
         ps.current = ps.current.model_copy(update={"model": new})
-        self.pricing("1", "2", "3")
-        self.assertIn("早先请求", self.get("/minutes/budget")["paused_reason"])
+        self.pricing(None, "2", "3")
+        self.assertIsNone(self.get("/minutes/budget")["paused_reason"])
+        self.assertEqual(1, self.get("/minutes/budget")["unpriced_calls"])
         ps.current = ps.current.model_copy(update={"model": model})
-        self.pricing("1", "2", "3")
+        self.pricing(None, "2", "3")
         settled = self.get("/minutes/budget")
         self.assertEqual("0.0014", settled["uncertain_hold"])
         self.assertEqual("0", settled["usage_cost"])

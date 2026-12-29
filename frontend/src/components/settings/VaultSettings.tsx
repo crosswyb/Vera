@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { BookOpen, ChevronDown, FolderOpen, RefreshCw } from 'lucide-react'
 import { postNative } from '../../lib/nativeBridge'
 import {
+  allowsStandaloneTranscript,
   message,
   type Vault,
   type VaultApi,
@@ -276,6 +277,7 @@ function VaultEditor({
   const [folder, setFolder] = useState(originalFolder || 'Vera')
   const [shared, setShared] = useState(Boolean(v.shared || v.sync_location))
   const [auto, setAuto] = useState(Boolean(v.document_auto))
+  const [standalone, setStandalone] = useState(allowsStandaloneTranscript(v))
   const [includeTranscript, setIncludeTranscript] = useState(Boolean(v.document_transcript))
   const [legacyAuto, setLegacyAuto] = useState(Boolean(v.auto && v.enabled))
   const [quotes, setQuotes] = useState(Boolean(v.quotes))
@@ -302,6 +304,8 @@ function VaultEditor({
   const folderOK = validFolder(folderTrimmed)
   const effectiveAuto = !shared && auto
   const withTranscript = !shared && includeTranscript
+  const transcriptEnabled = withTranscript || standalone
+  const standaloneChanged = standalone !== allowsStandaloneTranscript(v)
   const effectiveLegacyAuto = !shared && legacyAuto
   // Keep independent output, read and relation grants untouched. Only an
   // explicit change to a category can add or remove that category.
@@ -316,14 +320,14 @@ function VaultEditor({
   submitted.add('minutes')
   if (includeNote) submitted.add('note')
   else submitted.delete('note')
-  if (withTranscript) submitted.add('transcript')
-  else if (v.document_transcript && !v.independent_transcript) submitted.delete('transcript')
+  if (transcriptEnabled) submitted.add('transcript')
+  else submitted.delete('transcript')
   const submittedOutputs = [...submitted]
   const restricted = inline && shared
   const hasLegacyExtraGrants = Boolean(v.read_folders?.length || v.match_folders?.length ||
     v.purposes?.length || savedOutputs.some(k => !['minutes', 'note', 'transcript'].includes(k)))
   const writeScopeChanged =
-    !v.enabled || Boolean(v.paused) || folderTrimmed !== originalFolder ||
+    standaloneChanged || !v.enabled || Boolean(v.paused) || folderTrimmed !== originalFolder ||
     shared !== Boolean(v.shared) || effectiveLegacyAuto !== Boolean(v.auto) ||
     effectiveAuto !== Boolean(v.document_auto) || withTranscript !== Boolean(v.document_transcript) ||
     quotes !== Boolean(v.quotes) || !sameStringList(submittedOutputs, savedOutputs)
@@ -369,13 +373,14 @@ function VaultEditor({
         enabled: true,
         paused: false,
         ...(!separateFolder ? { folder: folderTrimmed } :
-          (folderTrimmed !== originalFolder || (withTranscript && !savedOutputs.includes('transcript'))) ? {
-            folders: { ...v.folders, minutes: folderTrimmed, ...(withTranscript ? { transcript: transcriptFolder } : {}) },
+          (folderTrimmed !== originalFolder || (transcriptEnabled && !savedOutputs.includes('transcript'))) ? {
+            folders: { ...v.folders, minutes: folderTrimmed, ...(transcriptEnabled ? { transcript: transcriptFolder } : {}) },
           } : {}),
         shared,
         auto: effectiveLegacyAuto,
         document_auto: effectiveAuto,
         document_transcript: withTranscript,
+        ...(standaloneChanged ? { independent_transcript: standalone } : {}),
         outputs: submittedOutputs,
         quotes,
         template,
@@ -391,7 +396,8 @@ function VaultEditor({
           !Number.isInteger(updated.epoch) || updated.epoch <= v.epoch ||
           !sameStringList(updated.outputs ?? [], submittedOutputs) ||
           (updated.folders?.minutes ?? updated.folder) !== folderTrimmed ||
-          (withTranscript && (updated.folders?.transcript ?? updated.folder) !== transcriptFolder) ||
+          allowsStandaloneTranscript(updated) !== standalone ||
+          (transcriptEnabled && (updated.folders?.transcript ?? updated.folder) !== transcriptFolder) ||
           (!shared && updated.sync_location) || Boolean(updated.auto) !== effectiveLegacyAuto ||
           Boolean(updated.shared) !== shared || Boolean(updated.document_auto) !== effectiveAuto ||
           Boolean(updated.document_transcript) !== withTranscript) {
@@ -550,6 +556,15 @@ function VaultEditor({
           disabled={busy || shared}
           onChange={next => { setIncludeTranscript(next); markEdited() }}
         />
+
+        {!inline && <SettingToggleRow
+          id="obsidian-standalone-transcript"
+          title="允许单独存入完整转写"
+          description={'在「会议文件」中手动存入 ' + transcriptFolder + '，不附带纪要、手记或录音。'}
+          checked={standalone}
+          disabled={busy}
+          onChange={next => { setStandalone(next); markEdited() }}
+        />}
 
         <SettingToggleRow
           id="obsidian-shared-toggle"

@@ -386,7 +386,7 @@ export interface MeetingViewProps {
   onOpenMicrophoneSettings?: () => void
   onOpenSystemAudioSettings?: () => void
   onOpenSettings: () => void
-  onOpenMinutesBudget?: () => void
+  onOpenObsidianSettings?: () => void
   minutesEdits?: MinutesEdits
   onOpenFeishuSettings?: () => void
   onFocusSegmentOnly?: (segmentId: string) => void
@@ -2420,7 +2420,6 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           modelRecipient={!needsModel && model ? [model.name, model.base_url].filter(Boolean).join(' · ') : undefined}
                           onModelSetup={summary.action === 'settings' ? props.onOpenSettings : props.onOpenPermissionsDialog}
                           onFeedback={useMinutes ? props.onOpenSummaryFeedbackDialog : undefined}
-                          onBudget={useMinutes ? props.onOpenMinutesBudget : undefined}
                           onRiskAudit={showClaimAuditSwitch && props.onSummarySubTabChange
                             ? () => props.onSummarySubTabChange?.('claim_audit') : undefined}
                           riskCount={unresolvedP0}
@@ -2497,6 +2496,8 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             />
           ) : (
             <MeetingFilesPane
+              hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
+              onOpenObsidianSettings={props.onOpenObsidianSettings}
               localApi={props.localApi}
               meeting={meeting}
               capabilities={snapshot.capabilities}

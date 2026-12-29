@@ -220,11 +220,11 @@ describe('会议事实阅读', () => {
     expect(api.mock.calls.filter(([p])=>p.endsWith('/runs'))).toHaveLength(1)
     queued=true;await act(async()=>release({state:'pending'}));await screen.findByText(/本轮正在整理，展示上一版/);expect(screen.queryByRole('button',{name:'核对后继续生成'})).toBeNull()
   })
-  it('budget pause is visible on top of a previous edition; read-only mode cannot continue or edit fees',async()=>{
+  it('shows a legacy pause without obsolete pricing instructions or read-only actions',async()=>{
     const issue={code:'minutes_cost_paused',message:'价目未知，未发送。'}
     const api=vi.fn(async()=>({...ready,read_only:true,state:'failed',generation_issue:issue}))
     render(<MinutesWorkspace api={api as unknown as LocalApi} meetingId="m" native={false} onLocate={()=>{}}/>)
-    expect(await screen.findByText(/本次整理因预算暂停/)).toBeVisible();expect(screen.getByText(/价目未知，未发送/)).toBeVisible()
+    expect(await screen.findByText(/上次整理已暂停/)).toBeVisible();expect(screen.queryByText(/价目未知，未发送/)).toBeNull()
     expect(screen.queryByRole('button',{name:/继续生成|本场生成预算/})).toBeNull();expect(api).toHaveBeenCalledTimes(1)
   })
   it('does not label an older edition as success when the newest send was not acknowledged',async()=>{

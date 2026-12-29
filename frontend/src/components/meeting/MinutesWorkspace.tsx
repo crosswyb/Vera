@@ -113,9 +113,9 @@ const states: Record<string, string> = {
   complete: '已完成',
   completed: '已完成',
   visible: '可查看',
-  budget_paused: '预算已暂停',
-  cost_paused: '预算已暂停',
-  paused_budget: '预算已暂停',
+  budget_paused: '上次整理已暂停',
+  cost_paused: '上次整理已暂停',
+  paused_budget: '上次整理已暂停',
   local_only: '仅有本机资料',
   stated: '已陈述',
   conditional: '附条件',
@@ -331,7 +331,6 @@ interface MinutesProps {
   modelRecipient?: string
   onModelSetup?: () => void
   onFeedback?: () => void
-  onBudget?: () => void
   onRiskAudit?: () => void
   riskCount?: number
   onTranscript?: () => void
@@ -345,9 +344,7 @@ type Panel = Mode | 'review' | 'facts' | 'notes' | 'brief'
 const action = 'mac-btn-secondary !h-[30px] !px-3 !text-[12.5px]'
 const link = 'text-[13px] text-[var(--accent-ink)] hover:underline'
 
-function ConfirmRun({ api, base, mode, recipient, manual, first, unknown, onClose, onConfirm, onBudget, onModelSetup }: {
-  api: LocalApi
-  base: string
+function ConfirmRun({ mode, recipient, manual, first, unknown, onClose, onConfirm, onModelSetup }: {
   mode: Mode
   recipient?: string
   manual?: boolean
@@ -355,25 +352,10 @@ function ConfirmRun({ api, base, mode, recipient, manual, first, unknown, onClos
   unknown: boolean
   onClose: () => void
   onConfirm: () => void
-  onBudget?: () => void
   onModelSetup?: () => void
 }) {
   const [confirmed, setConfirmed] = useState(false)
   const verify = mode === 'verify'
-  const [limit, setLimit] = useState('')
-  const withBudget = !!onBudget && !!recipient
-  useEffect(() => {
-    if (!withBudget) return
-    const ctrl = new AbortController()
-    void api<{ limit: string | null; currency: string }>(base + '/minutes/budget', { fresh: true, signal: ctrl.signal })
-      .then(data => {
-        if (!ctrl.signal.aborted) {
-          setLimit(data.limit === null ? '本场未设置费用上限' : '本场费用上限 ' + data.limit + ' ' + data.currency)
-        }
-      })
-      .catch(() => { if (!ctrl.signal.aborted) setLimit('暂时无法读取本场费用上限') })
-    return () => ctrl.abort()
-  }, [api, base, withBudget])
   return <MinutesSheet title={verify ? '核对原话' : first ? '生成纪要' : '重新生成纪要'} onClose={onClose} actions={<>
     <button className="mac-btn-secondary" onClick={onClose}>取消</button>
     {recipient ? <button className="mac-btn-primary" disabled={!confirmed} onClick={onConfirm}>
@@ -386,9 +368,6 @@ function ConfirmRun({ api, base, mode, recipient, manual, first, unknown, onClos
     {unknown && <p className="text-[var(--warning)]">上次请求是否送达尚未确认，再次提交可能重复计费。</p>}
     {recipient ? <>
       <p className="text-[13px]">本场定稿转写 → 文字模型　{recipient}</p>
-      {onBudget && <p className="text-[13px]">
-        {limit || '正在读取本场费用上限…'}　<button className={link} onClick={() => { onClose(); onBudget() }}>预算与用量</button>
-      </p>}
       <label className="flex items-start gap-2 text-[13px]">
         <input type="checkbox" className="mt-1" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
         同意本次提交上述文字并使用模型额度
@@ -405,7 +384,7 @@ function MinutesSession({
   api, meetingId, meetingTitle, meetingTime, onLocate, native, forceReadOnly = false,
   onGenerationChanged, hasTranscript, legacySummary, edits, setupLabel = '查看模型与授权', onDraftSaved,
   onEditingChange, modelUnavailable = false, modelRecipient, onModelSetup, onTranscript,
-  generation, documentVersion, consumeBootPrefetch, onBudget, onFeedback, onRiskAudit, riskCount = 0,
+  generation, documentVersion, consumeBootPrefetch, onFeedback, onRiskAudit, riskCount = 0,
 }: MinutesProps) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const path = base + '/minutes?section=focus'
@@ -642,7 +621,7 @@ function MinutesSession({
       : page?.complete ? '本轮正在整理，展示上一版' : '正在整理'
     : hasUnknown ? '本次送达未确认'
     : stopped ? '已停止整理'
-    : paused ? '本次整理因预算暂停'
+    : paused ? '上次整理已暂停'
     : stale ? '原文已变更'
     : failed || issue ? '本次整理未完成'
     : page?.draft?.manual ? '已手动修订'
@@ -708,12 +687,12 @@ function MinutesSession({
         : stale ? <p>{showDraft ? '转写已更新，这是上次保存的内容。可直接编辑，或按最新转写重新生成。' : '转写或查证依据已更新；原有纪要仍可在下方查看。'}</p>
         : showDraft ? <p>{verify ? '部分原话尚未核对，正文可继续使用。' : '这次未生成新稿，已保留原文。'}</p>
         : <p>{page?.complete || legacySummary ? '这一轮没有生成新纪要，下面保留上次完整版本。' : '这一轮没有生成完整纪要。'}</p>}
-      {(span || issue?.message) && <p>{span}{issue?.message}</p>}
+      {paused && !readOnly && <p>旧版费用上限已取消。主动继续后，模型服务商会按实际用量计费。</p>}
+      {!paused && (span || issue?.message) && <p>{span}{issue?.message}</p>}
       <div className="flex flex-wrap items-center gap-3">
         {issue?.segment_id ? <button className={link} onClick={() => onLocate(issue.segment_id!, issue.revision)}>
           查看待核原话{typeof issue.start_ms === 'number' && ' · ' + time(issue.start_ms)}
         </button> : onTranscript && <button className={link} onClick={onTranscript}>查看原话</button>}
-        {paused && !readOnly && onBudget && <button className={link} onClick={onBudget}>查看本场预算与用量</button>}
         {!readOnly && !editing && (!modelUnavailable ? <button type="button" className={action} disabled={busy || checking}
           onClick={() => ask(verify && (!stale || hasUnknown) ? 'verify' : 'draft')}>
           {hasUnknown ? verify ? '确认可能重复计费，继续核对' : '确认可能重复计费，重新生成'
@@ -779,9 +758,9 @@ function MinutesSession({
       </div>}
     </>}
     {page && (panel === 'draft' || panel === 'verify') && !submitting && !readOnly && !editing &&
-      <ConfirmRun api={api} base={base} key={JSON.stringify([panel, modelRecipient, modelUnavailable, generation, documentVersion, page.state, page.draft?.revision, page.revision])}
+      <ConfirmRun key={JSON.stringify([panel, modelRecipient, modelUnavailable, generation, documentVersion, page.state, page.draft?.revision, page.revision])}
         mode={panel} recipient={modelUnavailable ? undefined : modelRecipient} manual={page.draft?.manual}
-        first={!showArticle && !legacySummary} unknown={hasUnknown} onClose={close} onModelSetup={onModelSetup} onBudget={onBudget}
+        first={!showArticle && !legacySummary} unknown={hasUnknown} onClose={close} onModelSetup={onModelSetup}
         onConfirm={() => { close(); void generate(panel) }} />}
     {page && panel === 'notes' && !readOnly && <MinutesSheet title="个人手记" wide onClose={close}>
       <PersonalNotes api={api} base={base} />

@@ -586,10 +586,6 @@ export function App() {
   const [activeMeetingId, setActiveMeetingId] = useState<string>(initialHash.meetingId)
   const [veraSessionId, setVeraSessionId] = useState<string>(initialHash.veraSessionId)
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>(initialHash.settingsTab)
-  const [budgetTarget, setBudgetTarget] = useState<{ meeting: string; auth: number } | null>(null)
-  useEffect(() => {
-    if (route !== 'settings' || settingsTab !== 'ai') setBudgetTarget(null)
-  }, [route, settingsTab])
   const settingsTabRef = useRef(settingsTab)
   settingsTabRef.current = settingsTab
   const [meetingTab, setMeetingTab] = useState<MeetingTabKey>(initialHash.meetingTab)
@@ -3609,11 +3605,7 @@ export function App() {
     openMicrophoneSettings: () => postNative({ action: 'openMicrophoneSettings' }),
     openSystemAudioSettings: () => postNative({ action: 'openSystemAudioSettings' }),
     openSettings: () => navigateTo('settings', 'ai'),
-    openMinutesBudget: () => {
-      if (!activeMeetingId || activeMeetingIdRef.current !== activeMeetingId || !isOwner) return
-      setBudgetTarget({ meeting: activeMeetingId, auth: authGenRef.current })
-      navigateTo('settings', 'ai')
-    },
+    openObsidianSettings: () => navigateTo('settings', 'obsidian'),
     openFeishuSettings: () => navigateTo('settings', 'feishu'),
     focusSegmentOnly: (sid: string) => {
       setFollowLatest(false)
@@ -3847,7 +3839,7 @@ export function App() {
       openMicrophoneSettings: () => latestActionsRef.current.openMicrophoneSettings(),
       openSystemAudioSettings: () => latestActionsRef.current.openSystemAudioSettings(),
       openSettings: () => latestActionsRef.current.openSettings(),
-      openMinutesBudget: () => latestActionsRef.current.openMinutesBudget(),
+      openObsidianSettings: () => latestActionsRef.current.openObsidianSettings(),
       openFeishuSettings: () => latestActionsRef.current.openFeishuSettings(),
       focusSegmentOnly: (sid: string) => latestActionsRef.current.focusSegmentOnly(sid),
       openFilePreview: (kind: FilePreview['kind']) => latestActionsRef.current.openFilePreview(kind),
@@ -4273,8 +4265,8 @@ export function App() {
               onOpenMicrophoneSettings={stableActions.openMicrophoneSettings}
               onOpenSystemAudioSettings={stableActions.openSystemAudioSettings}
               onOpenSettings={stableActions.openSettings}
-              onOpenMinutesBudget={stableActions.openMinutesBudget}
               minutesEdits={minutesEdits}
+              onOpenObsidianSettings={stableActions.openObsidianSettings}
               onOpenFeishuSettings={stableActions.openFeishuSettings}
               onFocusSegmentOnly={stableActions.focusSegmentOnly}
               onOpenFilePreview={stableActions.openFilePreview}
@@ -4361,10 +4353,7 @@ export function App() {
                 speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
                 speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
                 minutesV2Enabled={home?.capabilities?.minutes_v2 === true && !homeRefreshFailed}
-                minutesMeetings={isOwner && !homeRefreshFailed ? home?.meetings : undefined}
-                minutesMeetingId={activeMeetingId}
                 minutesAuthGeneration={authGeneration}
-                focusBudget={budgetTarget?.meeting === activeMeetingId && budgetTarget.auth === authGeneration}
                 onSpeakerLocalSettingsChanged={() => {
                   void loadHome().catch(() => setHomeRefreshFailed(true))
                 }}

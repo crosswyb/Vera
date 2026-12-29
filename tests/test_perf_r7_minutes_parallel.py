@@ -520,7 +520,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 self.assertEqual(out, [(i, True, "parent-scope-token") for i in range(12)])
                 self.assertIsNone(fee.ACTIVE.get())
 
-    def test_meter_100_concurrent_increments_zero_lost_updates_and_strict_cap_pause(self):
+    def test_meter_100_concurrent_increments_zero_lost_updates_with_legacy_cap(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             root = Path(tmp)
             app = create_app(
@@ -554,7 +554,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 json=dict(
                     expected_revision=cur["revision"],
                     currency="CNY",
-                    limit="100",
+                    limit=None,
                     input_per_million="1",
                     output_per_million="2",
                 ),
@@ -580,44 +580,15 @@ class R7MinutesParallelTests(unittest.TestCase):
             self.assertEqual(budget_after["uncertain_hold"], "0")
             self.assertEqual(budget_after["unpriced_calls"], 0)
 
-            # Now test strict cap enforcement under 8 concurrent workers: cap allows at most 3 more holds
-            # Each hold reserves bound_in + bound_out -> set cap = used (0.2) + 3 * one_hold + epsilon
-            bound_in = len(json.dumps(payload, ensure_ascii=False).encode("utf8")) + 256
-            bound_out = payload[model_cfg.output_token_parameter]
-            per_hold_micro = fee.amount(bound_in, bound_out, (1_000_000, 2_000_000))
-            tight_cap = fee.shown(200_000 + per_hold_micro * 3)
-            cur2 = client.get(base + "/minutes/budget", headers=h).json
-            resp2 = client.put(
-                base + "/minutes/budget",
-                headers=h,
-                json=dict(
-                    expected_revision=cur2["revision"],
-                    currency="CNY",
-                    limit=tight_cap,
-                    input_per_million="1",
-                    output_per_million="2",
-                ),
-            )
-            self.assertEqual(resp2.status_code, 200)
-
-            reserved_ok = []
-            paused_count = []
-            c_lock = threading.Lock()
-            start_barrier = threading.Barrier(8)
-
-            def race_reserve(_i):
-                start_barrier.wait(timeout=3)
-                try:
-                    t = meter.reserve(model_cfg, payload)
-                    with c_lock:
-                        reserved_ok.append(t)
-                except fee.BudgetPause:
-                    with c_lock:
-                        paused_count.append(1)
-
-            parallel_map_ordered(range(8), race_reserve, max_workers=8)
-            self.assertEqual(len(reserved_ok), 3)
-            self.assertEqual(len(paused_count), 5)
+            # Even a zero cap written by an old build must not stop concurrent requests.
+            with wb.store.transaction() as db:
+                db.execute("UPDATE wb_minutes_budget SET cap=0 WHERE mid=?", (mid,))
+            tickets = parallel_map_ordered(range(8), charge_one, max_workers=8)
+            self.assertEqual(len(set(tickets)), 8)
+            after = client.get(base + "/minutes/budget", headers=h).json
+            self.assertEqual(after["attempts"], 108)
+            self.assertEqual(after["usage_cost"], "0.216")
+            self.assertIsNone(after["paused_reason"])
 
     # ------------------------------------------------------------------
     # 3. summary_ctx thread-local isolation & in_flight_dispatches race safety
@@ -1300,17 +1271,17 @@ class R7MinutesParallelTests(unittest.TestCase):
         self.assertEqual(parallel_facts[24]["replaces"], "f-20")
         self.assertEqual(parallel_facts[25]["related"], "f-2")
 
-    def test_v2_loopback_http_meter_budget_pause_cancels_pending_and_preserves_checkpoints(self):
+    def test_v2_loopback_http_meter_cancel_preserves_checkpoints(self):
         """End-to-end v2 TextModel + Meter + MinutesFence + loopback HTTP:
-        verifies ContextVar ACTIVE propagation into worker threads, strict cap
-        enforcement without overspending, immediate cancellation of pending pages,
+        verifies ContextVar ACTIVE propagation into worker threads, cancellation
+        of pending pages on a dispatch failure,
         and preservation of already-completed page checkpoints.
         """
         for dispatched in (True, False):
             with self.subTest(dispatched=dispatched):
-                self._check_parallel_budget_pause(dispatched)
+                self._check_parallel_meter_cancel(dispatched)
 
-    def _check_parallel_budget_pause(self, dispatched):
+    def _check_parallel_meter_cancel(self, dispatched):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             root = Path(tmp)
             app = create_app(
@@ -1343,15 +1314,17 @@ class R7MinutesParallelTests(unittest.TestCase):
                 if not event.wait(timeout=5):
                     timed_out.set()
 
+            # Inject an interrupted dispatch after two workers reserve. Exercise
+            # both cancellation timings without imposing any monetary limit.
+            slots = threading.Semaphore(2)
+
             def reserve(meter, config, payload):
-                # Synchronize only after the real budget transaction releases its
-                # lock. A hold is not proof that HTTP handoff has occurred.
-                try:
-                    ticket = original_reserve(meter, config, payload)
-                except fee.BudgetPause:
+                if not slots.acquire(blocking=False):
+                    wait_for(reserved)
                     if dispatched:
                         wait_for(received)
-                    raise
+                    raise LiveError("合成请求已中止", 409, code="minutes_scan_limit")
+                ticket = original_reserve(meter, config, payload)
                 reserved.set()
                 if not dispatched:
                     wait_for(cancelled)
@@ -1417,7 +1390,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                 wb.utterance(owner, mid, Utterance(text=seg["text"], segment_id=seg["id"]))
             wb.control(owner, mid, "end")
 
-            # Start lease with generous cap, then tighten cap so only ~2 concurrent reserves can fit
+            # Price requests so we can reconcile holds with the loopback receiver.
             client = app.test_client()
             h = {"Authorization": "Bearer fixture-owner-0"}
             base = f"/live/v2/meetings/{mid}"
@@ -1429,7 +1402,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                     json=dict(
                         expected_revision=cur["revision"],
                         currency="CNY",
-                        limit="100",
+                        limit=None,
                         input_per_million="10",
                         output_per_million="10",
                     ),
@@ -1438,23 +1411,6 @@ class R7MinutesParallelTests(unittest.TestCase):
             )
             work = self._claim_review(wb, owner, agent, mid)
 
-            # Tighten cap so at most 2 concurrent page holds (~0.18 CNY each) fit before BudgetPause
-            cur2 = client.get(base + "/minutes/budget", headers=h).json
-            self.assertEqual(
-                client.put(
-                    base + "/minutes/budget",
-                    headers=h,
-                    json=dict(
-                        expected_revision=cur2["revision"],
-                        currency="CNY",
-                        limit="0.40",
-                        input_per_million="10",
-                        output_per_million="10",
-                    ),
-                ).status_code,
-                200,
-            )
-
             model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), cfg)
             resources.callback(model.close)
             runtime = WorkbenchRuntime(wb, model=model)
@@ -1462,22 +1418,22 @@ class R7MinutesParallelTests(unittest.TestCase):
             with patch.object(fee.Meter, "reserve", reserve), patch.object(_RateLimitGate, "wake_all", wake):
                 runtime._summarize(agent, {**work, "max_workers": 4}, model)
 
-            self.assertFalse(timed_out.is_set(), "Did not reach the expected budget pause interleaving")
+            self.assertFalse(timed_out.is_set(), "Did not reach the expected cancellation interleaving")
             self.assertTrue(reserved.is_set() and cancelled.is_set())
             self.assertEqual(received.is_set(), dispatched)
 
             summary = wb.snapshot(owner, mid)["meeting"]["summary"]
             self.assertEqual(summary["state"], "failed")
             self.assertEqual(summary["error"], "budget_exhausted")
-            self.assertEqual(summary["error_details"]["code"], "minutes_cost_paused")
-            # Must NEVER overspend across all 8 extract + 8 review = 16 pages
+            self.assertEqual(summary["error_details"]["code"], "minutes_scan_limit")
+            # Only the two reserved requests can reach transport.
             sent = http_received["count"]
             if dispatched:
                 self.assertGreaterEqual(sent, 1)
-                self.assertLessEqual(sent, 3)
+                self.assertLessEqual(sent, 2)
             else:
                 self.assertEqual(sent, 0)
-            # Completed pages before BudgetPause remain checkpointed in wb_minutes_page
+            # Completed pages before cancellation remain checkpointed in wb_minutes_page
             with wb.store.read_transaction(fenced=True) as db:
                 saved_pages = db.execute(
                     "SELECT COUNT(*) FROM wb_minutes_page WHERE mid=?", (mid,)
@@ -1492,7 +1448,7 @@ class R7MinutesParallelTests(unittest.TestCase):
         """Regression test for P1 #1:
         - Transient HTTP 429 retries via _RateLimitGate must release held Meter tickets
           via meter.unused(cost_ticket): 0 leaked state='held' rows, uncertain_hold=='0',
-          unpriced_calls==0, no false BudgetPause under limit='2.00' CNY, and accurate
+          unpriced_calls==0 and accurate
           final settlement on HTTP 200.
         - Permanent HTTP 429 (insufficient_quota) must NOT retry and must preserve
           existing budget/error semantics.
@@ -1552,7 +1508,7 @@ class R7MinutesParallelTests(unittest.TestCase):
 
                     # Inject 2 transient 429s before returning 200 on every extract page.
                     # With 2 extract pages and ~0.51+ CNY per hold, 4 leaked holds would
-                    # exceed limit='2.00' CNY and trigger a false BudgetPause without the fix.
+                    # leave an incorrect hold without the fix.
                     if pass_name == "extract" and attempt <= 2:
                         with h_lock:
                             status_counts[429] += 1
@@ -1612,7 +1568,7 @@ class R7MinutesParallelTests(unittest.TestCase):
             runtime = WorkbenchRuntime(wb, model=model)
             resources.callback(runtime.close)
 
-            # Case 1: Priced meeting with limit='2.00' CNY and 2 transient 429s before 200 per extract page
+            # Case 1: Priced meeting with 2 transient 429s before 200 per extract page
             mid = wb.create(
                 owner,
                 NewMeeting(title="429临时限流释放预留验证", data_scope="synthetic"),
@@ -1630,7 +1586,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                     json=dict(
                         expected_revision=cur["revision"],
                         currency="CNY",
-                        limit="2.00",
+                        limit=None,
                         input_per_million="25",
                         output_per_million="25",
                     ),
@@ -1720,7 +1676,7 @@ class R7MinutesParallelTests(unittest.TestCase):
                     json=dict(
                         expected_revision=cur_perm["revision"],
                         currency="CNY",
-                        limit="2.00",
+                        limit=None,
                         input_per_million="25",
                         output_per_million="25",
                     ),

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from live import obsidian_retry
+from live.store import LiveError
 from live.minutes_pipeline import ScanPage, generate
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_render import opaque, render
@@ -204,6 +205,36 @@ class DocumentPublicationTests(TestCase):
         self.svc.after_minutes(self.owner, self.mid)
         self.assertEqual(["minutes"], [r["kind"] for r in self.status()["items"]])
         self.assertEqual(3, len(list(self.vault.rglob("*.md"))))
+
+    def test_manual_transcript_scope_is_separate_and_pins_the_displayed_target(self):
+        args = dict(enabled=True, auto=True, outputs=["minutes"], ack_local_visibility=True)
+        self._configure_vault(**args)
+        args.update(outputs=["minutes", "transcript"], document_transcript=True)
+        paired = self._configure_vault(**args)
+        self.meeting()
+        self.write(None, kinds=["transcript"], status=403)
+        args.update(independent_transcript=True)
+        with self.assertRaises(LiveError):
+            self._configure_vault(**{**args, "ack_local_visibility": False})
+        manual = self._configure_vault(**args)
+        self.assertTrue(manual["independent_transcript"])
+        self.assertTrue(manual["document_transcript"])
+        with self.wb.store.read_transaction(fenced=True) as db:
+            self.assertNotIn("transcript", self.wb.store._get(db, GRANT, self.vid)["auto_outputs"])
+        body = dict(mode="preview", vault_id=self.vid, kinds=["transcript"], expected_epoch=paired["epoch"])
+        def post():
+            return self.client.post(self.base + "/exports", headers=self.h, json=body)
+
+        self.assertEqual(409, post().status_code)
+        body.update(expected_epoch=manual["epoch"])
+        preview = post()
+        self.assertEqual(200, preview.status_code, preview.json)
+        body.update(mode="publish", receipt=preview.json["receipt"])
+        self._configure_vault(independent_transcript=False, ack_local_visibility=True)
+        self.assertEqual(409, post().status_code)
+        self.write(None, kinds=["transcript"], status=403)
+        self.write(1, kinds=["minutes", "transcript"])
+        self.assertFalse(list(self.vault.rglob("*.md")))
 
     def test_lost_receipt_only_offers_confirmation_for_the_exact_original_page(self):
         self._configure_vault(enabled=True, outputs=["minutes"], document_auto=True, ack_local_visibility=True)

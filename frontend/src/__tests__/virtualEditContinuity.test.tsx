@@ -92,7 +92,7 @@ async function openUriEditor(path: RegExp = /会议\/测试0\.md · 第 1 版/) 
 
 it('keeps URI confirmation only for the same file path and revision', async () => {
   const items = exportsFixture()
-  const api = vi.fn(async (path: string) => path === '/live/v2/vaults' ? { vaults: [vault] } : { items: [...items] })
+  const api = vi.fn(async (path: string) => path.startsWith('/live/v2/vaults?meeting_id=') ? { vaults: [vault] } : { items: [...items] })
   render(<VaultMeetingTools api={api as never} meetingId="m" />)
   const load = await screen.findByText('查看本场同步记录')
   fireEvent.click(load)
@@ -124,7 +124,7 @@ it('keeps relocation evidence and consent while a virtualized write is pending',
   let finish!: () => void
   const writing = new Promise<void>((resolve) => { finish = resolve })
   const api = vi.fn(async (path: string, opts?: { method?: string }) => {
-    if (path === '/live/v2/vaults') return { vaults: [vault] }
+    if (path.startsWith('/live/v2/vaults?meeting_id=')) return { vaults: [vault] }
     if (path.endsWith('/exports')) return { items: [...items] }
     if (opts?.method === 'POST') return writing
     return {
@@ -163,7 +163,7 @@ it('prevents a second URI binding during a pending request and preserves failure
   let fail!: (reason: Error) => void
   const writing = new Promise<void>((_, reject) => { fail = reject })
   const api = vi.fn(async (path: string) => {
-    if (path === '/live/v2/vaults') return { vaults: [vault] }
+    if (path.startsWith('/live/v2/vaults?meeting_id=')) return { vaults: [vault] }
     if (path.endsWith('/verified-id')) return writing
     return { items }
   })
@@ -187,7 +187,7 @@ it('discards a previous meeting and its late history response even when both reu
   const delayed = new Promise<void>((resolve) => { finish = resolve })
   let refresh = false
   const api = vi.fn(async (path: string) => {
-    if (path === '/live/v2/vaults') return { vaults: [vault] }
+    if (path.startsWith('/live/v2/vaults?meeting_id=')) return { vaults: [vault] }
     if (path.endsWith('/first/exports') && refresh) {
       await delayed
       return { items: [] }

@@ -4,8 +4,6 @@ import {VaultKnowledge} from '../components/meeting/VaultKnowledge'
 import {VaultRelations} from '../components/meeting/VaultRelations'
 import {VaultRelocation} from '../components/meeting/VaultRelocation'
 import {ApiError} from '../lib/api'
-import type {MeetingRecord} from '../lib/types'
-import {MinutesBudgetSettings} from '../components/meeting/MinutesBudget'
 import {MinuteLocalAttachment} from '../components/meeting/MinuteLocalAttachment'
 import type {Vault,VaultApi} from '../lib/vaultTypes'
 import type {LocalApi} from '../components/meeting/LocalMeetingMaterials'
@@ -87,21 +85,6 @@ describe('关系修订与本机资料',()=>{
   fireEvent.click(btn('更新此版本的位置'))
   await waitFor(()=>expect(changed).toHaveBeenCalledTimes(1))
   expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/vaults/v/exports/aid/relocation',{method:'POST',body:{candidate:'atomic-tok',confirmed:true,expected_epoch:6,confirm_edits:true}})
- })
- it('tracks known cost separately from the unpriced/uncertain budget; a blank rate is null, not zero',async()=>{
-  const origin={revision:2,currency:'CNY',limit:'30',input_per_million:null,output_per_million:null,model:'合成模型',usage_cost:'0.015',uncertain_hold:'0.2',estimate:null,unpriced_calls:1,paused_reason:'当前模型没有完整价目'}
-  const api=vi.fn(async(_path:string,opt?:{method?:string})=>opt?.method==='PUT'?{...origin,revision:3,limit:'31',input_per_million:'0'}:origin)
-  render(<MinutesBudgetSettings api={api as unknown as LocalApi} meetings={[{id:'s',state:'ended',title:'合成会议'} as MeetingRecord]} meetingId="s"/>);expect(api).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByText('纪要预算与用量'));await screen.findByText(/未知不等于免费/);expect(screen.getByText(/不含额外复核或重试.*未知/)).toBeTruthy()
-  fireEvent.change(screen.getByLabelText('本场费用上限'),{target:{value:'31'}});fireEvent.change(screen.getByLabelText('每百万输入 token 费率'),{target:{value:'0'}});fireEvent.click(btn('只保存预算，不启动生成'))
-  await screen.findByText(/预算已保存/);expect(api).toHaveBeenCalledWith('/live/v2/meetings/s/minutes/budget',{method:'PUT',body:{expected_revision:2,currency:'CNY',limit:'31',input_per_million:'0',output_per_million:null}})
-  expect(api.mock.calls.every(([p])=>p.endsWith('/budget'))).toBe(true)
- })
- it('does not report a save after a stale/denied budget response; retains typed cap for manual review',async()=>{
-  const api=vi.fn(async(_path:string,opt?:{method?:string})=>{if(opt?.method==='PUT')throw new ApiError('预算已变更',409);return {revision:1,currency:'USD',model:'示例',limit:null,input_per_million:null,output_per_million:null,usage_cost:null,uncertain_hold:null,estimate:null,unpriced_calls:0}})
-  render(<MinutesBudgetSettings api={api as unknown as LocalApi} meetings={[{id:'s',state:'ended',title:'合成会议'} as MeetingRecord]} meetingId="s"/>);fireEvent.click(screen.getByText('纪要预算与用量'))
-  const cap=await screen.findByLabelText('本场费用上限');fireEvent.change(cap,{target:{value:'1e6'}});expect(btn('只保存预算，不启动生成')).toBeDisabled()
-  fireEvent.change(cap,{target:{value:'2.125'}});fireEvent.click(btn('只保存预算，不启动生成'));await screen.findByText(/未确认保存/);expect(cap).toHaveValue('2.125');expect(screen.queryByText(/预算已保存/)).toBeNull()
  })
  it('only opens the registered attachment chunk, purges it on blur, and refuses unavailable text on reopen',async()=>{
   let allowed=true

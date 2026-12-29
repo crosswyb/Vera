@@ -1561,16 +1561,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         self._end_attempt(db, m, "failed", "draft_changed")
                         self._save(db, m)
                         continue
-                    from live.minutes_budget import status as cost_status
-                    v2_segments = final_segments(self, db, m, include_disputed=True)
-                    cost = cost_status(db,m,self.provider_settings.current.model,v2_segments)
-                    if cost["paused_reason"]:
-                        self._end_attempt(db,m,"failed","budget_exhausted",{"category":"request","stage":"summarizing","code":"minutes_cost_paused","message":cost["paused_reason"]})
-                        self._save(db,m)
-                        continue
                     limit = self.capabilities.get("model_request_limit")
                     if isinstance(limit, int) and not isinstance(limit, bool):
                         from live.minutes_pipeline import batches, catalog, draft_estimate_stats
+                        v2_segments = final_segments(self, db, m, include_disputed=True)
                         if summary.get("minutes_mode") == "draft":
                             min_calls, _ = draft_estimate_stats(v2_segments)
                         else:

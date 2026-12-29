@@ -1,4 +1,4 @@
-"""Local per-meeting cost protection. Declared prices and provider usage are not invoices."""
+"""Local per-meeting usage accounting. Declared prices and provider usage are not invoices."""
 
 import contextvars
 import json
@@ -150,7 +150,7 @@ def estimate(segments, model, rate):
 def status(db, m, model, segments=(), *, estimate_stats=None):
     draft = m.get("summary", {}).get("minutes_mode") == "draft"
     p, mid = m["project_id"], m["id"]
-    (rev, curr, cap), rate = config(db, p, mid, identity(model))
+    (rev, curr, _), rate = config(db, p, mid, identity(model))
     metered, held, unpriced, n = totals(db, p, mid)
     if rate is None or None in rate:
         est = None
@@ -160,20 +160,11 @@ def status(db, m, model, segments=(), *, estimate_stats=None):
     else:
         segs = segments() if callable(segments) else segments
         est = estimate_from_stats(*segment_estimate_stats(segs, draft=draft), model, rate, draft=draft)
-    reason = None
-    if cap is not None:
-        if not rate or None in rate:
-            reason = "当前模型价目不完整，已暂停；请补充每百万输入和输出 token 的价格。"
-        elif unpriced:
-            reason = "早先请求仍有未定价用量；请先核对原模型价格，或明确取消上限。"
-        elif metered + held >= cap:
-            reason = "本场费用已达上限；未知用量仍占用预留额度。"
-        elif est is not None and not n and metered + held + est > cap:
-            reason = "本场初始扫描估价超过上限，尚未发送。"
+    # Retain the response shape for older readers. Historical caps are inert.
     return {
         "revision": rev,
         "currency": curr,
-        "limit": shown(cap),
+        "limit": None,
         "input_per_million": shown(rate[0]) if rate else None,
         "output_per_million": shown(rate[1]) if rate else None,
         "model": model.name,
@@ -182,7 +173,7 @@ def status(db, m, model, segments=(), *, estimate_stats=None):
         "unpriced_calls": unpriced,
         "attempts": n,
         "estimate": shown(est),
-        "paused_reason": reason,
+        "paused_reason": None,
         "cost_basis": "仅按你录入的价格与服务返回用量核算；不是供应商账单。未返回用量按预留上限占位。",
     }
 
@@ -211,9 +202,8 @@ def configure(db, m, model, body):
     )
     currency = body["currency"]
     require(currency in ("CNY", "USD"), "请选择币种", 400)
-    limit, ip, op = (
-        money(body[k]) for k in ("limit", "input_per_million", "output_per_million")
-    )
+    require(body["limit"] is None, "已取消纪要费用上限，请刷新应用。", 409)
+    ip, op = money(body["input_per_million"]), money(body["output_per_million"])
     require(
         currency == curr
         or not db.execute(
@@ -227,7 +217,7 @@ def configure(db, m, model, body):
         db.execute("DELETE FROM wb_minutes_price WHERE project=? AND mid=?", (p, mid))
     db.execute(
         "INSERT INTO wb_minutes_budget VALUES(?,?,?,?,?) ON CONFLICT(project,mid) DO UPDATE SET revision=excluded.revision,currency=excluded.currency,cap=excluded.cap",
-        (p, mid, rev + 1, currency, limit),
+        (p, mid, rev + 1, currency, None),
     )
     db.execute(
         "INSERT INTO wb_minutes_price VALUES(?,?,?,?,?) ON CONFLICT(project,mid,target) DO UPDATE SET input=excluded.input,output=excluded.output",
@@ -287,15 +277,8 @@ class Meter:
             )
             actual = self.wb.provider_settings.current.model
             require(identity(model) == identity(actual), "模型已改变，请重新授权", 409)
-            (_rev, _currency, cap), rate = config(db, p, mid, identity(model))
+            _, rate = config(db, p, mid, identity(model))
             value = amount(bound_in, bound_out, rate)
-            used, held, unknown, _ = totals(db, p, mid)
-            if cap is not None and (
-                value is None or unknown or used + held + value > cap
-            ):
-                raise BudgetPause(
-                    "本次请求的预留费用超过本场剩余额度或价格未知，已暂停；未发送本次请求，已完成的片段保留。"
-                )
             rid = uuid4().hex
             db.execute(
                 "INSERT INTO wb_minutes_charge VALUES(?,?,?,?,?,?,?,?,?,?,?)",

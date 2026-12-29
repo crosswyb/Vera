@@ -572,13 +572,17 @@ class VaultService:
         )
         return v
 
-    def list(self, principal):
+    def list(self, principal, mid=None):
         with self.store.read_transaction(fenced=True) as db:
             self.owner(db, principal)
-            return {
-                "vaults": [public(v) for v in scoped(db, GRANT, principal)],
-                "templates": options(),
-            }
+            vaults = [public(v) for v in scoped(db, GRANT, principal)]
+            if mid is not None:
+                self.wb._meeting(db, principal, mid)
+                excluded = {r["vault_id"] for r in scoped(db, EXCLUDE, principal, meeting_id=mid)
+                            if r["excluded"]}
+                for vault in vaults:
+                    vault["excluded"] = vault["id"] in excluded
+            return {"vaults": vaults, "templates": options()}
 
     def select(self, principal, root, *, reconnect=None):
         result = self._select(principal, root, reconnect)
@@ -811,6 +815,7 @@ class VaultService:
             "auto",
             "document_auto",
             "document_transcript",
+            "independent_transcript",
             "paused",
             "shared",
             "outputs",
@@ -884,7 +889,16 @@ class VaultService:
                         "请先为本机私人库启用纪要正文。", 403)
                 if v.get("document_auto") or v.get("document_transcript"):
                     v.update(document_auto=False, document_transcript=False)
-            if "transcript" not in v["outputs"]:
+            if "independent_transcript" in value:
+                require(not v["document_transcript"] or "transcript" in v["outputs"],
+                        "请单独授权完整转写。", 403)
+                manual = value["independent_transcript"]
+                require(type(manual) is bool, "开关格式无效", 400)
+                require(not manual or "transcript" in v["outputs"], "请单独授权完整转写。", 403)
+                v["independent_transcript"] = manual
+                if not manual and not v["document_transcript"]:
+                    v["outputs"] = [k for k in v["outputs"] if k != "transcript"]
+            elif "transcript" not in v["outputs"]:
                 require(not value.get("document_transcript"), "请单独授权完整转写。", 403)
                 if v.get("document_transcript"):
                     v["document_transcript"] = False
@@ -957,6 +971,7 @@ class VaultService:
                 "auto",
                 "document_auto",
                 "document_transcript",
+                "independent_transcript",
                 "outputs",
                 "quotes",
                 "folder",
@@ -977,9 +992,12 @@ class VaultService:
                 )
                 # Adding a transcript to the new document flow cannot enlarge
                 # a pre-existing automatic grant for verified minutes.
-                if {"document_auto", "document_transcript"} & value.keys():
+                if {"document_auto", "document_transcript", "independent_transcript"} & value.keys():
                     allowed = old.get("auto_outputs", old["outputs"]) if old["auto"] else ()
-                    v["auto_outputs"] = [k for k in v["outputs"] if k in allowed]
+                    v["auto_outputs"] = [
+                        k for k in v["outputs"] if k in allowed and
+                        (k != "transcript" or (old["independent_transcript"] and v["independent_transcript"]))
+                    ]
                 elif changed & {"auto", "outputs"}:
                     v["auto_outputs"] = [k for k in v["outputs"]
                                          if k != "transcript" or not v.get("document_transcript")
@@ -1192,7 +1210,7 @@ class VaultService:
         self._artifact_suppression_cache.clear()
         self.shares.forget(vid)
         self.index_monitor.refresh_registrations()
-        return {"excluded": value}
+        return {"excluded": value, "vault": public(v)}
 
     def _scope(self, db, principal, mid, vid, kind, automatic, *, document=False):
         m = self.wb._meeting(db, principal, mid)
@@ -1368,7 +1386,7 @@ class VaultService:
 
     def export_request(self, p, mid, value):
         require(isinstance(value, dict), "操作参数无效", 400)
-        req = {k: v for k, v in value.items() if k != "receipt"}
+        req = {k: v for k, v in value.items() if k not in ("receipt", "expected_epoch")}
         vid = req.get("vault_id")
         mode = req.get("mode")
         if mode == "preview":
@@ -1378,6 +1396,9 @@ class VaultService:
             with self.store.transaction() as db:
                 grant = self.grant(db, p, vid)
                 require(grant["epoch"] == result["_epoch"], "预览期间授权已改变。", 409)
+                if "expected_epoch" in value:
+                    require(type(value["expected_epoch"]) is int and value["expected_epoch"] == grant["epoch"],
+                            "笔记库设置已改变，请刷新后重试。", 409)
                 if "draft_revision" in req:
                     self._scope(db, p, mid, vid, "minutes", False, document=True)
                     current = self._current(p, mid, "minutes", "draft", grant)
@@ -1415,6 +1436,9 @@ class VaultService:
         )
         with self.store.read_transaction(fenced=True) as db:
             grant = self.grant(db, p, vid)
+            if "expected_epoch" in value:
+                require(type(value["expected_epoch"]) is int and value["expected_epoch"] == grant["epoch"],
+                        "笔记库设置已改变，请刷新后重试。", 409)
             prev = self.store._get(db, PREVIEW, value["receipt"])
             require(
                 (

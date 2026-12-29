@@ -298,14 +298,14 @@ class QueryPlanAndParityTests(unittest.TestCase):
                 json={
                     "expected_revision": body["revision"],
                     "currency": "CNY",
-                    "limit": "5",
+                    "limit": None,
                     "input_per_million": "2",
                     "output_per_million": None,
                 },
             )
             self.assertEqual(r_put.status_code, 200)
             self.assertIsNone(r_put.get_json()["estimate"])
-            self.assertIn("价目", r_put.get_json()["paused_reason"])
+            self.assertIsNone(r_put.get_json()["paused_reason"])
 
         # Configure complete rate: response must be 100% byte-identical to uncached reference status()
         cur = r_put.get_json()
@@ -315,7 +315,7 @@ class QueryPlanAndParityTests(unittest.TestCase):
             json={
                 "expected_revision": cur["revision"],
                 "currency": "CNY",
-                "limit": "5",
+                "limit": None,
                 "input_per_million": "2.5",
                 "output_per_million": "7.5",
             },

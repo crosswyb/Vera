@@ -57,6 +57,7 @@ def serve_document(root: Path, requests, reply):
             ("GET", f"{base}/exports"),
             ("POST", f"{base}/exports"),
             ("GET", "/live/v2/vaults"),
+            ("GET", f"/live/v2/vaults?meeting_id={mid}"),
         }
         reply({"mid": mid, "boot": wb.boot_id})
         for request in requests:
@@ -71,6 +72,7 @@ def serve_document(root: Path, requests, reply):
                 if response.status_code == 200:
                     vid = response.json["vault"]["id"]
                     allowed.add(("PUT", f"/live/v2/vaults/{vid}"))
+                    allowed.add(("PUT", f"{base}/vaults/{vid}/exclude"))
             elif action == "markdown":
                 files = {"vault": markdown(vault, "*.md"),
                          "meeting": markdown(meetings, "03-会议纪要-正文*.md")}

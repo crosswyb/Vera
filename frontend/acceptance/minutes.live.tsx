@@ -8,10 +8,9 @@ import {dirname,resolve} from 'node:path'
 import {createInterface} from 'node:readline'
 import {fileURLToPath} from 'node:url'
 import type {VaultApi,Vault} from '../src/lib/vaultTypes'
+import { VaultMeetingTools } from '../src/components/meeting/VaultMeetingTools'
 import {VaultKnowledge} from '../src/components/meeting/VaultKnowledge'
 import {VaultRelations} from '../src/components/meeting/VaultRelations'
-import {MinutesBudgetSettings} from '../src/components/meeting/MinutesBudget'
-import type {MeetingRecord} from '../src/lib/types'
 import {MinutesWorkspace} from '../src/components/meeting/MinutesWorkspace'
 import type {LocalApi} from '../src/components/meeting/LocalMeetingMaterials'
 import {ApiError, type ApiRequestOptions} from '../src/lib/api'
@@ -98,7 +97,7 @@ it('real React controls → real Flask routes → synthetic SQLite/vault, no ext
   } finally {cleanup();await close()}
 })
 
-it('starts at the full minutes work area, inspects and revokes a registered local fragment, saves budget without a model request',async()=>{
+it('starts at the full minutes work area, inspects and revokes a registered local fragment, never requests a budget or starts generation',async()=>{
  const {api,rpc,next,close}=fixture(['--core'])
  try{
   const {mid}=await next();const paths:string[]=[]
@@ -113,14 +112,7 @@ it('starts at the full minutes work area, inspects and revokes a registered loca
   await rpc({fixture:'revoke'})
   await waitFor(()=>expect(screen.queryByText('只供阅读器查看的合成附件片段')).toBeNull(),{timeout:3500})
   fireEvent.click(button('查看已登记的本机附件位置'));await screen.findByText(/没有沿用旧文/)
-  cleanup()
-  const meeting = { id: mid, title: '合成预算演练', created_at: 1, state: 'ended' } as MeetingRecord
-  render(<MinutesBudgetSettings api={tracked} meetings={[meeting]} meetingId={mid} focus />)
-  const cap=await screen.findByLabelText('本场费用上限')
-  fireEvent.change(cap,{target:{value:'4.5'}});fireEvent.change(screen.getByLabelText('每百万输入 token 费率'),{target:{value:'0'}})
-  fireEvent.click(button('只保存预算，不启动生成'));await screen.findByText(/预算已保存/)
-  const receipt=await rpc({path:'/live/v2/meetings/'+mid+'/minutes/budget'})
-  expect(Number(receipt.limit)).toBe(4.5);expect(Number(receipt.input_per_million)).toBe(0);expect(receipt.output_per_million).toBeNull();expect(receipt.paused_reason).toMatch(/价目不完整/);expect(paths.some(p=>p.includes('/runs'))).toBe(false)
+  expect(paths.some(path => path.endsWith('/budget') || path.endsWith('/runs'))).toBe(false)
  }finally{cleanup();await close()}
 })
 
@@ -276,6 +268,34 @@ it('keeps a single document series from private vault connection through a manua
     expect((await localCopy()).content).toEqual(local.content)
     expect(await files()).toEqual({ meeting: manual.meeting, vault: finalVault })
     expect(exports).toHaveLength(4)
+
+    cleanup()
+    const current = (await rpc({ path: '/live/v2/vaults' })).vaults[0]
+    const selection = { path: '/live/v2/vaults/' + current.id, method: 'PUT' }
+    await rpc({ ...selection, body: {
+      expected_epoch: current.epoch, independent_transcript: true, outputs: ['minutes', 'transcript'],
+      ack_local_visibility: true,
+    } })
+    await rpc({ path: base + '/vaults/' + current.id + '/exclude', method: 'PUT', body: { excluded: true } })
+    await interact(() => { render(<VaultMeetingTools api={tracked} meetingId={mid} />) })
+    expect(button('存入 Obsidian')).toBeDisabled()
+    fireEvent.click(screen.getByText('同步设置'))
+    await click('解除本场排除')
+    await click('存入 Obsidian')
+    expect(screen.getByText(/已写入本机库/)).toBeVisible()
+    const one = await files()
+    const entries = Object.entries(one.vault).filter(([key]) => !(key in finalVault))
+    expect(entries).toHaveLength(1)
+    expect(entries[0][1]).toContain('周五提交报告')
+    expect(entries[0][1]).not.toContain('下周一提交报告')
+    await click('存入 Obsidian')
+    expect(screen.getByText(/无需重复写入/)).toBeVisible()
+    expect(await files()).toEqual(one)
+    expect(exports.slice(4)).toMatchObject([
+      { mode: 'preview', kinds: ['transcript'] },
+      { mode: 'publish', kinds: ['transcript'], receipt: expect.any(String) },
+      { mode: 'preview', kinds: ['transcript'] },
+    ])
   } finally {
     cleanup()
     vi.useRealTimers()

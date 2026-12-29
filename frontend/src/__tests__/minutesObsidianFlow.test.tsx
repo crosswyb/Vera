@@ -245,7 +245,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
 
   it('publishes only after receipt-bound preview, excludes private notes by default and surfaces partial failure', async () => {
     const api = vi.fn(async (path: string, o?: { body?: { mode?: string } }) =>
-      path === '/live/v2/vaults'
+      path.startsWith('/live/v2/vaults?meeting_id=')
         ? index
         : o?.body?.mode === 'preview'
           ? { items: [{ kind: 'personal', state: 'preview', content: '# 合成预览', path: '试点.md' }], receipt: 'frozen' }
@@ -253,6 +253,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     )
     render(<VaultMeetingTools api={api as VaultApi} meetingId="s" />)
     await screen.findByLabelText('目标笔记库')
+    fireEvent.click(screen.getByText('选择其他内容'))
     expect(screen.getByLabelText('我写的手记')).not.toBeChecked()
     expect(screen.queryByRole('button', { name: '写入本机库' })).toBeNull()
     expect(screen.queryByLabelText('完整会议纪要')).toBeNull()
@@ -263,8 +264,8 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     fireEvent.click(button('写入本机库'))
     await screen.findByText(/部分文件未写入/)
     expect(api).toHaveBeenCalledWith('/live/v2/meetings/s/exports', {
-      method: 'POST',
-      body: { vault_id: 'v-fake', mode: 'publish', kinds: ['personal'], receipt: 'frozen' },
+      method: 'POST', signal: expect.any(AbortSignal),
+      body: { vault_id: 'v-fake', expected_epoch: 3, mode: 'publish', kinds: ['personal'], receipt: 'frozen' },
     })
   })
 
@@ -302,7 +303,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
 
   it('requires separate audio opt-in, shows track receipt and never offers playback or Markdown for audio', async () => {
     const api = vi.fn(async (path: string) =>
-      path === '/live/v2/vaults'
+      path.startsWith('/live/v2/vaults?meeting_id=')
         ? { ...index, vaults: [{ ...v, outputs: ['audio'] }] }
         : {
             items: [
@@ -322,6 +323,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
           },
     )
     render(<VaultMeetingTools api={api as VaultApi} meetingId="synthetic" />)
+    fireEvent.click(await screen.findByText('选择其他内容'))
     const choice = await screen.findByRole('checkbox', { name: '录音' })
     expect(choice).not.toBeChecked()
     expect(button('预览内容与目标')).toBeDisabled()

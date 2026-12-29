@@ -13,7 +13,6 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
-import { LazyDetails } from '../common/LazyDetails'
 import { SummaryAction } from './SummaryAction'
 import { VaultMeetingTools } from './VaultMeetingTools'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
@@ -149,11 +148,13 @@ function resolveArchiveError(
 }
 
 export interface MeetingFilesPaneProps {
+  hasTranscript?: boolean
   namedReading?: React.ReactNode
   localApi?: LocalApi
   meeting: MeetingRecord
   capabilities?: CapabilitiesInfo
   onOpenPermissions?: () => void
+  onOpenObsidianSettings?: () => void
   onOpenSettings?: () => void
   isOwner: boolean
   nativeAvailable: boolean
@@ -183,11 +184,13 @@ const EMPTY_RECORDINGS: RecordingInfo[] = []
 
 export const MeetingFilesPane = memo(function MeetingFilesPane({
   namedReading,
+  hasTranscript,
   localApi,
   meeting,
   capabilities,
   onOpenPermissions,
   onOpenSettings,
+  onOpenObsidianSettings,
   isOwner,
   nativeAvailable,
   previewKind,
@@ -611,11 +614,8 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
       )}
 
       {isOwner && localApi && meetingEnded && meeting.mode !== 'demo' && nativeAvailable && capabilities?.minutes_v2 && (
-        <LazyDetails key={`vault:${meeting.id}`} className="border-t border-[var(--line)] pt-3"
-          summary="Obsidian 写入记录与关联资料"
-          summaryClassName="cursor-pointer text-[13px] text-[var(--body-ink)] mb-3">
-          {() => <VaultMeetingTools api={localApi} meetingId={meeting.id} />}
-        </LazyDetails>
+        <VaultMeetingTools api={localApi} meetingId={meeting.id} onSettings={onOpenObsidianSettings}
+          hasTranscript={hasTranscript} hasNamedReading={!!namedReading} />
       )}
 
       {/* Inline File Preview */}

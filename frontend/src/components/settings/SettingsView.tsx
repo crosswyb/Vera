@@ -1,6 +1,5 @@
 import {SpeakerCleanup} from '../meeting/SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
-import { MinutesBudgetSettings } from '../meeting/MinutesBudget'
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
@@ -17,7 +16,6 @@ import { postNative } from '../../lib/nativeBridge'
 import type {
   DensityPreference,
   LayoutPreference,
-  MeetingRecord,
   NativeState,
   ServiceSettingsResponse,
   SettingsTabKey,
@@ -33,10 +31,7 @@ export interface SettingsViewProps {
   speakerLocalAvailable?: boolean
   speakerLocalEnabled?: boolean
   minutesV2Enabled?: boolean
-  minutesMeetings?: MeetingRecord[]
-  minutesMeetingId?: string
   minutesAuthGeneration?: number
-  focusBudget?: boolean
   onSpeakerLocalSettingsChanged?: () => void
   activeTab: SettingsTabKey
   isOwner: boolean
@@ -326,10 +321,6 @@ export function SettingsView(props: SettingsViewProps) {
           />
         )}
 
-        {effectiveTab === 'ai' && isOwner && props.minutesV2Enabled && props.minutesMeetings && (
-          <MinutesBudgetSettings api={api} meetings={props.minutesMeetings} meetingId={props.minutesMeetingId}
-            focus={props.focusBudget} key={props.minutesAuthGeneration} />
-        )}
         {effectiveTab === 'ai' && (
           <AiSettingsTab
             api={api}

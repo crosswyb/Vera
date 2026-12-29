@@ -1,9 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { VaultSettings } from '../components/settings/VaultSettings'
-import { MinutesBudgetSettings } from '../components/meeting/MinutesBudget'
 import { VaultMeetingTools } from '../components/meeting/VaultMeetingTools'
-import type { MeetingRecord } from '../lib/types'
 import type { Vault, VaultApi } from '../lib/vaultTypes'
 
 const v: Vault = {
@@ -102,7 +100,7 @@ it('distinguishes saved minutes by the verified current ID, never by order, a di
       { vault_id: 'other', state: 'current', id: 'legacy' },
       { vault_id: v.id, state: 'current', id: 'current' },
     ]
-    const api = vi.fn(async (path: string) => path === '/live/v2/vaults' ? { vaults: [v] } : { items, documents })
+    const api = vi.fn(async (path: string) => path.startsWith('/live/v2/vaults?meeting_id=') ? { vaults: [v] } : { items, documents })
     await act(async () => { render(<VaultMeetingTools api={api as VaultApi} meetingId="one" />) })
     const read = () => fireEvent.click(screen.getByRole('button', { name: '查看本场同步记录' }))
     await act(async () => { read() })
@@ -119,52 +117,87 @@ it('distinguishes saved minutes by the verified current ID, never by order, a di
   }
 })
 
-it('links a budget error only to the invalid field and clears it as soon as the amount is valid', async () => {
+const transcript = { ...v, outputs: ['transcript', 'note', 'audio'], independent_transcript: true }
+const preview = { complete: true, receipt: 'sealed', items: [{ kind: 'transcript', path: '示例.md', state: 'preview' }] }
+const storeTranscript = () => fireEvent.click(screen.getByRole('button', { name: '存入 Obsidian' }))
+
+it('writes only the transcript to the displayed folder once, even with another choice checked', async () => {
   vi.useFakeTimers()
   try {
-    const api = vi.fn().mockResolvedValue({ revision: 1, currency: 'CNY', limit: '6', unpriced_calls: 0 })
-    const meetings: MeetingRecord[] = [{ id: 'one', title: '合成讨论', state: 'ended' }]
-    await act(async () => {
-      render(<MinutesBudgetSettings api={api as VaultApi} meetings={meetings} meetingId="one" focus />)
-    })
-    const limit = screen.getByLabelText('本场费用上限')
-    const saveBudget = screen.getByRole('button', { name: '只保存预算，不启动生成' })
-    fireEvent.change(limit, { target: { value: '-5' } })
-    expect(limit).toBeInvalid()
-    expect(limit).toHaveAccessibleDescription(/非负数/)
-    expect(screen.getByLabelText('每百万输入 token 费率')).toBeValid()
-    expect(saveBudget).toBeDisabled()
-
-    fireEvent.change(limit, { target: { value: '2.5' } })
-    expect(limit).toBeValid()
-    expect(screen.queryByRole('alert')).toBeNull()
-    expect(saveBudget).toBeEnabled()
-    expect(api).toHaveBeenCalledTimes(1)
-  } finally {
-    vi.useRealTimers()
-  }
+    const api = vi.fn().mockResolvedValueOnce({ vaults: [{ ...transcript, folders: { transcript: '原话' } }] })
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ complete: true, items: [{ ...preview.items[0], state: 'written', id: 'one' }] })
+    await act(async () => { render(<VaultMeetingTools api={api} meetingId="one" />) })
+    expect(screen.getByText('合成笔记库 / 原话')).toBeVisible()
+    fireEvent.click(screen.getByText('选择其他内容'))
+    toggle('我写的手记')
+    await act(async () => { storeTranscript(); storeTranscript() })
+    const target = { vault_id: v.id, expected_epoch: v.epoch, kinds: ['transcript'] }
+    expect(api.mock.calls.slice(1)).toEqual([
+      ['/live/v2/meetings/one/exports', { method: 'POST', signal: expect.any(AbortSignal), body: { ...target, mode: 'preview' } }],
+      ['/live/v2/meetings/one/exports', { method: 'POST', signal: expect.any(AbortSignal), body: { ...target, mode: 'publish', receipt: 'sealed' } }],
+    ])
+    expect(screen.getByText(/已写入本机库/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '用 Obsidian 打开这份文件' })).toBeVisible()
+  } finally { vi.useRealTimers() }
 })
 
-it('only reads a budget after expansion, and ignores the previous meeting when its request resolves late', async () => {
+it.each(['meeting', 'vault', 'revoked'])('does not publish after a late preview across %s changes', async change => {
   vi.useFakeTimers()
   try {
-    let resolveOld!: (value: unknown) => void
-    const older = new Promise(resolve => { resolveOld = resolve })
-    const response = { revision: 1, currency: 'CNY', model: '示例模型', limit: '6', unpriced_calls: 0 }
-    const api = vi.fn(async (path: string) => path.includes('/one/') ? older : response)
-    const meetings = [
-      { id: 'one', title: '合成一', state: 'ended' }, { id: 'two', title: '合成二', state: 'ended' },
-      { id: 'active', title: '进行中', state: 'active' }, { id: 'demo', title: '演示', state: 'ended', mode: 'demo' },
-    ] as MeetingRecord[]
-    render(<MinutesBudgetSettings api={api as VaultApi} meetings={meetings} meetingId="one" />)
-    expect(api).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByText('纪要预算与用量'))
-    expect(screen.queryByRole('option', { name: /进行中|演示/ })).toBeNull()
-    await act(async () => { fireEvent.change(screen.getByRole('combobox'), { target: { value: 'two' } }) })
-    await act(async () => { resolveOld({ ...response, limit: '88' }) })
-    expect(screen.getByLabelText('本场费用上限')).toHaveValue('6')
-    expect(api.mock.calls.map(([path]) => path)).toEqual([
-      '/live/v2/meetings/one/minutes/budget', '/live/v2/meetings/two/minutes/budget',
-    ])
+    let finish!: (result: unknown) => void
+    const pending = new Promise(resolve => { finish = resolve })
+    const api = vi.fn(async (path: string) => path.endsWith('/exports') ? pending :
+      { vaults: [transcript, { ...transcript, id: 'second' }] })
+    const ui = (id: string) => <VaultMeetingTools api={api as VaultApi} meetingId={id} />
+    const view = render(ui('one'))
+    await act(async () => {})
+    storeTranscript()
+    await act(async () => {
+      if (change === 'meeting') view.rerender(ui('two'))
+      if (change === 'vault') fireEvent.change(screen.getByLabelText('目标笔记库'), { target: { value: 'second' } })
+      if (change === 'revoked') window.dispatchEvent(new Event('vera-vaults-changed'))
+    })
+    await act(async () => { finish(preview) })
+    expect(api.mock.calls.filter(([path]) => path.endsWith('/exports'))).toHaveLength(1)
+    expect(screen.queryByText(/示例.md/)).toBeNull()
+  } finally { vi.useRealTimers() }
+})
+
+it.each(['shared', 'sync_location', 'edited', 'unchanged', 'missing_receipt', 'blocked'])(
+  'never silently publishes a %s preview', async scenario => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValueOnce({ vaults: [{ ...transcript, [scenario]: true }] })
+        .mockResolvedValueOnce({ ...preview, receipt: scenario === 'missing_receipt' ? undefined : preview.receipt,
+          items: [{ ...preview.items[0], edited: scenario === 'edited',
+            state: ['unchanged', 'blocked'].includes(scenario) ? scenario : 'preview' }] })
+      await act(async () => { render(<VaultMeetingTools api={api} meetingId="one" />) })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /存入 Obsidian|预览后写入/ })) })
+      expect(api).toHaveBeenCalledTimes(2)
+      expect(!!screen.queryByRole('button', { name: /写入本机库|保留原文件并另存新版/ })).toBe(
+        ['shared', 'sync_location', 'edited'].includes(scenario))
+    } finally { vi.useRealTimers() }
+  },
+)
+
+it('keeps paired-only transcription separate until manual access is explicitly saved', async () => {
+  vi.useFakeTimers()
+  try {
+    const paired = { ...transcript, document_transcript: true, independent_transcript: false, outputs: ['minutes', 'transcript'] }
+    const api = vi.fn().mockResolvedValue({ vaults: [paired] })
+    const ui = render(<VaultMeetingTools api={api} meetingId="one" />)
+    await act(async () => {})
+    expect(screen.queryByRole('button', { name: '存入 Obsidian' })).toBeNull()
+    ui.unmount()
+    await act(async () => { render(<VaultSettings api={api} />) })
+    toggle('允许单独存入完整转写')
+    expect(save()).toBeDisabled()
+    fireEvent.click(ack())
+    api.mockResolvedValueOnce({ vault: { ...paired, epoch: 2, independent_transcript: true } })
+    await act(async () => { fireEvent.click(save()) })
+    expect(api.mock.calls.find(([, opts]) => opts?.method === 'PUT')?.[1].body).toMatchObject({
+      document_transcript: true, independent_transcript: true, ack_local_visibility: true,
+    })
   } finally { vi.useRealTimers() }
 })

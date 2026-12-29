@@ -11,6 +11,7 @@ export interface Vault {
   epoch: number
   enabled: boolean
   paused?: boolean
+  excluded?: boolean
   shared: boolean
   sync_location?: boolean
   auto: boolean
@@ -30,6 +31,12 @@ export interface Vault {
   saved_templates?: { id: string; name: string }[]
   template_layout?: VaultLayout
 }
+// Older grants predate the separate attachment switch.
+export function allowsStandaloneTranscript(vault: Vault) {
+  return vault.outputs.includes('transcript') &&
+    (vault.independent_transcript ?? !vault.document_transcript)
+}
+
 export type VaultDocumentState =
   | 'not_saved' | 'current' | 'outdated' | 'edited' | 'missing'
   | 'pending' | 'excluded' | 'stale' | 'blocked'

@@ -281,7 +281,7 @@ describe('50WH R5 Frontend Virtualization, Lazy Disclosure & Theme Fast Paths', 
 
     // 2. VaultMeetingTools with 1,500 export history rows
     const toolsApi = vi.fn(async (path: string) => {
-      if (path === '/live/v2/vaults') return { vaults: [vault] }
+      if (path.startsWith('/live/v2/vaults?meeting_id=')) return { vaults: [vault] }
       if (path.endsWith('/exports')) {
         return {
           items: Array.from({ length: 1500 }, (_, i) => ({
@@ -674,7 +674,7 @@ describe('50WH R5 Frontend Virtualization, Lazy Disclosure & Theme Fast Paths', 
       },
     })
     const toolsApi = vi.fn(async (path: string) => {
-      if (path === '/live/v2/vaults') return { vaults: [vault] }
+      if (path.startsWith('/live/v2/vaults?meeting_id=')) return { vaults: [vault] }
       if (path.endsWith('/exports')) return { items: exportItems }
       return {}
     })

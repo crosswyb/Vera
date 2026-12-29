@@ -88,7 +88,7 @@ def register_obsidian(app, wb, project_minutes):
 
     @api.get("/vaults")
     def list_vaults():
-        return jsonify(service.list(g.member))
+        return jsonify(service.list(g.member, request.args.get("meeting_id")))
 
     @api.post("/vaults/native-select")
     def select():
@@ -134,7 +134,7 @@ def register_obsidian(app, wb, project_minutes):
     def publish(mid):
         return jsonify(
             service.export_request(
-                g.member, mid, data(["vault_id", "mode"], ["kinds", "receipt", "draft_revision"])
+                g.member, mid, data(["vault_id", "mode"], ["kinds", "receipt", "draft_revision", "expected_epoch"])
             )
         )
 
