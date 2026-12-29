@@ -656,7 +656,7 @@ function MinutesSession({
       <button type="button" aria-label="更多" className="mac-btn-secondary !h-8 !px-2"><MoreHorizontal size={18} /></button>
     </GlassDropdownMenuTrigger>
     <GlassDropdownMenuContent align="end" sideOffset={6}
-      className="border border-[var(--border)] bg-[var(--raised)] shadow-[0_8px_24px_rgba(15,23,42,0.15)]">
+      className="border border-[var(--border)] bg-[var(--raised)] !text-[var(--text)] shadow-[0_8px_24px_rgba(15,23,42,0.15)]">
       {!readOnly && !hasUnknown && <GlassDropdownMenuItem disabled={busy || checking || submitting}
         onSelect={() => ask('draft')}>重新生成…</GlassDropdownMenuItem>}
       {canReview ? <GlassDropdownMenuItem onSelect={() => setPanel('review')}>查看核对结果</GlassDropdownMenuItem>

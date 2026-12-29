@@ -1384,7 +1384,7 @@ function MemoryFeedbackDialogInner({
             <SheetHeader
               icon={<SlidersHorizontal className="w-5 h-5" strokeWidth={1.75} />}
               title="反馈写法"
-              description="反馈仅保留在本机，收到多次同类反馈后可在「设置 → 输出样式」确认生效。"
+              description="反馈只保存在本机。多次反馈同一偏好后，可到「设置 → 记忆 → 写作偏好与习惯」确认。"
               onClose={() => onOpenChange(false)}
             />
             <div className="space-y-1.5">

@@ -181,7 +181,7 @@ function MeetingVaultScope({api,meetingId}:{api:VaultApi;meetingId:string}){
   }, [])
   const prepared=!!receipt&&items?.some(i=>i.state==='preview')
   return <section aria-label="同步本场会议" className="space-y-3 text-sm"><p>纪要请从正文页存入。此处可单独写入其他内容，写入本机不代表第三方已同步。</p>
-    {!vaults.some(v=>!v.paused)?<p>尚无可用的笔记库。请先到「设置 → 输出样式 → Obsidian 笔记库」连接并授权。</p>:<>
+    {!vaults.some(v=>!v.paused)?<p>暂无可用的笔记库。请到「设置 → Obsidian」连接或恢复使用。</p>:<>
       <label>目标笔记库 <select className={input} value={vid} onChange={e=>choose(vaults.find(x=>x.id===e.target.value))}>{vaults.filter(v=>!v.paused).map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>
       {vault&&!vault.enabled&&<p>本库未授权写入；如已单独授权，可匹配页面或检索。</p>}{vault?.enabled&&eligible(vault).length>0&&<><fieldset className="flex flex-wrap gap-3"><legend>本场输出内容</legend>{eligible(vault).map(k=><label key={k}><input type="checkbox" checked={kinds.includes(k)} onChange={()=>{++seq.current;setBusy(false);setItems(null);setReceipt('');setKinds(toggle(kinds,k))}}/> {outputNames[k]}</label>)}</fieldset>
       <button className={btn} disabled={!kinds.length||busy} onClick={()=>void exportFiles('preview')}>预览内容与目标</button> {prepared&&<button className={btn} disabled={busy} onClick={()=>void exportFiles('publish')}>写入本机库</button>}</>}
