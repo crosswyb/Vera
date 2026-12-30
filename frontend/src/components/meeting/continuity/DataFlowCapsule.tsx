@@ -207,6 +207,14 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   const searchLabel = isSearchActive ? '搜索开启' : '搜索关闭'
 
   let fullSummary = `${audioLabel} · ${textLabel} · ${searchLabel}`
+  let mediumSummary =
+    isCloudAudioActive && isTextModelActive
+      ? '云端音频 · 外部文字'
+      : isCloudAudioActive
+        ? '云端音频 · 仅转写'
+        : isTextModelActive
+          ? '本机音频 · 外部文字'
+          : '仅本机处理'
   let compactSummary = isCloudAudioActive
     ? '含云音频'
     : isTextModelActive
@@ -219,6 +227,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   if (effectiveState === 'stopping_external') {
     fullSummary = '正在停止外部处理 · 已阻断新发送'
+    mediumSummary = '正在停止外部处理'
     compactSummary = '停止外发中'
     actionLabel = '停止中…'
     actionDisabled = true
@@ -229,12 +238,14 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
       nativeSwitch?.fallbackProvider === 'local_asr_unavailable'
         ? '已切到仅本机 · 云转写已停，本机转写暂不可用'
         : `已切到仅本机 · ${fallbackEngineLabel}`
+    mediumSummary = '已切到仅本机'
     compactSummary = '已切仅本机'
     actionLabel = '恢复对外处理'
     dotColor = 'bg-[var(--success)]'
     capsuleBorder = 'border-[var(--success-line)]'
   } else if (effectiveState === 'pending_verification') {
     fullSummary = '停止状态待核实 · 新发送已关闭'
+    mediumSummary = '停止状态待核实'
     compactSummary = '状态待核实'
     actionLabel = '重新核实'
     dotColor = 'bg-[var(--warning)]'
@@ -307,12 +318,16 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           type="button"
           aria-expanded={popoverOpen}
           aria-label="查看本场数据流向与分通道状态"
+          title={fullSummary}
           onClick={() => setPopoverOpen((v) => !v)}
           className="relative z-10 inline-flex items-center gap-1.5 xl:gap-2 h-8 px-1 rounded-full text-[12.5px] font-medium text-[var(--text)] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] min-w-0 shrink-0"
         >
           <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0`} aria-hidden="true" />
-          <span className="hidden xl:inline truncate max-w-[270px] min-[1400px]:max-w-[330px]">
+          <span className="hidden 2xl:inline truncate max-w-[260px]">
             {fullSummary}
+          </span>
+          <span className="hidden xl:inline 2xl:hidden whitespace-nowrap">
+            {mediumSummary}
           </span>
           <span className="xl:hidden whitespace-nowrap">{compactSummary}</span>
           <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />

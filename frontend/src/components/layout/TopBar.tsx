@@ -309,9 +309,9 @@ export const TopBar = React.memo(function TopBar({
   }
 
   return (
-    <header className="vera-topbar-wash h-[56px] px-3 xl:px-4 border-b border-[var(--line)] flex items-center justify-between gap-2.5 shrink-0 z-30 relative select-none">
+    <header className="vera-topbar-wash h-[56px] min-w-0 w-full px-3 xl:px-4 border-b border-[var(--line)] flex items-center justify-between gap-2.5 shrink-0 z-30 relative select-none">
       {/* Leading context: Back navigation + permanent DataFlowCapsule (never shrunk/hidden on narrow windows) */}
-      <div className="flex items-center gap-2.5 shrink-0">
+      <div className="flex items-center gap-2.5 min-w-0 shrink-0">
         {route === 'meeting' ? (
           <button
             id="back-library"

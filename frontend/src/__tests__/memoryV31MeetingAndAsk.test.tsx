@@ -1335,11 +1335,15 @@ describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_share
     const container = document.getElementById('topbar-search-container') as HTMLElement
     const capsule = document.getElementById('data-flow-capsule') as HTMLElement
     const stopBtn = document.getElementById('flow-action-btn') as HTMLButtonElement
+    const infoBtn = document.getElementById('flow-info-btn') as HTMLButtonElement
 
     expect(inputBefore).not.toBeNull()
     expect(trigger).not.toBeNull()
     expect(capsule).not.toBeNull()
     expect(stopBtn).not.toBeNull()
+    expect(infoBtn).not.toBeNull()
+    expect(infoBtn.getAttribute('title')).toContain('文字用')
+    expect(infoBtn.textContent).toContain('本机音频 · 外部文字')
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
     expect(container.getAttribute('data-compact-open')).toBe('false')
 
