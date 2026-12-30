@@ -9,7 +9,7 @@ import type { QuestionResultPayload, QuestionRecord, TranscriptReference } from 
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { findScrollableAncestor } from '../../lib/scrollAncestor'
 
-import { issue, loaded, questionPresentation, type Kind, type EvidenceContext } from './questionPresentation'
+import { evidenceScope, issue, loaded, questionPresentation, type Kind, type EvidenceContext } from './questionPresentation'
 export { evidenceScope, type EvidenceContext } from './questionPresentation'
 
 type Group = Kind | 'sources'
@@ -244,15 +244,26 @@ const ReferenceCards = memo(function ReferenceCards({
   )
 })
 
-export function EvidenceNavigator({ question: q, context: ctx, initialGroup, scrollContainerRef }: {
+interface EvidenceProps {
   question: QuestionRecord
   context?: EvidenceContext
-  initialGroup: Group
   scrollContainerRef?: React.RefObject<HTMLElement | null>
+}
+
+export function EvidenceNavigator({ initialGroup, ...props }: EvidenceProps & { initialGroup: Group }) {
+  // The selection belongs to this question attempt. A live transcript revision
+  // must still tear down stale previews, pending requests and focus handles.
+  const [group, setGroup] = useState<Group>(initialGroup)
+  return <EvidenceReader key={evidenceScope(props.context, props.question)}
+    {...props} group={group} setGroup={setGroup} />
+}
+
+function EvidenceReader({ question: q, context: ctx, group, setGroup, scrollContainerRef }: EvidenceProps & {
+  group: Group
+  setGroup: (group: Group) => void
 }) {
   const { answer } = questionPresentation(ctx, q)
   const lists = { meeting_evidence: answer?.meeting_evidence, sources: answer?.sources, source_refs: q.source_refs }
-  const [group, setGroup] = useState<Group>(initialGroup)
   const [preview, setPreview] = useState<Preview | null>(null)
   const request = useRef<AbortController | null>(null)
   const dialog = useRef<HTMLDialogElement>(null)

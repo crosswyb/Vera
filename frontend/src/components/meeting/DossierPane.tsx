@@ -782,7 +782,8 @@ export const DossierPane = memo(function DossierPane({
         {detailTab === 'sources' && (
           <div id="sources-panel" className="space-y-4">
             <EvidenceNavigator
-              key={evidenceScope(evidenceContext, question)}
+              key={JSON.stringify([evidenceContext?.meetingId, evidenceContext?.authGeneration,
+                question.meeting_id, question.id, question.version, question.generation])}
               context={evidenceContext}
               question={question}
               initialGroup={originGroup}

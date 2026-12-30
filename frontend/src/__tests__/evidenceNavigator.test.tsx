@@ -2,7 +2,8 @@ import { questionPresentation } from '../components/meeting/questionPresentation
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { createApiClient } from '../lib/api'
-import { EvidenceNavigator, evidenceScope, type EvidenceContext } from '../components/meeting/EvidenceNavigator'
+import { DossierPane } from '../components/meeting/DossierPane'
+import { EvidenceNavigator, type EvidenceContext } from '../components/meeting/EvidenceNavigator'
 import type { QuestionRecord } from '../lib/types'
 
 const q: QuestionRecord = {
@@ -30,7 +31,7 @@ function tree(ctx: EvidenceContext, question = q) {
     <div id="transcript-list"><div data-segment-id="a" data-revision="2" tabIndex={-1}>可见段</div></div>
     <div id="dossier-reader">
       <h2 id="dossier-heading" tabIndex={-1}>{question.title}</h2>
-      <EvidenceNavigator key={evidenceScope(ctx, question)} context={ctx} question={question} initialGroup="meeting_evidence" />
+      <EvidenceNavigator context={ctx} question={question} initialGroup="meeting_evidence" />
     </div>
   </>
 }
@@ -105,6 +106,55 @@ it('restores an offscreen virtual citation after returning from its transcript',
   fireEvent.click(screen.getByText('返回查证问题'))
   await waitFor(() => expect(reader.scrollTop).toBe(92 * 110))
   expect(screen.getByText('111 · 本场证据').closest('button')).toHaveFocus()
+})
+
+function dossier(ctx: EvidenceContext, question: QuestionRecord) {
+  return <DossierPane question={question} document={null} detailTab="sources" evidenceContext={ctx}
+    showBackButton effectiveTheme="light" serverOffsetMs={0} onBack={vi.fn()} onDetailTabChange={vi.fn()}
+    onQuestionAction={vi.fn()} onEditQuestion={vi.fn()} onSetPublicQuery={vi.fn()} onMemoryEntryAction={vi.fn()} />
+}
+
+it('keeps the chosen source tab across live transcript changes but resets it for a new question or attempt', () => {
+  const ctx = context()
+  const question: QuestionRecord = { ...q, state: 'insufficient', result: {
+    answer: '尚未核实', sources: [{ title: '合成来源', url: 'https://example.com' }],
+  } }
+  const { rerender } = render(dossier(ctx, question))
+  fireEvent.click(screen.getByText('外部来源'))
+  expect(screen.getByText('合成来源')).toBeInTheDocument()
+  rerender(dossier({ ...ctx, page: { revision_epoch: 5, retracted_ids: ['other'] } }, { ...question }))
+  expect(screen.getByText('外部来源')).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByText('合成来源')).toBeInTheDocument()
+  rerender(dossier({ ...ctx, available: false }, question))
+  expect(screen.queryByText('合成来源')).toBeNull()
+  rerender(dossier(ctx, question))
+  expect(screen.getByText('合成来源')).toBeInTheDocument()
+  fireEvent.click(screen.getByText('提问出处'))
+  rerender(dossier({ ...ctx, page: { revision_epoch: 6 } }, question))
+  expect(screen.getByText('提问出处')).toHaveAttribute('aria-pressed', 'true')
+  rerender(dossier(ctx, { ...question, generation: 6 }))
+  expect(screen.getByText('本场证据')).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.click(screen.getByText('外部来源'))
+  rerender(dossier(ctx, { ...question, generation: 6, id: 'q2' }))
+  expect(screen.getByText('本场证据')).toHaveAttribute('aria-pressed', 'true')
+})
+
+it('aborts an old preview without leaving question provenance on a live revision', async () => {
+  const ctx = context()
+  let deliver!: () => void
+  let signal!: AbortSignal
+  vi.stubGlobal('fetch', vi.fn((_, options) => new Promise(resolve => {
+    signal = options.signal
+    deliver = () => resolve(response(options))
+  })))
+  const { rerender } = render(dossier(ctx, q))
+  fireEvent.click(screen.getByText('提问出处'))
+  fireEvent.click(screen.getByText('查看原话'))
+  rerender(dossier({ ...ctx, page: { revision_epoch: 5 } }, q))
+  expect(signal.aborted).toBe(true)
+  await act(async () => deliver())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText('提问出处')).toHaveAttribute('aria-pressed', 'true')
 })
 
 it('shows the cited text only for its own read source, without declaring an official original', () => {
