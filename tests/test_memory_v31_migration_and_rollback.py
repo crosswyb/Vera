@@ -1097,7 +1097,7 @@ class RealBuild93CrossVersionTakeoverTest(unittest.TestCase):
     def _run_formal_build93_script(self, script_code, payload_in):
         """Execute actual wt/formal-build93 Python code in a clean subprocess exchanging JSON via temp files."""
         b93_bm = FORMAL_BUILD93_ROOT / "live" / "business_memory.py"
-        if not b93_bm.is_file() and os.environ.get("CI") == "true":
+        if not b93_bm.is_file() and os.environ.get("CI", "").lower() in {"1", "true", "yes"}:
             self.skipTest(f"formal-build93 worktree checkout not mounted in cloud CI runner: {FORMAL_BUILD93_ROOT}")
         self.assertTrue(
             b93_bm.is_file(),

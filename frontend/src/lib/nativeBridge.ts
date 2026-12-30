@@ -25,6 +25,9 @@ export type NativeAction =
   | 'speechTest'
   | 'cancelSpeechTest'
   | 'revokeSpeech'
+  | 'switchToLocalOnly'
+  | 'reverifyLocalOnly'
+  | 'resumeFromLocalOnly'
   | 'setThemePreference'
   | 'setLayoutPreference'
   | 'setDensityPreference'
@@ -85,6 +88,9 @@ export interface NativeCommandPayload {
   filename?: string
   content?: string
   enabled?: boolean
+  captureEpoch?: string
+  notifyBackend?: boolean
+  resumeCloudAudio?: boolean
 }
 
 const STANDARD_KEYS = new Set([
@@ -108,6 +114,8 @@ const MEETING_AUDIO_KEYS = new Set(['action', 'meetingId', 'fileId', 'requestId'
 const SPEECH_KEYS = ['action', 'meetingId', 'expectedSpeechProvider', 'expectedSpeechRevision']
 const IMPORT_AUDIO_KEYS = new Set([...SPEECH_KEYS, 'fileId'])
 const START_CAPTURE_KEYS = new Set([...SPEECH_KEYS, 'audioSource'])
+const LOCAL_ONLY_SWITCH_KEYS = new Set(['action', 'meetingId', 'captureEpoch', 'notifyBackend'])
+const RESUME_LOCAL_ONLY_KEYS = new Set(['action', 'meetingId', 'resumeCloudAudio'])
 
 declare global {
   interface Window {
@@ -142,6 +150,8 @@ export function sanitizeNativePayload(payload: NativeCommandPayload): Record<str
     : payload.action === 'useMeetingAudio' ? MEETING_AUDIO_KEYS
     : payload.action === 'importAudioFile' ? IMPORT_AUDIO_KEYS
     : payload.action === 'startCapture' ? START_CAPTURE_KEYS
+    : payload.action === 'switchToLocalOnly' || payload.action === 'reverifyLocalOnly' ? LOCAL_ONLY_SWITCH_KEYS
+    : payload.action === 'resumeFromLocalOnly' ? RESUME_LOCAL_ONLY_KEYS
     : payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
     : payload.action === 'stopTranscriptSource' ? REQUEST_ID_KEYS
     : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS

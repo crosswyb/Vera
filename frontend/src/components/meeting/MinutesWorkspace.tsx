@@ -5,6 +5,13 @@ import { MinutesSheet } from './MinutesSheet'
 import { MinutesReading, ReviewTopics, type Reading } from './MinutesReading'
 import { MinutesDraft, type Draft, type MinutesEdits } from './MinutesDraft'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
+import {
+  MinutesSyncMemoryBanner,
+  PrivateContinuityDelta,
+  type MinutesSyncMemoryPreview,
+  type PrivateContinuityDeltaProps,
+} from './continuity'
+import type { MinutesSyncMemoryCorrectionResponse } from '../../lib/memoryV31Types'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
@@ -337,6 +344,14 @@ interface MinutesProps {
   generation?: number
   documentVersion?: string
   consumeBootPrefetch?: (path: string) => Promise<unknown> | null
+  isEnded?: boolean
+  isOwner?: boolean
+  displayShared?: boolean
+  localOnlyActive?: boolean
+  onExitDisplayShared?: () => void
+  onInspectContinuityQuotes?: PrivateContinuityDeltaProps['onInspectQuotes']
+  onContinuityChanged?: () => void
+  onNotify?: (msg: string, sharedMsg?: string) => void
 }
 
 type Mode = 'draft' | 'verify'
@@ -385,6 +400,8 @@ function MinutesSession({
   onGenerationChanged, hasTranscript, legacySummary, edits, setupLabel = '查看模型与授权', onDraftSaved,
   onEditingChange, modelUnavailable = false, modelRecipient, onModelSetup, onTranscript,
   generation, documentVersion, consumeBootPrefetch, onFeedback, onRiskAudit, riskCount = 0,
+  isEnded = false, isOwner = false, displayShared = false, localOnlyActive = false,
+  onExitDisplayShared, onInspectContinuityQuotes, onContinuityChanged, onNotify,
 }: MinutesProps) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const path = base + '/minutes?section=focus'
@@ -394,6 +411,10 @@ function MinutesSession({
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [syncPreview, setSyncPreview] = useState<MinutesSyncMemoryPreview | null>(null)
+  const [continuityRefreshSeq, setContinuityRefreshSeq] = useState(0)
+  const baselineDraftRef = useRef<string>('')
+  const syncDryRunCtrlRef = useRef<AbortController | null>(null)
   const handleEditing = useCallback((open: boolean) => {
     setEditing(open)
     onEditingChange?.(open)
@@ -418,6 +439,8 @@ function MinutesSession({
     return () => {
       active.current = false
       clearPollTimer()
+      syncDryRunCtrlRef.current?.abort()
+      syncDryRunCtrlRef.current = null
       ++seq.current
     }
   }, [])
@@ -450,6 +473,9 @@ function MinutesSession({
         settled = true
         if (id !== seq.current || ctrl.signal.aborted || !active.current) return
         if (data.meeting_id && data.meeting_id !== meetingId) throw new ApiError('会议不匹配。', 409)
+        if (typeof data.draft?.markdown === 'string') {
+          baselineDraftRef.current = data.draft.markdown
+        }
         setPage(data)
         setChecking(false)
         const shouldChainPoll =
@@ -524,9 +550,53 @@ function MinutesSession({
     // Retire an older in-flight GET before it can replace the confirmed edit.
     clearPollTimer()
     ++seq.current
+    const prevBaseline = baselineDraftRef.current
+    baselineDraftRef.current = draft.markdown
     setPage(prev => prev ? { ...prev, draft, file_state: state ?? prev.file_state } : prev)
     refresh()
     onDraftSaved?.()
+
+    if (
+      isEnded &&
+      isOwner &&
+      !displayShared &&
+      draft.manual &&
+      prevBaseline.trim() &&
+      draft.markdown.trim() !== prevBaseline.trim()
+    ) {
+      syncDryRunCtrlRef.current?.abort()
+      const ctrl = new AbortController()
+      syncDryRunCtrlRef.current = ctrl
+      void api<MinutesSyncMemoryCorrectionResponse>(
+        `${base}/minutes/sync-memory-correction`,
+        {
+          method: 'POST',
+          signal: ctrl.signal,
+          body: {
+            baseline_text: prevBaseline,
+            edited_text: draft.markdown,
+            dry_run: true,
+          },
+        },
+      )
+        .then((res) => {
+          if (ctrl.signal.aborted || !active.current) return
+          if (res?.substantive_change && res.diff) {
+            setSyncPreview({
+              baselineText: prevBaseline,
+              editedText: draft.markdown,
+              diff: res.diff,
+            })
+          } else {
+            setSyncPreview(null)
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted && active.current) {
+            setSyncPreview(null)
+          }
+        })
+    }
   }
 
   if (page?.enabled === false) return <p role="status">本场未启用纪要整理。</p>
@@ -701,6 +771,27 @@ function MinutesSession({
         </button> : onModelSetup && <button className={action} onClick={onModelSetup}>{setupLabel}</button>)}
       </div>
     </div>}
+    {localOnlyActive && (
+      <p role="status" data-testid="minutes-local-only-notice" className="mt-3 rounded-[10px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 text-[12.5px] text-[var(--warning)]">
+        本场处于仅本机或停发状态，已禁用对外导出与飞书发送；本机编辑与查阅不受影响。
+      </p>
+    )}
+    <MinutesSyncMemoryBanner
+      api={api}
+      meetingId={meetingId}
+      preview={syncPreview}
+      displayShared={displayShared}
+      onDismiss={() => {
+        setSyncPreview(null)
+        onNotify?.('已保留本场人工纪要，长期记忆未改动', '已保存本场纪要')
+      }}
+      onSynced={() => {
+        setSyncPreview(null)
+        setContinuityRefreshSeq((n) => n + 1)
+        onContinuityChanged?.()
+        onNotify?.('已追加新版本至长期记忆，历史原话保持完整', '已同步更正记忆')
+      }}
+    />
     {riskCount > 0 && onRiskAudit && !editing && <button className="mt-3 text-[13px] text-[var(--warning)] hover:underline"
       onClick={onRiskAudit}>风险审校 · {riskCount} 项待处理</button>}
   </>
@@ -724,8 +815,8 @@ function MinutesSession({
   return <section aria-label={showArticle ? '会议纪要' : '纪要工作区'} data-glass-skip="">
     {showArticle && page ? <MinutesDraft api={api} base={base} native={native} edits={edits}
       readOnly={readOnly} draft={page.draft} revision={page.draft?.revision ?? page.revision}
-      title={meetingTitle} time={meetingTime} status={statusText}
-      exportDisabled={submitting || checking || !!error || (!page.draft && !page.complete && !page.run)}
+      title={displayShared ? '会议纪要（共享展示）' : meetingTitle} time={meetingTime} status={statusText}
+      exportDisabled={localOnlyActive || submitting || checking || !!error || (!page.draft && !page.complete && !page.run)}
       facts={uniqueFacts} onLocate={onLocate} onChange={saved} onEditingChange={handleEditing}
       notice={notice} menu={menu} footer={footer}>
       {page.reading && !showDraft && <MinutesReading
@@ -786,6 +877,16 @@ function MinutesSession({
       actions={<button className={action} onClick={close}>回到纪要</button>}>
       {facts}
     </MinutesSheet>}
+    <PrivateContinuityDelta
+      api={api}
+      meetingId={meetingId}
+      isEnded={isEnded}
+      isOwner={isOwner}
+      displayShared={displayShared}
+      refreshKey={`${continuityRefreshSeq}:${documentVersion ?? ''}`}
+      onExitDisplayShared={onExitDisplayShared}
+      onInspectQuotes={onInspectContinuityQuotes}
+    />
   </section>
 }
 

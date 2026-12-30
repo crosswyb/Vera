@@ -52,6 +52,9 @@ export interface SettingsViewProps {
   onDensityPreferenceChange: (pref: DensityPreference) => void
   onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
   onOpenSummaryRevision: (meetingId: string, anchor?: string) => void
+  displayShared?: boolean
+  onExitDisplayShared?: () => void
+  onStartNewMeeting?: () => void
 }
 
 export function SettingsView(props: SettingsViewProps) {
@@ -336,6 +339,9 @@ export function SettingsView(props: SettingsViewProps) {
             <MemorySettingsTab
               api={api}
               effectiveTheme={effectiveTheme}
+              displayShared={props.displayShared}
+              onExitDisplayShared={props.onExitDisplayShared}
+              onStartNewMeeting={props.onStartNewMeeting}
               customHotwords={settings?.speech?.custom_hotwords ?? []}
               customHotwordCount={settings?.speech?.custom_hotwords?.length ?? 0}
               onPromoteCustomHotwords={handlePromoteCustomHotwords}
@@ -346,6 +352,7 @@ export function SettingsView(props: SettingsViewProps) {
               onOpenTranscriptSource={props.onOpenTranscriptSource}
               onOpenSummaryRevision={props.onOpenSummaryRevision}
             />
+            {!props.displayShared && (
             <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] overflow-hidden">
               <button
                 type="button"
@@ -371,6 +378,7 @@ export function SettingsView(props: SettingsViewProps) {
                 </div>
               )}
             </section>
+            )}
           </div>
         )}
 

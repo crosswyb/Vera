@@ -15,8 +15,10 @@ import {
 } from './questionPresentation'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
+import { InMeetingReminderCard, type InMeetingReminderCardProps } from './continuity'
+import type { LocalApi } from './LocalMeetingMaterials'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
-import type { QuestionRecord } from '../../lib/types'
+import type { MeetingContinuityPayload, QuestionRecord } from '../../lib/types'
 import { formatShortClock } from '../../lib/format'
 
 export type QueueFilterKind = QuestionTabKey
@@ -43,6 +45,12 @@ export interface QuestionsPaneProps {
   onSelectQuestion: (id: string) => void
   onAddQuestion?: () => void
   onOpenFeishuSettings?: () => void
+  localApi?: LocalApi
+  continuity?: MeetingContinuityPayload | null
+  displayShared?: boolean
+  onInspectContinuityQuotes?: InMeetingReminderCardProps['onInspectQuotes']
+  onRefreshContinuity?: () => void
+  onNotify?: (msg: string, sharedMsg?: string) => void
 }
 
 function emptyQueueStatusCopy(opts: {
@@ -335,6 +343,12 @@ export const QuestionsPane = memo(function QuestionsPane({
   onSelectQuestion,
   onAddQuestion,
   onOpenFeishuSettings,
+  localApi,
+  continuity,
+  displayShared = false,
+  onInspectContinuityQuotes,
+  onRefreshContinuity,
+  onNotify,
 }: QuestionsPaneProps) {
   const meetingScopeKey = meetingId ?? evidenceContext?.meetingId ?? '__default__'
   const [expandedForMeeting, setExpandedForMeeting] = useState<string | null>(null)
@@ -574,6 +588,18 @@ export const QuestionsPane = memo(function QuestionsPane({
         data-glass-skip={skipGlassWalk ? '' : undefined}
         className="flex-1 min-h-0 overflow-y-auto vera-scroll p-3 space-y-2"
       >
+        {isOwner && onInspectContinuityQuotes && (
+          <InMeetingReminderCard
+            api={localApi}
+            meetingId={meetingId}
+            reminders={continuity?.active_reminders ?? []}
+            pendingUndo={continuity?.pending_undo}
+            displayShared={displayShared}
+            onInspectQuotes={onInspectContinuityQuotes}
+            onRefreshContinuity={onRefreshContinuity}
+            onNotify={onNotify}
+          />
+        )}
         {view.filtered.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-1.5" role="status">
             <p className="text-[13px] font-medium text-[var(--text)] inline-flex items-center justify-center gap-1.5">

@@ -238,6 +238,7 @@ describe('AudioSettingsTab local resident custom hotwords (V-27)', () => {
 
     const { rerender } = render(<SettingsView {...baseProps} activeTab="memory" />)
 
+    fireEvent.click(await screen.findByText('管理学习范围、常驻热词和数据'))
     expect(await screen.findByText('已配置 3 个')).toBeInTheDocument()
     const jumpBtn = screen.getByRole('button', { name: /去语音转写管理/ })
     fireEvent.click(jumpBtn)
@@ -1437,6 +1438,7 @@ describe('MemorySettingsTab curated hotword promotion', () => {
       />,
     )
 
+    fireEvent.click(await screen.findByText('管理学习范围、常驻热词和数据'))
     await waitFor(() => expect(screen.getByText('已精调记忆可加入热词：')).toBeInTheDocument())
     // Curated proper noun "MinerU" is suggested; unedited learned "木马" and generic "结构层下来" are NOT suggested
     const mineruBtn = screen.getByRole('button', { name: 'MinerU' })

@@ -113,6 +113,8 @@ import type {
   DetailTabKey,
   HomeResponse,
   LayoutPreference,
+  LocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState,
   MaterialItem,
   MeetingPermissions,
   MeetingRecord,
@@ -556,6 +558,15 @@ export function App() {
   const [layoutPref, setLayoutPref] = useState<LayoutPreference>(initialPrefs.layout)
   const [densityPref, setDensityPref] = useState<DensityPreference>(initialPrefs.density)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [displayShared, setDisplayShared] = useState(false)
+  const displaySharedRef = useRef(displayShared)
+  displaySharedRef.current = displayShared
+  const [localOnlyReceipt, setLocalOnlyReceipt] = useState<LocalOnlySwitchNativeState | null>(null)
+  const [localOnlyStatusByMeeting, setLocalOnlyStatusByMeeting] = useState<
+    Record<string, LocalOnlyStatusResponse>
+  >({})
+  const [pendingLocalOnlySwitchMeetingId, setPendingLocalOnlySwitchMeetingId] = useState<string | null>(null)
+  const [localOnlyActionBusy, setLocalOnlyActionBusy] = useState(false)
 
   // Auth & bootstrap
   const bootstrapRef = useRef<{ token: string; isDesktopBootstrap: boolean } | null>(null)
@@ -975,7 +986,11 @@ export function App() {
     sourceMeetingId?: string
   } | null>(null)
 
-  const notify = useCallback((message: string) => {
+  const notify = useCallback((message: string, neutralSharedMessage?: string) => {
+    if (displaySharedRef.current) {
+      toast(neutralSharedMessage || '操作已完成（共享展示中已隐藏详情）')
+      return
+    }
     toast(message)
   }, [])
 
@@ -1708,17 +1723,22 @@ export function App() {
       if (showSpinner) setSnapshotFailed(false)
       try {
         const baseSnapshotPath = `/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`
+        const sharedFlag = displaySharedRef.current
+        const snapshotCacheKey = sharedFlag ? `${baseSnapshotPath}?display_shared=1` : baseSnapshotPath
         const prevSnapBeforeReq = snapshotRef.current
         const held = snapshotDeltaCursorRef.current
         const validator = prevSnapBeforeReq?.meeting.id === mid && held?.meetingId === mid ? held : null
+        const sharedQuery = sharedFlag ? 'display_shared=1' : ''
         const requestPath = !showSpinner && validator?.cursor
-          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}`
-          : baseSnapshotPath
+          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}${sharedQuery ? `&${sharedQuery}` : ''}`
+          : sharedQuery
+            ? `${baseSnapshotPath}?${sharedQuery}`
+            : baseSnapshotPath
         const readSnapshot = () => api<MeetingSnapshot>(requestPath, {
           isCurrent,
           onServerTime: syncServerClock,
           snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
-          etagCacheKey: baseSnapshotPath,
+          etagCacheKey: snapshotCacheKey,
           // A 304 cannot restore a lost cursor. Ask for a fresh baseline once
           // after a failed poll, while retaining 304s on older full-only servers.
           etag: validator?.etag ?? null,
@@ -2692,6 +2712,9 @@ export function App() {
     autoSummary?: boolean
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
+    occurred_at?: string | null
+    time_source?: 'user_confirmed' | 'import_clock' | 'session_clock' | 'unknown'
+    time_trusted?: boolean
   }) => {
     const attempt: typeof newMeetingAttempt.current = newMeetingOpen ? newMeetingAttempt.current : {}
     const sources = opts.audioSource === 'both' ? ['system', 'microphone'] : [opts.audioSource]
@@ -2714,6 +2737,9 @@ export function App() {
             title: opts.title,
             data_scope: opts.dataScope,
             input_kind: 'live',
+            ...(opts.occurred_at !== undefined ? { occurred_at: opts.occurred_at } : {}),
+            ...(opts.time_source !== undefined ? { time_source: opts.time_source } : {}),
+            ...(opts.time_trusted !== undefined ? { time_trusted: opts.time_trusted } : {}),
             ...(shouldSaveDefault
               ? { save_as_default: true, audio_source: opts.audioSource }
               : {}),
@@ -2794,6 +2820,9 @@ export function App() {
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     retranscribeMeetingId?: string | null
+    occurred_at?: string | null
+    time_source?: 'user_confirmed' | 'import_clock' | 'session_clock' | 'unknown'
+    time_trusted?: boolean
   }) => {
     const attempt = importAttemptRef.current
     if (!attempt || attempt.session !== importSession) return
@@ -2839,6 +2868,9 @@ export function App() {
             data_scope: 'real',
             input_kind: 'audio_file',
             audio_digest: opts.audioDigest,
+            ...(opts.occurred_at !== undefined ? { occurred_at: opts.occurred_at } : {}),
+            ...(opts.time_source !== undefined ? { time_source: opts.time_source } : {}),
+            ...(opts.time_trusted !== undefined ? { time_trusted: opts.time_trusted } : {}),
             ...(opts.saveAsDefault ? { save_as_default: true, audio_source: defaultAudioSource } : {}),
             permissions,
           },
@@ -3090,6 +3122,307 @@ export function App() {
   }
 
   const isOwner = home?.member?.role === 'owner'
+
+  // Listen for native zsjh-local-only-receipt events so UI never flashes local_only before real receipt + ACK.
+  useEffect(() => {
+    const onReceipt = (event: Event) => {
+      const detail = (event as CustomEvent<LocalOnlySwitchNativeState>).detail
+      if (!detail || typeof detail !== 'object' || !detail.meetingId) return
+      setLocalOnlyReceipt(detail)
+      if (detail.state === 'local_only' || detail.state === 'pending_verification' || detail.state === 'normal') {
+        setPendingLocalOnlySwitchMeetingId((prev) => (prev === detail.meetingId ? null : prev))
+      }
+      if (detail.meetingId === activeMeetingIdRef.current && routeRef.current === 'meeting') {
+        scheduleFastSnapshotRefresh(30)
+      }
+    }
+    window.addEventListener('zsjh-local-only-receipt', onReceipt)
+    return () => window.removeEventListener('zsjh-local-only-receipt', onReceipt)
+  }, [scheduleFastSnapshotRefresh])
+
+  // Sync nativeState.localOnlySwitch transitions into receipt state (primitive deps only)
+  const nativeLocalOnlyRef = useRef<LocalOnlySwitchNativeState | null>(null)
+  nativeLocalOnlyRef.current = nativeState?.localOnlySwitch ?? null
+  const nativeLocalOnlySig = nativeState?.localOnlySwitch
+    ? `${nativeState.localOnlySwitch.meetingId}|${nativeState.localOnlySwitch.captureEpoch}|${nativeState.localOnlySwitch.state}|${nativeState.localOnlySwitch.cloudStopped ? 1 : 0}|${nativeState.localOnlySwitch.bufferCleared ? 1 : 0}|${nativeState.localOnlySwitch.fallbackProvider ?? ''}|${nativeState.localOnlySwitch.reason ?? ''}`
+    : ''
+  useEffect(() => {
+    const sw = nativeLocalOnlyRef.current
+    if (!nativeLocalOnlySig || !sw?.meetingId) return
+    setLocalOnlyReceipt(sw)
+    if (sw.state === 'local_only' || sw.state === 'pending_verification' || sw.state === 'normal') {
+      setPendingLocalOnlySwitchMeetingId((prev) => (prev === sw.meetingId ? null : prev))
+    }
+  }, [nativeLocalOnlySig])
+
+  // Sync snapshot-embedded local_only status for active viewed meeting (primitive deps + shallow equality guard)
+  const snapLocalOnlyRef = useRef<LocalOnlyStatusResponse | null>(null)
+  snapLocalOnlyRef.current = activeSnapshot?.meeting.local_only ?? null
+  const snapLocalOnlyMeetingId = activeSnapshot?.meeting.id ?? ''
+  const snapLocalOnlySig = activeSnapshot?.meeting.local_only
+    ? `${snapLocalOnlyMeetingId}|${activeSnapshot.meeting.local_only.active ? 1 : 0}|${activeSnapshot.meeting.local_only.state}|${activeSnapshot.meeting.local_only.verified ? 1 : 0}|${activeSnapshot.meeting.local_only.resume_gen ?? 0}|${activeSnapshot.meeting.local_only.restricted_segment_count ?? 0}|${activeSnapshot.meeting.local_only.text_model_sendable_segment_ids?.length ?? 0}|${activeSnapshot.meeting.local_only.cloud_audio_sendable_segment_ids?.length ?? 0}`
+    : ''
+  useEffect(() => {
+    const status = snapLocalOnlyRef.current
+    if (!snapLocalOnlySig || !snapLocalOnlyMeetingId || !status) return
+    setLocalOnlyStatusByMeeting((prev) => {
+      const existing = prev[snapLocalOnlyMeetingId]
+      if (
+        existing &&
+        existing.active === status.active &&
+        existing.state === status.state &&
+        existing.verified === status.verified &&
+        existing.resume_gen === status.resume_gen &&
+        existing.restricted_segment_count === status.restricted_segment_count &&
+        (existing.text_model_sendable_segment_ids?.length ?? 0) ===
+          (status.text_model_sendable_segment_ids?.length ?? 0) &&
+        (existing.cloud_audio_sendable_segment_ids?.length ?? 0) ===
+          (status.cloud_audio_sendable_segment_ids?.length ?? 0)
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        [snapLocalOnlyMeetingId]: status,
+      }
+    })
+    if (status.state === 'local_only' && status.verified === true) {
+      setPendingLocalOnlySwitchMeetingId((prev) => (prev === snapLocalOnlyMeetingId ? null : prev))
+    }
+  }, [snapLocalOnlyMeetingId, snapLocalOnlySig])
+
+  // Resolve flow target: ALWAYS prioritize active recording meeting (R3-B2) over historical browsing!
+  const allKnownMeetings = home?.meetings ?? EMPTY_MEETINGS
+  const activeRecordingMeeting = useMemo(() => {
+    const recMid =
+      (nativeState?.captureState === 'listening' || nativeState?.captureState === 'starting') &&
+      nativeState.meetingId
+        ? nativeState.meetingId
+        : nativeState?.backgroundRecording?.meetingId || null
+    if (recMid) {
+      if (activeSnapshot?.meeting.id === recMid) return activeSnapshot.meeting
+      const found = allKnownMeetings.find((m) => m.id === recMid)
+      if (found) return found
+    }
+    if (activeSnapshot?.meeting.state === 'active' && activeSnapshot.meeting.input_kind !== 'audio_file') {
+      return activeSnapshot.meeting
+    }
+    return allKnownMeetings.find((m) => m.state === 'active' && m.input_kind !== 'audio_file') ?? null
+  }, [
+    nativeState?.captureState,
+    nativeState?.meetingId,
+    nativeState?.backgroundRecording?.meetingId,
+    activeSnapshot?.meeting,
+    allKnownMeetings,
+  ])
+
+  const flowTargetMeeting = useMemo(() => {
+    if (activeRecordingMeeting) return activeRecordingMeeting
+    if (route === 'meeting' && activeSnapshot?.meeting) return activeSnapshot.meeting
+    return null
+  }, [activeRecordingMeeting, route, activeSnapshot?.meeting])
+
+  const flowTargetMeetingId = flowTargetMeeting?.id ?? ''
+  const isControllingBackgroundRecording = Boolean(
+    activeRecordingMeeting && (route !== 'meeting' || activeRecordingMeeting.id !== activeMeetingId),
+  )
+
+  useEffect(() => {
+    if (!authed || !isOwner || !flowTargetMeetingId) return
+    const ctrl = new AbortController()
+    void api<LocalOnlyStatusResponse>(
+      `/live/v2/meetings/${encodeURIComponent(flowTargetMeetingId)}/local-only`,
+      { fresh: true, signal: ctrl.signal },
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted || !res) return
+        setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [flowTargetMeetingId]: res }))
+      })
+      .catch(() => {
+        // Non-blocking: snapshot or subsequent user action will reconcile local-only state.
+      })
+    return () => ctrl.abort()
+  }, [api, authed, isOwner, flowTargetMeetingId])
+
+  const resolveCaptureEpochForMeeting = useCallback((m: MeetingRecord): string | undefined => {
+    const recs = m.recordings ?? []
+    for (let i = recs.length - 1; i >= 0; i--) {
+      const ep = recs[i]?.capture_epoch || recs[i]?.epoch
+      if (ep) return ep
+    }
+    const epochKeys = Object.keys(m.capture_epochs ?? {})
+    return epochKeys.length > 0 ? epochKeys[epochKeys.length - 1] : undefined
+  }, [])
+
+  const handleToggleDisplayShared = useCallback(() => {
+    const next = !displaySharedRef.current
+    displaySharedRef.current = next
+    setDisplayShared(next)
+    setMeetingSearchOpen(false)
+    if (next) {
+      if (typeof toast.dismiss === 'function') toast.dismiss()
+      toast('已切至共享展示，私人历史已隐藏')
+    } else {
+      toast('已切回私人视图')
+    }
+    snapshotDeltaCursorRef.current = null
+    if (routeRef.current === 'meeting' && activeMeetingIdRef.current) {
+      void loadSnapshot(activeMeetingIdRef.current, true)
+    }
+  }, [loadSnapshot])
+
+  const handleExitDisplayShared = useCallback(() => {
+    if (!displaySharedRef.current) return
+    displaySharedRef.current = false
+    setDisplayShared(false)
+    toast('已切回私人视图')
+    snapshotDeltaCursorRef.current = null
+    if (routeRef.current === 'meeting' && activeMeetingIdRef.current) {
+      void loadSnapshot(activeMeetingIdRef.current, true)
+    }
+  }, [loadSnapshot])
+
+  const handleSwitchToLocalOnly = useCallback(
+    (target: MeetingRecord) => {
+      const captureEpoch = resolveCaptureEpochForMeeting(target)
+      setPendingLocalOnlySwitchMeetingId(target.id)
+      if (nativeAvailable) {
+        // Desktop: synchronously cut cloud audio & buffers BEFORE any HTTP round-trip!
+        postNative({
+          action: 'switchToLocalOnly',
+          meetingId: target.id,
+          captureEpoch,
+          notifyBackend: true,
+        })
+        notify('正在停止外部处理，已阻断新发送并等待通道回执…', '正在停止外部处理')
+        return
+      }
+      // Browser fallback: call backend and strictly reflect returned state without faking local_only.
+      setLocalOnlyActionBusy(true)
+      void api<LocalOnlyStatusResponse>(
+        `/live/v2/meetings/${encodeURIComponent(target.id)}/local-only`,
+        { method: 'POST', body: captureEpoch ? { capture_epoch: captureEpoch } : {} },
+      )
+        .then((res) => {
+          setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [target.id]: res }))
+          if (res.state === 'pending_verification' || (res.state === 'local_only' && res.verified === true)) {
+            setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
+          }
+          notify(
+            res.state === 'local_only' && res.verified
+              ? '已切到仅本机'
+              : res.state === 'pending_verification'
+                ? '新发送已关闭，停止状态待核实'
+                : '正在停止外部处理，等待通道回执',
+            '已更新本场数据流向',
+          )
+          if (target.id === activeMeetingIdRef.current) void loadSnapshot(target.id, true)
+        })
+        .catch((err) => {
+          setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
+          notify(err instanceof Error ? err.message : '切到仅本机失败，请重试', '切换失败')
+        })
+        .finally(() => setLocalOnlyActionBusy(false))
+    },
+    [api, nativeAvailable, resolveCaptureEpochForMeeting, notify, loadSnapshot],
+  )
+
+  const handleReverifyLocalOnly = useCallback(
+    (target: MeetingRecord) => {
+      const captureEpoch = resolveCaptureEpochForMeeting(target)
+      setPendingLocalOnlySwitchMeetingId(target.id)
+      if (nativeAvailable) {
+        postNative({
+          action: 'reverifyLocalOnly',
+          meetingId: target.id,
+          captureEpoch,
+          notifyBackend: true,
+        })
+        notify('正在重新核实通道停流回执…', '正在重新核实')
+        return
+      }
+      setLocalOnlyActionBusy(true)
+      void api<LocalOnlyStatusResponse>(
+        `/live/v2/meetings/${encodeURIComponent(target.id)}/local-only`,
+        { fresh: true },
+      )
+        .then((res) => {
+          setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [target.id]: res }))
+          setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
+          notify(
+            res.state === 'local_only' && res.verified ? '已核实全部通道停发，当前为仅本机' : '仍待核实通道回执',
+            '已更新核实状态',
+          )
+        })
+        .catch((err) => {
+          setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
+          notify(err instanceof Error ? err.message : '重新核实失败', '重新核实失败')
+        })
+        .finally(() => setLocalOnlyActionBusy(false))
+    },
+    [api, nativeAvailable, resolveCaptureEpochForMeeting, notify],
+  )
+
+  const handleResumeFromLocalOnly = useCallback(
+    async (
+      target: MeetingRecord,
+      opts: { resumeTextModel: boolean; resumeCloudAudio: boolean },
+    ) => {
+      const captureEpoch = resolveCaptureEpochForMeeting(target)
+      setLocalOnlyActionBusy(true)
+      try {
+        const res = await api<LocalOnlyStatusResponse>(
+          `/live/v2/meetings/${encodeURIComponent(target.id)}/local-only/resume`,
+          {
+            method: 'POST',
+            body: {
+              resume_text_model: opts.resumeTextModel,
+              resume_cloud_audio: opts.resumeCloudAudio,
+              ...(captureEpoch ? { capture_epoch: captureEpoch } : {}),
+            },
+          },
+        )
+        setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [target.id]: res }))
+        setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
+        setLocalOnlyReceipt((prev) => (prev?.meetingId === target.id ? null : prev))
+        // Only unlock native cloud audio fence AFTER backend 200 ACK!
+        if (nativeAvailable) {
+          postNative({
+            action: 'resumeFromLocalOnly',
+            meetingId: target.id,
+            resumeCloudAudio: Boolean(opts.resumeCloudAudio && res.cloud_audio_resumed),
+          })
+        }
+        const summary =
+          res.last_restored_outbound_summary ||
+          (opts.resumeTextModel && opts.resumeCloudAudio
+            ? '已恢复文字模型与云端音频转写，仅本机受限片段保持隔离'
+            : opts.resumeCloudAudio
+              ? '已仅恢复云端音频转写，文字模型保持关闭'
+              : '已仅恢复文字模型辅助，音频保持在本机')
+        notify(summary, '已按确认通道恢复处理')
+        if (target.id === activeMeetingIdRef.current) void loadSnapshot(target.id, true)
+      } finally {
+        setLocalOnlyActionBusy(false)
+      }
+    },
+    [api, nativeAvailable, resolveCaptureEpochForMeeting, notify, loadSnapshot],
+  )
+
+  const effectiveFlowNativeSwitch =
+    localOnlyReceipt && localOnlyReceipt.meetingId === flowTargetMeetingId
+      ? localOnlyReceipt
+      : nativeState?.localOnlySwitch ?? null
+  const effectiveFlowBackendStatus = flowTargetMeetingId
+    ? localOnlyStatusByMeeting[flowTargetMeetingId] ?? flowTargetMeeting?.local_only ?? null
+    : null
+  const viewedMeetingLocalOnlyActive = Boolean(
+    activeMeetingId &&
+      ((localOnlyStatusByMeeting[activeMeetingId]?.active ??
+        activeSnapshot?.meeting.local_only?.active) === true ||
+        (localOnlyReceipt?.meetingId === activeMeetingId &&
+          localOnlyReceipt.state !== 'normal')),
+  )
   const readiness = useWorkspaceReadiness(api, authed && isOwner && nativeAvailable ? authGeneration : null, storageRefreshSeq)
   const setup = readiness.data
   useLayoutEffect(() => {
@@ -4040,6 +4373,7 @@ export function App() {
         onNavigate={navigateTo}
         onOpenNewMeeting={handleOpenNewMeeting}
         onOpenImportAudio={openFreshImportDialog}
+        displayShared={displayShared}
       />
 
       <div className="flex-1 min-w-0 min-h-0 flex flex-col rounded-[16px] border border-[var(--line)] bg-[var(--surface)] shadow-[0_1px_3px_rgba(15,23,42,0.04),0_8px_24px_rgba(15,23,42,0.03)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden">
@@ -4065,6 +4399,31 @@ export function App() {
           onToggleTheme={handleToggleTheme}
           onOpenUpdateSettings={handleOpenUpdateSettings}
           onSelectAudioSource={handleSelectAudioSource}
+          displayShared={displayShared}
+          onToggleDisplayShared={isOwner ? handleToggleDisplayShared : undefined}
+          flowTargetMeeting={isOwner ? flowTargetMeeting : null}
+          isControllingBackgroundRecording={isControllingBackgroundRecording}
+          liveSpeechProvider={liveSpeechProvider}
+          modelRecipientName={
+            home?.capabilities?.model_consent?.name ||
+            serviceSettings?.model?.name ||
+            undefined
+          }
+          modelRecipientUrl={
+            home?.capabilities?.model_consent?.base_url ||
+            serviceSettings?.model?.base_url ||
+            undefined
+          }
+          searchEnabled={Boolean(
+            home?.capabilities?.search_enabled ?? serviceSettings?.search?.enabled,
+          )}
+          localOnlyNativeSwitch={effectiveFlowNativeSwitch}
+          localOnlyBackendStatus={effectiveFlowBackendStatus}
+          pendingLocalOnlySwitchMeetingId={pendingLocalOnlySwitchMeetingId}
+          localOnlyActionBusy={localOnlyActionBusy}
+          onSwitchToLocalOnly={handleSwitchToLocalOnly}
+          onReverifyLocalOnly={handleReverifyLocalOnly}
+          onResumeFromLocalOnly={handleResumeFromLocalOnly}
         />
 
         <NativeRecoveryBanner nativeState={nativeState} />
@@ -4284,6 +4643,12 @@ export function App() {
               onSearchFilterChange={setSearchFilter}
               onLoadMoreSearch={stableActions.loadMoreSearch}
               onCloseFullSearch={stableActions.closeFullSearch}
+              displayShared={displayShared}
+              onExitDisplayShared={handleExitDisplayShared}
+              onOpenTranscriptSource={(mid, sid) =>
+                setSourceDialogState({ open: true, meetingId: mid, segmentId: sid })
+              }
+              localOnlyActive={viewedMeetingLocalOnlyActive}
             />
           )}
 
@@ -4314,6 +4679,8 @@ export function App() {
                 onOpenManualQuestion={(mid, prefill) =>
                   setQuestionDialogState({ open: true, meetingId: mid, prefill, editing: null })
                 }
+                displayShared={displayShared}
+                onExitDisplayShared={handleExitDisplayShared}
               />
             </Suspense>
           )}
@@ -4387,6 +4754,9 @@ export function App() {
                 onOpenSummaryRevision={(mid, anchor) =>
                   setSummaryRevState({ open: true, meetingId: mid, anchor })
                 }
+                displayShared={displayShared}
+                onExitDisplayShared={handleExitDisplayShared}
+                onStartNewMeeting={handleOpenNewMeeting}
               />
             </Suspense>
           )}

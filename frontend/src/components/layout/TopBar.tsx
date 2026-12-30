@@ -4,6 +4,8 @@ import {
   Columns2,
   Columns3,
   Download,
+  Eye,
+  EyeOff,
   Mic,
   Monitor,
   Moon,
@@ -12,9 +14,12 @@ import {
 } from 'lucide-react'
 import { GlassCard, GlassLayer, GlassTabs } from '../liquid-glass'
 import { GlassInput } from '../liquid-glass/glass-input'
+import { DataFlowCapsule } from '../meeting/continuity'
 import type {
   AudioSourceKind,
   LayoutPreference,
+  LocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState,
   MeetingRecord,
   MeetingSearchResult,
   NativeState,
@@ -97,6 +102,24 @@ export interface TopBarProps {
   onToggleTheme: () => void
   onOpenUpdateSettings: () => void
   onSelectAudioSource: (source: AudioSourceKind) => void
+  displayShared?: boolean
+  onToggleDisplayShared?: () => void
+  flowTargetMeeting?: MeetingRecord | null
+  isControllingBackgroundRecording?: boolean
+  liveSpeechProvider?: string
+  modelRecipientName?: string
+  modelRecipientUrl?: string
+  searchEnabled?: boolean
+  localOnlyNativeSwitch?: LocalOnlySwitchNativeState | null
+  localOnlyBackendStatus?: LocalOnlyStatusResponse | null
+  pendingLocalOnlySwitchMeetingId?: string | null
+  localOnlyActionBusy?: boolean
+  onSwitchToLocalOnly?: (meeting: MeetingRecord) => void
+  onReverifyLocalOnly?: (meeting: MeetingRecord) => void
+  onResumeFromLocalOnly?: (
+    meeting: MeetingRecord,
+    opts: { resumeTextModel: boolean; resumeCloudAudio: boolean },
+  ) => Promise<void>
 }
 
 export const TopBar = React.memo(function TopBar({
@@ -120,6 +143,21 @@ export const TopBar = React.memo(function TopBar({
   onToggleTheme,
   onOpenUpdateSettings,
   onSelectAudioSource,
+  displayShared = false,
+  onToggleDisplayShared,
+  flowTargetMeeting = null,
+  isControllingBackgroundRecording = false,
+  liveSpeechProvider,
+  modelRecipientName,
+  modelRecipientUrl,
+  searchEnabled = false,
+  localOnlyNativeSwitch,
+  localOnlyBackendStatus,
+  pendingLocalOnlySwitchMeetingId = null,
+  localOnlyActionBusy = false,
+  onSwitchToLocalOnly,
+  onReverifyLocalOnly,
+  onResumeFromLocalOnly,
 }: TopBarProps) {
   const [audioOpen, setAudioOpen] = useState(false)
   const popoverRef = useRef<HTMLDivElement | null>(null)
@@ -138,7 +176,9 @@ export const TopBar = React.memo(function TopBar({
             ? '如何使用'
             : route === 'settings'
               ? '设置'
-              : meeting?.title || '会议工作台'
+              : displayShared
+                ? '当前会议（共享展示）'
+                : meeting?.title || '会议工作台'
 
   const updateInfo = nativeState?.updates
   const showUpdateBadge = Boolean(
@@ -223,9 +263,9 @@ export const TopBar = React.memo(function TopBar({
   }
 
   return (
-    <header className="vera-topbar-wash h-[56px] px-4 border-b border-[var(--line)] flex items-center justify-between gap-4 shrink-0 z-30 relative select-none">
-      {/* Leading context: ONLY navigation back button on meeting detail; quiet on top-level views to avoid double H1 */}
-      <div className="flex items-center gap-2 flex-1 min-w-max">
+    <header className="vera-topbar-wash h-[56px] px-4 border-b border-[var(--line)] flex items-center justify-between gap-2.5 shrink-0 z-30 relative select-none">
+      {/* Leading context: Back navigation + permanent DataFlowCapsule for active/viewed meeting */}
+      <div className="flex items-center gap-2.5 min-w-0 shrink">
         {route === 'meeting' ? (
           <button
             id="back-library"
@@ -236,10 +276,27 @@ export const TopBar = React.memo(function TopBar({
             className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[9px] text-[13px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors duration-150 cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.9} />
-            <span>全部会议</span>
+            <span className="hidden md:inline">全部会议</span>
           </button>
-        ) : (
-          <div className="w-2" aria-hidden />
+        ) : null}
+        {flowTargetMeeting && onSwitchToLocalOnly && onReverifyLocalOnly && onResumeFromLocalOnly && (
+          <DataFlowCapsule
+            targetMeeting={flowTargetMeeting}
+            isControllingBackgroundRecording={isControllingBackgroundRecording}
+            liveSpeechProvider={liveSpeechProvider}
+            modelRecipientName={modelRecipientName}
+            modelRecipientUrl={modelRecipientUrl}
+            searchEnabled={searchEnabled}
+            effectiveTheme={effectiveTheme}
+            displayShared={displayShared}
+            nativeSwitch={localOnlyNativeSwitch}
+            backendStatus={localOnlyBackendStatus}
+            pendingSwitchMeetingId={pendingLocalOnlySwitchMeetingId}
+            busyAction={localOnlyActionBusy}
+            onSwitchToLocalOnly={onSwitchToLocalOnly}
+            onReverifyLocalOnly={onReverifyLocalOnly}
+            onResumeFromLocalOnly={onResumeFromLocalOnly}
+          />
         )}
         <span id="breadcrumb" className="sr-only">
           {breadcrumb}
@@ -247,7 +304,7 @@ export const TopBar = React.memo(function TopBar({
       </div>
 
       {/* Center: 40px GlassInput search matching EVERY other 40px control in this row */}
-      <div ref={searchBoxRef} className="relative min-w-0 w-full max-w-[360px]">
+      <div ref={searchBoxRef} className="relative min-w-[140px] flex-1 max-w-[300px]">
         <GlassInput
           ref={searchInputRef}
           id="library-search"
@@ -286,7 +343,7 @@ export const TopBar = React.memo(function TopBar({
         />
 
         {/* In-meeting live search results popover */}
-        {route === 'meeting' && meetingSearchOpen && searchQuery.trim() && (
+        {route === 'meeting' && !displayShared && meetingSearchOpen && searchQuery.trim() && (
           <div
             ref={popoverRef}
             id="meeting-search-popover"
@@ -373,7 +430,42 @@ export const TopBar = React.memo(function TopBar({
       </div>
 
       {/* Trailing controls — STRICT 40px uniform height & 10px (gap-2.5) spacing */}
-      <div className="flex items-center justify-end gap-2.5 flex-1 shrink-0">
+      <div className="flex items-center justify-end gap-2.5 shrink-0">
+        {onToggleDisplayShared && (
+          <button
+            id="btn-display-shared-toggle"
+            type="button"
+            data-glass-host=""
+            aria-pressed={displayShared}
+            aria-label={displayShared ? '当前为共享展示，点击切回私人视图' : '当前为私人视图，点击切换共享展示'}
+            title={displayShared ? '共享展示中（私人历史已隐藏）' : '切至共享展示以隐藏私人历史'}
+            onClick={onToggleDisplayShared}
+            className={`inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium whitespace-nowrap outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+              displayShared
+                ? 'border border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
+                : 'text-[var(--text)]'
+            }`}
+          >
+            {!displayShared && (
+              <GlassLayer
+                material="clear"
+                tint={controlTint}
+                blur={6}
+                backdrop="header"
+                optics={TOPBAR_GLASS_OPTICS}
+              />
+            )}
+            {displayShared ? (
+              <EyeOff className="w-3.5 h-3.5 relative z-10 shrink-0" strokeWidth={1.85} />
+            ) : (
+              <Eye className="w-3.5 h-3.5 relative z-10 shrink-0 text-[var(--muted)]" strokeWidth={1.85} />
+            )}
+            <span className="hidden md:inline relative z-10">
+              {displayShared ? '共享展示中' : '私人视图'}
+            </span>
+          </button>
+        )}
+
         {showUpdateBadge && (
           <button
             type="button"

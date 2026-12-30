@@ -51,6 +51,12 @@ import { DossierPane } from './DossierPane'
 import { MeetingLearning } from './MeetingLearning'
 import { SummaryAction } from './SummaryAction'
 import { MinutesWorkspace, LivePersonalNotes } from './MinutesWorkspace'
+import {
+  OriginalDateModal,
+  PreMeetingSummaryCard,
+  SourceQuoteDrawer,
+} from './continuity'
+import type { ContinuitySourceRef } from '../../lib/memoryV31Types'
 import type { MinutesEdits } from './MinutesDraft'
 import { ClaimAuditPane } from './ClaimAuditPane'
 import { MeetingFilesPane } from './MeetingFilesPane'
@@ -405,6 +411,10 @@ export interface MeetingViewProps {
   onSearchFilterChange: (filter: SearchFilterKind) => void
   onLoadMoreSearch: () => void
   onCloseFullSearch: () => void
+  displayShared?: boolean
+  onExitDisplayShared?: () => void
+  onOpenTranscriptSource?: (meetingId: string, segmentId: string) => void
+  localOnlyActive?: boolean
 }
 
 export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
@@ -442,6 +452,10 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     searchResult,
     searchLoading,
     syncStatus,
+    displayShared = false,
+    onExitDisplayShared,
+    onOpenTranscriptSource,
+    localOnlyActive = false,
   } = props
 
   const [detectionBusy, setDetectionBusy] = useState<string | null>(null)
@@ -451,6 +465,53 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const summaryScrollRef = useRef<HTMLDivElement | null>(null)
   const [showAllNotices, setShowAllNotices] = useState(false)
   const [editingDocument, setEditingDocument] = useState(false)
+  const [dateModalOpen, setDateModalOpen] = useState(false)
+  const dateTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const [quoteDrawer, setQuoteDrawer] = useState<{
+    open: boolean
+    title: string
+    subtitle?: string
+    quotes: ContinuitySourceRef[]
+    returnFocusTo?: HTMLElement | null
+    relinkAction?: {
+      label: string
+      busy?: boolean
+      onRelink: () => void
+    } | null
+  }>({
+    open: false,
+    title: '',
+    quotes: [],
+  })
+
+  const openQuoteDrawer = useCallback(
+    (opts: {
+      title: string
+      subtitle?: string
+      quotes: ContinuitySourceRef[]
+      triggerEl?: HTMLElement | null
+      relinkAction?: {
+        label: string
+        busy?: boolean
+        onRelink: () => void
+      } | null
+    }) => {
+      if (displayShared) return
+      setQuoteDrawer({
+        open: true,
+        title: opts.title,
+        subtitle: opts.subtitle,
+        quotes: opts.quotes,
+        returnFocusTo: opts.triggerEl ?? (document.activeElement as HTMLElement | null),
+        relinkAction: opts.relinkAction ?? null,
+      })
+    },
+    [displayShared],
+  )
+
+  const closeQuoteDrawer = useCallback(() => {
+    setQuoteDrawer((prev) => (prev.open ? { ...prev, open: false, relinkAction: null } : prev))
+  }, [])
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
@@ -472,7 +533,16 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
     setEvidencePinnedSegmentId(null)
     setPendingLocate(null)
     setShowAllNotices(false)
+    setDateModalOpen(false)
+    setQuoteDrawer((prev) => (prev.open ? { ...prev, open: false, relinkAction: null } : prev))
   }, [snapMeetingId])
+
+  useEffect(() => {
+    if (displayShared) {
+      setDateModalOpen(false)
+      setQuoteDrawer((prev) => (prev.open ? { ...prev, open: false, relinkAction: null } : prev))
+    }
+  }, [displayShared])
 
   useEffect(() => {
     if (followLatest) {
@@ -1270,9 +1340,9 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               id="session-title"
               className={expandReading
                 ? 'text-[20px] leading-snug font-semibold text-[var(--text)] [overflow-wrap:anywhere]'
-                : 'text-[17px] font-semibold tracking-tight text-[var(--text)] truncate max-w-[440px]'}
+                : 'text-[17px] font-semibold text-[var(--text)] truncate max-w-[440px]'}
             >
-              {meeting.title}
+              {displayShared ? '当前会议（共享展示）' : meeting.title}
             </h1>
             <span
               id="meeting-state"
@@ -1338,6 +1408,20 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                     <span>{SPEECH_PROVIDER_LABELS[liveSpeechProvider] || liveSpeechProvider}</span>
                   </>
                 )}
+              </>
+            )}
+            {isOwner && !snapIsDemo && !displayShared && meeting.time_trusted === false && props.localApi && (
+              <>
+                <span>·</span>
+                <button
+                  ref={dateTriggerRef}
+                  type="button"
+                  data-testid="btn-fix-original-date"
+                  onClick={() => setDateModalOpen(true)}
+                  className="text-[var(--warning)] hover:underline font-medium cursor-pointer"
+                >
+                  日期未核实 · 修正会议日期
+                </button>
               </>
             )}
           </div>
@@ -1497,7 +1581,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
 
       {/* Single converged status notice slot (defaults to at most 1 active notice; expandable in-place) */}
       <div className="px-5 space-y-2 empty:hidden pt-2 shrink-0">
-        {isEnded && isOwner && props.localApi && snapshot.capabilities?.memory_learning_quality_trial && (
+        {isEnded && isOwner && props.localApi && snapshot.capabilities?.memory_learning_quality_trial && !displayShared && (
           <MeetingLearning
             key={JSON.stringify([
               meeting.id, props.authGeneration, snapshot.capabilities.model_consent?.recipient_id,
@@ -1507,6 +1591,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             ])}
             api={props.localApi}
             meetingId={meeting.id}
+            displayShared={displayShared}
           />
         )}
         {isNoticeVisible('background_live') && props.backgroundLiveMeeting && (
@@ -1518,7 +1603,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             <span className="inline-flex items-center gap-2 text-[var(--text)] min-w-0">
               <span className="w-2 h-2 rounded-full bg-[var(--success)] live-dot shrink-0" />
               <span className="truncate">
-                「{props.backgroundLiveMeeting.title}」正在后台持续收听
+                「{displayShared ? '正在后台录音的会议' : props.backgroundLiveMeeting.title}」正在后台持续收听
                 {props.backgroundLiveMeeting.elapsed
                   ? `（${props.backgroundLiveMeeting.elapsed}）`
                   : ''}
@@ -2112,6 +2197,14 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
             />
           ) : effectiveTab === 'transcript' ? (
             <div className="h-full min-h-0 flex flex-col">
+              {isOwner && !snapIsDemo && (
+                <PreMeetingSummaryCard
+                  continuity={snapshot.continuity ?? meeting.continuity}
+                  displayShared={displayShared}
+                  onExitDisplayShared={onExitDisplayShared}
+                  onInspectQuotes={openQuoteDrawer}
+                />
+              )}
               {props.returnToClaimAuditVisible && props.onReturnToClaimAudit && (
                 <div
                   data-testid="return-to-claim-audit-bar"
@@ -2405,7 +2498,36 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                   ) : (
                     <>
                       {snapshot.capabilities?.minutes_v2 && !isEnded && isOwner && props.localApi && !props.snapshotFailed && <LivePersonalNotes key={meeting.id} api={props.localApi} meetingId={meeting.id}/>}
-                      {workspace && props.localApi && (
+                      {!isEnded && !snapIsDemo && !summaryContent && !meeting.summary?.has_result && !meeting.summary?.document_revision && !meeting.summary?.minutes_v2_revision ? (
+                        <section
+                          data-testid="minutes-live-in-progress"
+                          aria-label="本场收音中"
+                          className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] p-6 text-center space-y-3"
+                        >
+                          <h3 className="text-[15px] font-semibold text-[var(--text)]">
+                            {isListeningThis ? '本场收音中 · 结束会议后生成正式纪要' : '会议进行中 · 结束会议后生成正式纪要'}
+                          </h3>
+                          <p className="text-[13px] text-[var(--muted)] max-w-[460px] mx-auto leading-relaxed">
+                            当前会议尚未结束。点击结束会议后，将停止本场录音并整理可编辑的正式纪要，以及仅本人可见的「与上次相比」。
+                          </p>
+                          <div className="flex items-center justify-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={props.onOpenEndMeetingDialog}
+                              className="mac-btn-primary"
+                            >
+                              结束本场会议并生成纪要
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => props.onMeetingTabChange('transcript')}
+                              className="mac-btn-secondary"
+                            >
+                              返回实时转写
+                            </button>
+                          </div>
+                        </section>
+                      ) : workspace && props.localApi && (
                         <MinutesWorkspace
                           forceReadOnly={!snapshot.capabilities?.minutes_v2 || props.snapshotFailed}
                           onEditingChange={setEditingDocument}
@@ -2437,6 +2559,14 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}
                           native={nativeAvailable}
                           consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
+                          isEnded={isEnded}
+                          isOwner={isOwner}
+                          displayShared={displayShared}
+                          localOnlyActive={localOnlyActive || meeting.local_only?.active === true}
+                          onExitDisplayShared={onExitDisplayShared}
+                          onInspectContinuityQuotes={openQuoteDrawer}
+                          onContinuityChanged={props.onRetrySnapshot}
+                          onNotify={props.onNotify}
                         />
                       )}
                       {summary.message && !articleOpen && (
@@ -2493,6 +2623,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               onSelectQuestion={props.onSelectQuestion}
               onAddQuestion={snapIsDemo ? undefined : handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
+              localApi={props.localApi}
+              continuity={snapshot.continuity ?? meeting.continuity}
+              displayShared={displayShared}
+              onInspectContinuityQuotes={openQuoteDrawer}
+              onRefreshContinuity={props.onRetrySnapshot}
+              onNotify={props.onNotify}
             />
           ) : (
             <MeetingFilesPane
@@ -2561,6 +2697,12 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
               onSelectQuestion={props.onSelectQuestion}
               onAddQuestion={snapIsDemo ? undefined : handleAddQuestion}
               onOpenFeishuSettings={props.onOpenFeishuSettings}
+              localApi={props.localApi}
+              continuity={snapshot.continuity ?? meeting.continuity}
+              displayShared={displayShared}
+              onInspectContinuityQuotes={openQuoteDrawer}
+              onRefreshContinuity={props.onRetrySnapshot}
+              onNotify={props.onNotify}
             />
           </div>
         )}
@@ -2600,6 +2742,49 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           />
         </div>}
       </div>
+
+      <SourceQuoteDrawer
+        open={quoteDrawer.open}
+        title={quoteDrawer.title}
+        subtitle={quoteDrawer.subtitle}
+        quotes={quoteDrawer.quotes}
+        isRecordingLive={isListeningThis || Boolean(props.backgroundLiveMeeting)}
+        recordingLabel={
+          displayShared
+            ? undefined
+            : isListeningThis
+              ? meeting.title
+              : props.backgroundLiveMeeting?.title
+        }
+        displayShared={displayShared}
+        returnFocusTo={quoteDrawer.returnFocusTo}
+        relinkAction={quoteDrawer.relinkAction}
+        onLocateSegment={(mid, sid) => {
+          closeQuoteDrawer()
+          if (mid === meeting.id) {
+            props.onLocateSegment(sid)
+          } else if (onOpenTranscriptSource) {
+            onOpenTranscriptSource(mid, sid)
+          }
+        }}
+        onClose={closeQuoteDrawer}
+      />
+
+      {props.localApi && (
+        <OriginalDateModal
+          open={dateModalOpen && !displayShared}
+          api={props.localApi}
+          meetingId={meeting.id}
+          meetingTitle={meeting.title}
+          initialOccurredAt={meeting.occurred_at}
+          returnFocusTo={dateTriggerRef.current}
+          onUpdated={() => {
+            props.onRetrySnapshot?.()
+            props.onNotify?.('已更新原始会议日期并重算顺序')
+          }}
+          onClose={() => setDateModalOpen(false)}
+        />
+      )}
     </section>
   )
 })

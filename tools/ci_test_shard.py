@@ -78,6 +78,7 @@ HEAVY_MODULE_WEIGHTS: dict[str, int] = {
     "tests.test_clean_worktrees": 35_000,
     "tests.test_business_memory_runtime": 35_000,
     "tests.test_memory_artifact_reuse": 35_000,
+    "tests.test_evaluate_memory_v31": 45_000,
     "tests.test_minutes_budget": 35_000,
     "tests.test_v4_w04_finished_memory": 500_000,
     "tests.test_package_distribution": 450_000,
@@ -347,6 +348,7 @@ def native_smoke_specs(
         ("native_speaker_live_selection", ["/bin/zsh", "native/scripts/test-speaker-live-selection.sh"]),
         ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
         ("native_realtime_asr_enhancement", ["/bin/zsh", "native/scripts/test-realtime-asr.sh"]),
+        ("native_speech_local_only_stop", ["/bin/zsh", "native/scripts/test-speech-local-only-stop.sh"]),
         ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
     ]
     return swiftpm_chain, independent

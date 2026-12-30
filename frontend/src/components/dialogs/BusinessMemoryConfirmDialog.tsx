@@ -11,7 +11,9 @@ import type { BusinessMemorySnapshot } from '../../lib/types'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 
-export type MemoryConfirmMode = { kind: 'enable'; futureRecipient?: string } | { kind: 'backfill' }
+export type MemoryConfirmMode =
+  | { kind: 'enable'; futureRecipient?: string; crossMeetingAssist?: boolean }
+  | { kind: 'backfill' }
 
 function eligibleMeetings(snapshot: BusinessMemorySnapshot | null) {
   return (snapshot?.meetings ?? snapshot?.sources ?? []).filter(
@@ -43,7 +45,11 @@ function BusinessMemoryConfirmDialogInner({
   const [allowArchive, setAllowArchive] = useState(false)
   const [allowHistoryAsk, setAllowHistoryAsk] = useState(false)
   const [search, setSearch] = useState('')
-  const recipientId = snapshot?.recipient?.recipient_id || snapshot?.recipient?.id || ''
+  const recipientId = snapshot?.recipient?.recipient_id || snapshot?.recipient?.id || snapshot?.recipient_identity?.recipient_id || ''
+  const recipientDisplayName =
+    snapshot?.recipient_identity?.name || snapshot?.recipient?.label || snapshot?.recipient?.name || '当前已配置文字模型'
+  const recipientDisplayUrl =
+    snapshot?.recipient_identity?.interface || snapshot?.recipient_identity?.base_url || snapshot?.recipient?.base_url || ''
   const [selection, setSelection] = useState<{ recipientId: string; ids: string[] }>({ recipientId: '', ids: [] })
   const setSelectedIds = (ids: string[]) => setSelection({ recipientId, ids })
   const [busy, setBusy] = useState(false)
@@ -132,6 +138,7 @@ function BusinessMemoryConfirmDialogInner({
             recipient_id: recipientId,
             enabled: true,
             artifact_contract: 1,
+            ...(mode.crossMeetingAssist ? { cross_meeting_assist: true, keep_legacy_scope: false } : {}),
             ...(touched.future || requestedFuture ? { learn_future: learnFuture } : {}),
             ...(touched.archive ? { allow_archive_sources: allowArchive } : {}),
             ...(touched.history ? { allow_history_questions: allowHistoryAsk } : {}),
@@ -209,8 +216,8 @@ function BusinessMemoryConfirmDialogInner({
                 </GlassDialogTitle>
                 <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
                   {mode?.kind === 'enable' && <span className="block">确认后，「问 Vera」可按问题向此模型发送本项目已整理的相关业务记忆。短卡也可能含客户名、金额和原话片段。无需重新学习，不会因此发送会议原文或自动学习新会。</span>}
-                  接收模型服务：{snapshot?.recipient?.label || snapshot?.recipient?.name || '当前已配置文字模型'}
-                  {snapshot?.recipient?.base_url && <span className="block break-all">{snapshot.recipient.base_url}</span>}
+                  接收模型服务：{recipientDisplayName}
+                  {recipientDisplayUrl && <span className="block break-all">{recipientDisplayUrl}</span>}
                 </GlassDialogDescription>
               </div>
               <button
@@ -341,10 +348,18 @@ function BusinessMemoryConfirmDialogInner({
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
-              <button type="button" onClick={onClose} className="mac-btn-secondary !px-4">
+              <button
+                type="button"
+                onClick={onClose}
+                className="mac-btn-secondary !h-8 !px-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
                 取消
               </button>
-              <button type="submit" disabled={busy} className="mac-btn-primary !px-4">
+              <button
+                type="submit"
+                disabled={busy}
+                className="mac-btn-primary !h-8 !px-4 dark:!bg-[#0063cc] dark:hover:!bg-[#0052ad] dark:!text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
                 {busy ? '正在提交…' : '确认授权'}
               </button>
             </div>

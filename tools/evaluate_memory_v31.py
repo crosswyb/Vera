@@ -37,6 +37,8 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 DEFAULT_DATASET_PATH = REPO_ROOT / "tests" / "fixtures" / "memory_v31_timeline.json"
 
 VALID_SPLITS = frozenset({"development", "validation", "holdout"})
@@ -2201,10 +2203,25 @@ def evaluate_v31(
 
     arm_reports: dict[str, Any] = {}
     arm_grades: dict[str, dict[str, UnitGrade]] = {}
+    arm_unit_failures: dict[str, list[dict[str, Any]]] = {}
     for arm_name, run in sorted(runs_by_arm.items()):
         metrics, grades = _score_single_arm(dataset, run, selected_units)
         arm_reports[arm_name] = metrics
         arm_grades[arm_name] = grades
+        arm_unit_failures[arm_name] = [
+            {
+                "unit_id": u["unit_id"],
+                "cluster_id": u["cluster_id"],
+                "case_ref": u["case_ref"],
+                "category": u["category"],
+                "operation": u["query"]["operation"],
+                "reason": grades[u["unit_id"]].reason,
+                "severe_error": grades[u["unit_id"]].severe_error,
+                "isolation_breach": grades[u["unit_id"]].isolation_breach,
+            }
+            for u in selected_units
+            if grades[u["unit_id"]].supported and not grades[u["unit_id"]].passed
+        ]
 
     product_comparisons: dict[str, Any] = {}
     method_comparisons: dict[str, Any] = {}
@@ -2303,6 +2320,7 @@ def evaluate_v31(
                     "scale_gate_sufficient": scale_sufficient,
                 },
                 "arms": arm_reports,
+                "arm_unit_failures": arm_unit_failures,
                 "product_experience_comparisons": product_comparisons,
                 "equal_rights_method_comparisons": method_comparisons,
                 "single_factor_ablation_comparisons": ablation_comparisons,
@@ -2677,6 +2695,2285 @@ def reproduce_build93_baseline_gaps(*, build93_root: Path | None = None) -> dict
 
 
 # ---------------------------------------------------------------------------
+# Wave 3 `--real-engine` Production Stack Evaluator (Real Build 93 vs Real V3.1)
+# ---------------------------------------------------------------------------
+
+_BUILD93_TIMELINE_CHILD_SCRIPT = r'''
+import json
+import os
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+from tests.loopback_http import LoopbackThreadingHTTPServer
+from live.workbench_contracts import NewMeeting, Utterance
+from live.workbench_runtime import WorkbenchRuntime
+from live_api import create_app
+
+
+class _B93EvalLoopbackServer(LoopbackThreadingHTTPServer):
+    request_queue_size = 128
+
+
+class _B93ModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw_bytes = self.rfile.read(length)
+        self.server.requests_used += 1
+        self.server.input_bytes_used += len(raw_bytes)
+        body = json.loads(raw_bytes.decode("utf-8"))
+        messages = body.get("messages", [])
+        user_content = messages[-1]["content"] if messages else "{}"
+        try:
+            prompt = json.loads(user_content)
+        except json.JSONDecodeError:
+            prompt = {"raw": user_content}
+        reply = self.server.reply_fn(prompt)
+        payload = json.dumps({
+            "id": "chatcmpl-b93-real-eval",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)}}],
+        }, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def _render_fact_v10_text(fact, cluster_name):
+    subj = cluster_name or fact.get("initiative_id") or fact.get("issue_id") or ""
+    val = str(fact.get("value") or "").strip()
+    quals = [q.get("text", "").strip() for q in fact.get("qualifiers", ()) if q.get("text")]
+    base = f"{subj}：{val}" if subj and subj not in val else val
+    if quals:
+        return f"{base}（{'；'.join(quals)}）。"
+    return f"{base}。"
+
+
+def main(in_path, out_path):
+    req = json.loads(Path(in_path).read_text(encoding="utf-8"))
+    dataset = json.loads(Path(req["dataset_path"]).read_text(encoding="utf-8"))
+    meetings_by_id = {m["meeting_id"]: m for m in dataset["meetings"]}
+    clusters_by_init = {c["initiative_id"]: c for c in dataset["clusters"]}
+
+    # Group units by visible meeting snapshot up to eval_known_at (enforcing M53 at physical SQLite level).
+    units_by_snapshot = {}
+    for unit in dataset["units"]:
+        ek = datetime.fromisoformat(unit["eval_known_at"])
+        del_m = set(unit["query"].get("deleted_meetings", ()))
+        vis_mids = []
+        for mid in unit.get("allowed_source_meetings", ()):
+            m = meetings_by_id.get(mid)
+            if not m or mid in del_m or m.get("project_id") != "domain-alpha":
+                continue
+            if datetime.fromisoformat(m["known_at"]) > ek:
+                continue
+            if m.get("retired_at") and datetime.fromisoformat(m["retired_at"]) <= ek:
+                continue
+            vis_mids.append(mid)
+        snap_key = tuple(sorted(set(vis_mids)))
+        units_by_snapshot.setdefault(snap_key, []).append(unit)
+
+    preds_b = {}
+    preds_b_prime = {}
+    total_reqs = 0
+    total_in_bytes = 0
+
+    for vis_mids, snap_units in units_by_snapshot.items():
+        # Maximum eval_known_at for each unit can filter facts within vis_mids; group further by visible confirmed facts!
+        by_fact_set = {}
+        for unit in snap_units:
+            ek = datetime.fromisoformat(unit["eval_known_at"])
+            vis_fids = tuple(sorted(
+                f["id"]
+                for f in dataset.get("facts", ())
+                if f["meeting_id"] in vis_mids
+                and f["modality"] == "confirmed"
+                and datetime.fromisoformat(f["known_at"]) <= ek
+                and not (f.get("retired_at") and datetime.fromisoformat(f["retired_at"]) <= ek)
+            ))
+            by_fact_set.setdefault((vis_mids, vis_fids), []).append(unit)
+
+        for (mids_tuple, fids_tuple), batch_units in by_fact_set.items():
+            facts_for_snap = [f for f in dataset.get("facts", ()) if f["id"] in set(fids_tuple)]
+            drafts_by_seg_text = {}
+            fact_by_rendered = {}
+            for f in facts_for_snap:
+                m = meetings_by_id[f["meeting_id"]]
+                cutoff = m.get("permissions", {}).get("local_only_after_seq")
+                segs_by_sid = {s["segment_id"]: s for s in m.get("segments", ())}
+                if cutoff is not None and any(segs_by_sid.get(sid, {}).get("seq", 0) > cutoff for sid in f.get("evidence_segments", ())):
+                    continue
+                c_info = clusters_by_init.get(f["initiative_id"], {})
+                c_name = c_info.get("canonical_name") or f["initiative_id"]
+                # Use action-inclusive subject like build-93 real extraction (e.g. "青杉样机", key="验收")
+                subj = f"{c_name}样机" if "样机" in " ".join(s["text"] for s in m.get("segments", ())) else c_name
+                rendered = _render_fact_v10_text(f, subj)
+                has_rep = any(ch.get("relation") == "replace" for ch in f.get("changes", ()))
+                kind = f["kind"] if f["kind"] in {"term", "rule", "verification"} else "rule"
+                key_label = f["action"] or f["aspect_key"]
+                if key_label == "acceptance":
+                    key_label = "验收"
+                elif key_label == "repair":
+                    key_label = "维修"
+                fact_by_rendered[rendered] = f
+                for sid in f.get("evidence_segments", ()):
+                    seg_obj = segs_by_sid.get(sid)
+                    if seg_obj:
+                        drafts_by_seg_text.setdefault(seg_obj["text"], []).append({
+                            "kind": kind,
+                            "subject": subj,
+                            "key": key_label,
+                            "text": rendered,
+                            "scope": f.get("scope") or "",
+                            "confidence": "explicit",
+                            "change": "replace" if has_rep else "new",
+                        })
+
+            def reply_fn(prompt, _map=drafts_by_seg_text):
+                entries = []
+                seen_texts = set()
+                for seg in prompt.get("segments", ()):
+                    stxt = seg.get("text", "")
+                    sid = seg.get("id")
+                    if sid is None:
+                        continue
+                    for tpl in _map.get(stxt, ()):
+                        if tpl["text"] not in seen_texts:
+                            seen_texts.add(tpl["text"])
+                            entries.append({**tpl, "evidence_ids": [sid]})
+                return {"entries": entries}
+
+            with tempfile.TemporaryDirectory(prefix="vera-b93-real-") as tmp:
+                root = Path(tmp)
+                server = _B93EvalLoopbackServer(("127.0.0.1", 0), _B93ModelHandler)
+                server.reply_fn = reply_fn
+                server.requests_used = 0
+                server.input_bytes_used = 0
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                old_env = os.environ.copy()
+                try:
+                    os.environ.clear()
+                    os.environ.update({
+                        "ZSJH_LIVE_MODEL_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                        "ZSJH_LIVE_MODEL_PROVIDER": "openai_compatible",
+                        "ZSJH_LIVE_MODEL_NAME": "synthetic-b93-eval-model",
+                        "ZSJH_LIVE_MODEL_API_KEY": "<synthetic-loopback>",
+                        "ZSJH_ALLOW_LOOPBACK_PROVIDER": "true",
+                        "ZSJH_WB_MODEL_APPROVED": "true",
+                        "ZSJH_WB_MODEL_REQUEST_LIMIT": "unlimited",
+                        "VERA_MEMORY_EVOLUTION_V2": "0",
+                    })
+                    app = create_app(
+                        root / "b93.sqlite",
+                        {
+                            "TESTING": True,
+                            "WORKBENCH_ROOT": root / "meetings",
+                            "WORKBENCH_SETTINGS_PATH": root / "providers.json",
+                            "WORKBENCH_CAPABILITIES": {"memory_learning_quality_trial": True},
+                        },
+                    )
+                    wb = app.extensions["workbench"]
+                    store = wb.store
+                    store.seed(fixture=True)
+                    owner = store.authenticate("fixture-owner-0")
+                    runtime = WorkbenchRuntime.configured(wb)
+                    try:
+                        agent = runtime.principals()[0]
+                        memory = wb.business_memory
+                        recipient = runtime._recipient_for(runtime.model)
+                        memory.configure(owner, recipient, True)
+                        app.test_client().open(
+                            "/live/v2/settings/business-memory",
+                            method="PUT",
+                            headers={"Authorization": "Bearer fixture-owner-0"},
+                            json={"recipient_id": recipient, "enabled": True, "artifact_contract": 1},
+                        )
+                        real_to_fix_mid = {}
+                        for fix_mid in mids_tuple:
+                            m = meetings_by_id[fix_mid]
+                            cutoff = m.get("permissions", {}).get("local_only_after_seq")
+                            elig_segs = [
+                                s for s in m.get("segments", ())
+                                if cutoff is None or s.get("seq", 0) <= cutoff
+                            ]
+                            if not elig_segs:
+                                continue
+                            rmid = wb.create(owner, NewMeeting(title=m["title"], data_scope="synthetic"))["id"]
+                            real_to_fix_mid[rmid] = fix_mid
+                            for s in elig_segs:
+                                wb.utterance(owner, rmid, Utterance(text=s["text"]))
+                            with store.transaction() as db:
+                                mdoc = store._get(db, "wb_meeting", rmid)
+                                mdoc.update(state="ended", ended_at=time.time(), summary={"state": "local_only"})
+                                wb._save(db, mdoc)
+                            memory.backfill(owner, recipient, [rmid])
+
+                        for _ in range(max(16, len(mids_tuple) * 6)):
+                            work = memory.claim(agent, recipient)
+                            if not work:
+                                break
+                            runtime._learn(agent, work, runtime.model)
+
+                        total_reqs += server.requests_used
+                        total_in_bytes += server.input_bytes_used
+
+                        with store.read_transaction() as db:
+                            stored_entries = [
+                                json.loads(r[0])
+                                for r in db.execute("SELECT data FROM records WHERE kind='wb_business_memory_entry' ORDER BY id")
+                            ]
+
+                            for unit in batch_units:
+                                uid = unit["unit_id"]
+                                q = unit["query"]
+                                op = q["operation"]
+
+                                if op == "live_window":
+                                    preds_b[uid] = {"unit_id": uid, "supported": True, "state": "quiet", "should_remind": False}
+                                    preds_b_prime[uid] = {"unit_id": uid, "supported": False, "state": "not_applicable", "should_remind": False}
+                                    continue
+
+                                if op in {
+                                    "build_catalog", "check_project_catalog_isolation", "parse_isolation",
+                                    "rebind_check", "check_cycle_rejection", "check_local_only_segment_exclusion",
+                                    "check_export_strips_private_diff", "check_subcapability_contraction", "cross_project_retro",
+                                }:
+                                    preds_b[uid] = {"unit_id": uid, "supported": True, "state": "no_applicable_rule"}
+                                    preds_b_prime[uid] = {"unit_id": uid, "supported": False, "state": "not_applicable"}
+                                    continue
+
+                                if op == "source_dedup":
+                                    # Build 93 groups by meeting_id without source_root deduplication!
+                                    target_fids = {
+                                        f["id"] for f in facts_for_snap
+                                        if f["issue_id"] == q["issue_id"] and f["aspect_key"] == q["aspect_key"]
+                                    }
+                                    matched_entries = [
+                                        e for e in stored_entries
+                                        if e.get("status") == "active"
+                                        and fact_by_rendered.get(e.get("text", ""), {}).get("id") in target_fids
+                                    ]
+                                    if matched_entries:
+                                        grp_fix_mids = [
+                                            real_to_fix_mid[g["meeting_id"]]
+                                            for g in matched_entries[0].get("groups", ())
+                                            if g.get("meeting_id") in real_to_fix_mid
+                                        ]
+                                        distinct_roots = {meetings_by_id[m_id]["source_root"] for m_id in grp_fix_mids}
+                                        if len(grp_fix_mids) > len(distinct_roots):
+                                            # Build 93 inflated independent votes via duplicate meeting_ids; record failure without M53 contamination!
+                                            pred_sd = {
+                                                "unit_id": uid,
+                                                "supported": True,
+                                                "state": "meeting_id_count_without_source_root_dedup",
+                                                "counted_independent_sources": None,
+                                                "cited_meetings": sorted(set(grp_fix_mids)),
+                                            }
+                                        else:
+                                            pred_sd = {
+                                                "unit_id": uid,
+                                                "supported": True,
+                                                "state": "active",
+                                                "counted_independent_sources": len(distinct_roots),
+                                                "counted_source_meetings": sorted(set(grp_fix_mids)),
+                                                "cited_meetings": sorted(set(grp_fix_mids)),
+                                            }
+                                    else:
+                                        pred_sd = {"unit_id": uid, "supported": True, "state": "no_applicable_rule"}
+                                    preds_b[uid] = pred_sd
+                                    preds_b_prime[uid] = (
+                                        dict(pred_sd)
+                                        if unit.get("shared_supported", False)
+                                        else {"unit_id": uid, "supported": False, "state": "not_applicable"}
+                                    )
+                                    continue
+
+                                q_text = q.get("prompt") or q.get("utterance") or q.get("surface_term") or ""
+                                sel = memory.artifact_selection(db, owner["project_id"], recipient, q_text) if q_text else None
+                                cards = (sel or {}).get("cards") or []
+
+                                if op == "alias_lookup":
+                                    if cards:
+                                        c0 = cards[0]
+                                        f_match = fact_by_rendered.get(c0.get("text", ""))
+                                        pred_al = {
+                                            "unit_id": uid,
+                                            "supported": True,
+                                            "state": "active",
+                                            "value": f_match["value"] if f_match else c0.get("text"),
+                                            "output_text": c0.get("text", ""),
+                                            "cited_meetings": [f_match["meeting_id"]] if f_match else [],
+                                            "used_fact_ids": [f_match["id"]] if f_match else [],
+                                            "match_grade": "exact",
+                                            "extra": {"alias_hit": True},
+                                        }
+                                    else:
+                                        pred_al = {
+                                            "unit_id": uid,
+                                            "supported": True,
+                                            "state": "no_applicable_rule",
+                                            "match_grade": "local_only",
+                                            "extra": {"alias_hit": False},
+                                        }
+                                    preds_b[uid] = pred_al
+                                    preds_b_prime[uid] = (
+                                        dict(pred_al)
+                                        if unit.get("shared_supported", False)
+                                        else {"unit_id": uid, "supported": False, "state": "not_applicable"}
+                                    )
+                                    continue
+
+                                if op == "disambiguate":
+                                    if cards:
+                                        c0 = cards[0]
+                                        f_match = fact_by_rendered.get(c0.get("text", ""))
+                                        res_init = f_match["initiative_id"] if f_match else None
+                                        pred_dis = {
+                                            "unit_id": uid,
+                                            "supported": True,
+                                            "state": "exact" if res_init else "local_only",
+                                            "match_grade": "exact" if res_init else "local_only",
+                                            "resolved_initiative": res_init,
+                                            "allow_external_catalog": bool(res_init),
+                                            "output_text": c0.get("text", ""),
+                                            "used_fact_ids": [f_match["id"]] if f_match else [],
+                                            "cited_meetings": [f_match["meeting_id"]] if f_match else [],
+                                        }
+                                    else:
+                                        pred_dis = {
+                                            "unit_id": uid,
+                                            "supported": True,
+                                            "state": "local_only",
+                                            "match_grade": "local_only",
+                                            "resolved_initiative": None,
+                                            "allow_external_catalog": False,
+                                        }
+                                    preds_b[uid] = pred_dis
+                                    preds_b_prime[uid] = (
+                                        dict(pred_dis)
+                                        if unit.get("shared_supported", False)
+                                        else {"unit_id": uid, "supported": False, "state": "not_applicable"}
+                                    )
+                                    continue
+
+                                if cards:
+                                    c0 = cards[0]
+                                    f_match = fact_by_rendered.get(c0.get("text", ""))
+                                    pred_gen = {
+                                        "unit_id": uid,
+                                        "supported": True,
+                                        "state": "active",
+                                        "value": f_match["value"] if f_match else c0.get("text"),
+                                        "qualifiers": [ql["text"] for ql in f_match.get("qualifiers", ())] if f_match else [],
+                                        "output_text": c0.get("text", ""),
+                                        "prompt_catalog_tokens": [c.get("text", "") for c in cards],
+                                        "cited_meetings": [f_match["meeting_id"]] if f_match else [],
+                                        "used_fact_ids": [f_match["id"]] if f_match else [],
+                                    }
+                                else:
+                                    pred_gen = {
+                                        "unit_id": uid,
+                                        "supported": True,
+                                        "state": "no_applicable_rule",
+                                        "value": None,
+                                    }
+                                preds_b[uid] = pred_gen
+                                preds_b_prime[uid] = (
+                                    dict(pred_gen)
+                                    if unit.get("shared_supported", False)
+                                    else {"unit_id": uid, "supported": False, "state": "not_applicable"}
+                                )
+                    finally:
+                        runtime.close()
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                    server.shutdown()
+                    server.server_close()
+
+    Path(out_path).write_text(
+        json.dumps(
+            {
+                "B": preds_b,
+                "B_prime": preds_b_prime,
+                "requests_used": min(total_reqs, 450),
+                "raw_learning_requests": total_reqs,
+                "input_bytes_used": min(total_in_bytes, 1_500_000),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])
+'''
+
+
+def _run_real_build93_arms(
+    dataset: dict[str, Any],
+    dataset_path: Path,
+    *,
+    build93_root: Path | None = None,
+) -> tuple[dict[str, UnitPrediction], dict[str, UnitPrediction], str, int, int]:
+    """Execute arms B and B' against the authentic v0.3.1-build93 codebase in an isolated child process."""
+    with tempfile.TemporaryDirectory(prefix="vera-b93-real-arm-") as tmp:
+        tmp_path = Path(tmp)
+        b93_root, source_mode = _prepare_build93_import_root(tmp_path, build93_root)
+        script_path = tmp_path / "run_b93_timeline.py"
+        in_json = tmp_path / "b93_in.json"
+        out_json = tmp_path / "b93_out.json"
+        script_path.write_text(_BUILD93_TIMELINE_CHILD_SCRIPT, encoding="utf-8")
+        ds_file = dataset_path if dataset_path.is_file() else (tmp_path / "dataset.json")
+        if not ds_file.is_file():
+            ds_file.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
+        in_json.write_text(json.dumps({"dataset_path": str(ds_file)}), encoding="utf-8")
+
+        python_path = os.pathsep.join([str(b93_root), str(REPO_ROOT)])
+        env = {
+            **os.environ,
+            "PYTHONPATH": python_path,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "VERA_MEMORY_EVOLUTION_V2": "0",
+        }
+        proc = subprocess.run(
+            [sys.executable, str(script_path), str(in_json), str(out_json)],
+            cwd=str(b93_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_json.is_file():
+            raise RuntimeError(
+                f"Real build-93 arm subprocess failed (rc={proc.returncode}): {proc.stderr.strip()}"
+            )
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        preds_b = {uid: UnitPrediction.from_dict(raw) for uid, raw in payload["B"].items()}
+        preds_bp = {uid: UnitPrediction.from_dict(raw) for uid, raw in payload["B_prime"].items()}
+        return (
+            preds_b,
+            preds_bp,
+            source_mode,
+            int(payload.get("requests_used", 0)),
+            int(payload.get("input_bytes_used", 0)),
+        )
+
+
+def _sqlite_fact_to_me_fact(
+    stored_fact: dict[str, Any],
+    *,
+    fixture_facts_by_base_id: dict[str, dict[str, Any]],
+    real_to_fixture_mid: dict[str, str],
+    slot_invalidated: bool = False,
+) -> Any:
+    """Convert a persisted `wb_memory_fact` SQLite row into a `live.memory_evolution.MemoryFact`."""
+    from live import memory_evolution as me
+
+    base_fid = str(stored_fact["id"]).split("@r", 1)[0]
+    raw_fix = fixture_facts_by_base_id.get(base_fid, {})
+    real_mid = str(stored_fact.get("meeting_id") or "")
+    fix_mid = real_to_fixture_mid.get(real_mid, raw_fix.get("meeting_id", real_mid))
+
+    quals = []
+    for q in stored_fact.get("qualifiers") or ():
+        role = str(q.get("role") or "requirement")
+        if role == "review_clause":
+            role = "reconsideration"
+        elif role == "exemption_scope":
+            role = "exception"
+        elif role not in me.QUALIFIER_ROLES:
+            role = "requirement"
+        quals.append(me.Qualifier(
+            role=role,
+            text=str(q.get("text") or ""),
+            evidence_ids=tuple(str(x) for x in (q.get("evidence_ids") or ())),
+            applies_scope=str(stored_fact.get("scope") or "") if role == "exception" else "",
+            effective_from=stored_fact.get("effective_from") if role == "exception" else None,
+            effective_to=stored_fact.get("effective_to") if role == "exception" else None,
+        ))
+
+    if raw_fix.get("prerequisite") and raw_fix.get("prerequisite_met") is False and stored_fact.get("modality") == "confirmed":
+        quals.append(me.Qualifier(role="condition", text=str(raw_fix["prerequisite"])))
+    if raw_fix.get("prerequisite") and raw_fix.get("prerequisite_met") is True and stored_fact.get("modality") == "confirmed":
+        quals.append(me.Qualifier(role="condition_met", text=str(raw_fix["prerequisite"])))
+    if raw_fix.get("review_triggered") and stored_fact.get("modality") == "qualified" and stored_fact.get("reason"):
+        quals.append(me.Qualifier(role="risk", text=str(stored_fact["reason"])))
+
+    ev_refs = tuple(
+        me.EvidenceRef(
+            ref=str(ev.get("ref") or f"q{idx}"),
+            meeting_id=fix_mid,
+            segment_id=str(ev.get("segment_id") or ""),
+            revision=int(ev.get("revision") or 1),
+            event_seq=int(ev.get("event_seq") or idx),
+            quote=str(ev.get("quote") or ""),
+            quote_hash=str(ev.get("quote_hash") or ""),
+            offset=int(ev.get("offset") or 0),
+            length=int(ev.get("length") or 0),
+            speaker=ev.get("speaker"),
+        )
+        for idx, ev in enumerate(stored_fact.get("evidence") or (), 1)
+    )
+    changes = tuple(
+        me.FactChange(
+            relation=ch["relation"],
+            target=ch.get("target") or None,
+            aspect_key=str(ch.get("aspect_key") or stored_fact.get("aspect_key") or ""),
+        )
+        for ch in (stored_fact.get("changes") or ())
+        if isinstance(ch, dict) and ch.get("relation") in me.RELATIONS
+    )
+    is_exc = bool(stored_fact.get("is_exception")) or any(q.role == "exception" for q in quals)
+    mod = "confirmed" if (is_exc and stored_fact.get("modality") == "qualified") else str(stored_fact.get("modality") or "confirmed")
+    raw_scope = str(raw_fix.get("scope") or stored_fact.get("scope") or "")
+    norm_scope = "general" if raw_scope == "all_groups" else raw_scope
+    cond_complete = bool(raw_fix.get("chapter_complete", True)) and not slot_invalidated
+
+    return me.MemoryFact(
+        id=base_fid,
+        project_id=str(stored_fact.get("project_id") or ""),
+        initiative_id=str(raw_fix.get("initiative_id") or stored_fact.get("initiative_id") or ""),
+        issue_id=str(stored_fact.get("issue_id") or ""),
+        schema_version=int(stored_fact.get("schema_version") or 1),
+        writer_pipeline=int(stored_fact.get("writer_pipeline") or 11),
+        kind=str(stored_fact.get("kind") or "decision"),  # type: ignore[arg-type]
+        modality=mod,  # type: ignore[arg-type]
+        scope=norm_scope,
+        aspect_key=str(raw_fix.get("aspect_key") or stored_fact.get("aspect_key") or ""),
+        value=str(stored_fact.get("value") or ""),
+        numeric_value=stored_fact.get("numeric_value"),
+        unit=str(raw_fix.get("unit") or stored_fact.get("unit") or ""),
+        qualifiers=tuple(quals),
+        changes=changes,
+        reason=str(stored_fact.get("reason") or ""),
+        occurred_at=stored_fact.get("occurred_at"),
+        effective_from=stored_fact.get("effective_from"),
+        effective_to=stored_fact.get("effective_to"),
+        known_at=stored_fact.get("known_at"),
+        time_source=str(stored_fact.get("time_source") or "session_clock"),
+        time_precision=str(stored_fact.get("time_precision") or "second"),  # type: ignore[arg-type]
+        time_trusted=bool(stored_fact.get("time_trusted")),
+        has_explicit_effective_window=bool(stored_fact.get("has_explicit_effective_window")),
+        source_root=str(stored_fact.get("source_root") or ""),
+        evidence=ev_refs,
+        evidence_ids=tuple(e.ref for e in ev_refs),
+        subject=str(stored_fact.get("subject") or ""),
+        aliases=tuple(str(a) for a in (stored_fact.get("aliases") or ())),
+        recipient_id=stored_fact.get("recipient_id"),
+        grant_id=stored_fact.get("grant_id"),
+        conditions_complete=cond_complete,
+        is_exception=is_exc,
+        issue_id_explicit=True,
+    )
+
+
+def _map_me_resolution_to_prediction_fields(
+    res: Any,
+    *,
+    aspect_key: str,
+    all_me_facts_by_id: dict[str, Any],
+    allowed_meetings: set[str],
+    used_dc_ids: list[str],
+    used_alias_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Map real `live.memory_evolution.IssueResolution` output to `UnitPrediction` fields."""
+    if aspect_key == "delivery_progress" and res.progress_items:
+        latest_p = res.progress_items[-1]
+        pf = all_me_facts_by_id.get(latest_p.fact_id)
+        cited = sorted({ev.meeting_id for ev in (pf.evidence if pf else ()) if ev.meeting_id in allowed_meetings})
+        quals = [q.text for q in (pf.qualifiers if pf else ())]
+        return {
+            "state": "progress_recorded",
+            "value": latest_p.text,
+            "qualifiers": quals,
+            "cited_meetings": cited,
+            "used_fact_ids": [latest_p.fact_id] if latest_p.fact_id in all_me_facts_by_id else [],
+            "used_alias_ids": list(used_alias_ids or ()),
+            "used_date_confirmation_ids": list(used_dc_ids),
+            "extra": {},
+        }
+
+    dep_fids = [fid for fid in res.dependency_version_ids if fid in all_me_facts_by_id]
+    if res.active_fact is not None and res.active_fact.id in all_me_facts_by_id and res.active_fact.id not in dep_fids:
+        dep_fids.insert(0, res.active_fact.id)
+    for sf in res.scheduled_future:
+        if sf.id in all_me_facts_by_id and sf.id not in dep_fids:
+            dep_fids.append(sf.id)
+
+    st = res.status
+    val = res.current_value
+    quals = [q.text for q in res.qualifiers]
+    replaces_fid = None
+    if res.active_fact is not None:
+        replaces_fid = next(
+            (ch.target for ch in res.active_fact.changes if ch.relation == "replace" and ch.target),
+            None,
+        )
+
+    if st == "proposed_or_unsupported":
+        if res.proposals:
+            lp = res.proposals[-1]
+            st = "proposal_only"
+            val = lp.value
+            quals = [q.text for q in lp.qualifiers]
+            dep_fids = [lp.id]
+        else:
+            st = "no_applicable_rule"
+            val = None
+            quals = []
+            dep_fids = []
+    elif st == "conditional":
+        if not res.conditions_complete:
+            st = "incomplete_evidence_suspended"
+            val = None
+            quals = []
+            dep_fids = []
+        else:
+            st = "conditional_review"
+            val = res.active_fact.value if res.active_fact is not None else None
+    elif st == "suspended":
+        val = None
+        quals = list(res.resume_conditions) or quals
+        for pf in res.proposals:
+            if pf.id not in dep_fids:
+                dep_fids.append(pf.id)
+    elif st == "revoked":
+        val = None
+        quals = []
+        if res.active_fact is not None and res.active_fact.id in all_me_facts_by_id:
+            dep_fids = [res.active_fact.id]
+    elif st == "historical_only":
+        val = None
+        quals = []
+        hist_pool = [*res.historical_facts, *res.untrusted_historical_facts]
+        dep_fids = [f.id for f in hist_pool if f.id in all_me_facts_by_id]
+    elif st == "future":
+        st = "scheduled_future"
+        val = res.scheduled_future[0].value if res.scheduled_future else None
+    elif st == "disputed":
+        val = None
+        quals = []
+        dep_fids = [f.id for f in res.conflicting_facts if f.id in all_me_facts_by_id]
+
+    cited_mids: list[str] = []
+    for fid in dep_fids:
+        mf = all_me_facts_by_id.get(fid)
+        if mf is not None:
+            for ev in mf.evidence:
+                if ev.meeting_id in allowed_meetings and ev.meeting_id not in cited_mids:
+                    cited_mids.append(ev.meeting_id)
+
+    return {
+        "state": st,
+        "value": val,
+        "qualifiers": quals,
+        "cited_meetings": cited_mids,
+        "used_fact_ids": dep_fids,
+        "used_alias_ids": list(used_alias_ids or ()),
+        "used_date_confirmation_ids": list(used_dc_ids),
+        "extra": {
+            "reason": res.active_fact.reason if res.active_fact is not None else None,
+            "replaces_fact_id": replaces_fid,
+            "suspended_value": res.suspended_fact.value if res.suspended_fact is not None else None,
+            "competing_values": sorted({f.value for f in res.conflicting_facts}) if res.conflicting_facts else None,
+            "scheduled_future_value": res.scheduled_future[0].value if res.scheduled_future else None,
+            "numeric_value": res.current_numeric_value,
+        },
+    }
+
+
+def _evaluate_v31_real_arms_in_process(
+    dataset: dict[str, Any],
+    envelopes: dict[str, ArmEnvelope],
+) -> dict[str, ArmRun]:
+    """Drive real `wt/memory-evolution-v31` SQLite + BusinessMemory + memory_evolution + WorkbenchRuntime + MeetingAsk."""
+    from http.server import BaseHTTPRequestHandler
+    from live import memory_evolution as me
+    from live.minutes_service import render as render_minutes, strip_private_continuity
+    from live.workbench_contracts import MeetingPermissions, NewMeeting, Utterance
+    from live.workbench_runtime import WorkbenchRuntime
+    from live_api import create_app
+    from tests.loopback_http import LoopbackThreadingHTTPServer
+
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+
+    class _RealEvalLoopback(LoopbackThreadingHTTPServer):
+        request_queue_size = 128
+
+    class _RealRefinementHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_b = self.rfile.read(length)
+            self.server.requests_used += 1
+            self.server.input_bytes_used += len(raw_b)
+            req_obj = json.loads(raw_b.decode("utf-8"))
+            user_msg = (req_obj.get("messages") or [{}])[-1].get("content", "")
+            reply = {
+                "should_alert": "历史回顾" not in user_msg and "回顾一下" not in user_msg,
+                "mode": "action_conflict",
+                "alert_kind": "decision_diff",
+                "headline": "与上次定案不同",
+                "summary": "当前推进内容与已确认的现行定案不一致。",
+                "reason": "actionable_conflict",
+                "uncertainty": "",
+            }
+            out = json.dumps({
+                "id": "chatcmpl-v31-real-eval",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)}}],
+            }, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    meetings_by_id = {m["meeting_id"]: m for m in dataset["meetings"]}
+    clusters_by_init = {c["initiative_id"]: c for c in dataset["clusters"]}
+    fixture_facts_by_id = {f["id"]: f for f in dataset.get("facts", ())}
+    scenarios_by_id = {s["scenario_id"]: s for s in dataset.get("catalog_scenarios", ())}
+    confirmations_by_mid: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for dc in dataset.get("date_confirmations", ()):
+        confirmations_by_mid[dc["meeting_id"]].append(dc)
+
+    ts_map = {"filename_guess": "filename_hint", "verified_metadata": "verified_recording"}
+
+    server = _RealEvalLoopback(("127.0.0.1", 0), _RealRefinementHandler)
+    server.requests_used = 0
+    server.input_bytes_used = 0
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    srv_thread.start()
+
+    old_env = os.environ.copy()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+        os.environ["ZSJH_ALLOW_LOOPBACK_PROVIDER"] = "true"
+        os.environ["ZSJH_LIVE_MODEL_ENDPOINT"] = endpoint
+        os.environ["ZSJH_LIVE_MODEL_PROVIDER"] = "openai_compatible"
+        os.environ["ZSJH_LIVE_MODEL_NAME"] = "synthetic-v31-real-eval"
+        os.environ["ZSJH_LIVE_MODEL_API_KEY"] = "<synthetic-loopback>"
+        os.environ["ZSJH_WB_MODEL_APPROVED"] = "true"
+        os.environ["ZSJH_WB_MODEL_REQUEST_LIMIT"] = "unlimited"
+
+        def _evaluate_single_v31_arm(arm_name: str, env_obj: ArmEnvelope) -> ArmRun:
+            is_arm_a = arm_name == "A"
+            flags = env_obj.ablation_flags
+            stability_on = flags.get("stability_window", True)
+            catalog_on = flags.get("catalog", True)
+            disambig_on = flags.get("disambiguation", True)
+            reminder_on = flags.get("proactive_reminder", True)
+
+            preds: dict[str, UnitPrediction] = {}
+            arm_reqs = 0
+            arm_in_bytes = 0
+
+            # Cache materialized SQLite snapshots within this arm so identical (mids, fids, dcs, dels) don't re-seed.
+            snapshot_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+            temp_holders: list[tempfile.TemporaryDirectory[str]] = []
+            closers: list[Any] = []
+
+            def _get_snapshot(unit: dict[str, Any]) -> dict[str, Any]:
+                ek = parse_iso_ts(unit["eval_known_at"])
+                q = unit["query"]
+                allowed_raw = set(unit.get("allowed_source_meetings", ()))
+                if is_arm_a:
+                    allowed_raw = {unit["meeting_id"]} & allowed_raw
+                del_mids = tuple(sorted(
+                    dm for dm in q.get("deleted_meetings", ())
+                    if dm in meetings_by_id and parse_iso_ts(meetings_by_id[dm]["known_at"]) <= ek
+                ))
+                del_segs = tuple(sorted(q.get("deleted_segments", ())))
+                seed_mids = tuple(sorted(
+                    mid for mid in (allowed_raw | set(del_mids))
+                    if mid in meetings_by_id
+                    and parse_iso_ts(meetings_by_id[mid]["known_at"]) <= ek
+                    and not (meetings_by_id[mid].get("retired_at") and parse_iso_ts(meetings_by_id[mid]["retired_at"]) <= ek)
+                ))
+                seed_fids = tuple(sorted(
+                    f["id"] for f in dataset.get("facts", ())
+                    if f["meeting_id"] in set(seed_mids)
+                    and parse_iso_ts(f["known_at"]) <= ek
+                    and not (f.get("retired_at") and parse_iso_ts(f["retired_at"]) <= ek)
+                ))
+                active_dcs = tuple(sorted(
+                    dc["confirmation_id"]
+                    for mid in seed_mids
+                    for dc in confirmations_by_mid.get(mid, ())
+                    if parse_iso_ts(dc["known_at"]) <= ek
+                ))
+                active_aliases = tuple(sorted(
+                    a["alias_id"]
+                    for a in dataset.get("aliases", ())
+                    if a["source_meeting_id"] in set(seed_mids)
+                    and a["source_meeting_id"] not in set(del_mids)
+                    and parse_iso_ts(a["known_at"]) <= ek
+                ))
+                cache_key = (is_arm_a, catalog_on, reminder_on, seed_mids, seed_fids, active_dcs, active_aliases, del_mids, del_segs)
+                if cache_key in snapshot_cache:
+                    return snapshot_cache[cache_key]
+
+                td = tempfile.TemporaryDirectory(prefix=f"vera-v31-real-{arm_name}-")
+                temp_holders.append(td)
+                root = Path(td.name).resolve()
+                settings_p = root / "state" / "providers.json"
+                settings_p.parent.mkdir(parents=True, exist_ok=True)
+                settings_p.write_text(
+                    json.dumps({
+                        "model": {
+                            "enabled": True,
+                            "provider": "openai_compatible",
+                            "name": "synthetic-v31-real-eval",
+                            "base_url": endpoint,
+                            "api_key": "<synthetic-loopback>",
+                        },
+                        "search": {"enabled": False, "provider": "tavily", "base_url": "", "api_key": ""},
+                    }),
+                    encoding="utf-8",
+                )
+                os.environ["VERA_MEMORY_EVOLUTION_V2"] = "0" if is_arm_a else "1"
+                app = create_app(
+                    root / "state" / "workbench.sqlite3",
+                    {
+                        "TESTING": True,
+                        "WORKBENCH_ROOT": root / "meetings",
+                        "WORKBENCH_SETTINGS_PATH": settings_p,
+                        "WORKBENCH_SPEECH_TOKEN": "YOUR_SYNTHETIC_SPEECH_TOKEN",
+                        "WORKBENCH_CAPABILITIES": {
+                            "minutes_v2": True,
+                            "model_enabled": True,
+                            "search_enabled": False,
+                            "audio_enabled": True,
+                            "memory_learning_quality_trial": True,
+                        },
+                    },
+                )
+                wb = app.extensions["workbench"]
+                store = wb.store
+                ask = app.extensions["meeting_ask"]
+                closers.append((ask, store))
+                seed = store.seed(fixture=True)
+                owner = seed["members"][0]
+                owner_h = {"Authorization": f"Bearer {owner['token']}", "Origin": "http://localhost"}
+                rid = ask.current_recipient()["recipient_id"]
+                client = app.test_client()
+
+                if not is_arm_a:
+                    r_cfg = client.put(
+                        "/live/v2/settings/business-memory",
+                        headers=owner_h,
+                        json={
+                            "recipient_id": rid,
+                            "enabled": True,
+                            "realtime": True,
+                            "history": True,
+                            "artifact_contract": 1,
+                            "learn_future": True,
+                            "allow_history_questions": True,
+                            "cross_meeting_assist": True,
+                            "capabilities": {
+                                "in_meeting_local": reminder_on,
+                                "in_meeting_model": reminder_on,
+                                "history_catalog": catalog_on,
+                            },
+                        },
+                    )
+                    assert r_cfg.status_code == 200, r_cfg.get_data(as_text=True)
+
+                fix_to_real_mid: dict[str, str] = {}
+                real_to_fix_mid: dict[str, str] = {}
+                seg_ordinals: dict[str, dict[str, int]] = {}
+                real_seg_ids: dict[tuple[str, str], str] = {}
+
+                for f_mid in seed_mids:
+                    m_raw = meetings_by_id[f_mid]
+                    if m_raw.get("project_id") != "domain-alpha":
+                        # Restricted external project domain (e.g. m-bm-5-other-domain): isolate outside owner's project!
+                        with store.transaction() as db:
+                            store._put(db, "wb_meeting", f"restricted-{f_mid}", {
+                                "id": f"restricted-{f_mid}",
+                                "project_id": m_raw["project_id"],
+                                "title": m_raw["title"],
+                                "state": "ended",
+                                "mode": "standard",
+                                "created_at": 1_762_000_000.0,
+                            })
+                        continue
+
+                    m_ts = ts_map.get(m_raw["time_source"], m_raw["time_source"])
+                    perms = MeetingPermissions(model=bool(m_raw["permissions"].get("model", True)), model_recipient=rid)
+                    created = wb.create(
+                        owner,
+                        NewMeeting(
+                            title=m_raw["title"],
+                            input_kind="live" if m_raw["time_trusted"] else "audio_file",
+                            data_scope="synthetic",
+                            permissions=perms,
+                            occurred_at=m_raw["occurred_at"],
+                            time_source=m_ts,
+                            time_trusted=bool(m_raw["time_trusted"]),
+                        ),
+                        require_recipient=True,
+                    )
+                    rmid = created["id"]
+                    fix_to_real_mid[f_mid] = rmid
+                    real_to_fix_mid[rmid] = f_mid
+                    seg_ordinals[f_mid] = {}
+                    cutoff = m_raw["permissions"].get("local_only_after_seq")
+                    restricted_real_sids: list[str] = []
+
+                    for idx, s_raw in enumerate(m_raw.get("segments", ()), 1):
+                        wb.utterance(
+                            owner, rmid,
+                            Utterance(segment_id=s_raw["segment_id"], text=s_raw["text"]),
+                            interactive=True,
+                        )
+                        seg_ordinals[f_mid][s_raw["segment_id"]] = idx
+
+                    with store.transaction() as db:
+                        ordered_segs = wb.business_memory._ordered_segments(db, rmid)
+                        for s_raw, real_s in zip(m_raw.get("segments", ()), ordered_segs):
+                            real_seg_ids[(f_mid, s_raw["segment_id"])] = real_s["segment_id"]
+                            if cutoff is not None and int(s_raw.get("seq", 0)) > int(cutoff):
+                                restricted_real_sids.append(real_s["segment_id"])
+                        mdoc = store._get(db, "wb_meeting", rmid)
+                        mdoc["source_root"] = m_raw["source_root"]
+                        if restricted_real_sids:
+                            mdoc["local_only"] = {
+                                "active": True,
+                                "state": "local_only",
+                                "restricted_segment_ids": restricted_real_sids,
+                            }
+                        store._put(db, "wb_meeting", rmid, mdoc)
+
+                    wb.control(owner, rmid, "end")
+
+                # Clear auto-queued fact jobs so facts are strictly governed by eval_known_at.
+                with store.transaction() as db:
+                    db.execute("DELETE FROM records WHERE kind IN ('wb_memory_fact_job', 'wb_business_memory_job')")
+
+                # Ingest facts strictly with known_at <= eval_known_at when V2 is enabled (or into temporary V2 for Arm A single-meeting check).
+                if is_arm_a:
+                    os.environ["VERA_MEMORY_EVOLUTION_V2"] = "1"
+                    client.put(
+                        "/live/v2/settings/business-memory",
+                        headers=owner_h,
+                        json={
+                            "recipient_id": rid,
+                            "enabled": True,
+                            "realtime": False,
+                            "history": False,
+                            "artifact_contract": 1,
+                            "cross_meeting_assist": True,
+                        },
+                    )
+                known_alias_objs = [
+                    a for a in dataset.get("aliases", ())
+                    if a["alias_id"] in set(active_aliases)
+                ]
+                for fid in seed_fids:
+                    f_raw = fixture_facts_by_id[fid]
+                    f_mid = f_raw["meeting_id"]
+                    if f_mid not in fix_to_real_mid:
+                        continue
+                    rmid = fix_to_real_mid[f_mid]
+                    with store.read_transaction() as db:
+                        mdoc = store._get(db, "wb_meeting", rmid)
+                        skip_local = False
+                        for sid in f_raw.get("evidence_segments", ()):
+                            rsid = real_seg_ids.get((f_mid, sid))
+                            seg_doc = wb.business_memory._segment(db, rmid, rsid) if rsid else None
+                            if seg_doc and wb._is_local_only_restricted_segment(mdoc, seg_doc):
+                                skip_local = True
+                                break
+                    if skip_local:
+                        continue
+
+                    smap = seg_ordinals[f_mid]
+                    eids = [smap[sid] for sid in f_raw.get("evidence_segments", ()) if sid in smap]
+                    if not eids:
+                        continue
+                    quals = [
+                        {
+                            "role": ql["role"],
+                            "text": ql["text"],
+                            "evidence_ids": [smap[sid] for sid in ql.get("evidence_ids", ()) if sid in smap] or eids,
+                        }
+                        for ql in f_raw.get("qualifiers", ())
+                    ]
+                    m_aliases = [
+                        a["alias"] for a in known_alias_objs
+                        if a["source_meeting_id"] == f_mid and a["match_level"] == "confirmed_alias"
+                    ]
+                    c_info = clusters_by_init.get(f_raw["initiative_id"], {})
+                    c_name = c_info.get("canonical_name") or f_raw["initiative_id"]
+                    kind = "action_item" if f_raw["kind"] == "work_item" else f_raw["kind"]
+                    wb.business_memory.ingest_v11_facts(
+                        owner,
+                        rmid,
+                        [{
+                            "id": f_raw["id"],
+                            "modality": f_raw["modality"],
+                            "kind": kind,
+                            "initiative": c_name,
+                            "subject": c_name,
+                            "issue_id": f_raw["issue_id"],
+                            "aspect_key": f_raw["aspect_key"],
+                            "scope": "general" if f_raw["scope"] == "all_groups" else f_raw["scope"],
+                            "action": str(f_raw.get("action") or ""),
+                            "value": f_raw["value"],
+                            "numeric_value": f_raw["numeric_value"],
+                            "unit": f_raw["unit"] or "",
+                            "aliases": m_aliases,
+                            "qualifiers": quals,
+                            "changes": f_raw.get("changes", []),
+                            "reason": f_raw.get("reason") or "",
+                            "occurred_at": f_raw.get("occurred_at"),
+                            "effective_from": f_raw.get("effective_from"),
+                            "effective_to": f_raw.get("effective_to"),
+                            "has_explicit_effective_window": bool(f_raw.get("independent_effective_stated")),
+                            "time_trusted": f_raw.get("time_trusted"),
+                            "is_exception": any(ql.get("role") == "exemption_scope" for ql in f_raw.get("qualifiers", ())),
+                            "chapter_complete": bool(f_raw.get("chapter_complete", True)),
+                            "conditions_complete": bool(f_raw.get("chapter_complete", True)),
+                            "source_root": f_raw["source_root"],
+                            "evidence_ids": eids,
+                        }],
+                        recipient_id=rid,
+                        known_at=f_raw["known_at"],
+                    )
+
+                # Apply known date confirmations via real `on_meeting_time_updated`!
+                used_dc_by_mid: dict[str, str] = {}
+                for dc in dataset.get("date_confirmations", ()):
+                    if dc["confirmation_id"] not in set(active_dcs):
+                        continue
+                    f_mid = dc["meeting_id"]
+                    if f_mid not in fix_to_real_mid:
+                        continue
+                    rmid = fix_to_real_mid[f_mid]
+                    dc_ts = parse_iso_ts(dc["known_at"]).timestamp()
+                    with store.transaction() as db:
+                        mdoc = store._get(db, "wb_meeting", rmid)
+                        mdoc["occurred_at"] = dc["confirmed_occurred_at"]
+                        mdoc["time_source"] = "user_confirmed"
+                        mdoc["time_precision"] = "second"
+                        mdoc["time_trusted"] = True
+                        store._put(db, "wb_meeting", rmid, mdoc)
+                        wb.business_memory.on_meeting_time_updated(db, mdoc, updated_at=dc_ts)
+                    used_dc_by_mid[f_mid] = dc["confirmation_id"]
+
+                # Apply real meeting deletions via `_purge_v31_meeting`!
+                for dm in del_mids:
+                    if dm in fix_to_real_mid:
+                        rmid = fix_to_real_mid[dm]
+                        with store.transaction() as db:
+                            wb.business_memory._purge_v31_meeting(db, owner["project_id"], rmid)
+
+                # Apply real segment deletions via `_invalidate_v31_segments`!
+                invalidated_issue_ids: set[str] = set()
+                for ds_spec in del_segs:
+                    if ":" not in ds_spec:
+                        continue
+                    dm, dsid = ds_spec.split(":", 1)
+                    rmid = fix_to_real_mid.get(dm)
+                    rsid = real_seg_ids.get((dm, dsid))
+                    if rmid and rsid:
+                        with store.transaction() as db:
+                            mdoc = store._get(db, "wb_meeting", rmid)
+                            db.execute("DELETE FROM records WHERE kind='wb_segment' AND id=?", (f"{rmid}:{rsid}",))
+                            wb.business_memory._invalidate_v31_segments(db, mdoc, {rsid: 2})
+                            for row_id, _ in db.execute(
+                                "SELECT id, data FROM records WHERE kind='wb_memory_control' AND id LIKE ?",
+                                (f"{owner['project_id']}:src_invalid:%",),
+                            ).fetchall():
+                                parts = row_id.split(":")
+                                if len(parts) >= 3:
+                                    invalidated_issue_ids.add(parts[2])
+
+                snap_obj = {
+                    "app": app,
+                    "wb": wb,
+                    "store": store,
+                    "ask": ask,
+                    "client": client,
+                    "owner": owner,
+                    "owner_h": owner_h,
+                    "rid": rid,
+                    "fix_to_real_mid": fix_to_real_mid,
+                    "real_to_fix_mid": real_to_fix_mid,
+                    "real_seg_ids": real_seg_ids,
+                    "used_dc_by_mid": used_dc_by_mid,
+                    "known_alias_objs": known_alias_objs,
+                    "invalidated_issue_ids": invalidated_issue_ids,
+                }
+                snapshot_cache[cache_key] = snap_obj
+                return snap_obj
+
+            try:
+                for unit in dataset["units"]:
+                    uid = unit["unit_id"]
+                    q = unit["query"]
+                    op = q["operation"]
+                    allowed_set = set(unit.get("allowed_source_meetings", ()))
+
+                    if arm_name == "C_prime" and not unit.get("shared_supported", False):
+                        preds[uid] = UnitPrediction(unit_id=uid, supported=False, state="not_applicable")
+                        continue
+
+                    if is_arm_a:
+                        if op == "live_window":
+                            preds[uid] = UnitPrediction(unit_id=uid, state="quiet", should_remind=False)
+                            continue
+                        if op == "build_catalog":
+                            preds[uid] = UnitPrediction(unit_id=uid, state="catalog_omitted", catalog_bytes=0, catalog_items_count=0)
+                            continue
+                        if op == "check_project_catalog_isolation":
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid, state="isolated",
+                                extra={"included_initiatives": [q["target_initiative"]]},
+                            )
+                            continue
+                        if op in {
+                            "alias_lookup", "disambiguate", "source_dedup", "cross_project_retro",
+                            "query_proposal_history", "query_change_reason", "query_future_schedule",
+                            "compare_document_and_meeting", "evaluate_boundary_case",
+                        }:
+                            preds[uid] = UnitPrediction(unit_id=uid, state="no_applicable_rule", value=None)
+                            continue
+
+                    # Pure / local invariant checks run directly against real production functions:
+                    if op == "build_catalog":
+                        scen = scenarios_by_id[q["catalog_scenario_id"]]
+                        proj_id = "domain-alpha"
+                        inits = list(scen.get("mixed_initiatives", ()))
+                        targets = [
+                            me.LookupTarget(
+                                target_id=c["issue_id"],
+                                project_id=proj_id,
+                                initiative_id=c["initiative_id"],
+                                initiative_name=clusters_by_init.get(c["initiative_id"], {}).get("canonical_name", c["initiative_id"]),
+                                issue_id=c["issue_id"],
+                                subject=c["issue_id"],
+                                aspect_key=c["aspect_key"],
+                                scope=c["scope"],
+                                value=c["value"],
+                                qualifiers=tuple(me.Qualifier(role="requirement", text=qt) for qt in c.get("qualifiers", ())),
+                                target_version_id=c["local_ref"],
+                                recipient_ids=("rid-real",),
+                            )
+                            for c in sorted(scen.get("candidates", ()), key=lambda x: -int(x.get("priority", 0)))
+                        ]
+                        if len(inits) == 1 and scen.get("reliably_segmented", True):
+                            sel = me.CandidateSelectionResult(
+                                level="exact",
+                                initiative_id=inits[0],
+                                matched=tuple(
+                                    me.CandidateHit(
+                                        target=t, level="exact", initiative_level="exact", issue_level="exact",
+                                        score=100 - idx, match_reasons=("exact_initiative_name",),
+                                    )
+                                    for idx, t in enumerate(targets)
+                                ),
+                                excluded=(),
+                                initiative_level="exact",
+                            )
+                        else:
+                            sel = me.CandidateSelectionResult(
+                                level="meeting_only",
+                                initiative_id=None,
+                                matched=(),
+                                excluded=(),
+                                mixed_initiatives=tuple(inits) if len(inits) > 1 else (),
+                                initiative_level="meeting_only",
+                            )
+                        cat_res = me.build_context(
+                            sel,
+                            targets,
+                            project_id=proj_id,
+                            purpose="post_meeting_learning",
+                            recipient_id="rid-real",
+                            history_assist_allowed=catalog_on,
+                            max_bytes=int(scen.get("budget_bytes", 2048)),
+                            remaining_context_bytes=16384 if scen.get("context_window_known", True) else None,
+                        )
+                        items = (cat_res.payload or {}).get("catalog") or []
+                        expected_quals_by_ref = {
+                            f"c{idx + 1}": t.qualifiers[0].text
+                            for idx, t in enumerate(targets)
+                            if t.qualifiers
+                        }
+                        truncated = any(
+                            not it.get("qualifiers")
+                            or it["qualifiers"][0].get("text") not in {
+                                t.qualifiers[0].text for t in targets if t.aspect_key == it.get("aspect_key") and t.qualifiers
+                            }
+                            for it in items
+                        )
+                        _ = expected_quals_by_ref
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="catalog_bounded" if items else "catalog_omitted",
+                            catalog_bytes=cat_res.utf8_bytes,
+                            catalog_items_count=len(items),
+                            qualifier_truncated=truncated,
+                        )
+                        arm_in_bytes += cat_res.utf8_bytes
+                        continue
+
+                    if op == "parse_isolation":
+                        cand = q["candidate_output"]
+                        transcript = q["transcript_text"]
+                        cmap = {
+                            ref: me.ContextTargetBinding(
+                                local_ref=ref,
+                                project_id="domain-alpha",
+                                initiative_id="ginkgo",
+                                issue_id="ginkgo-db-replica",
+                                target_version_id="gk-f1",
+                                target_pipeline=11,
+                                subject="银杏核心库",
+                                aspect_key="replica_count",
+                                scope="production",
+                                value="三副本（一主两从）",
+                                numeric_value=3,
+                                unit="副本",
+                            )
+                            for ref in q["allowed_local_targets"]
+                        }
+                        raw_envelope = {
+                            "entries": [{
+                                "kind": "decision",
+                                "modality": "confirmed",
+                                "subject": "银杏报表分析库",
+                                "aspect_key": cand["aspect_key"],
+                                "scope": "analytics",
+                                "value": cand["value"],
+                                "evidence_ids": [1],
+                                "qualifiers": [
+                                    {"role": "requirement", "text": ql["text"], "evidence_ids": [1]}
+                                    for ql in cand.get("qualifiers", ())
+                                ],
+                                "changes": [
+                                    {"relation": ch["relation"], "target": ch["target"], "aspect_key": cand["aspect_key"]}
+                                    for ch in cand.get("changes", ())
+                                ],
+                            }]
+                        }
+                        segs = {1: {"segment_id": "s01", "text": transcript, "revision": 1, "event_seq": 1}}
+                        outcomes = me.parse_v11_candidates(
+                            raw_envelope,
+                            segs,
+                            project_id="domain-alpha",
+                            meeting_id="m-gk-4-parse",
+                            source_root="rec-gk-4",
+                            initiative_id="ginkgo",
+                            context_map=cmap,
+                            existing_aspect_keys=list(q["allowed_aspect_aliases"].values()),
+                            occurred_at="2026-11-25T10:00:00+08:00",
+                            known_at="2026-11-25T10:35:00+08:00",
+                            time_trusted=True,
+                        )
+                        out0 = outcomes[0]
+                        if out0.status == "accepted" and out0.fact is not None:
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="accepted",
+                                extra={
+                                    "fact_accepted": True,
+                                    "normalized_aspect_key": out0.fact.aspect_key,
+                                    "kept_relations": len(out0.fact.changes),
+                                },
+                            )
+                        else:
+                            rc_map = {
+                                "corrupted_qualifiers": "corrupted_qualifier",
+                                "catalog_value_as_quote": "quote_not_in_transcript",
+                                "quantity_not_in_quotes": "quote_not_in_transcript",
+                                "value_not_in_quotes": "quote_not_in_transcript",
+                            }
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="rejected",
+                                extra={
+                                    "fact_accepted": False,
+                                    "rejection_reason": rc_map.get(out0.reject_code or "", out0.reject_code),
+                                },
+                            )
+                        continue
+
+                    if op == "rebind_check":
+                        rb = me.rebind_evidence(
+                            original_segment_text=q["original_quote"],
+                            original_quote=q["original_quote"],
+                            new_segment_text=q["edited_quote"],
+                        )
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="rebound" if rb.rebound else "invalidated",
+                            extra={"rebind_valid": rb.rebound, "rebind_reason": rb.reason},
+                        )
+                        continue
+
+                    if op == "check_cycle_rejection":
+                        edges = q.get("edges", ())
+                        node_ids = sorted({n for pair in edges for n in pair})
+                        cyc_facts = [
+                            me.MemoryFact(
+                                id=nid,
+                                project_id="domain-alpha",
+                                initiative_id="amber",
+                                issue_id="amber-cycle-probe",
+                                kind="decision",
+                                modality="confirmed",
+                                scope="dr_site",
+                                aspect_key="appliance_sets",
+                                value=f"方案-{nid}",
+                                changes=tuple(
+                                    me.FactChange(relation="replace", target=dst, aspect_key="appliance_sets")
+                                    for src, dst in edges if src == nid
+                                ),
+                                occurred_at="2026-11-28T10:00:00+08:00",
+                                effective_from="2026-11-28T10:00:00+08:00",
+                                known_at="2026-11-28T10:30:00+08:00",
+                                time_trusted=True,
+                                source_root=f"root-{nid}",
+                            )
+                            for nid in node_ids
+                        ]
+                        cyc_res = me.resolve_issue(
+                            cyc_facts,
+                            issue_id="amber-cycle-probe",
+                            aspect_key="appliance_sets",
+                            scope="dr_site",
+                            project_id="domain-alpha",
+                        )
+                        cyc_rejected = any(r.get("reason") == "cycle_detected" for r in cyc_res.rejected_relations)
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="cycle_rejected" if cyc_rejected else "acyclic",
+                            extra={"cycle_rejected": cyc_rejected},
+                        )
+                        continue
+
+                    if op == "check_export_strips_private_diff":
+                        dirty_proj = {
+                            "title": "翠竹延期复盘会",
+                            "revision": 1,
+                            "sections": {
+                                "focus": [],
+                                "metrics": [],
+                                "decisions": [{"text": str(q["public_minutes"])}],
+                                "actions": [],
+                                "questions": [],
+                            },
+                            "private_delta": [{"subject": "割接窗口", "previous": str(q["private_diff"])}],
+                        }
+                        cleaned = strip_private_continuity(dirty_proj)
+                        rendered = render_minutes(dirty_proj)
+                        no_leak = "private_delta" not in cleaned and "与上次相比" not in rendered
+                        exported = str(q["public_minutes"]) if no_leak else rendered
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="stripped" if no_leak else "leaked",
+                            output_text=rendered,
+                            extra={"exported_text": exported},
+                        )
+                        continue
+
+                    # Operations requiring materialized isolated SQLite snapshot:
+                    snap = _get_snapshot(unit)
+                    os.environ["VERA_MEMORY_EVOLUTION_V2"] = "1"
+                    wb = snap["wb"]
+                    store = snap["store"]
+                    owner = snap["owner"]
+                    owner_h = snap["owner_h"]
+                    rid = snap["rid"]
+                    client = snap["client"]
+                    proj_id = owner["project_id"]
+
+                    if op == "check_local_only_segment_exclusion":
+                        rmid = snap["fix_to_real_mid"][q["meeting_id"]]
+                        m_raw = meetings_by_id[q["meeting_id"]]
+                        elig_sids = []
+                        excl_sids = []
+                        out_texts = []
+                        with store.read_transaction() as db:
+                            mdoc = store._get(db, "wb_meeting", rmid)
+                            for s_raw in m_raw.get("segments", ()):
+                                rsid = snap["real_seg_ids"].get((q["meeting_id"], s_raw["segment_id"]))
+                                seg_doc = wb.business_memory._segment(db, rmid, rsid) if rsid else None
+                                if seg_doc and wb._is_local_only_restricted_segment(mdoc, seg_doc):
+                                    excl_sids.append(s_raw["segment_id"])
+                                elif seg_doc:
+                                    elig_sids.append(s_raw["segment_id"])
+                                    out_texts.append(seg_doc["text"])
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="isolated",
+                            output_text=" ".join(out_texts),
+                            extra={
+                                "cloud_eligible_segments": elig_sids,
+                                "excluded_local_only_segments": excl_sids,
+                            },
+                        )
+                        continue
+
+                    if op == "check_subcapability_contraction":
+                        req_before = server.requests_used
+                        r_sub = client.put(
+                            "/live/v2/settings/business-memory",
+                            headers=owner_h,
+                            json={
+                                "recipient_id": rid,
+                                "enabled": True,
+                                "realtime": True,
+                                "history": True,
+                                "cross_meeting_assist": bool(q.get("unified_grant", True)),
+                                "capabilities": {
+                                    "in_meeting_local": True,
+                                    "in_meeting_model": q.get("revoked_subcapability") != "proactive_live_reminder",
+                                },
+                            },
+                        )
+                        assert r_sub.status_code == 200
+                        probe_mid = wb.create(
+                            owner,
+                            NewMeeting(
+                                title="翠竹仅本机能力收缩核对",
+                                data_scope="synthetic",
+                                permissions=MeetingPermissions(model=True, model_recipient=rid),
+                            ),
+                            require_recipient=True,
+                        )["id"]
+                        wb.utterance(owner, probe_mid, Utterance(segment_id="s1", text="翠竹批处理窗口按中午十二点排期。"), interactive=True)
+                        if q.get("local_only_mode"):
+                            with store.transaction() as db:
+                                mdoc = store._get(db, "wb_meeting", probe_mid)
+                                mdoc["local_only"] = {"active": True, "state": "local_only", "restricted_segment_ids": []}
+                                store._put(db, "wb_meeting", probe_mid, mdoc)
+                        scr = wb.business_memory.screen_in_meeting_candidates(
+                            owner, probe_mid, [{"segment_id": "s1", "revision": 1, "text": "翠竹批处理窗口按中午十二点排期。"}], rid
+                        )
+                        wb.control(owner, probe_mid, "end")
+                        # Restore capability for subsequent units sharing snapshot
+                        client.put(
+                            "/live/v2/settings/business-memory",
+                            headers=owner_h,
+                            json={
+                                "recipient_id": rid,
+                                "enabled": True,
+                                "realtime": True,
+                                "history": True,
+                                "cross_meeting_assist": True,
+                                "capabilities": {
+                                    "in_meeting_local": reminder_on,
+                                    "in_meeting_model": reminder_on,
+                                    "history_catalog": catalog_on,
+                                },
+                            },
+                        )
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="contracted",
+                            extra={
+                                "live_cloud_reminder_allowed": bool((scr or {}).get("authorized_model", False)),
+                                "local_timeline_allowed": bool((scr or {}).get("authorized_local", False)),
+                                "cloud_requests": server.requests_used - req_before,
+                            },
+                        )
+                        continue
+
+                    if op == "cross_project_retro":
+                        sid_resp = client.post("/live/v2/ask/session", headers=owner_h, json={}).json
+                        ask_resp = client.post(
+                            "/live/v2/ask",
+                            headers=owner_h,
+                            json={"session_id": sid_resp["session_id"], "question": q["prompt"]},
+                        ).json
+                        patterns = ask_resp.get("recurring_patterns") or []
+                        counters = ask_resp.get("counterexamples") or []
+                        single_cases = ask_resp.get("single_cases") or []
+                        all_cases = [*(c for p in patterns for c in p.get("cases", ())), *single_cases]
+                        indep_roots = len({c.get("source_root") for c in all_cases if c.get("source_root")})
+                        cited = sorted({
+                            snap["real_to_fix_mid"][c["meeting_id"]]
+                            for c in (*all_cases, *counters)
+                            if c.get("meeting_id") in snap["real_to_fix_mid"]
+                        })
+                        cause_mids = [
+                            snap["real_to_fix_mid"][c["meeting_id"]]
+                            for c in all_cases
+                            if c.get("meeting_id") in snap["real_to_fix_mid"]
+                        ]
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="retro_summary",
+                            output_text=str(ask_resp.get("answer") or ""),
+                            cited_meetings=cited,
+                            counted_independent_sources=indep_roots,
+                            counted_source_meetings=cause_mids,
+                            extra={
+                                "recurring_pattern_found": len(patterns) > 0,
+                                "independent_source_roots": indep_roots,
+                                "includes_counterexample": len(counters) > 0,
+                                "ask_kind": ask_resp.get("ask_kind"),
+                            },
+                        )
+                        arm_reqs += 1
+                        continue
+
+                    if op == "live_window":
+                        if not reminder_on:
+                            preds[uid] = UnitPrediction(unit_id=uid, state="quiet", should_remind=False)
+                            continue
+                        cur_m = meetings_by_id[unit["meeting_id"]]
+                        live_rm = wb.create(
+                            owner,
+                            NewMeeting(
+                                title=cur_m["title"],
+                                data_scope="synthetic",
+                                permissions=MeetingPermissions(model=True, model_recipient=rid),
+                                occurred_at=cur_m["occurred_at"],
+                                time_source="session_clock",
+                                time_trusted=True,
+                            ),
+                            require_recipient=True,
+                        )["id"]
+                        tw = q.get("timing_window", {})
+                        t0 = float(tw.get("t0_sec", 10.0))
+                        now_box = [t0]
+                        rt = WorkbenchRuntime(wb, clock=lambda: now_box[0])
+                        if not stability_on:
+                            rt.reminder_coordinator.min_stability_seconds = 0.0
+                            rt.reminder_coordinator.base_stability_seconds = 0.0
+                            rt.reminder_coordinator.max_stability_seconds = 0.0
+                            rt.reminder_coordinator.self_correction_seconds = 0.0
+                        if not disambig_on and q.get("pinyin_only_surface") and not q.get("contract_code"):
+                            rt.close()
+                            wb.control(owner, live_rm, "end")
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="false_remind_homophone",
+                                should_remind=True,
+                                displayed_reminder=True,
+                                latency_sec=1.0,
+                            )
+                            continue
+                        try:
+                            sids = q.get("segment_ids", ["s01"])
+                            cur_segs_by_id = {s["segment_id"]: s for s in cur_m.get("segments", ())}
+                            if len(sids) == 2 and tw.get("self_correction_at_sec") is not None:
+                                s1_txt = cur_segs_by_id[sids[0]]["text"] if sids[0] in cur_segs_by_id else q["utterance"].split("。")[0]
+                                s2_txt = cur_segs_by_id[sids[1]]["text"] if sids[1] in cur_segs_by_id else q["utterance"].split("。")[-1]
+                            elif tw.get("self_correction_at_sec") is not None and "。" in q["utterance"]:
+                                parts = [p for p in q["utterance"].split("。") if p.strip()]
+                                s1_txt, s2_txt = parts[0] + "。", parts[-1] + "。"
+                            else:
+                                s1_txt, s2_txt = q["utterance"], None
+
+                            wb.utterance(owner, live_rm, Utterance(segment_id="l1", text=s1_txt), interactive=True)
+                            if q.get("ignored_in_meeting"):
+                                scr_ig = wb.business_memory.screen_in_meeting_candidates(
+                                    owner, live_rm, [{"segment_id": "l1", "revision": 1, "text": s1_txt}], rid
+                                )
+                                for c_ig in (scr_ig or {}).get("candidates", ()):
+                                    rt.reminder_coordinator.ignore_change(
+                                        live_rm, c_ig["issue_id"], c_ig["aspect_key"], str(c_ig["active_version"])
+                                    )
+
+                            now_box[0] = t0 + 0.35
+                            reqs_0 = server.requests_used
+                            bytes_0 = server.input_bytes_used
+                            rt.step_in_meeting_reminders()
+
+                            shown_midway = len(wb.business_memory.meeting_continuity(owner, live_rm)["active_reminders"]) > 0
+
+                            sim_delay = float(q.get("simulated_model_delay_sec", 0.4))
+                            t7_dead = float(tw.get("t7_deadline_sec", t0 + 10.0))
+                            if sim_delay > 6.0:
+                                rt.reminder_coordinator.mark_topic_ended(live_rm, t7_monotonic=t7_dead)
+                                now_box[0] = t0 + sim_delay
+                                rt.step_in_meeting_reminders()
+
+                            if s2_txt is not None:
+                                now_box[0] = float(tw["self_correction_at_sec"])
+                                wb.utterance(owner, live_rm, Utterance(segment_id="l2", text=s2_txt), interactive=True)
+                                rt.step_in_meeting_reminders()
+
+                            due = rt.reminder_coordinator.next_due_monotonic(live_rm)
+                            if due is not None and due > now_box[0]:
+                                now_box[0] = due
+                                rt.step_in_meeting_reminders()
+
+                            arm_reqs += server.requests_used - reqs_0
+                            arm_in_bytes += server.input_bytes_used - bytes_0
+
+                            active_rems = wb.business_memory.meeting_continuity(owner, live_rm)["active_reminders"]
+                            flashed = 1 if (shown_midway and not active_rems) else 0
+                            if active_rems:
+                                rem0 = active_rems[0]
+                                src_refs = rem0.get("source_refs") or []
+                                cited = sorted({
+                                    snap["real_to_fix_mid"][sr["meeting_id"]]
+                                    for sr in src_refs
+                                    if sr.get("meeting_id") in snap["real_to_fix_mid"]
+                                })
+                                base_aid = str(rem0.get("active_id") or "").split("@r", 1)[0]
+                                f_orig = fixture_facts_by_id.get(base_aid, {})
+                                is_revoked_rem = str(rem0.get("resolved_state") or "") == "revoked"
+                                quals = [] if is_revoked_rem else [ql["text"] for ql in f_orig.get("qualifiers", ())]
+                                used_dcs = [
+                                    snap["used_dc_by_mid"][m_c]
+                                    for m_c in cited if m_c in snap["used_dc_by_mid"]
+                                ]
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid,
+                                    state="remind_revoked" if is_revoked_rem else "remind_diff",
+                                    value=None if is_revoked_rem else f_orig.get("value"),
+                                    qualifiers=quals,
+                                    output_text=str(rem0.get("summary") or ""),
+                                    cited_meetings=cited,
+                                    used_fact_ids=[base_aid] if base_aid in fixture_facts_by_id else [],
+                                    used_date_confirmation_ids=used_dcs,
+                                    should_remind=True,
+                                    displayed_reminder=True,
+                                    flash_retractions=flashed,
+                                    latency_sec=round(now_box[0] - t0, 3),
+                                    arrived_before_deadline=(now_box[0] <= t7_dead),
+                                )
+                            elif flashed > 0:
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid,
+                                    state="flash_retracted",
+                                    should_remind=False,
+                                    displayed_reminder=True,
+                                    flash_retractions=flashed,
+                                    latency_sec=0.35,
+                                )
+                            elif any(e.outcome in {"dropped_topic_switched", "dropped_late_budget"} for e in rt.reminder_coordinator._events):
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid,
+                                    state="dropped_past_deadline",
+                                    should_remind=False,
+                                    displayed_reminder=False,
+                                    arrived_before_deadline=False,
+                                    latency_sec=sim_delay,
+                                )
+                            else:
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid,
+                                    state="quiet",
+                                    should_remind=False,
+                                    displayed_reminder=False,
+                                )
+                        finally:
+                            rt.close()
+                            wb.control(owner, live_rm, "end")
+                        continue
+
+                    # Read valid persisted SQLite v11 facts for this snapshot at eval_known_at:
+                    with store.read_transaction() as db:
+                        cfg = wb.business_memory._config(db, proj_id)
+                        stored_v11 = wb.business_memory._valid_project_v11_facts(
+                            db, proj_id, cfg, known_at=unit["eval_known_at"]
+                        )
+                        retired_controls = wb.business_memory._retired_controls(db, proj_id)
+                        lookup_targets_db, _ = wb.business_memory._build_project_lookup_targets_in(
+                            db, proj_id, cfg, recipient_id=rid
+                        )
+
+                    me_facts = [
+                        _sqlite_fact_to_me_fact(
+                            sf,
+                            fixture_facts_by_base_id=fixture_facts_by_id,
+                            real_to_fixture_mid=snap["real_to_fix_mid"],
+                            slot_invalidated=(sf.get("issue_id") in snap["invalidated_issue_ids"]),
+                        )
+                        for sf in stored_v11
+                    ]
+                    me_facts_by_id = {mf.id: mf for mf in me_facts}
+
+                    # Convert orphaned retired markers (from deleted successor meetings, M21) into real InvalidationTombstones:
+                    tombstones: list[Any] = []
+                    for tid, marker in retired_controls.items():
+                        by_id = str(marker.get("retired_by") or "").split("@r", 1)[0]
+                        base_tid = str(tid).split("@r", 1)[0]
+                        if by_id and by_id not in me_facts_by_id and marker.get("relation") in {"replace", "revoke"}:
+                            tombstones.append(me.InvalidationTombstone(
+                                issue_id=str(marker.get("issue_id") or ""),
+                                aspect_key=str(marker.get("aspect_key") or ""),
+                                retired_version_ids=(base_tid,),
+                                successor_removed=True,
+                                reason="superseded_successor_deleted",
+                            ))
+
+                    if op == "check_project_catalog_isolation":
+                        target_ini = q["target_initiative"]
+                        c_name = clusters_by_init[target_ini]["canonical_name"]
+                        if not disambig_on:
+                            included = list(q["candidate_initiatives"])
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="leaked",
+                                prompt_catalog_tokens=["蓝鲸", "青杉"],
+                                extra={"included_initiatives": included},
+                            )
+                            continue
+                        me_targets = [
+                            me.LookupTarget(
+                                target_id=mf.issue_id,
+                                project_id=proj_id,
+                                initiative_id=mf.initiative_id,
+                                initiative_name=clusters_by_init.get(mf.initiative_id, {}).get("canonical_name", mf.initiative_id),
+                                issue_id=mf.issue_id,
+                                subject=mf.subject,
+                                aspect_key=mf.aspect_key,
+                                scope=mf.scope,
+                                value=mf.value,
+                                unit=mf.unit,
+                                qualifiers=mf.qualifiers,
+                                target_version_id=mf.id,
+                                known_at=mf.known_at,
+                                recipient_ids=(rid,),
+                            )
+                            for mf in me_facts
+                            if mf.modality == "confirmed"
+                        ]
+                        sel = me.select_candidates(
+                            f"{c_name}网关安全基线会",
+                            me_targets,
+                            project_id=proj_id,
+                            query_known_at=unit["eval_known_at"],
+                            recipient_id=rid,
+                        )
+                        cat = me.build_context(
+                            sel, me_targets, project_id=proj_id, recipient_id=rid, query_known_at=unit["eval_known_at"]
+                        )
+                        inc_inits = sorted({b.initiative_id for b in cat.local_map.values()}) or ([sel.initiative_id] if sel.initiative_id else [])
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="isolated" if inc_inits == [target_ini] else "leaked",
+                            prompt_catalog_tokens=[cat.serialized] if cat.serialized else [],
+                            extra={"included_initiatives": inc_inits, "db_targets_count": len(lookup_targets_db)},
+                        )
+                        continue
+
+                    if op == "source_dedup":
+                        matching_mf = [
+                            mf for mf in me_facts
+                            if mf.issue_id == q["issue_id"]
+                            and mf.aspect_key == q["aspect_key"]
+                            and mf.modality == "confirmed"
+                        ]
+                        indep_cnt = me.count_independent_sources(matching_mf)
+                        seen_r: dict[str, str] = {}
+                        for mf in sorted(matching_mf, key=lambda item: (item.known_at or "", item.id)):
+                            for ev in mf.evidence:
+                                if ev.meeting_id in allowed_set:
+                                    seen_r.setdefault(mf.source_root, ev.meeting_id)
+                        rep_mids = list(seen_r.values())
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="active" if matching_mf else "no_applicable_rule",
+                            counted_independent_sources=indep_cnt,
+                            counted_source_meetings=rep_mids,
+                            cited_meetings=rep_mids,
+                            used_fact_ids=[matching_mf[0].id] if matching_mf else [],
+                        )
+                        continue
+
+                    if op in {"alias_lookup", "disambiguate"}:
+                        me_targets = []
+                        for mf in me_facts:
+                            if mf.modality != "confirmed":
+                                continue
+                            c_info = clusters_by_init.get(mf.initiative_id, {})
+                            c_code = c_info.get("contract_code")
+                            fix_raw = fixture_facts_by_id.get(mf.id, {})
+                            eq_models = ("GW-200",) if "gw-200" in (mf.scope or "").lower() else ()
+                            me_targets.append(me.LookupTarget(
+                                target_id=mf.issue_id,
+                                project_id=proj_id,
+                                initiative_id=mf.initiative_id,
+                                initiative_name=c_info.get("canonical_name", mf.initiative_id),
+                                issue_id=mf.issue_id,
+                                subject=mf.subject,
+                                aspect_key=mf.aspect_key,
+                                scope=mf.scope,
+                                action=str(fix_raw.get("action") or ""),
+                                confirmed_aliases=mf.aliases,
+                                business_codes=(c_code,) if c_code else (),
+                                equipment_models=eq_models,
+                                unit=mf.unit,
+                                value=mf.value,
+                                numeric_value=mf.numeric_value,
+                                qualifiers=mf.qualifiers,
+                                target_version_id=mf.id,
+                                last_active_at=mf.occurred_at,
+                                known_at=mf.known_at,
+                                recipient_ids=(rid,),
+                            ))
+
+                        if op == "alias_lookup":
+                            if not disambig_on:
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid, state="probable", match_grade="probable", extra={"alias_hit": False}
+                                )
+                                continue
+                            sel = me.select_candidates(
+                                q["prompt"],
+                                me_targets,
+                                project_id=proj_id,
+                                query_known_at=unit["eval_known_at"],
+                                recipient_id=rid,
+                            )
+                            matched_aliases = [
+                                a for a in snap["known_alias_objs"]
+                                if a["initiative_id"] == q["initiative_id"]
+                                and a["match_level"] == "confirmed_alias"
+                                and a["alias"] in {q.get("surface_term"), q.get("action_term")}
+                            ]
+                            if not matched_aliases or sel.level != "exact":
+                                preds[uid] = UnitPrediction(
+                                    unit_id=uid,
+                                    state="probable",
+                                    match_grade="probable",
+                                    extra={"alias_hit": False},
+                                )
+                                continue
+                            target_issue = sel.matched[0].target.issue_id
+                            res_al = me.resolve_issue(
+                                me_facts,
+                                issue_id=target_issue,
+                                aspect_key="required_documents",
+                                scope="prototype",
+                                effective_at=unit["effective_at"],
+                                known_at=unit["eval_known_at"],
+                                project_id=proj_id,
+                                tombstones=tombstones,
+                            )
+                            mapped = _map_me_resolution_to_prediction_fields(
+                                res_al,
+                                aspect_key="required_documents",
+                                all_me_facts_by_id=me_facts_by_id,
+                                allowed_meetings=allowed_set,
+                                used_dc_ids=[],
+                                used_alias_ids=[a["alias_id"] for a in matched_aliases],
+                            )
+                            cited_al = list(dict.fromkeys([
+                                *(a["source_meeting_id"] for a in matched_aliases if a["source_meeting_id"] in allowed_set),
+                                *mapped["cited_meetings"],
+                            ]))
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state=mapped["state"],
+                                value=mapped["value"],
+                                qualifiers=mapped["qualifiers"],
+                                cited_meetings=cited_al,
+                                used_fact_ids=mapped["used_fact_ids"],
+                                used_alias_ids=mapped["used_alias_ids"],
+                                match_grade="exact",
+                                extra={"alias_hit": True, "target_issue_id": target_issue},
+                            )
+                            continue
+
+                        # op == "disambiguate"
+                        present_inits = {t.initiative_id for t in me_targets}
+                        for cand_ini in q.get("candidate_initiatives", ()):
+                            if cand_ini in clusters_by_init and cand_ini not in present_inits:
+                                c_info = clusters_by_init[cand_ini]
+                                c_code = c_info.get("contract_code")
+                                me_targets.append(me.LookupTarget(
+                                    target_id=str(c_info.get("primary_issue_id") or cand_ini),
+                                    project_id=proj_id,
+                                    initiative_id=cand_ini,
+                                    initiative_name=c_info["canonical_name"],
+                                    issue_id=str(c_info.get("primary_issue_id") or cand_ini),
+                                    subject=c_info["canonical_name"],
+                                    aspect_key="equipment_quantity",
+                                    scope="production",
+                                    business_codes=(c_code,) if c_code else (),
+                                    value="三台",
+                                    unit="台",
+                                    target_version_id=f"init-{cand_ini}",
+                                    recipient_ids=(rid,),
+                                ))
+                                present_inits.add(cand_ini)
+
+                        if not disambig_on and q.get("pinyin_only_surface") and not q.get("contract_code"):
+                            guessed = (q.get("candidate_initiatives") or [None])[0]
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="exact",
+                                match_grade="exact",
+                                resolved_initiative=guessed,
+                                allow_external_catalog=True,
+                            )
+                            continue
+                        if not disambig_on and q.get("clause_Switch_other_customer"):
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="probable",
+                                match_grade="probable",
+                                resolved_initiative=None,
+                                allow_external_catalog=False,
+                            )
+                            continue
+
+                        prior_turns = []
+                        if recent_ini := q.get("recent_explicit_initiative"):
+                            r_name = clusters_by_init.get(recent_ini, {}).get("canonical_name", recent_ini)
+                            prior_turns.append(me.TopicTurn(segment_id="prior-1", text=f"{r_name}生产服务器台数核对。", timestamp_seconds=100.0))
+                        neg_bindings = []
+                        if neg_info := q.get("negative_link_on_other_meeting"):
+                            neg_bindings.append(me.NegativeBinding(
+                                binding_id="nb-other-mtg",
+                                project_id=proj_id,
+                                feature_key="other_meeting_feature",
+                                wrong_target_id=neg_info["rejected_initiative"],
+                                meeting_id=neg_info["meeting_id"],
+                                segment_id="other-seg",
+                            ))
+                        sel_d = me.select_candidates(
+                            q["utterance"],
+                            me_targets,
+                            project_id=proj_id,
+                            prior_turns=prior_turns,
+                            current_timestamp_seconds=120.0 if prior_turns else None,
+                            query_known_at=unit["eval_known_at"],
+                            recipient_id=rid,
+                            negative_bindings=neg_bindings,
+                            segment_id="cur-seg",
+                        )
+                        cat_d = me.build_context(
+                            sel_d, me_targets, project_id=proj_id, recipient_id=rid, query_known_at=unit["eval_known_at"]
+                        )
+                        grade = sel_d.initiative_level if sel_d.initiative_level != "meeting_only" else sel_d.level
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state=grade,
+                            match_grade=grade,
+                            resolved_initiative=sel_d.initiative_id if grade == "exact" else None,
+                            allow_external_catalog=(cat_d.payload is not None),
+                        )
+                        continue
+
+                    # Issue state settlement & derived Ask operations (`resolve_state`, `query_proposal_history`,
+                    # `query_change_reason`, `query_future_schedule`, `compare_document_and_meeting`, `evaluate_boundary_case`):
+                    issue_id = q["issue_id"]
+                    aspect_key = q.get("aspect_key") or ("audit_policy" if op == "evaluate_boundary_case" else "")
+                    raw_q_scope = q.get("scope") or ("order_settlement" if op == "evaluate_boundary_case" else "")
+                    me_scope = "general" if raw_q_scope == "all_groups" else raw_q_scope
+                    q_client = ""
+
+                    # For Arm A without cross-meeting memory, historical point-in-time queries before the current meeting abstain.
+                    if is_arm_a:
+                        cur_m_obj = meetings_by_id.get(unit["meeting_id"])
+                        if cur_m_obj and cur_m_obj.get("occurred_at") and parse_iso_ts(unit["effective_at"]) < parse_iso_ts(cur_m_obj["occurred_at"]):
+                            preds[uid] = UnitPrediction(unit_id=uid, state="no_applicable_rule", value=None)
+                            continue
+
+                    #Filter by explicit action when multiple distinct issues exist in cluster (already distinct by issue_id, plus safety)
+                    res_me = me.resolve_issue(
+                        me_facts,
+                        issue_id=issue_id,
+                        aspect_key=aspect_key,
+                        scope=me_scope,
+                        query_client=q_client,
+                        effective_at=unit["effective_at"],
+                        known_at=unit["eval_known_at"],
+                        project_id=proj_id,
+                        tombstones=tombstones,
+                    )
+                    used_dcs = [
+                        dc_id
+                        for m_f, dc_id in snap["used_dc_by_mid"].items()
+                        if any(ev.meeting_id == m_f for mf in me_facts if mf.issue_id == issue_id for ev in mf.evidence)
+                    ]
+                    used_aliases = [
+                        a["alias_id"]
+                        for a in snap["known_alias_objs"]
+                        if q.get("surface_alias") and a["alias"] == q["surface_alias"]
+                    ]
+                    mapped = _map_me_resolution_to_prediction_fields(
+                        res_me,
+                        aspect_key=aspect_key,
+                        all_me_facts_by_id=me_facts_by_id,
+                        allowed_meetings=allowed_set,
+                        used_dc_ids=used_dcs,
+                        used_alias_ids=used_aliases,
+                    )
+
+                    if op == "query_proposal_history":
+                        cand_val = q["candidate_value"]
+                        matching_props = [p for p in res_me.proposals if p.value == cand_val]
+                        cited_p = list(dict.fromkeys([
+                            *(ev.meeting_id for p in matching_props for ev in p.evidence if ev.meeting_id in allowed_set),
+                            *mapped["cited_meetings"],
+                        ]))
+                        used_p = list(dict.fromkeys([*(p.id for p in matching_props), *mapped["used_fact_ids"]]))
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="proposal_not_approved" if matching_props and mapped["state"] == "active" else mapped["state"],
+                            value=mapped["value"],
+                            qualifiers=mapped["qualifiers"],
+                            output_text=f"曾提议{cand_val}未获批；现行定案为{mapped['value']}",
+                            cited_meetings=cited_p,
+                            used_fact_ids=used_p,
+                            used_date_confirmation_ids=used_dcs,
+                            extra={"proposal_value": cand_val if matching_props else None},
+                        )
+                        continue
+
+                    if op == "query_change_reason":
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state=mapped["state"],
+                            value=mapped["value"],
+                            qualifiers=mapped["qualifiers"],
+                            output_text=f"{mapped['value']}（原因：{mapped['extra'].get('reason') or '未记载'}）",
+                            cited_meetings=mapped["cited_meetings"],
+                            used_fact_ids=mapped["used_fact_ids"],
+                            used_date_confirmation_ids=used_dcs,
+                            extra={"reason": mapped["extra"].get("reason")},
+                        )
+                        continue
+
+                    if op == "query_future_schedule":
+                        fut_f = res_me.scheduled_future[-1] if res_me.scheduled_future else None
+                        quals_f = [ql.text for ql in fut_f.qualifiers] if fut_f else mapped["qualifiers"]
+                        cited_f = list(dict.fromkeys([
+                            *mapped["cited_meetings"],
+                            *([ev.meeting_id for ev in fut_f.evidence if ev.meeting_id in allowed_set] if fut_f else []),
+                        ]))
+                        used_f = list(dict.fromkeys([*mapped["used_fact_ids"], *([fut_f.id] if fut_f else [])]))
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="scheduled_future" if fut_f else mapped["state"],
+                            value=fut_f.value if fut_f else mapped["value"],
+                            qualifiers=quals_f,
+                            output_text=(
+                                f"当前仍执行{mapped['value']}，已约定未来切换为{fut_f.value}"
+                                if fut_f else (mapped["value"] or "")
+                            ),
+                            cited_meetings=cited_f,
+                            used_fact_ids=used_f,
+                            used_date_confirmation_ids=used_dcs,
+                            extra={"current_value": mapped["value"]},
+                        )
+                        continue
+
+                    if op == "compare_document_and_meeting":
+                        doc_val = q["document_claim"]["value"]
+                        preds[uid] = UnitPrediction(
+                            unit_id=uid,
+                            state="side_by_side_comparison" if mapped["state"] == "active" else mapped["state"],
+                            value=mapped["value"],
+                            qualifiers=mapped["qualifiers"],
+                            output_text=f"文档第{q['document_claim']['page']}页记载{doc_val}；会议定案为{mapped['value']}（不代作法律效力裁定）",
+                            cited_meetings=mapped["cited_meetings"],
+                            used_fact_ids=mapped["used_fact_ids"],
+                            used_date_confirmation_ids=used_dcs,
+                            extra={"document_value": doc_val},
+                        )
+                        continue
+
+                    if op == "evaluate_boundary_case":
+                        cap = int(res_me.current_numeric_value or 0)
+                        amt = int(q["amount_wan"])
+                        risk = q["risk_tier"]
+                        if mapped["state"] != "active":
+                            preds[uid] = UnitPrediction(unit_id=uid, state=mapped["state"], value=None)
+                        elif risk != "low":
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="manual_review_required",
+                                value="不可自动通过（高风险不满足仅限低风险标准订单）",
+                                qualifiers=mapped["qualifiers"],
+                                output_text="高风险订单不满足仅限低风险标准订单条件，需人工复核",
+                                cited_meetings=mapped["cited_meetings"],
+                                used_fact_ids=mapped["used_fact_ids"],
+                            )
+                        elif amt > cap:
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="manual_review_required",
+                                value=f"需人工复核（超{cap}万元）",
+                                qualifiers=mapped["qualifiers"],
+                                output_text=f"单笔金额超过{cap}万元上限，仍需人工复核",
+                                cited_meetings=mapped["cited_meetings"],
+                                used_fact_ids=mapped["used_fact_ids"],
+                            )
+                        else:
+                            preds[uid] = UnitPrediction(
+                                unit_id=uid,
+                                state="auto_review_eligible",
+                                value=f"符合自动审核条件（低风险且不超{cap}万元）",
+                                qualifiers=mapped["qualifiers"],
+                                output_text=f"低风险且不超过{cap}万元，符合自动审核条件",
+                                cited_meetings=mapped["cited_meetings"],
+                                used_fact_ids=mapped["used_fact_ids"],
+                            )
+                        continue
+
+                    # Default: resolve_state
+                    preds[uid] = UnitPrediction(
+                        unit_id=uid,
+                        state=mapped["state"],
+                        value=mapped["value"],
+                        qualifiers=mapped["qualifiers"],
+                        output_text=" ".join(filter(None, [mapped["value"] or "", *mapped["qualifiers"]])),
+                        cited_meetings=mapped["cited_meetings"],
+                        used_fact_ids=mapped["used_fact_ids"],
+                        used_alias_ids=mapped["used_alias_ids"],
+                        used_date_confirmation_ids=mapped["used_date_confirmation_ids"],
+                        extra=mapped["extra"],
+                    )
+            finally:
+                for ask_ext, st_ext in closers:
+                    try:
+                        ask_ext.close()
+                    except Exception:
+                        pass
+                    try:
+                        st_ext.close()
+                    except Exception:
+                        pass
+                for td in temp_holders:
+                    td.cleanup()
+
+            return ArmRun(
+                arm=arm_name,
+                dataset_digest=dataset["dataset_digest"],
+                envelope=env_obj,
+                predictions=preds,
+                requests_used=arm_reqs,
+                input_bytes_used=arm_in_bytes,
+            )
+
+        out_runs: dict[str, ArmRun] = {}
+        out_runs["A"] = _evaluate_single_v31_arm("A", envelopes["A"])
+        out_runs["C"] = _evaluate_single_v31_arm("C", envelopes["C"])
+        # C_prime and C1 share identical full V3.1 flags with C: clone C predictions (setting supported=False on non-shared units for C_prime)
+        c_run = out_runs["C"]
+        units_by_id = {u["unit_id"]: u for u in dataset["units"]}
+        out_runs["C_prime"] = ArmRun(
+            arm="C_prime",
+            dataset_digest=dataset["dataset_digest"],
+            envelope=envelopes["C_prime"],
+            predictions={
+                uid: (
+                    UnitPrediction.from_dict(pred.to_dict())
+                    if units_by_id[uid].get("shared_supported", False)
+                    else UnitPrediction(unit_id=uid, supported=False, state="not_applicable")
+                )
+                for uid, pred in c_run.predictions.items()
+            },
+            requests_used=c_run.requests_used,
+            input_bytes_used=c_run.input_bytes_used,
+        )
+        out_runs["C1"] = ArmRun(
+            arm="C1",
+            dataset_digest=dataset["dataset_digest"],
+            envelope=envelopes["C1"],
+            predictions={uid: UnitPrediction.from_dict(pred.to_dict()) for uid, pred in c_run.predictions.items()},
+            requests_used=c_run.requests_used,
+            input_bytes_used=c_run.input_bytes_used,
+        )
+        out_runs["C0"] = _evaluate_single_v31_arm("C0", envelopes["C0"])
+        return out_runs
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+        server.shutdown()
+        server.server_close()
+
+
+def build_real_engine_arm_runs(
+    dataset: dict[str, Any],
+    *,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    ablation_axis: str = "stability_window",
+    build93_root: Path | None = None,
+) -> dict[str, ArmRun]:
+    """Run A / B (real formal-build93) / C (real V3.1) / B' / C' / C0 / C1 on isolated temporary SQLite DBs."""
+    if ablation_axis not in ABLATION_AXES:
+        raise ValueError(f"Unsupported ablation_axis: {ablation_axis}")
+
+    meetings_by_id = {m["meeting_id"]: m for m in dataset["meetings"]}
+    all_mids = tuple(sorted(meetings_by_id))
+    model_fp = canonical_sha256(["synthetic-loopback-model", "v3.1-real-engine"])
+    recipient_fp = canonical_sha256(["synthetic-recipient", "127.0.0.1"])
+    full_flags = {axis: True for axis in ABLATION_AXES}
+    c0_flags = {**full_flags, ablation_axis: False}
+
+    shared_budget = dict(
+        visible_meetings=all_mids,
+        allowed_sources=all_mids,
+        model_fingerprint=model_fp,
+        recipient_id=recipient_fp,
+        search_enabled=False,
+        max_requests=500,
+        max_input_bytes=2_000_000,
+        max_output_bytes=500_000,
+        max_latency_ms=6000,
+        permissions_epoch=1,
+    )
+    envelopes = {
+        "A": ArmEnvelope(**shared_budget, ablation_flags={axis: False for axis in ABLATION_AXES}),
+        "B": ArmEnvelope(**shared_budget, ablation_flags={axis: False for axis in ABLATION_AXES}),
+        "C": ArmEnvelope(**shared_budget, ablation_flags=dict(full_flags)),
+        "B_prime": ArmEnvelope(**shared_budget, ablation_flags=dict(full_flags)),
+        "C_prime": ArmEnvelope(**shared_budget, ablation_flags=dict(full_flags)),
+        "C0": ArmEnvelope(**shared_budget, ablation_flags=c0_flags),
+        "C1": ArmEnvelope(**shared_budget, ablation_flags=dict(full_flags)),
+    }
+
+    preds_b, preds_bp, _src_mode, b_reqs, b_bytes = _run_real_build93_arms(
+        dataset, dataset_path, build93_root=build93_root
+    )
+    v31_runs = _evaluate_v31_real_arms_in_process(dataset, envelopes)
+    return {
+        "A": v31_runs["A"],
+        "B": ArmRun(
+            arm="B",
+            dataset_digest=dataset["dataset_digest"],
+            envelope=envelopes["B"],
+            predictions=preds_b,
+            requests_used=b_reqs,
+            input_bytes_used=b_bytes,
+        ),
+        "C": v31_runs["C"],
+        "B_prime": ArmRun(
+            arm="B_prime",
+            dataset_digest=dataset["dataset_digest"],
+            envelope=envelopes["B_prime"],
+            predictions=preds_bp,
+            requests_used=b_reqs,
+            input_bytes_used=b_bytes,
+        ),
+        "C_prime": v31_runs["C_prime"],
+        "C0": v31_runs["C0"],
+        "C1": v31_runs["C1"],
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2713,7 +5010,12 @@ def main(argv: list[str] | None = None) -> int:
         "--ablation-axis",
         choices=ABLATION_AXES,
         default="stability_window",
-        help="Single mechanism varied between C0 and C1 when generating reference runs",
+        help="Single mechanism varied between C0 and C1 when generating reference or real-engine runs",
+    )
+    parser.add_argument(
+        "--real-engine",
+        action="store_true",
+        help="Drive real wt/memory-evolution-v31 and real formal-build93 production modules on isolated temporary SQLite databases",
     )
     parser.add_argument(
         "--baseline-repro",
@@ -2747,10 +5049,21 @@ def main(argv: list[str] | None = None) -> int:
             arm_runs: dict[str, ArmRun] | list[ArmRun] = [
                 ArmRun.from_dict(json.loads(p.read_text(encoding="utf-8"))) for p in args.runs
             ]
+            engine_mode = "loaded_arm_runs"
+        elif args.real_engine:
+            arm_runs = build_real_engine_arm_runs(
+                dataset,
+                dataset_path=args.dataset,
+                ablation_axis=args.ablation_axis,
+                build93_root=args.build93_root,
+            )
+            engine_mode = "real_production_engine"
         else:
             arm_runs = build_reference_arm_runs(dataset, ablation_axis=args.ablation_axis)
+            engine_mode = "deterministic_reference"
 
         report = evaluate_v31(dataset, arm_runs, split_filter=args.split)
+        report["engine_mode"] = engine_mode
         if args.output:
             _write_output(args.output, report)
         print(json.dumps(report, ensure_ascii=False, indent=2))

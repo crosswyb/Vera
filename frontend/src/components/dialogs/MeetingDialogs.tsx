@@ -164,6 +164,58 @@ function SpeechSettingsUnavailable() {
   return <p role="alert" className="text-[12.5px] text-[var(--danger)]">无法确认云端转写设置，请检查语音转写设置后重试。</p>
 }
 
+export type MeetingOriginalTimeSource = 'user_confirmed' | 'import_clock' | 'session_clock' | 'unknown'
+
+function OriginalMeetingDateField({
+  id,
+  kind,
+  value,
+  disabled,
+  onChange,
+}: {
+  id: string
+  kind: 'live' | 'audio_file'
+  value: string
+  disabled?: boolean
+  onChange: (next: string) => void
+}) {
+  return (
+    <div className="space-y-1.5 pt-2 border-t border-[var(--line)]">
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={id} className="text-[12px] font-medium text-[var(--body-ink)]">
+          原始会议日期（可选）
+        </label>
+        {value && !disabled && (
+          <button
+            type="button"
+            onClick={() => onChange('')}
+            className="text-[12px] text-[var(--accent-ink)] hover:underline cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+          >
+            保持未知
+          </button>
+        )}
+      </div>
+      <input
+        id={id}
+        type="date"
+        disabled={disabled}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="mac-field !h-9 text-[12.5px]"
+      />
+      <p className="text-[11.5px] text-[var(--muted)] leading-relaxed">
+        {kind === 'audio_file'
+          ? value
+            ? `将按 ${value} 参与跨会时间线排序；清空则保持未知。`
+            : '未知请留空，不阻断导入；日期未核实的录音仅留历史查阅，不覆盖现行定案。'
+          : value
+            ? `将按补录日期 ${value} 参与跨会时间线排序；清空则按实时开会时间排序。`
+            : '实时会议默认按当前开会时间排序；仅补录过往会议时选填，未知请留空。'}
+      </p>
+    </div>
+  )
+}
+
 /* 1. Start Meeting Dialog */
 function StartMeetingDialogInner({
   open,
@@ -210,6 +262,9 @@ function StartMeetingDialogInner({
     autoSummary?: boolean
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
+    occurred_at?: string | null
+    time_source?: MeetingOriginalTimeSource
+    time_trusted?: boolean
   }) => Promise<void>
 }) {
   const effectiveDefaults = meetingDefaults ?? settings?.meeting_defaults ?? null
@@ -253,6 +308,7 @@ function StartMeetingDialogInner({
   )
   const [saveAsDefault, setSaveAsDefault] = useState<boolean>(true)
   const [adjustOpen, setAdjustOpen] = useState<boolean>(false)
+  const [originalDate, setOriginalDate] = useState('')
   const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
   const allowResearch = Boolean(approved && approved === recipient?.recipient_id)
   const [uploadAgreed, setUploadAgreed] = useState(false)
@@ -298,6 +354,7 @@ function StartMeetingDialogInner({
           (effectiveDefaults.model_recipient_changed || effectiveDefaults.search_recipient_changed),
       )
       setAdjustOpen(needsFirstSetup || needsReconfirm)
+      setOriginalDate('')
       setUploadAgreed(false)
       setError('')
     }
@@ -349,6 +406,11 @@ function StartMeetingDialogInner({
       setError('请先勾选同意上传选定音源进行云端实时转写。')
       return
     }
+    const trimmedDate = originalDate.trim()
+    if (trimmedDate && !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+      setError('原始会议日期格式应为 YYYY-MM-DD，未知请留空。')
+      return
+    }
     setBusy(true)
     setError('')
     const useModel = !localOnly && allowResearch
@@ -367,6 +429,9 @@ function StartMeetingDialogInner({
         autoSummary: useAutoSummary,
         saveAsDefault: !localOnly && scope === 'real' && !created && saveAsDefault,
         speechScope: needsConsent ? speechScope : null,
+        ...(scope === 'real' && !created && trimmedDate
+          ? { occurred_at: trimmedDate, time_source: 'user_confirmed' as const, time_trusted: true }
+          : {}),
       })
       onOpenChange(false)
     } catch (err) {
@@ -582,15 +647,24 @@ function StartMeetingDialogInner({
                     <SearchDestination recipient={searchRecipient} />
 
                     {scope === 'real' && !created && (
-                      <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          className="mac-checkbox"
-                          checked={saveAsDefault}
-                          onChange={(e) => setSaveAsDefault(e.target.checked)}
+                      <>
+                        <OriginalMeetingDateField
+                          id="meeting-original-date"
+                          kind="live"
+                          value={originalDate}
+                          disabled={busy || created}
+                          onChange={setOriginalDate}
                         />
-                        <span>记住为常用模式（下次直接沿用，不含云端音频上传）</span>
-                      </label>
+                        <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            className="mac-checkbox"
+                            checked={saveAsDefault}
+                            onChange={(e) => setSaveAsDefault(e.target.checked)}
+                          />
+                          <span>记住为常用模式（下次直接沿用，不含云端音频上传）</span>
+                        </label>
+                      </>
                     )}
                   </div>
                 </div>
@@ -691,6 +765,9 @@ function ImportAudioDialogInner({
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     retranscribeMeetingId?: string | null
+    occurred_at?: string | null
+    time_source?: MeetingOriginalTimeSource
+    time_trusted?: boolean
   }) => Promise<void>
 }) {
   const isRetranscribe = Boolean(retranscribeMeetingId)
@@ -742,6 +819,8 @@ function ImportAudioDialogInner({
   const [autoSummary, setAutoSummary] = useState<boolean>(priorAutoSummary)
   const [saveAsDefault, setSaveAsDefault] = useState<boolean>(true)
   const [adjustOpen, setAdjustOpen] = useState<boolean>(false)
+  const [originalDate, setOriginalDate] = useState('')
+  const [originalDateOpen, setOriginalDateOpen] = useState(false)
   const [approvedUpload, setApprovedUpload] = useState<string>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -839,6 +918,8 @@ function ImportAudioDialogInner({
     if (!open) {
       setError('')
       setApprovedUpload(undefined)
+      setOriginalDate('')
+      setOriginalDateOpen(false)
     }
   }, [open])
 
@@ -850,6 +931,11 @@ function ImportAudioDialogInner({
     }
     if (speechScope.requiresConsent && !uploadAgreed) {
       setError('请先勾选同意上传选定音频文件进行云端转写。')
+      return
+    }
+    const trimmedDate = originalDate.trim()
+    if (!isRetranscribe && trimmedDate && !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+      setError('原始会议日期格式应为 YYYY-MM-DD，未知请留空。')
       return
     }
     setBusy(true)
@@ -870,6 +956,11 @@ function ImportAudioDialogInner({
         saveAsDefault: !localOnly && !isRetranscribe && !initialPermissions && saveAsDefault,
         speechScope: speechScope.requiresConsent ? speechScope : null,
         retranscribeMeetingId: retranscribeMeetingId ?? null,
+        ...(!isRetranscribe
+          ? trimmedDate
+            ? { occurred_at: trimmedDate, time_source: 'user_confirmed' as const, time_trusted: true }
+            : { occurred_at: null, time_source: 'import_clock' as const, time_trusted: false }
+          : {}),
       })
       onOpenChange(false)
     } catch (err) {
@@ -993,17 +1084,41 @@ function ImportAudioDialogInner({
               {!isRetranscribe && (
                 <>
                   <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex items-center justify-between gap-3">
-                    <span className="text-[12.5px] text-[var(--body-ink)] truncate">{aiSummaryLine}</span>
-                    <button
-                      type="button"
-                      aria-expanded={adjustOpen}
-                      onClick={() => setAdjustOpen((v) => !v)}
-                      className="mac-btn-ghost !h-7 !px-2 text-[12px] shrink-0"
-                    >
-                      <span>{adjustOpen ? '收起' : '调整'}</span>
-                      {adjustOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                    </button>
+                    <span className="text-[12.5px] text-[var(--body-ink)] truncate">
+                      {aiSummaryLine}{originalDate ? ` · 原日期 ${originalDate}` : ''}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        aria-expanded={originalDateOpen}
+                        onClick={() => setOriginalDateOpen((v) => !v)}
+                        className="mac-btn-ghost !h-8 !px-2 text-[12px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                      >
+                        {originalDate ? '改原日期' : '补录原日期'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-expanded={adjustOpen}
+                        onClick={() => setAdjustOpen((v) => !v)}
+                        className="mac-btn-ghost !h-8 !px-2 text-[12px] shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                      >
+                        <span>{adjustOpen ? '收起' : '调整'}</span>
+                        {adjustOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
                   </div>
+
+                  {originalDateOpen && !adjustOpen && (
+                    <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] px-3.5 pb-3 pt-1">
+                      <OriginalMeetingDateField
+                        id="import-original-date"
+                        kind="audio_file"
+                        value={originalDate}
+                        disabled={busy}
+                        onChange={setOriginalDate}
+                      />
+                    </div>
+                  )}
 
                   {adjustOpen && (
                     <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-3.5 space-y-2.5 text-[12.5px] text-[var(--body-ink)]">
@@ -1050,15 +1165,24 @@ function ImportAudioDialogInner({
                       </label>
                       <SearchDestination recipient={searchRecipient} />
                       {!initialPermissions && (
-                        <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            className="mac-checkbox"
-                            checked={saveAsDefault}
-                            onChange={(e) => setSaveAsDefault(e.target.checked)}
+                        <>
+                          <OriginalMeetingDateField
+                            id="import-original-date-advanced"
+                            kind="audio_file"
+                            value={originalDate}
+                            disabled={busy}
+                            onChange={setOriginalDate}
                           />
-                          <span>记住为常用模式（不含云端音频上传）</span>
-                        </label>
+                          <label className="flex items-center gap-2.5 text-[12px] text-[var(--muted)] pt-1 border-t border-[var(--line)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              className="mac-checkbox"
+                              checked={saveAsDefault}
+                              onChange={(e) => setSaveAsDefault(e.target.checked)}
+                            />
+                            <span>记住为常用模式（不含云端音频上传）</span>
+                          </label>
+                        </>
                       )}
                     </div>
                   )}

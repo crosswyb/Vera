@@ -1,0 +1,582 @@
+import { memo, useEffect, useRef, useState } from 'react'
+import { ChevronDown, Lock, ShieldAlert, X } from 'lucide-react'
+import type {
+  LocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState,
+  MeetingRecord,
+} from '../../../lib/types'
+import { GlassCard, GlassLayer } from '../../liquid-glass'
+import { POPOVER_GLASS_OPTICS, TOPBAR_GLASS_OPTICS } from '../../../lib/glassOptics'
+
+export type EffectiveLocalOnlyState =
+  | 'normal'
+  | 'stopping_external'
+  | 'local_only'
+  | 'pending_verification'
+
+export function resolveEffectiveLocalOnlyState(opts: {
+  targetMeetingId: string | null
+  nativeSwitch: LocalOnlySwitchNativeState | null | undefined
+  backendStatus: LocalOnlyStatusResponse | null | undefined
+  pendingSwitchMeetingId: string | null
+}): EffectiveLocalOnlyState {
+  const { targetMeetingId, nativeSwitch, backendStatus, pendingSwitchMeetingId } = opts
+  if (!targetMeetingId) return 'normal'
+
+  const hasMatchingNative = Boolean(nativeSwitch && nativeSwitch.meetingId === targetMeetingId)
+  const bState = backendStatus?.state
+
+  if (hasMatchingNative && nativeSwitch) {
+    if (nativeSwitch.state === 'stopping_external') return 'stopping_external'
+    if (nativeSwitch.state === 'pending_verification') return 'pending_verification'
+    if (nativeSwitch.state === 'local_only') {
+      // Never flash local_only unless native receipt verified cloudStopped && bufferCleared
+      // and backend is not reporting pending_verification.
+      if (bState === 'pending_verification') return 'pending_verification'
+      if (nativeSwitch.cloudStopped && nativeSwitch.bufferCleared) {
+        if (bState === 'stopping_external') return 'stopping_external'
+        return 'local_only'
+      }
+      return 'stopping_external'
+    }
+  }
+
+  if (pendingSwitchMeetingId === targetMeetingId) {
+    if (bState === 'pending_verification') return 'pending_verification'
+    if (bState === 'local_only' && backendStatus?.verified === true) return 'local_only'
+    return 'stopping_external'
+  }
+
+  if (bState === 'stopping_external') return 'stopping_external'
+  if (bState === 'pending_verification') return 'pending_verification'
+  if (bState === 'local_only') {
+    return backendStatus?.verified === false ? 'pending_verification' : 'local_only'
+  }
+  return 'normal'
+}
+
+function providerAudioLabel(provider?: string | null): string {
+  if (!provider) return '本机转写'
+  if (provider === 'qwen_local') return '本机 Qwen3-ASR'
+  if (provider === 'apple_local') return 'Apple 中文识别'
+  if (provider === 'local_asr_unavailable') return '本机转写暂不可用'
+  if (provider === 'dashscope') return '云端转写'
+  return provider
+}
+
+export interface DataFlowCapsuleProps {
+  targetMeeting: MeetingRecord | null
+  isControllingBackgroundRecording: boolean
+  liveSpeechProvider?: string
+  modelRecipientName?: string
+  modelRecipientUrl?: string
+  searchEnabled?: boolean
+  effectiveTheme: 'light' | 'dark'
+  displayShared?: boolean
+  nativeSwitch: LocalOnlySwitchNativeState | null | undefined
+  backendStatus: LocalOnlyStatusResponse | null | undefined
+  pendingSwitchMeetingId: string | null
+  busyAction?: boolean
+  onSwitchToLocalOnly: (meeting: MeetingRecord) => void
+  onReverifyLocalOnly: (meeting: MeetingRecord) => void
+  onResumeFromLocalOnly: (
+    meeting: MeetingRecord,
+    opts: { resumeTextModel: boolean; resumeCloudAudio: boolean },
+  ) => Promise<void>
+}
+
+export const DataFlowCapsule = memo(function DataFlowCapsule({
+  targetMeeting,
+  isControllingBackgroundRecording,
+  liveSpeechProvider,
+  modelRecipientName,
+  modelRecipientUrl,
+  searchEnabled = false,
+  effectiveTheme,
+  displayShared = false,
+  nativeSwitch,
+  backendStatus,
+  pendingSwitchMeetingId,
+  busyAction = false,
+  onSwitchToLocalOnly,
+  onReverifyLocalOnly,
+  onResumeFromLocalOnly,
+}: DataFlowCapsuleProps) {
+  const [popoverOpen, setPopoverOpen] = useState(false)
+  const [restoreOpen, setRestoreOpen] = useState(false)
+  const [restoreText, setRestoreText] = useState(true)
+  const [restoreCloudAudio, setRestoreCloudAudio] = useState(false)
+  const [restoreBusy, setRestoreBusy] = useState(false)
+  const [restoreError, setRestoreError] = useState('')
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const actionBtnRef = useRef<HTMLButtonElement | null>(null)
+  const restoreCloseBtnRef = useRef<HTMLButtonElement | null>(null)
+  const restoreWasOpenRef = useRef(false)
+
+  const targetId = targetMeeting?.id ?? null
+  const effectiveState = resolveEffectiveLocalOnlyState({
+    targetMeetingId: targetId,
+    nativeSwitch,
+    backendStatus,
+    pendingSwitchMeetingId,
+  })
+
+  // Close popovers/modals cleanly when entering shared display mode
+  useEffect(() => {
+    if (displayShared) {
+      setPopoverOpen(false)
+      setRestoreOpen(false)
+    }
+  }, [displayShared])
+
+  useEffect(() => {
+    if (!popoverOpen) return
+    const handleMouseDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPopoverOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setPopoverOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [popoverOpen])
+
+  useEffect(() => {
+    if (restoreOpen) {
+      restoreWasOpenRef.current = true
+      restoreCloseBtnRef.current?.focus()
+    } else if (restoreWasOpenRef.current) {
+      restoreWasOpenRef.current = false
+      if (actionBtnRef.current && document.contains(actionBtnRef.current)) {
+        actionBtnRef.current.focus()
+      }
+    }
+  }, [restoreOpen])
+
+  useEffect(() => {
+    if (!restoreOpen) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !restoreBusy) {
+        e.preventDefault()
+        setRestoreOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [restoreOpen, restoreBusy])
+
+  if (!targetMeeting) return null
+
+  const speechAuth = targetMeeting.speech_authorization
+  const backendChannels = backendStatus?.channels_enabled
+  const isCloudAudioActive =
+    effectiveState === 'normal' &&
+    (backendChannels?.cloud_audio === true ||
+      (backendChannels === undefined &&
+        Boolean(speechAuth?.authorized && !speechAuth?.revoked && speechAuth?.provider && !['apple_local', 'qwen_local'].includes(speechAuth.provider))) ||
+      (backendChannels === undefined &&
+        Boolean(liveSpeechProvider && !['apple_local', 'qwen_local'].includes(liveSpeechProvider) && speechAuth?.authorized)))
+
+  const isTextModelActive =
+    effectiveState === 'normal' &&
+    (backendChannels?.text_model !== undefined
+      ? Boolean(backendChannels.text_model)
+      : Boolean(targetMeeting.permissions?.model))
+
+  const isSearchActive =
+    effectiveState === 'normal' &&
+    Boolean(targetMeeting.permissions?.search && searchEnabled)
+
+  const fallbackEngineLabel = nativeSwitch?.fallbackProvider
+    ? providerAudioLabel(nativeSwitch.fallbackProvider)
+    : providerAudioLabel(liveSpeechProvider || 'qwen_local')
+
+  const textLabel = isTextModelActive
+    ? `文字用 ${modelRecipientName || '已选服务'}`
+    : '文字关闭'
+  const audioLabel = isCloudAudioActive ? '音频用云端转写' : '音频在本机'
+  const searchLabel = isSearchActive ? '搜索开启' : '搜索关闭'
+
+  let fullSummary = `${audioLabel} · ${textLabel} · ${searchLabel}`
+  let compactSummary = isCloudAudioActive
+    ? '含云端音频'
+    : isTextModelActive
+      ? '含外部文字'
+      : '仅本机'
+  let actionLabel = '切到仅本机'
+  let actionDisabled = busyAction
+  let dotColor = isCloudAudioActive || isTextModelActive ? 'bg-[var(--accent)]' : 'bg-[var(--success)]'
+  let capsuleBorder = 'border-[var(--border)]'
+
+  if (effectiveState === 'stopping_external') {
+    fullSummary = '正在停止外部处理 · 已阻断新发送'
+    compactSummary = '正在停止外发'
+    actionLabel = '停止中…'
+    actionDisabled = true
+    dotColor = 'bg-[var(--accent)]'
+    capsuleBorder = 'border-[var(--accent-ring)]'
+  } else if (effectiveState === 'local_only') {
+    fullSummary =
+      nativeSwitch?.fallbackProvider === 'local_asr_unavailable'
+        ? '已切到仅本机 · 云转写已停，本机转写暂不可用'
+        : `已切到仅本机 · ${fallbackEngineLabel}`
+    compactSummary = '已切到仅本机'
+    actionLabel = '恢复对外处理'
+    dotColor = 'bg-[var(--success)]'
+    capsuleBorder = 'border-[var(--success-line)]'
+  } else if (effectiveState === 'pending_verification') {
+    fullSummary = '停止状态待核实 · 新发送已关闭'
+    compactSummary = '停止状态待核实'
+    actionLabel = '重新核实'
+    dotColor = 'bg-[var(--warning)]'
+    capsuleBorder = 'border-[var(--warning-line)]'
+  }
+
+  const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
+  const restrictedCount =
+    backendStatus?.restricted_segment_count ??
+    backendStatus?.restricted_segment_ids?.length ??
+    0
+  const textSendableCount = backendStatus?.text_model_sendable_segment_ids?.length ?? 0
+  const cloudSendableCount = backendStatus?.cloud_audio_sendable_segment_ids?.length ?? 0
+
+  const handlePrimaryAction = () => {
+    if (actionDisabled) return
+    if (effectiveState === 'normal') {
+      onSwitchToLocalOnly(targetMeeting)
+    } else if (effectiveState === 'pending_verification') {
+      onReverifyLocalOnly(targetMeeting)
+    } else if (effectiveState === 'local_only') {
+      setRestoreText(true)
+      setRestoreCloudAudio(false)
+      setRestoreError('')
+      setRestoreOpen(true)
+    }
+  }
+
+  const handleConfirmRestore = async () => {
+    if (restoreBusy) return
+    if (!restoreText && !restoreCloudAudio) {
+      setRestoreError('请至少勾选一个需要恢复的外部通道，或点击保持仅本机。')
+      return
+    }
+    setRestoreBusy(true)
+    setRestoreError('')
+    try {
+      await onResumeFromLocalOnly(targetMeeting, {
+        resumeTextModel: restoreText,
+        resumeCloudAudio: restoreCloudAudio,
+      })
+      setRestoreOpen(false)
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : '恢复对外处理失败，请重试')
+    } finally {
+      setRestoreBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div
+        ref={wrapRef}
+        id="data-flow-capsule"
+        data-local-only-state={effectiveState}
+        data-target-meeting-id={targetMeeting.id}
+        className={`relative inline-flex items-center h-10 rounded-full border ${capsuleBorder} pl-3 pr-1 gap-1.5 max-w-full shrink-0`}
+        data-glass-host=""
+      >
+        <GlassLayer
+          material="clear"
+          tint={controlTint}
+          blur={6}
+          backdrop="header"
+          optics={TOPBAR_GLASS_OPTICS}
+        />
+
+        <button
+          id="flow-info-btn"
+          type="button"
+          aria-expanded={popoverOpen}
+          aria-label="查看本场数据流向与分通道状态"
+          onClick={() => setPopoverOpen((v) => !v)}
+          className="relative z-10 inline-flex items-center gap-2 h-8 px-1 rounded-full text-[12.5px] font-medium text-[var(--text)] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] min-w-0"
+        >
+          <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0`} aria-hidden="true" />
+          <span className="hidden xl:inline truncate max-w-[330px]">{fullSummary}</span>
+          <span className="xl:hidden truncate max-w-[132px]">{compactSummary}</span>
+          <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+        </button>
+
+        <button
+          ref={actionBtnRef}
+          id="flow-action-btn"
+          type="button"
+          disabled={actionDisabled}
+          onClick={handlePrimaryAction}
+          className={`relative z-10 inline-flex items-center justify-center h-8 px-3 rounded-full text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-55 disabled:cursor-not-allowed shrink-0 ${
+            effectiveState === 'pending_verification'
+              ? 'bg-[var(--warning-bg)] text-[var(--warning)] border border-[var(--warning-line)]'
+              : effectiveState === 'local_only'
+                ? 'bg-[var(--panel)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--nav-hover)]'
+                : 'bg-[var(--control-bg)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--panel)]'
+          }`}
+        >
+          {actionLabel}
+        </button>
+
+        {popoverOpen && (
+          <div
+            role="region"
+            aria-label="本场数据去向详情"
+            data-testid="data-flow-popover"
+            className="absolute left-0 top-[calc(100%+10px)] z-50"
+          >
+            <GlassCard
+              tint={0.95}
+              blur={20}
+              optics={POPOVER_GLASS_OPTICS}
+              className="w-[372px] max-w-[calc(100vw-2rem)] rounded-[16px] p-4 space-y-3 shadow-[0_18px_46px_rgba(15,23,42,0.18)]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold text-[var(--text)]">
+                    本场实际数据去向与分通道状态
+                  </div>
+                  <div className="text-[12px] text-[var(--muted)] mt-0.5">
+                    {isControllingBackgroundRecording
+                      ? `当前绑定正在录音的会议：${displayShared ? '进行中会议' : targetMeeting.title}`
+                      : '仅作用于当前会议，不改动其他会议与默认模式'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="收起数据去向详情"
+                  onClick={() => setPopoverOpen(false)}
+                  className="mac-btn-ghost !h-8 !w-8 !px-0 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2 text-[12.5px]">
+                <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--text)]">音频转写通道</div>
+                    <div className="text-[11.5px] text-[var(--muted)] truncate">
+                      {isCloudAudioActive
+                        ? '已独立授权云端转写（仅本场生效）'
+                        : fallbackEngineLabel}
+                    </div>
+                  </div>
+                  <span className="text-[11.5px] font-medium text-[var(--body-ink)] shrink-0">
+                    {effectiveState === 'local_only'
+                      ? '已停流并清缓冲'
+                      : isCloudAudioActive
+                        ? '云端运行中'
+                        : '本机处理'}
+                  </span>
+                </div>
+
+                <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--text)]">
+                      文字模型（{modelRecipientName || '未配置'}）
+                    </div>
+                    <div className="text-[11.5px] text-[var(--muted)] truncate">
+                      {isTextModelActive
+                        ? modelRecipientUrl || '已获本场文字处理授权'
+                        : '当前未启用外发'}
+                    </div>
+                  </div>
+                  <span className="text-[11.5px] font-medium text-[var(--body-ink)] shrink-0">
+                    {effectiveState === 'stopping_external'
+                      ? '停发中'
+                      : effectiveState === 'pending_verification'
+                        ? '回执待核实'
+                        : effectiveState === 'local_only' || !isTextModelActive
+                          ? '已关闭'
+                          : '运行中'}
+                  </span>
+                </div>
+
+                <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--text)]">联网搜索</div>
+                    <div className="text-[11.5px] text-[var(--muted)]">
+                      {isSearchActive ? '按需检索公开信息' : '当前已关闭'}
+                    </div>
+                  </div>
+                  <span className="text-[11.5px] font-medium text-[var(--muted)] shrink-0">
+                    {isSearchActive ? '已开启' : '已关闭'}
+                  </span>
+                </div>
+              </div>
+
+              {effectiveState === 'pending_verification' && (
+                <div className="rounded-[10px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2.5 text-[12px] text-[var(--warning)] space-y-2">
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      新发送已在本机强制关闭；部分外部通道停流回执尚未返回。此前已发出的内容无法收回。
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {effectiveState === 'local_only' && (
+                <div className="rounded-[10px] border border-[var(--success-line)] bg-[var(--success-bg)] px-3 py-2 text-[12px] text-[var(--body-ink)]">
+                  <div className="flex items-start gap-2">
+                    <Lock className="w-3.5 h-3.5 text-[var(--success)] shrink-0 mt-0.5" />
+                    <span>
+                      已确认停发并清理未发送缓冲（此前已发出的内容无法收回）。
+                      {restrictedCount > 0
+                        ? `本场已隔离 ${restrictedCount} 段仅本机受限发言，恢复外发后绝不补发。`
+                        : '仅本机期间产生的新发言将自动隔离，恢复外发后绝不补发。'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {effectiveState === 'normal' && backendStatus?.has_resumed_from_local_only && (
+                <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px] text-[var(--body-ink)] space-y-1">
+                  <div>
+                    {backendStatus.last_restored_outbound_summary ||
+                      '已按确认通道恢复外部处理，仅本机受限片段保持隔离。'}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--muted)] tabular">
+                    本次恢复后可发送新发言：文字通道 {textSendableCount} 段 · 云音频 {cloudSendableCount} 段
+                  </div>
+                </div>
+              )}
+            </GlassCard>
+          </div>
+        )}
+      </div>
+
+      {/* Explicit channel-separated restore modal (unmounted completely when closed) */}
+      {restoreOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="恢复本场对外处理"
+          data-testid="local-only-restore-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-xs p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !restoreBusy) {
+              setRestoreOpen(false)
+            }
+          }}
+        >
+          <div className="w-full max-w-[460px] rounded-[16px] border border-[var(--border)] bg-[var(--raised)] shadow-[0_24px_64px_rgba(15,23,42,0.28)] overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[var(--line)] flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-semibold text-[var(--text)]">
+                恢复本场对外处理（分通道确认）
+              </h2>
+              <button
+                ref={restoreCloseBtnRef}
+                type="button"
+                aria-label="关闭恢复确认"
+                disabled={restoreBusy}
+                onClick={() => setRestoreOpen(false)}
+                className="mac-btn-ghost !h-8 !w-8 !px-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-[13px] text-[var(--body-ink)]">
+              <p className="leading-relaxed">
+                请逐通道确认要恢复的外部处理。默认仅勾选文字模型，音频默认保持在本机，绝不静默恢复云端音频上传。
+              </p>
+
+              <div className="space-y-2.5">
+                <label className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mac-checkbox mt-0.5"
+                    checked={restoreText}
+                    disabled={restoreBusy}
+                    onChange={(e) => {
+                      setRestoreText(e.target.checked)
+                      setRestoreError('')
+                    }}
+                  />
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="block font-medium text-[var(--text)]">
+                      恢复文字模型辅助（{modelRecipientName || '已选文字服务'}）
+                    </span>
+                    <span className="block text-[12px] text-[var(--muted)]">
+                      {modelRecipientUrl ? `${modelRecipientUrl} · ` : ''}
+                      仅作用于本次恢复之后的新发言
+                    </span>
+                  </span>
+                </label>
+
+                <label className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mac-checkbox mt-0.5"
+                    checked={restoreCloudAudio}
+                    disabled={restoreBusy}
+                    onChange={(e) => {
+                      setRestoreCloudAudio(e.target.checked)
+                      setRestoreError('')
+                    }}
+                  />
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="block font-medium text-[var(--text)]">
+                      恢复云端音频转写（独立音频授权）
+                    </span>
+                    <span className="block text-[12px] text-[var(--muted)]">
+                      默认关闭：勾选后本场新采集音频将发送至云端转写服务；不勾选则音频继续留在本机
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 text-[12px] text-[var(--muted)] leading-relaxed">
+                {restrictedCount > 0
+                  ? `仅本机期间已隔离 ${restrictedCount} 段受限发言，恢复对外处理后绝不补发历史受限片段。`
+                  : '仅本机期间记录的受限片段及切换前历史缓冲已隔离，恢复对外处理后绝不补发。'}
+              </div>
+
+              {restoreError && (
+                <p role="alert" className="text-[12.5px] text-[var(--danger)]">
+                  {restoreError}
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[var(--line)] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={restoreBusy}
+                onClick={() => setRestoreOpen(false)}
+                className="mac-btn-secondary"
+              >
+                保持仅本机
+              </button>
+              <button
+                type="button"
+                disabled={restoreBusy}
+                onClick={() => void handleConfirmRestore()}
+                className="mac-btn-primary"
+              >
+                {restoreBusy ? '正在恢复…' : '确认按所选通道恢复'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+})

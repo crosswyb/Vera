@@ -339,6 +339,105 @@ class TimelineFixtureAndEvaluatorTest(unittest.TestCase):
             self.assertEqual(cov["evaluated_clusters"], 10)
             self.assertGreaterEqual(cov["evaluated_units"], 100)
 
+    def test_real_engine_mode_zero_contamination_equal_rights_and_honest_layering(self) -> None:
+        real_runs = ev.build_real_engine_arm_runs(self.dataset, ablation_axis="stability_window")
+        self.assertEqual(set(real_runs.keys()), set(ev.VALID_ARMS))
+        # M53: Zero future known_at, future alias, future date confirmation, or vote-inflation leaks.
+        self.assertEqual(ev.detect_contamination(self.dataset, list(real_runs.values())), [])
+
+        # M54: Equal-rights envelope parity on B'/C' and single-factor C0/C1.
+        ok_bc, mis_bc = ev.validate_equal_rights(real_runs["B_prime"], real_runs["C_prime"])
+        self.assertTrue(ok_bc, f"B'/C' equal-rights mismatch: {mis_bc}")
+        ok_c01, mis_c01 = ev.validate_equal_rights(
+            real_runs["C0"], real_runs["C1"], allow_single_ablation=True
+        )
+        self.assertTrue(ok_c01, f"C0/C1 equal-rights mismatch: {mis_c01}")
+
+        real_report = ev.evaluate_v31(self.dataset, real_runs)
+        self.assertEqual(real_report["status"], "scored")
+        self.assertTrue(real_report["scored"])
+        self.assertFalse(real_report["real_business_quality_proven"])
+        self.assertFalse(real_report["default_production_open_eligible"])
+
+        layers = real_report["three_layer_verification"]
+        self.assertEqual(layers["layer_2_first_real_holdout_trial"]["status"], "Untested")
+        self.assertEqual(layers["layer_3_sustained_real_quality"]["status"], "Untested")
+
+        layer1 = layers["layer_1_engineering_determinism_synthetic"]
+        arm_b = layer1["arms"]["B"]
+        arm_c = layer1["arms"]["C"]
+        arm_c0 = layer1["arms"]["C0"]
+
+        # Real formal-build93 exhibits cross-project/action leakage and renamed-alias recall failure.
+        self.assertEqual(arm_b["isolation_and_cleanup_breaches"]["status"], "Failed")
+        self.assertEqual(arm_b["alias_candidate_recall"]["status"], "Failed")
+
+        # Real V3.1 passes extraction (18/18), replacement (10/10), alias recall (3/3),
+        # homophone disambiguation (7/7), lifecycle settlement (24/24), proactive recall (>=0.70),
+        # 0 severe errors, 0 isolation breaches, and 0 2s self-correction flashes,
+        # while C0 (without stability window) flashes on all 3 self-corrections.
+        self.assertEqual(arm_c["decision_complete_extraction"]["status"], "Passed")
+        self.assertEqual(arm_c["explicit_replacement_recognition"]["status"], "Passed")
+        self.assertEqual(arm_c["alias_candidate_recall"]["status"], "Passed")
+        self.assertEqual(arm_c["homophone_and_alias_disambiguation"]["status"], "Passed")
+        self.assertEqual(arm_c["state_lifecycle_settlement"]["status"], "Passed")
+        self.assertEqual(arm_c["proactive_reminder_recall"]["status"], "Passed")
+        self.assertEqual(arm_c["severe_override_or_stale_errors"]["errors"], 0)
+        self.assertEqual(arm_c["isolation_and_cleanup_breaches"]["errors"], 0)
+        self.assertEqual(arm_c["flash_retraction_rate"]["numerator"], 0)
+        self.assertEqual(arm_c["two_second_self_correction_zero_flash"]["errors"], 0)
+        self.assertEqual(layer1["arm_unit_failures"]["C_prime"], [])
+        expected_l1 = (
+            "Passed"
+            if (
+                arm_c["quiet_window_restraint"]["false_triggers"] == 0
+                and arm_c["proactive_reminder_precision"]["status"] == "Passed"
+            )
+            else "Failed"
+        )
+        self.assertEqual(layer1["status"], expected_l1)
+        self.assertEqual(arm_c0["two_second_self_correction_zero_flash"]["errors"], 3)
+
+        b_vs_c = layer1["equal_rights_method_comparisons"]["C_prime_vs_B_prime"]
+        self.assertTrue(b_vs_c["equal_rights_valid"])
+        self.assertEqual(b_vs_c["estimate"]["significance"], "proven_positive")
+        self.assertGreaterEqual(b_vs_c["estimate"]["net_gain"], 0.90)
+        self.assertGreater(b_vs_c["estimate"]["ci_95"][0], 0.0)
+
+        c1_vs_c0 = layer1["single_factor_ablation_comparisons"]["C1_vs_C0"]
+        self.assertTrue(c1_vs_c0["equal_rights_valid"])
+        self.assertEqual(c1_vs_c0["estimate"]["significance"], "proven_positive")
+
+        # CLI `--real-engine` smoke on a compact 2-unit synthetic slice.
+        mini_ds = copy.deepcopy(self.dataset)
+        mini_ds["units"] = [u for u in mini_ds["units"] if u["unit_id"] in {"u-c01-02", "u-c01-11"}]
+        mini_ds["dataset_digest"] = ev.canonical_sha256(
+            {k: v for k, v in mini_ds.items() if k != "dataset_digest"}
+        )
+        with tempfile.TemporaryDirectory(prefix="vera-test-real-cli-") as tmp:
+            ds_p = Path(tmp) / "mini_timeline.json"
+            out_p = Path(tmp) / "real_cli_report.json"
+            ds_p.write_text(json.dumps(mini_ds, ensure_ascii=False), encoding="utf-8")
+            rc = ev.main(["--dataset", str(ds_p), "--real-engine", "--output", str(out_p)])
+            self.assertEqual(rc, 0)
+            cli_rep = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertEqual(cli_rep["engine_mode"], "real_production_engine")
+            self.assertTrue(cli_rep["scored"])
+
+    def test_m24_scale_benchmark_smoke_isolated_sqlite(self) -> None:
+        from tools import benchmark_memory_v31_m24 as bm24
+
+        report = bm24.run_m24_benchmark(scales=(0, 8))
+        self.assertEqual(report["schema_version"], "memory_v31_m24_benchmark.v1")
+        self.assertIn("qwen_local_asr_eos_p90", report["untested_budgets"])
+        self.assertEqual(len(report["scales"]), 2)
+        for scale_rep in report["scales"]:
+            budgets = scale_rep["budgets"]
+            self.assertEqual(budgets["qwen_local_asr_eos_p90"]["status"], "Untested")
+            self.assertEqual(budgets["idle_write_locks_per_min"]["observed_write_locks"], 0)
+            self.assertIn("peak_rss_mb", scale_rep["resources"])
+            self.assertIn("sqlite_total_mb", scale_rep["resources"])
+
 
 if __name__ == "__main__":
     unittest.main()

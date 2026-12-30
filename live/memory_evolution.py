@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set as Abstra
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from functools import lru_cache
 import math
 import time
 from typing import Annotated, Any, Literal
@@ -299,6 +300,7 @@ for _ch, _readings in _POLYPHONE_READINGS.items():
     _CHAR_TO_PINYIN[_ch] = tuple(_merged)
 
 
+@lru_cache(maxsize=8192)
 def _phonetic_syllable_skeleton(syllable: str) -> str:
     """Fold Mandarin ASR near-homophones (zh/ch/sh->z/c/s, ing/eng/ang->in/en/an, lv->lu)."""
     s = syllable.lower().replace("ü", "v")
@@ -316,6 +318,7 @@ def _phonetic_syllable_skeleton(syllable: str) -> str:
     return s
 
 
+@lru_cache(maxsize=8192)
 def _romanize_tokens(text: str, *, skeleton: bool, max_variants: int = 8) -> tuple[str, ...]:
     norm = folded(text or "")
     if not norm:
@@ -438,6 +441,9 @@ _UNIT_ALIASES: dict[str, str] = {
     "套": "套",
     "个": "个",
     "节点": "节点",
+    "副本": "副本",
+    "个副本": "副本",
+    "只读副本": "副本",
     "元": "元",
     "万元": "万元",
     "万": "万元",
@@ -454,11 +460,16 @@ _UNIT_ALIASES: dict[str, str] = {
     "g/l": "克每升",
     "克/升": "克每升",
     "克每升": "克每升",
+    "兆": "兆",
+    "mbps": "兆",
+    "mb/s": "兆",
     "天": "天",
     "日": "天",
     "周": "周",
     "月": "月",
+    "个月": "月",
     "小时": "小时",
+    "点": "点",
     "ms": "毫秒",
     "毫秒": "毫秒",
     "s": "秒",
@@ -469,16 +480,19 @@ _UNIT_DIMENSIONS: dict[str, str] = {
     "台": "equipment_count",
     "套": "equipment_count",
     "节点": "equipment_count",
+    "副本": "replica_count",
     "元": "currency",
     "万元": "currency",
     "%": "ratio",
     "毫克每升": "concentration",
     "微克每升": "concentration",
     "克每升": "concentration",
+    "兆": "bandwidth",
     "天": "duration",
     "周": "duration",
     "月": "duration",
     "小时": "duration",
+    "点": "clock_hour",
     "毫秒": "duration",
     "秒": "duration",
 }
@@ -493,6 +507,10 @@ _SCOPE_ALIASES: dict[str, str] = {
     "正式环境": "production",
     "testing": "testing",
     "test": "testing",
+    "sandbox": "testing",
+    "沙箱": "testing",
+    "沙箱环境": "testing",
+    "沙箱压测": "testing",
     "staging": "staging",
     "测试": "testing",
     "测试环境": "testing",
@@ -505,6 +523,7 @@ _SCOPE_ALIASES: dict[str, str] = {
     "general": "general",
     "all": "general",
     "all_orders": "general",
+    "all_groups": "general",
     "全部": "general",
     "全部订单": "general",
     "所有": "general",
@@ -517,24 +536,54 @@ _CANONICAL_ASPECT_SYNONYMS: dict[str, tuple[str, ...]] = {
     "equipment_quantity": (
         "equipment_quantity", "server_count", "server_quantity", "machine_count",
         "host_count", "node_count", "device_count", "equipment_count", "unit_count",
+        "box_quantity", "appliance_sets",
         "服务器数量", "服务器台数", "机器数量", "机器台数", "设备数量", "设备台数",
         "主机数量", "节点数量", "节点数", "采购台数", "部署台数", "生产数量", "台数",
+        "采集箱数量", "密码机套数", "备机套数",
+    ),
+    "replica_count": (
+        "replica_count", "db_replica_num", "db_replica_count", "replica_num",
+        "replicas", "readonly_replicas", "副本数", "副本数量", "只读副本", "主从副本", "数据库副本",
     ),
     "expansion_capacity": (
         "expansion_capacity", "capacity_headroom", "expansion_slot", "scale_out_slot",
         "扩容位", "扩容要求", "扩容空间", "预留扩容", "扩容余量",
     ),
     "review_policy": (
-        "review_policy", "approval_policy", "audit_policy", "audit_mode", "review_mode",
-        "审核规则", "审核方式", "审批规则", "审批方式", "复核规则", "自动审核", "人工复核", "订单审核",
+        "review_policy", "approval_policy", "audit_policy", "audit_mode", "review_mode", "approval_mode",
+        "审核规则", "审核方式", "审批规则", "审批方式", "复核规则", "自动审核", "人工复核", "订单审核", "放行规则",
     ),
     "acceptance_rule": (
         "acceptance_rule", "acceptance_criteria", "acceptance_standard", "handover_rule",
         "验收规则", "验收标准", "验收要求", "交验规则", "交验标准", "样机验收", "试制机交验",
     ),
+    "required_documents": (
+        "required_documents", "acceptance_documents", "handover_documents",
+        "交验材料", "验收材料", "随附单据", "必备材料", "抽检材料",
+    ),
     "maintenance_rule": (
         "maintenance_rule", "repair_rule", "maintenance_requirement", "service_rule",
         "维修规则", "维修要求", "维修标准", "维保要求", "检修规则", "检修要求",
+    ),
+    "warranty_months": (
+        "warranty_months", "warranty_period", "warranty_duration",
+        "质保期", "质保月数", "维保期", "质保年限",
+    ),
+    "retention_days": (
+        "retention_days", "log_retention_days", "log_retention",
+        "保留天数", "日志保留期", "日志保留天数", "日志清理周期",
+    ),
+    "snapshot_days": (
+        "snapshot_days", "snapshot_retention_days", "snapshot_retention",
+        "快照保留期", "快照天数", "快照清理周期",
+    ),
+    "bandwidth_mbps": (
+        "bandwidth_mbps", "dr_bandwidth", "bandwidth_limit",
+        "专线带宽", "带宽限速", "限速带宽", "灾备带宽",
+    ),
+    "time_window": (
+        "time_window", "cutover_window", "batch_window", "maintenance_window",
+        "割接窗口", "批处理窗口", "变更窗口", "执行时段",
     ),
     "procurement_status": (
         "procurement_status", "purchase_plan", "procurement_plan", "purchase_decision",
@@ -559,11 +608,38 @@ _CANONICAL_ASPECT_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 _ACTION_GROUPS: dict[str, tuple[str, ...]] = {
-    "acceptance": ("验收", "交验", "核验", "acceptance", "handover"),
-    "maintenance": ("维修", "维保", "检修", "抢修", "返修", "repair", "maintenance"),
-    "procurement": ("采购", "购买", "下单", "买", "procurement", "purchase"),
-    "deployment": ("部署", "上线", "实施", "扩容", "排期", "到货", "deploy", "rollout"),
-    "review": ("审核", "复核", "审批", "自动审核", "人工复核", "audit", "review"),
+    "acceptance": ("验收", "交验", "核验", "抽检", "签字放行", "acceptance", "handover"),
+    "maintenance": ("维修", "维保", "检修", "抢修", "返修", "售后通道", "repair", "maintenance"),
+    "procurement": ("采购", "购买", "下单", "买", "招标", "货款", "打款", "procurement", "purchase"),
+    "deployment": ("部署", "上线", "实施", "扩容", "排期", "到货", "割接", "初始化", "deploy", "rollout", "cutover"),
+    "review": ("审核", "复核", "审批", "自动审核", "人工复核", "自动放行", "audit", "review"),
+}
+
+_SUBSCOPE_FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
+    "network_site": {
+        "dr_site": ("dr_site", "disaster_recovery", "灾备站", "灾备中心", "灾备专线", "异地灾备", "容灾站", "灾备"),
+        "core_network": ("core_network", "backbone", "核心网", "生产核心网", "主干网", "主站点"),
+    },
+    "group_tier": {
+        "pilot_group_a": ("pilot_group_a", "pilot_customer", "pilot_a", "甲区试点组", "甲区试点", "试点组", "试点客户", "甲区"),
+        "regular_group_b": ("regular_group_b", "regular_customer", "regular_b", "乙区常规组", "乙区常规", "常规组", "常规客户", "乙区"),
+    },
+    "settlement_channel": {
+        "order_settlement": ("order_settlement", "订单结算", "标准订单"),
+        "refund_settlement": ("refund_settlement", "退货结算", "退款结算", "退货单", "退款单", "售后退单"),
+    },
+    "db_workload": {
+        "analytics": ("analytics", "reporting", "报表分析库", "报表库", "分析库"),
+        "oltp_core": ("oltp_core", "核心库"),
+    },
+    "phase_batch": {
+        "batch_1": ("batch_1", "phase_1", "一期", "第一批", "首批"),
+        "batch_2": ("batch_2", "phase_2", "二期", "第二批"),
+    },
+    "product_stage": {
+        "prototype": ("prototype", "样机", "试制机", "工程样机"),
+        "mass_production": ("mass_production", "量产机", "量产批"),
+    },
 }
 
 
@@ -571,6 +647,7 @@ def _clean_text(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+@lru_cache(maxsize=8192)
 def _alnum_key(value: str) -> str:
     return "".join(ch for ch in folded(str(value or "")) if ch.isalnum())
 
@@ -633,6 +710,7 @@ def _extract_numeric_tokens(text: str) -> set[str]:
     return out
 
 
+@lru_cache(maxsize=4096)
 def normalize_unit(unit: str) -> str:
     cleaned = folded(_clean_text(unit))
     if not cleaned:
@@ -653,6 +731,7 @@ def units_comparable(left_unit: str, right_unit: str) -> bool:
     return bool(ld and ld == rd)
 
 
+@lru_cache(maxsize=4096)
 def normalize_scope(scope: str) -> str:
     """Normalize known environment/universal scope tokens while preserving specific client/batch scopes."""
     cleaned = _clean_text(scope)
@@ -662,6 +741,7 @@ def normalize_scope(scope: str) -> str:
     return _SCOPE_ALIASES.get(key, cleaned)
 
 
+@lru_cache(maxsize=8192)
 def _snake_slug(raw: str) -> str:
     norm = unicodedata.normalize("NFKC", str(raw or "")).strip()
     norm = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", norm)
@@ -705,10 +785,14 @@ def normalize_aspect_key(
     generic_quantity_keys = {"quantity", "count", "num", "number", "数量", "数目", "数值"}
     inferred_canonical = _SYNONYM_TO_CANONICAL_ASPECT.get(slug) or _SYNONYM_TO_CANONICAL_ASPECT.get(alnum)
     if slug in generic_quantity_keys or alnum in generic_quantity_keys:
-        if norm_unit in {"台", "套", "节点"} or re.search(r"\d+\s*[台套]|[零一二两三四五六七八九十]+\s*[台套]", combined_val):
+        if norm_unit == "副本" or "副本" in combined_val:
+            inferred_canonical = "replica_count"
+        elif norm_unit in {"台", "套", "节点"} or re.search(r"\d+\s*[台套]|[零一二两三四五六七八九十]+\s*[台套]", combined_val):
             inferred_canonical = "equipment_quantity"
         elif norm_unit in {"元", "万元"} or "万元" in combined_val or "元" in combined_val:
             inferred_canonical = "budget_amount"
+        elif norm_unit == "兆" or "兆" in combined_val:
+            inferred_canonical = "bandwidth_mbps"
 
     # 1. Reuse existing catalog aspect keys first whenever canonically equivalent
     for existing in existing_keys:
@@ -728,23 +812,46 @@ def normalize_aspect_key(
     return slug or alnum
 
 
-def _detect_actions(text: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def _detect_actions(text: str) -> frozenset[str]:
     norm = folded(text or "")
     matched: set[str] = set()
     for group, keywords in _ACTION_GROUPS.items():
         if any(kw in norm for kw in keywords):
             matched.add(group)
-    return matched
+    return frozenset(matched)
+
+
+@lru_cache(maxsize=4096)
+def _detect_subscope_families(text: str) -> tuple[tuple[str, frozenset[str]], ...]:
+    norm = folded(text or "")
+    if not norm:
+        return ()
+    out: list[tuple[str, frozenset[str]]] = []
+    for family, tags_map in _SUBSCOPE_FAMILIES.items():
+        matched_tags = frozenset(
+            tag for tag, cues in tags_map.items()
+            if any(cue in norm for cue in cues)
+        )
+        if matched_tags:
+            out.append((family, matched_tags))
+    if "订单" in norm and "退货" not in norm and "退款" not in norm:
+        if not any(f == "settlement_channel" for f, _ in out):
+            out.append(("settlement_channel", frozenset({"order_settlement"})))
+    return tuple(out)
 
 
 def _detect_environments(text: str) -> set[str]:
     norm = folded(text or "")
     envs: set[str] = set()
-    if any(k in norm for k in ("生产环境", "生产服务器", "生产机器", "线上环境", "线上机器", "生产按", "生产定", "生产改", "生产数量")):
+    if any(k in norm for k in ("生产环境", "生产服务器", "生产机器", "线上环境", "线上机器", "生产按", "生产定", "生产改", "生产数量", "生产网关", "生产快照", "生产批处理")):
         envs.add("production")
-    elif "生产" in norm and "测试" not in norm:
+    elif "生产" in norm and "测试" not in norm and "沙箱" not in norm and "不是生产" not in norm:
         envs.add("production")
-    if any(k in norm for k in ("测试环境", "测试服务器", "测试机", "测试按", "测试定", "测试数量")) or ("测试" in norm and "压测" not in norm and "测试通过" not in norm):
+    if (
+        any(k in norm for k in ("测试环境", "测试服务器", "测试机", "测试按", "测试定", "测试数量", "沙箱", "沙箱压测"))
+        or ("测试" in norm and "压测" not in norm and "测试通过" not in norm and "测试未通过" not in norm and "测试没过" not in norm)
+    ):
         envs.add("testing")
     if any(k in norm for k in ("预发环境", "预发")):
         envs.add("staging")
@@ -1125,7 +1232,7 @@ class MemoryFact:
             asserted_at=float(data.get("asserted_at", 0.0)),
             recipient_id=data.get("recipient_id"),
             grant_id=data.get("grant_id"),
-            conditions_complete=bool(data.get("conditions_complete", True)),
+            conditions_complete=bool(data.get("conditions_complete", True)) and bool(data.get("chapter_complete", True)),
             inherit_qualifiers_from=data.get("inherit_qualifiers_from"),
             pending_precursor=(
                 PrecursorHint.from_dict(data["pending_precursor"])
@@ -2059,6 +2166,19 @@ class LookupTarget:
     excluded: bool = False
     source_version: int = 1
 
+    def __post_init__(self) -> None:
+        if not self.business_codes and self.qualifiers:
+            inferred_codes: list[str] = []
+            for q in self.qualifiers:
+                if q.role in {"contract", "business_code", "code", "contract_code"} and _clean_text(q.text):
+                    inferred_codes.append(_clean_text(q.text))
+            if inferred_codes:
+                object.__setattr__(self, "business_codes", tuple(dict.fromkeys(inferred_codes)))
+        if not self.equipment_models and self.scope:
+            sc_clean = _clean_text(self.scope)
+            if re.fullmatch(r"[A-Za-z]{1,8}-\d{2,6}[A-Za-z0-9]*", sc_clean):
+                object.__setattr__(self, "equipment_models", (sc_clean,))
+
 
 @dataclass(frozen=True)
 class TopicTurn:
@@ -2211,8 +2331,9 @@ def select_candidates(
             excluded=tuple(excluded),
         )
 
-    # Detect explicit initiatives, business codes, environments, actions, and units in `eval_text`
+    # Detect explicit initiatives, business codes, environments, sub-scopes, actions, and units in `eval_text`
     utterance_envs = _detect_environments(eval_text)
+    utterance_subscopes = dict(_detect_subscope_families(eval_text))
     utterance_actions = _detect_actions(eval_text)
     utterance_cjk_grams = _extract_cjk_ngrams(eval_text, 2, 4)
     utterance_pinyins = set()
@@ -2388,6 +2509,18 @@ def select_candidates(
                 excluded.append(ExcludedCandidate(tgt.target_id, tgt.initiative_id, tgt.issue_id, "environment_conflict"))
                 continue
 
+        # Non-environment sub-scope hard exclusion (M28: e.g. dr_site vs core_network, pilot_group_a vs regular_group_b,
+        # refund_settlement vs order_settlement, analytics vs core OLTP)
+        if tgt_scope and tgt_scope != "general" and utterance_subscopes:
+            tgt_subscope_map = dict(_detect_subscope_families(f"{tgt_scope} {tgt.issue_id}"))
+            subscope_clash = any(
+                bool(tgt_subscope_map.get(fam)) and not (u_tags & tgt_subscope_map[fam])
+                for fam, u_tags in utterance_subscopes.items()
+            )
+            if subscope_clash:
+                excluded.append(ExcludedCandidate(tgt.target_id, tgt.initiative_id, tgt.issue_id, "subscope_conflict"))
+                continue
+
         # Conflicting explicit equipment model
         if tgt.equipment_models:
             other_models = {
@@ -2402,7 +2535,7 @@ def select_candidates(
                 continue
 
         # Conflicting business action (M06: 青杉样机维修 vs 青杉样机验收 -> hard exclude!)
-        tgt_actions = _detect_actions(f"{tgt.action} {tgt.aspect_key} {tgt.subject}")
+        tgt_actions = _detect_actions(f"{tgt.action} {tgt.aspect_key} {tgt.subject} {tgt.issue_id}")
         if utterance_actions and tgt_actions and not (utterance_actions & tgt_actions):
             # Disjoint incompatible actions (e.g. maintenance vs acceptance, or procurement vs maintenance)
             excluded.append(ExcludedCandidate(tgt.target_id, tgt.initiative_id, tgt.issue_id, "action_conflict"))
@@ -2485,20 +2618,39 @@ def select_candidates(
         alias_subj_hit = any(_contains_token(eval_folded, alias) for alias in tgt.confirmed_aliases)
         model_hit = any(_contains_token(eval_folded, m) for m in tgt.equipment_models)
         action_overlap = bool(utterance_actions and tgt_actions and (utterance_actions & tgt_actions))
-        aspect_canon = tgt.aspect_key
-        # Check if utterance mentions words for this aspect (e.g. 台数 / 机器 / 服务器 / 审核 / 验收 / 采购)
+        aspect_canon = _SYNONYM_TO_CANONICAL_ASPECT.get(_snake_slug(tgt.aspect_key), tgt.aspect_key)
+        # Check if utterance mentions words or comparable units for this aspect
         aspect_syns = _CANONICAL_ASPECT_SYNONYMS.get(aspect_canon, ())
-        aspect_hit = any(_contains_token(eval_folded, syn) for syn in aspect_syns if not syn.isascii()) or (
-            aspect_canon == "equipment_quantity"
-            and bool(re.search(r"[\d零一二两三四五六七八九十]+\s*[台套]|机器|服务器|主机|台数|扩容", eval_folded))
+        utter_units_norm = {normalize_unit(u) for u in _UNIT_SCAN_RE.findall(eval_folded)}
+        tgt_unit_norm = normalize_unit(tgt.unit)
+        unit_aspect_hit = bool(tgt_unit_norm and any(units_comparable(u, tgt_unit_norm) for u in utter_units_norm))
+        aspect_hit = (
+            any(_contains_token(eval_folded, syn) for syn in aspect_syns if not syn.isascii())
+            or unit_aspect_hit
+            or (
+                aspect_canon == "equipment_quantity"
+                and bool(re.search(r"[\d零一二两三四五六七八九十]+\s*[台套]|机器|服务器|主机|台数|扩容|采集箱|密码机|备机", eval_folded))
+            )
+            or bool(re.search(r"日志|快照|质保|带宽|限速|副本|割接|交验|材料|放行|复核|审批|采集箱", eval_folded))
         )
+
+        def _sibling_compatible(o: LookupTarget) -> bool:
+            o_sc = normalize_scope(o.scope)
+            if utterance_envs and o_sc in {"production", "testing", "staging", "development"} and o_sc not in utterance_envs:
+                return False
+            if o_sc and o_sc != "general" and utterance_subscopes:
+                o_sub = dict(_detect_subscope_families(f"{o_sc} {o.issue_id}"))
+                if any(bool(o_sub.get(fam)) and not (u_tags & o_sub[fam]) for fam, u_tags in utterance_subscopes.items()):
+                    return False
+            o_act = _detect_actions(f"{o.action} {o.aspect_key} {o.subject} {o.issue_id}")
+            if utterance_actions and o_act and not (utterance_actions & o_act):
+                return False
+            return True
 
         # Check competing sibling issues/devices within the SAME initiative (§5.1 step 5 & §5.2)
         same_init_siblings = [
             o for o in eligible
-            if o.initiative_id == tgt.initiative_id and o.target_id != tgt.target_id
-            and (not utterance_envs or not o.scope or normalize_scope(o.scope) in utterance_envs)
-            and (not utterance_actions or not _detect_actions(f"{o.action} {o.aspect_key} {o.subject}") or (utterance_actions & _detect_actions(f"{o.action} {o.aspect_key} {o.subject}")))
+            if o.initiative_id == tgt.initiative_id and o.target_id != tgt.target_id and _sibling_compatible(o)
         ]
 
         if model_hit or (subj_hit and (aspect_hit or action_overlap or code_hit)):
@@ -3179,14 +3331,21 @@ def _prerequisite_satisfied(prereq: Qualifier, satisfying_facts: Sequence[Memory
     return False
 
 
+def _is_scoped_exemption(fact: MemoryFact) -> bool:
+    return bool(
+        fact.is_exception
+        or any(q.role == "exemption_scope" or bool(q.applies_scope) for q in fact.qualifiers)
+    )
+
+
 def _scope_applies_to_query(fact: MemoryFact, query_scope: str, query_client: str) -> bool:
     f_scope = normalize_scope(fact.scope)
     q_scope = normalize_scope(query_scope)
     q_client = normalize_scope(query_client)
 
-    # Check qualifier-level exception scope (M27: general rule + temporary pilot_customer exception)
+    # Check qualifier-level exception scope (M27: general rule + temporary pilot_customer / pilot_group_a exception)
     exc_scopes = [normalize_scope(q.applies_scope) for q in fact.qualifiers if q.applies_scope]
-    if fact.is_exception or any(q.role == "exception" for q in fact.qualifiers):
+    if _is_scoped_exemption(fact):
         target_subscopes = [s for s in (f_scope, *exc_scopes) if s and s != "general"]
         if target_subscopes:
             return bool((q_client and q_client in target_subscopes) or (q_scope and q_scope in target_subscopes))
@@ -3371,8 +3530,15 @@ def resolve_issue(
 
     proposals = [f for f in trusted_facts if f.modality == "proposed"]
     progress_facts = [f for f in trusted_facts if f.modality == "progress"]
-    qualified_facts = [f for f in trusted_facts if f.modality == "qualified"]
-    confirmed_facts = [f for f in trusted_facts if f.modality == "confirmed"]
+    # Value-bearing scoped exemptions (`is_exception` / `exemption_scope`) participate in active rule settlement (M27)
+    qualified_facts = [
+        f for f in trusted_facts
+        if f.modality == "qualified" and not (_is_scoped_exemption(f) and bool(_clean_text(f.value)))
+    ]
+    confirmed_facts = [
+        f for f in trusted_facts
+        if f.modality == "confirmed" or (f.modality == "qualified" and _is_scoped_exemption(f) and bool(_clean_text(f.value)))
+    ]
 
     # Build chronological progress records (§6.4, M01, M29: preserve every distinct stage!)
     progress_records: list[ProgressRecord] = []
@@ -3484,6 +3650,53 @@ def resolve_issue(
                 latest_earlier = max(earlier_same_meeting, key=lambda x: max((ev.event_seq for ev in x.evidence), default=0))
                 synthetic_edges.append((f.id, "replace", latest_earlier.id))
 
+    # Out-of-order backfilled / late-date-confirmed strictly earlier historical records (§6.2, M02, M55):
+    # When `old_f` occurred on a strictly earlier day/timestamp than `later_f` (`old_end < later_start`),
+    # AND either `old_f` entered memory after `later_f` (`old_known > later_known`, so `later_f` could not
+    # hold an explicit pointer to `old_f.id`), `old_f` had its historical date confirmed retroactively,
+    # or `later_f` is part of an explicit `replace` chain while `old_f` has no outgoing replacement edge,
+    # `old_f` settles as a historical precursor superseded by the earliest qualifying `later_f`.
+    pure_ctrl_candidates = {
+        f.id for f in confirmed_facts
+        if f.changes and all(c.relation in {"suspend", "revoke", "resume"} for c in f.changes)
+    }
+    for old_f in confirmed_facts:
+        if _is_scoped_exemption(old_f) or old_f.id in pure_ctrl_candidates:
+            continue
+        old_has_replace = any(c.relation == "replace" and c.target in confirmed_by_id for c in old_f.changes)
+        old_end = parse_time_point(old_f.occurred_at or old_f.effective_from, end_of_day_if_date=True)
+        if old_end is None:
+            continue
+        old_known = parse_time_point(old_f.known_at)
+        later_superseding: list[tuple[ParsedTime, MemoryFact]] = []
+        for later_f in confirmed_facts:
+            if later_f.id == old_f.id or _is_scoped_exemption(later_f) or later_f.id in pure_ctrl_candidates:
+                continue
+            if any(c.target == later_f.id and c.relation in {"replace", "revoke", "suspend"} for c in old_f.changes):
+                continue
+            if _manual_target_protected(old_f, later_f):
+                continue
+            later_start = parse_time_point(later_f.occurred_at or later_f.effective_from, end_of_day_if_date=False)
+            if later_start is None or not (old_end.instant < later_start.instant):
+                continue
+            later_known = parse_time_point(later_f.known_at)
+            out_of_order_known = (
+                old_known is not None and later_known is not None and old_known.instant > later_known.instant
+            )
+            retro_date_confirmed = (
+                old_f.time_source in {"user_confirmed", "owner_confirmed"} and not old_has_replace
+            )
+            established_chain_after = (
+                any(c.relation == "replace" and c.target in confirmed_by_id for c in later_f.changes)
+                and not old_has_replace
+            )
+            if out_of_order_known or retro_date_confirmed or established_chain_after:
+                later_superseding.append((later_start, later_f))
+        if later_superseding:
+            later_superseding.sort(key=lambda pair: (pair[0].instant.astimezone(timezone.utc).isoformat(), pair[1].id))
+            earliest_later = later_superseding[0][1]
+            synthetic_edges.append((earliest_later.id, "replace", old_f.id))
+
     # Build directed mutation edges with cycle detection & manual/corrected protection (M28, M38)
     raw_edges: list[tuple[str, Relation, str]] = []
     for f in confirmed_facts:
@@ -3499,8 +3712,47 @@ def resolve_issue(
     full_adj: dict[str, set[str]] = {}
     for actor_id, rel, target_id in raw_edges:
         actor_fact = confirmed_by_id.get(actor_id)
+        if actor_fact is None:
+            continue
         target_fact = confirmed_by_id.get(target_id)
-        if actor_fact is None or target_fact is None:
+        if target_fact is None and rel in {"revoke", "suspend"}:
+            # 1) Walk raw domain control chain if an intermediate control step (e.g. retracted `resume`) is non-visible
+            cur_raw = all_by_id_raw.get(target_id)
+            seen_raw = {target_id}
+            while cur_raw is not None and target_fact is None:
+                nxt_tid = next(
+                    (c.target for c in cur_raw.changes if c.relation in {"suspend", "resume", "revoke"} and c.target),
+                    None,
+                )
+                if not nxt_tid or nxt_tid in seen_raw:
+                    break
+                seen_raw.add(nxt_tid)
+                if nxt_tid in confirmed_by_id:
+                    target_id = nxt_tid
+                    target_fact = confirmed_by_id[nxt_tid]
+                    break
+                cur_raw = all_by_id_raw.get(nxt_tid)
+            # 2) If intermediate control meeting was never ingested, bind `revoke`/`suspend` to the sole earlier root in same scope
+            if target_fact is None:
+                actor_pt = _fact_effective_start(actor_fact)
+                earlier_roots = [
+                    cand for cand in confirmed_facts
+                    if cand.id != actor_id
+                    and cand.id not in pure_ctrl_candidates
+                    and not _is_scoped_exemption(cand)
+                    and normalize_scope(cand.scope) == normalize_scope(actor_fact.scope)
+                    and (
+                        actor_pt is None
+                        or (
+                            (c_pt := _fact_effective_start(cand)) is not None
+                            and c_pt.instant < actor_pt.instant
+                        )
+                    )
+                ]
+                if len(earlier_roots) == 1:
+                    target_id = earlier_roots[0].id
+                    target_fact = earlier_roots[0]
+        if target_fact is None:
             continue
         if rel in {"replace", "suspend", "revoke"} and _manual_target_protected(target_fact, actor_fact):
             rejected_relations.append({
@@ -3554,30 +3806,62 @@ def resolve_issue(
             scheduled_future.append(f)
         elif in_win:
             effective_now_ids.add(f.id)
-        elif f.is_exception or any(q.role == "exception" for q in f.qualifiers):
+        elif _is_scoped_exemption(f):
             expired_exception_ids.add(f.id)
 
-    # Identify pure control actions (`suspend`, `revoke`, `resume`, `supplement`) vs value-bearing decisions
+    # Identify pure control actions (`suspend`, `revoke`, `resume`, non-exemption `supplement`) vs value-bearing decisions
     control_only_ids: set[str] = set()
-    for actor_id, rel, _ in accepted_edges:
-        if rel in {"suspend", "revoke", "resume", "supplement"}:
-            # A `suspend`/`revoke`/`resume` fact acts on its target rather than standing as an independent rival branch
+    control_parent: dict[str, str] = {}
+    supplement_targets: dict[str, set[str]] = {}
+    supplement_actors_by_target: dict[str, set[str]] = {}
+    for actor_id, rel, target_id in accepted_edges:
+        if rel in {"suspend", "revoke", "resume"}:
             control_only_ids.add(actor_id)
+            control_parent.setdefault(actor_id, target_id)
+        elif rel == "supplement":
+            act_f = confirmed_by_id.get(actor_id)
+            if act_f is None or not _is_scoped_exemption(act_f):
+                control_only_ids.add(actor_id)
+                supplement_targets.setdefault(actor_id, set()).add(target_id)
+                supplement_actors_by_target.setdefault(target_id, set()).add(actor_id)
     # Also facts whose raw changes intended suspend/revoke/resume against a missing/invalid target are not rival active values
     for f in confirmed_facts:
         if f.changes and all(c.relation in {"suspend", "revoke", "resume"} for c in f.changes):
             control_only_ids.add(f.id)
 
+    def _deref_lifecycle_root(target_id: str) -> str:
+        cur = target_id
+        seen = {cur}
+        while cur in control_parent and control_parent[cur] not in seen:
+            cur = control_parent[cur]
+            seen.add(cur)
+        return cur
+
     # Active replacement edges at `eff_pt`: a replacement takes effect only once the replacing fact is in its effective window!
+    # Also propagate retirement transitively along non-exemption `supplement` chains (M07: `f4 replace -> f2`, `f2 supplement -> f1` retires `f1`!).
     replaced_targets_now: dict[str, list[str]] = {}
     for actor_id, rel, target_id in accepted_edges:
         if rel == "replace" and actor_id in effective_now_ids:
             actor_f = confirmed_by_id[actor_id]
             target_f = confirmed_by_id[target_id]
             # A scoped temporary exception does NOT permanently retire the general rule!
-            if (actor_f.is_exception or any(q.role == "exception" for q in actor_f.qualifiers)) and normalize_scope(target_f.scope) == "general":
+            if _is_scoped_exemption(actor_f) and normalize_scope(target_f.scope) == "general":
                 continue
-            replaced_targets_now.setdefault(target_id, []).append(actor_id)
+            queue = [target_id]
+            seen_retired = {actor_id}
+            while queue:
+                cur_tid = queue.pop(0)
+                if cur_tid in seen_retired:
+                    continue
+                seen_retired.add(cur_tid)
+                if actor_id not in replaced_targets_now.setdefault(cur_tid, []):
+                    replaced_targets_now[cur_tid].append(actor_id)
+                for sup_parent in supplement_targets.get(cur_tid, ()):
+                    if sup_parent not in seen_retired:
+                        queue.append(sup_parent)
+                for sup_child in supplement_actors_by_target.get(cur_tid, ()):
+                    if sup_child not in seen_retired:
+                        queue.append(sup_child)
 
     def _evaluate_lifecycle(decision: MemoryFact) -> tuple[
         Literal["active", "suspended", "revoked"],
@@ -3589,7 +3873,7 @@ def resolve_issue(
     ]:
         events: list[tuple[ParsedTime | None, int, Relation, MemoryFact]] = []
         for idx, (actor_id, rel, target_id) in enumerate(accepted_edges):
-            if target_id == decision.id and rel in {"suspend", "revoke", "resume"} and actor_id in effective_now_ids:
+            if _deref_lifecycle_root(target_id) == decision.id and rel in {"suspend", "revoke", "resume"} and actor_id in effective_now_ids:
                 act_f = confirmed_by_id[actor_id]
                 events.append((_fact_effective_start(act_f), idx, rel, act_f))
         events.sort(key=lambda item: (
@@ -3685,10 +3969,7 @@ def resolve_issue(
         candidate_decisions.append(f)
 
     # Separate scoped temporary exceptions (M27) from base decisions
-    active_exceptions = [
-        f for f in candidate_decisions
-        if f.is_exception or any(q.role == "exception" for q in f.qualifiers)
-    ]
+    active_exceptions = [f for f in candidate_decisions if _is_scoped_exemption(f)]
     base_decisions = [f for f in candidate_decisions if f not in active_exceptions]
 
     # If no active/suspended decisions exist right now:
@@ -3723,6 +4004,30 @@ def resolve_issue(
                 dependency_version_ids=tuple(dict.fromkeys([last_rev_target.id, *rev_deps])),
                 unrestorable_in_replay=tuple(unrestorable_in_replay),
                 summary_cn=f"原决定（{last_rev_target.value}）已取消{rev_note}。",
+            )
+        if untrusted_historical:
+            # M44 / M55 / F5: Unconfirmed-date historical records take precedence over future-scheduled
+            # records when no trusted decision is active at `eff_pt`.
+            return IssueResolution(
+                issue_id=issue_id,
+                aspect_key=canon_query_aspect,
+                scope=norm_query_scope,
+                status="historical_only",
+                current_value=None,
+                current_numeric_value=None,
+                current_unit="",
+                active_fact=None,
+                effective_from=None,
+                effective_to=None,
+                proposals=tuple(proposals),
+                progress_items=tuple(progress_records),
+                historical_facts=tuple(historical_superseded),
+                untrusted_historical_facts=tuple(untrusted_historical),
+                independent_source_count=count_independent_sources(untrusted_historical),
+                allow_proactive_use=False,
+                rejected_relations=tuple(rejected_relations),
+                unrestorable_in_replay=tuple(unrestorable_in_replay),
+                summary_cn="仅核实到原日期未确认的历史记录，当前决定无法确认。",
             )
         if scheduled_future:
             scheduled_future.sort(key=_canonical_fact_order_key)
@@ -4107,7 +4412,7 @@ _COMPARATOR_RE = re.compile(
     r"大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|以内|以上|以下|[<>≤≥=]{1,2}"
 )
 _UNIT_SCAN_RE = re.compile(
-    r"毫克每升|微克每升|克每升|毫克/升|微克/升|克/升|mg/L|mg/l|μg/L|万元|元|台|套|节点|天|周|月|小时|%|％"
+    r"毫克每升|微克每升|克每升|毫克/升|微克/升|克/升|mg/L|mg/l|μg/L|只读副本|个副本|副本|Mbps|mbps|MB/s|mb/s|万元|元|台|套|节点|个月|天|周|月|小时|点|兆|%|％"
 )
 
 
@@ -4879,9 +5184,48 @@ _HISTORY_RECALL_ONLY_RE = re.compile(
     r"(?:上次|之前|以前|上回|当时)(?:是不是|是|好像|记得)(?:定|说|提|改)|回顾一下上次"
 )
 _ACTION_PUSH_CUE_RE = re.compile(
-    r"排期|排计划|按[^，。；\n]{1,16}(?:排|走|执行|推进|采购|下单|部署|上线|报价|准备|安排)|"
-    r"准备(?:上线|部署|采购|下单|报价|发版)|安排(?:上线|部署|采购|生产)|推进(?:上线|采购|部署)"
+    r"排期|排计划|排班|"
+    r"按[^，。；\n]{1,28}(?:排|走|执行|推进|采购|下单|部署|上线|报价|准备|安排|配|配置|下发|录|录入|登记|发|打款|打过去|放行|初始化|跑|清理|处理|实施|办|设)|"
+    r"准备(?:上线|部署|采购|下单|报价|发版|排期|放行|下发)|"
+    r"安排(?:上线|部署|采购|生产|排期|排班|下发)|"
+    r"推进(?:上线|采购|部署|排期)|"
+    r"直接(?:签字|放行|配置|下发|跑|打过去|下单|打款|上线|部署|执行|走)|"
+    r"签字放行|自动(?:审核)?放行|打过去(?:下单)?|打款(?:下单)?|发招标书|"
+    r"(?:策略|保留期|周期|窗口|阈值|上限|参数|集群)[^，。；\n]{0,12}(?:调成|设为|设成|设置成|配置为|改到|定在)|"
+    r"改到[^，。；\n]{1,18}(?:直接跑|跑|执行|上线|割接|下发)|"
+    r"初始化(?:集群)?|录系统|录入系统"
 )
+_EXCLUSIVE_OMISSION_RE = re.compile(
+    r"(?:只|仅)(?:带|附|交|填|准备|保留|要|需)|不用(?:带|附|交|审核|复核)|跳过(?:审核|复核|审批)"
+)
+_EXCLUSION_QUALIFIER_TEXT_RE = re.compile(
+    r"^(?:不适用|无需|不用|不需要|不含|不附|免除|免交|免于|除外|排除)"
+)
+_NON_MANDATORY_QUALIFIER_ROLES = frozenset({
+    "exclusion",
+    "exemption_scope",
+    "scope",
+    "environment",
+    "contract",
+    "reconsideration",
+    "risk",
+})
+
+
+def _is_mandatory_qualifier(role: str, text: str) -> bool:
+    clean = _clean_text(text)
+    if not clean:
+        return False
+    norm_role = _clean_text(role).lower()
+    if norm_role in _NON_MANDATORY_QUALIFIER_ROLES:
+        return False
+    if _EXCLUSION_QUALIFIER_TEXT_RE.search(clean):
+        return False
+    return not norm_role or norm_role in {"requirement", "condition", "prerequisite", "exception"}
+_UPPER_CAP_CUE_RE = re.compile(r"不超(?:过)?|上限|至多|最多|以内|以下|<=|≤")
+_LOWER_BOUND_CUE_RE = re.compile(r"不少于|不低于|至少|下限|以上|>=|≥")
+_DUAL_MANUAL_POLICY_RE = re.compile(r"双人|多人|人工(?:三级|二级)?(?:复核|审核|审批)")
+_SINGLE_AUTO_POLICY_RE = re.compile(r"单人|自动(?:放行|审核|审批)|免审|跳过(?:审批|审核|复核)")
 _TOPIC_END_CUE_RE = re.compile(
     r"换个话题|下一个议题|下一项议题|进入下一项|接下来(?:看|聊|讨论|过一下)(?:另一|其他|别的|[A-Za-z0-9\u4e00-\u9fff]{2,12}项目)"
 )
@@ -4911,43 +5255,72 @@ class LiveSignalEvaluation:
 
 
 def _extract_candidate_state_fields(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    mf0 = next((f for f in (candidate.get("minimal_facts") or ()) if isinstance(f, Mapping)), {})
+    cand_incomplete = bool(
+        candidate.get("conditions_complete") is False
+        or candidate.get("chapter_complete") is False
+        or mf0.get("conditions_complete") is False
+        or mf0.get("chapter_complete") is False
+    )
     rs = candidate.get("resolved_state")
     if isinstance(rs, IssueResolution):
+        mandatory_quals = tuple(
+            q.text for q in rs.qualifiers if _is_mandatory_qualifier(q.role, q.text)
+        )
         return {
             "status": rs.status,
             "current_value": rs.current_value,
             "current_numeric": rs.current_numeric_value,
             "unit": rs.current_unit,
-            "allow_proactive_use": rs.allow_proactive_use,
-            "allow_condition_alert": rs.allow_condition_alert,
+            "allow_proactive_use": rs.allow_proactive_use and not cand_incomplete,
+            "allow_condition_alert": rs.allow_condition_alert and not cand_incomplete,
             "unmet_prerequisites": rs.unmet_prerequisites,
             "reconsideration_reasons": rs.reconsideration_reasons,
             "active_risks": rs.active_risks,
             "qualifiers": tuple(q.text for q in rs.qualifiers),
+            "mandatory_qualifiers": mandatory_quals,
+            "incomplete_evidence": cand_incomplete or not rs.conditions_complete or rs.status == "incomplete_evidence_suspended",
         }
     if isinstance(rs, Mapping):
         status = str(rs.get("status") or "active")
         unmet = tuple(str(x) for x in (rs.get("unmet_prerequisites") or ()))
         recons = tuple(str(x) for x in (rs.get("reconsideration_reasons") or ()))
         risks = tuple(str(x) for x in (rs.get("active_risks") or ()))
+        raw_rs_quals = tuple(rs.get("qualifiers") or ())
         quals = tuple(
-            (q.get("text") if isinstance(q, Mapping) else str(q))
-            for q in (rs.get("qualifiers") or ())
+            str(q.get("text") if isinstance(q, Mapping) else q)
+            for q in raw_rs_quals
+            if (q.get("text") if isinstance(q, Mapping) else q)
+        )
+        mandatory_quals = tuple(
+            str(q.get("text") if isinstance(q, Mapping) else q)
+            for q in raw_rs_quals
+            if _is_mandatory_qualifier(
+                str(q.get("role") or "") if isinstance(q, Mapping) else "",
+                str(q.get("text") if isinstance(q, Mapping) else q),
+            )
+        )
+        rs_incomplete = bool(
+            cand_incomplete
+            or rs.get("conditions_complete") is False
+            or rs.get("chapter_complete") is False
+            or status == "incomplete_evidence_suspended"
         )
         return {
             "status": status,
             "current_value": rs.get("current_value", candidate.get("current_value")),
             "current_numeric": rs.get("current_numeric_value", rs.get("numeric_value", candidate.get("numeric_value"))),
             "unit": normalize_unit(str(rs.get("current_unit") or rs.get("unit") or candidate.get("unit") or "")),
-            "allow_proactive_use": bool(rs.get("allow_proactive_use", status == "active")),
-            "allow_condition_alert": bool(rs.get("allow_condition_alert", bool(unmet or recons))),
+            "allow_proactive_use": bool(rs.get("allow_proactive_use", status == "active")) and not rs_incomplete,
+            "allow_condition_alert": bool(rs.get("allow_condition_alert", bool(unmet or recons))) and not rs_incomplete,
             "unmet_prerequisites": unmet,
             "reconsideration_reasons": recons,
             "active_risks": risks,
             "qualifiers": quals,
+            "mandatory_qualifiers": mandatory_quals,
+            "incomplete_evidence": rs_incomplete,
         }
     status_str = rs if isinstance(rs, str) and rs else "active"
-    mf0 = next((f for f in (candidate.get("minimal_facts") or ()) if isinstance(f, Mapping)), {})
     cur_val = candidate.get("current_value", mf0.get("value"))
     cur_num = candidate.get("numeric_value", mf0.get("numeric_value"))
     if cur_num is None and cur_val is not None:
@@ -4960,6 +5333,14 @@ def _extract_candidate_state_fields(candidate: Mapping[str, Any]) -> dict[str, A
         for q in raw_quals
         if (q.get("text") if isinstance(q, Mapping) else q)
     )
+    mandatory_quals = tuple(
+        str(q.get("text") if isinstance(q, Mapping) else q)
+        for q in raw_quals
+        if _is_mandatory_qualifier(
+            str(q.get("role") or "") if isinstance(q, Mapping) else "",
+            str(q.get("text") if isinstance(q, Mapping) else q),
+        )
+    )
     unmet_from_mf = tuple(
         str(q.get("text"))
         for q in raw_quals
@@ -4970,17 +5351,20 @@ def _extract_candidate_state_fields(candidate: Mapping[str, Any]) -> dict[str, A
         for q in raw_quals
         if isinstance(q, Mapping) and q.get("role") == "reconsideration" and q.get("text")
     )
+    is_incomplete = cand_incomplete or status_str == "incomplete_evidence_suspended"
     return {
         "status": status_str,
         "current_value": cur_val,
         "current_numeric": cur_num,
         "unit": normalize_unit(str(candidate.get("unit") or mf0.get("unit") or "")),
-        "allow_proactive_use": status_str == "active",
-        "allow_condition_alert": bool(unmet_from_mf or recons_from_mf or quals_text),
+        "allow_proactive_use": (status_str == "active") and not is_incomplete,
+        "allow_condition_alert": bool(unmet_from_mf or recons_from_mf or mandatory_quals) and not is_incomplete,
         "unmet_prerequisites": unmet_from_mf,
         "reconsideration_reasons": recons_from_mf,
         "active_risks": (),
         "qualifiers": quals_text,
+        "mandatory_qualifiers": mandatory_quals,
+        "incomplete_evidence": is_incomplete,
     }
 
 
@@ -5028,23 +5412,39 @@ def evaluate_live_candidate_signal(
     active_num = state["current_numeric"]
     active_val = str(state["current_value"] or "")
     active_unit = state["unit"]
+    qual_joined_text = f"{active_val} {' '.join(state['qualifiers'])}"
+    is_upper_cap = bool(_UPPER_CAP_CUE_RE.search(qual_joined_text))
+    is_lower_bound = bool(_LOWER_BOUND_CUE_RE.search(qual_joined_text))
 
     if _SELF_CORRECTION_CUE_RE.search(latest_text):
         latest_nums = _extract_numeric_tokens(latest_text)
-        if not latest_nums or (active_num is not None and str(int(active_num) if isinstance(active_num, float) and active_num.is_integer() else active_num) in latest_nums):
-            return LiveSignalEvaluation(action="self_corrected", reason="verbal_self_correction")
         if latest_envs and cand_scope and cand_scope not in latest_envs:
             return LiveSignalEvaluation(action="self_corrected", reason="scope_self_correction")
+        if not latest_nums:
+            return LiveSignalEvaluation(action="self_corrected", reason="verbal_self_correction")
+        if active_num is not None:
+            active_num_f = float(active_num)
+            active_num_str_sc = str(int(active_num)) if isinstance(active_num, float) and active_num.is_integer() else str(active_num)
+            latest_num_vals = [float(n) for n in latest_nums]
+            if (
+                active_num_str_sc in latest_nums
+                or (is_upper_cap and all(v <= active_num_f for v in latest_num_vals))
+                or (is_lower_bound and all(v >= active_num_f for v in latest_num_vals))
+            ):
+                return LiveSignalEvaluation(action="self_corrected", reason="verbal_self_correction")
 
     # Check M13: Explicit new decision / voiding old plan -> never block or nag!
     if _EXPLICIT_REDECISION_RE.search(merged_text) and not _PROPOSAL_CUE_RE.search(latest_text):
         return LiveSignalEvaluation(action="explicit_redecision", reason="explicit_new_decision")
 
-    # Proposals, option comparisons, or pure historical recall stay silent (§7.2 table)
-    if _PROPOSAL_CUE_RE.search(latest_text) and not _FINAL_CONFIRM_CUE_RE.search(latest_text):
-        return LiveSignalEvaluation(action="silent", reason="proposal_or_question")
+    # Pure historical recall stays silent (§7.2 table)
     if _HISTORY_RECALL_ONLY_RE.search(latest_text):
         return LiveSignalEvaluation(action="silent", reason="historical_recall_only")
+
+    pushing_action = bool(_ACTION_PUSH_CUE_RE.search(merged_text))
+    is_tentative_proposal = bool(_PROPOSAL_CUE_RE.search(latest_text) and not _FINAL_CONFIRM_CUE_RE.search(latest_text))
+    if is_tentative_proposal and not pushing_action and not _REPLACE_CUE_RE.search(latest_text):
+        return LiveSignalEvaluation(action="silent", reason="proposal_or_question")
 
     raw_alert_kind = str(candidate.get("alert_kind") or "decision_diff")
     mapped_alert_map: dict[str, AlertKind] = {
@@ -5058,27 +5458,77 @@ def evaluate_live_candidate_signal(
         if raw_alert_kind in ALERT_KINDS
         else mapped_alert_map.get(raw_alert_kind, "decision_diff")
     )
-    pushing_action = bool(_ACTION_PUSH_CUE_RE.search(merged_text))
-    require_model = bool(candidate.get("require_model_refinement") or raw_alert_kind == "candidate_check")
+    require_model = bool(
+        candidate.get("require_model_refinement")
+        or raw_alert_kind == "candidate_check"
+        or (is_tentative_proposal and not pushing_action)
+    )
+
+    # 0. Disputed / Conflict / Suspended / Incomplete-evidence slots stay strictly silent (M28, M04)
+    if (
+        state["status"] in {"disputed", "conflict", "suspended", "incomplete_evidence_suspended", "historical_only", "proposed_or_unsupported"}
+        or state["incomplete_evidence"]
+    ):
+        return LiveSignalEvaluation(
+            action="silent",
+            reason="state_disputed_silent" if state["status"] in {"disputed", "conflict"} else f"state_non_actionable_silent:{state['status']}",
+        )
+
+    # 0b. Revoked decision execution guard (M26: stay silent on status acknowledgement, remind on execution push!)
+    if state["status"] == "revoked":
+        if re.search(r"已经?(?:作废|取消|撤销)|(?:不|暂不|别|停止)(?:下|买|走|发|打款|采购|下单)", merged_text):
+            return LiveSignalEvaluation(action="silent", reason="revocation_acknowledged")
+        if pushing_action or candidate.get("conflict_detected"):
+            can_local = bool(pushing_action and not require_model)
+            return LiveSignalEvaluation(
+                action="trigger",
+                alert_kind="decision_diff",
+                can_decide_locally=can_local,
+                needs_model_refinement=not can_local,
+                has_incomplete_cue=has_incomplete,
+                headline="原定案已作废",
+                summary="该事项此前已确认作废，尚未见到重新立项批准记录。",
+                reason="executing_revoked_decision",
+            )
+        return LiveSignalEvaluation(action="silent", reason="revoked_no_execution_push")
 
     # 1. Condition / Reconsideration / Unmet Prerequisite / Qualifier Omitted Reminder
-    if alert_kind == "condition_or_risk" or (
-        state["status"] == "conditional" and (state["reconsideration_reasons"] or state["unmet_prerequisites"])
+    # Exclusion qualifiers (`role="exclusion"` or negative exclusion notes like "不适用...") are NOT mandatory attachments!
+    if (
+        raw_alert_kind == "qualifier_omitted"
+        and state["qualifiers"]
+        and not state["mandatory_qualifiers"]
+        and not state["reconsideration_reasons"]
+        and not state["unmet_prerequisites"]
+        and (not active_val or _alnum_key(active_val) in _alnum_key(merged_text))
     ):
-        if not state["allow_condition_alert"]:
+        return LiveSignalEvaluation(action="silent", reason="exclusion_qualifier_not_mandatory")
+
+    exclusive_omission_conflict = bool(
+        state["mandatory_qualifiers"]
+        and _EXCLUSIVE_OMISSION_RE.search(merged_text)
+        and any(_alnum_key(q_txt) and _alnum_key(q_txt) not in _alnum_key(merged_text) for q_txt in state["mandatory_qualifiers"])
+    )
+    if (
+        alert_kind == "condition_or_risk"
+        or exclusive_omission_conflict
+        or (state["status"] == "conditional" and (state["reconsideration_reasons"] or state["unmet_prerequisites"]))
+    ):
+        if not state["allow_condition_alert"] and not exclusive_omission_conflict:
             return LiveSignalEvaluation(action="silent", reason="condition_alert_disallowed")
-        if not pushing_action and raw_alert_kind != "qualifier_omitted":
+        if not pushing_action and raw_alert_kind != "qualifier_omitted" and not require_model:
             return LiveSignalEvaluation(action="silent", reason="background_mention_only")
-        reasons_items = [*state["reconsideration_reasons"], *state["unmet_prerequisites"]] or list(state["qualifiers"])
+        reasons_items = [*state["reconsideration_reasons"], *state["unmet_prerequisites"]] or list(state["mandatory_qualifiers"])
         reasons_str = "；".join(reasons_items)
+        can_local = bool((pushing_action or raw_alert_kind == "qualifier_omitted") and not require_model)
         return LiveSignalEvaluation(
             action="trigger",
             alert_kind="condition_or_risk",
-            can_decide_locally=not require_model,
-            needs_model_refinement=require_model,
+            can_decide_locally=can_local,
+            needs_model_refinement=not can_local,
             has_incomplete_cue=has_incomplete,
-            headline="存在待满足前提或复议约定",
-            summary=f"当前动作受限于未闭合前提：{reasons_str}。" if reasons_str else f"上次定案含限定条件：{active_val}。",
+            headline="存在待满足前提或限定要求",
+            summary=f"现行定案要求：{reasons_str}。" if reasons_str else f"上次定案含限定条件：{active_val}。",
             reason="condition_or_reconsideration_triggered",
         )
 
@@ -5103,34 +5553,41 @@ def evaluate_live_candidate_signal(
     if state["status"] != "active" or not state["allow_proactive_use"] or not active_val:
         return LiveSignalEvaluation(action="silent", reason=f"state_not_actionable:{state['status']}")
 
-    # Extract spoken numbers from latest/merged turn
-    spoken_nums = sorted(_extract_numeric_tokens(latest_text)) or sorted(_extract_numeric_tokens(merged_text))
+    # Strip leading calendar date prefixes (e.g. "1月6日") before numeric extraction so spoken dates don't pollute counts
+    latest_no_date = re.sub(r"(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]", "", latest_text)
+    merged_no_date = re.sub(r"(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]", "", merged_text)
+    spoken_nums = sorted(_extract_numeric_tokens(latest_no_date)) or sorted(_extract_numeric_tokens(merged_no_date))
+    active_all_nums = sorted(_extract_numeric_tokens(active_val))
+
     if active_num is not None and (spoken_nums or not require_model):
+        active_num_f = float(active_num)
         active_num_str = str(int(active_num) if isinstance(active_num, float) and active_num.is_integer() else active_num)
         if not spoken_nums:
-            if raw_alert_kind != "decision_reversal" and not candidate.get("conflict_detected"):
+            if raw_alert_kind not in {"decision_reversal", "numeric_diff"} and not candidate.get("conflict_detected"):
                 return LiveSignalEvaluation(action="silent", reason="no_quantity_in_utterance")
         else:
-            # Unit compatibility check when unit is stated
-            found_units = [normalize_unit(u) for u in _UNIT_SCAN_RE.findall(merged_text)]
+            found_units = [normalize_unit(u) for u in _UNIT_SCAN_RE.findall(merged_no_date)]
             if active_unit and found_units and not any(units_comparable(u, active_unit) for u in found_units):
                 return LiveSignalEvaluation(action="silent", reason="incompatible_unit")
-            diff_nums = [n for n in spoken_nums if n != active_num_str]
+            if is_upper_cap and not is_lower_bound:
+                diff_nums = [n for n in spoken_nums if float(n) > active_num_f]
+            elif is_lower_bound and not is_upper_cap:
+                diff_nums = [n for n in spoken_nums if float(n) < active_num_f]
+            elif active_num_str in spoken_nums:
+                diff_nums = []
+            else:
+                diff_nums = [n for n in spoken_nums if n != active_num_str]
             if not diff_nums:
                 return LiveSignalEvaluation(action="silent", reason="consistent_with_active_value")
-            # If speaker already acknowledged active value AND gave reason ("上次定三台，因为...这次...")
             if active_num_str in spoken_nums and ("因为" in merged_text or "由于" in merged_text):
                 return LiveSignalEvaluation(action="silent", reason="already_explained_difference")
 
             spoken_n_str = diff_nums[-1]
             spoken_numeric: float | int = float(spoken_n_str) if "." in spoken_n_str else int(spoken_n_str)
             spoken_display = f"{spoken_n_str}{active_unit}"
-            qual_tail = f"（要求：{'；'.join(state['qualifiers'])}）" if state["qualifiers"] else ""
-            # Direct local eligibility when action push cue + matching unit/object are unambiguous!
+            qual_tail = f"（要求：{'；'.join(state['mandatory_qualifiers'])}）" if state["mandatory_qualifiers"] else ""
             unit_explicit_or_clear = not active_unit or any(units_comparable(u, active_unit) for u in found_units) or bool(candidate.get("local_direct_eligible", True))
             can_local = bool(pushing_action and unit_explicit_or_clear and not require_model)
-            if not pushing_action and not require_model:
-                return LiveSignalEvaluation(action="silent", reason="no_execution_or_scheduling_push")
             return LiveSignalEvaluation(
                 action="trigger",
                 alert_kind="decision_diff",
@@ -5144,21 +5601,36 @@ def evaluate_live_candidate_signal(
                 spoken_numeric=spoken_numeric,
             )
 
-    # Non-numeric textual policy conflict requiring explicit push or model refinement
-    local_reversal_signal = bool(
-        candidate.get("conflict_detected")
-        or (candidate.get("has_local_diff_signal") and raw_alert_kind == "decision_reversal")
+    # Multi-number range / time-window difference (e.g. "凌晨一点至三点" {1, 3} vs "中午十二点" {12})
+    multi_num_diff = bool(
+        active_num is None
+        and len(active_all_nums) >= 2
+        and spoken_nums
+        and not (set(spoken_nums) <= set(active_all_nums))
     )
-    if local_reversal_signal or require_model:
-        can_local = bool(local_reversal_signal and not require_model)
+    # Policy polarity opposition (e.g. "双人人工复核" vs "单人自动放行")
+    policy_polarity_diff = (
+        (bool(_DUAL_MANUAL_POLICY_RE.search(qual_joined_text)) and bool(_SINGLE_AUTO_POLICY_RE.search(merged_text)))
+        or (bool(_SINGLE_AUTO_POLICY_RE.search(qual_joined_text)) and bool(_DUAL_MANUAL_POLICY_RE.search(merged_text)) and "不" not in merged_text)
+    )
+    local_diff_signal = bool(
+        multi_num_diff
+        or policy_polarity_diff
+        or candidate.get("conflict_detected")
+        or (candidate.get("has_local_diff_signal") and raw_alert_kind in {"decision_reversal", "numeric_diff"})
+    )
+    if local_diff_signal or require_model:
+        if not multi_num_diff and not policy_polarity_diff and _alnum_key(active_val) and _alnum_key(active_val) in _alnum_key(merged_text):
+            return LiveSignalEvaluation(action="silent", reason="consistent_with_active_value")
+        can_local = bool(local_diff_signal and pushing_action and not require_model)
         return LiveSignalEvaluation(
             action="trigger",
             alert_kind="decision_diff",
             can_decide_locally=can_local,
             needs_model_refinement=not can_local,
             has_incomplete_cue=has_incomplete,
-            headline="与现行口径不一致",
-            summary=f"现行有效口径：{active_val}。",
+            headline="与上次定案不同",
+            summary=f"现行有效定案：{active_val}。",
             reason="textual_policy_conflict",
         )
 

@@ -31,6 +31,7 @@ export interface SidebarProps {
   onNavigate: (route: RouteKind, meetingId?: string) => void
   onOpenNewMeeting: () => void
   onOpenImportAudio: () => void
+  displayShared?: boolean
 }
 
 const SidebarLiveStatus = memo(function SidebarLiveStatus({
@@ -153,6 +154,7 @@ export const Sidebar = memo(function Sidebar({
   onNavigate,
   onOpenNewMeeting,
   onOpenImportAudio,
+  displayShared = false,
 }: SidebarProps) {
   const { liveMeeting, bgMeeting, fallbackRecent } = useMemo(() => {
     const byId = new Map<string, MeetingRecord>()
@@ -332,7 +334,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               onClick={() => onNavigate('meeting', liveMeeting.id)}
-              title={liveMeeting.title}
+              title={displayShared ? '当前进行中的会议' : liveMeeting.title}
               aria-current={isLiveSelected ? 'page' : undefined}
               className={`w-full flex items-center rounded-[10px] text-left cursor-pointer transition-[background-color,color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                 collapsed ? 'justify-center px-0 py-2' : 'gap-2.5 px-2.5 py-2'
@@ -353,7 +355,7 @@ export const Sidebar = memo(function Sidebar({
                         isLiveSelected ? 'text-[var(--accent-ink)]' : 'text-[var(--text)]'
                       }`}
                     >
-                      {liveMeeting.title}
+                      {displayShared ? '当前进行中的会议' : liveMeeting.title}
                     </div>
                     <SidebarLiveStatus
                       meeting={liveMeeting}
@@ -384,7 +386,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               onClick={() => onNavigate('meeting', bgRec.meetingId)}
-              title={bgMeeting?.title || '回到录音会议'}
+              title={displayShared ? '正在后台录音' : bgMeeting?.title || '回到录音会议'}
               className={`w-full flex items-center rounded-[10px] border border-[var(--danger-line)] bg-[var(--danger-bg)] text-left cursor-pointer transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                 collapsed ? 'justify-center px-0 py-2' : 'gap-2.5 px-2.5 py-2'
               }`}
@@ -395,7 +397,7 @@ export const Sidebar = memo(function Sidebar({
               {!collapsed && (
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-medium text-[var(--text)] leading-tight truncate">
-                    {bgMeeting?.title || '正在后台录音'}
+                    {displayShared ? '正在后台录音' : bgMeeting?.title || '正在后台录音'}
                   </div>
                   <div className="text-[12px] text-[var(--danger)] tabular leading-tight mt-0.5 truncate">
                     {bgRec.status} · {bgRec.elapsed}
@@ -413,15 +415,17 @@ export const Sidebar = memo(function Sidebar({
               最近打开
             </div>
             <div className="space-y-0.5">
-              {fallbackRecent.map((m) => {
+              {fallbackRecent.map((m, idx) => {
                 const isSelected = route === 'meeting' && activeMeetingId === m.id
+                const rowLabel = displayShared ? `最近会议 ${idx + 1}` : m.title
                 return (
                   <NavRow
                     key={m.id}
                     active={isSelected}
                     collapsed={false}
                     icon={<AudioWaveform className="w-4 h-4" strokeWidth={1.6} />}
-                    label={m.title}
+                    label={rowLabel}
+                    title={rowLabel}
                     trailing={
                       <SidebarRecentDuration
                         meeting={m}

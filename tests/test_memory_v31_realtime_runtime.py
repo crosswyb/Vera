@@ -1263,6 +1263,187 @@ class MemoryV31RealtimeRuntimeTests(unittest.TestCase):
                     self.assertEqual(wb.business_memory.meeting_continuity(owner, mid_e)["active_reminders"], [])
                     wb.control(owner, mid_e, "end")
 
+    def test_wave35_colloquial_live_signals_cap_bounds_revoked_execution_and_ephemeral_model_bridge(self) -> None:
+        from live.memory_evolution import evaluate_live_candidate_signal
+
+        # 1. Colloquial Chinese execution verbs & cap directionality (`45万 > 30万` triggers; `20万 <= 30万` self-corrects!)
+        cap_cand = {
+            "issue_id": "cloudsail-order-auto-review",
+            "aspect_key": "audit_policy",
+            "scope": "order_settlement",
+            "active_version": 1,
+            "resolved_state": "active",
+            "alert_kind": "numeric_diff",
+            "has_local_diff_signal": True,
+            "minimal_facts": [
+                {
+                    "value": "可自动审核（限低风险且不超30万元）",
+                    "numeric_value": 30,
+                    "unit": "万元",
+                    "qualifiers": [{"role": "amount_cap", "text": "超 30 万元仍需人工复核"}],
+                }
+            ],
+        }
+        sig_over = evaluate_live_candidate_signal([{"text": "云帆那笔 45 万元的订单明天直接配置自动审核放行吧。"}], cap_cand)
+        self.assertEqual(sig_over.action, "trigger")
+        self.assertTrue(sig_over.can_decide_locally)
+
+        sig_sc = evaluate_live_candidate_signal(
+            [{"text": "云帆 45 万元订单走自动放行。"}, {"text": "不对口误，是 20 万元的低风险标准订单。"}],
+            cap_cand,
+        )
+        self.assertEqual(sig_sc.action, "self_corrected")
+
+        # 2. Multi-number time window (`凌晨一点至三点` vs `中午十二点直接跑`) & policy polarity (`双人人工复核` vs `单人自动放行`)
+        win_cand = {
+            "issue_id": "bamboo-cutover",
+            "aspect_key": "time_window",
+            "scope": "production",
+            "active_version": 1,
+            "resolved_state": "active",
+            "alert_kind": "numeric_diff",
+            "has_local_diff_signal": True,
+            "minimal_facts": [{"value": "凌晨一点至三点", "numeric_value": None, "unit": ""}],
+        }
+        sig_win = evaluate_live_candidate_signal([{"text": "翠竹生产批处理割接改到明天中午十二点直接跑吧。"}], win_cand)
+        self.assertEqual(sig_win.action, "trigger")
+        self.assertTrue(sig_win.can_decide_locally)
+
+        pol_cand = {
+            "issue_id": "egret-review",
+            "aspect_key": "approval_mode",
+            "scope": "general",
+            "active_version": 1,
+            "resolved_state": "active",
+            "alert_kind": "decision_reversal",
+            "has_local_diff_signal": True,
+            "minimal_facts": [{"value": "双人人工复核", "numeric_value": None, "unit": ""}],
+        }
+        sig_pol = evaluate_live_candidate_signal([{"text": "1月6日白鹭甲区试点组继续按单人自动放行排期吧。"}], pol_cand)
+        self.assertEqual(sig_pol.action, "trigger")
+        self.assertTrue(sig_pol.can_decide_locally)
+
+        # 3. Revoked decision execution (`打过去下单` triggers; `已经作废，本周不下采购单` stays silent) & `disputed` stays silent
+        rev_cand = {
+            "issue_id": "songtao-box",
+            "aspect_key": "box_quantity",
+            "scope": "batch_1",
+            "active_version": 1,
+            "resolved_state": "revoked",
+            "alert_kind": "decision_reversal",
+            "conflict_detected": True,
+            "minimal_facts": [{"value": "已撤销", "numeric_value": None, "unit": "套"}],
+        }
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "财务这边今天把松涛那六套采集箱货款直接打过去下单吧。"}], rev_cand).action,
+            "trigger",
+        )
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "松涛旧采集箱已经作废，本周不下采购单。"}], rev_cand).action,
+            "silent",
+        )
+        disp_cand = {**rev_cand, "resolved_state": "disputed"}
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "琥珀灾备站今天按三套备机走流程。"}], disp_cand).action,
+            "silent",
+        )
+
+        # 3b. Exclusion qualifier (`role="exclusion"` / "不适用...") is NOT treated as an omitted mandatory attachment,
+        # and `chapter_complete=False` / `conditions_complete=False` incomplete evidence stays strictly silent!
+        excl_cand = {
+            "issue_id": "qingshan-repair-docs",
+            "aspect_key": "required_documents",
+            "scope": "prototype-repair",
+            "active_version": 1,
+            "resolved_state": "active",
+            "alert_kind": "qualifier_omitted",
+            "minimal_facts": [
+                {
+                    "value": "故障诊断单",
+                    "qualifiers": [{"role": "exclusion", "text": "不适用样机验收复核单"}],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "青杉样机返厂维修这边只附故障诊断单走售后通道。"}], excl_cand).action,
+            "silent",
+        )
+        req_cand = {
+            **excl_cand,
+            "minimal_facts": [
+                {
+                    "value": "故障诊断单",
+                    "qualifiers": [{"role": "requirement", "text": "须附返厂复检单"}],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "青杉样机返厂维修这边只附故障诊断单走售后通道。"}], req_cand).action,
+            "trigger",
+        )
+        incomp_cand = {
+            "issue_id": "yunfan-return-audit",
+            "aspect_key": "review_policy",
+            "scope": "phase_2",
+            "active_version": 1,
+            "resolved_state": "active",
+            "alert_kind": "decision_reversal",
+            "conflict_detected": True,
+            "minimal_facts": [
+                {
+                    "value": "可自动审核",
+                    "chapter_complete": False,
+                    "conditions_complete": False,
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_live_candidate_signal([{"text": "云帆二期退货单先全部走人工审核。"}], incomp_cand).action,
+            "silent",
+        )
+
+        # 4. Ephemeral reminder model bridge when `WorkbenchRuntime(wb, clock=...)` has `model=None` + `should_alert` alias
+        clk = FakeMonotonicClock(40000.0)
+        stub = StubPhaseCMemory()
+        self.wb.business_memory = stub  # type: ignore[assignment]
+        self.model_responder = lambda _p: {
+            "should_alert": True,
+            "mode": "action_conflict",
+            "alert_kind": "decision_diff",
+            "headline": "快照保留期与现行定案不同",
+            "summary": "现行保留期为三十天。",
+            "reason": "actionable_conflict",
+            "uncertainty": "",
+        }
+        with closing(WorkbenchRuntime(self.wb, model=None, clock=clk)) as rt_nomodel:
+            actor = rt_nomodel.principals()[0]
+            rt_nomodel.reminder_coordinator.ingest_screened_turn(
+                "m-bridge-1",
+                [{"segment_id": "s1", "text": "海燕快照或者改成十五天？", "t0_monotonic": clk() - 0.1, "t1_monotonic": clk()}],
+                {
+                    "authorized_local": True,
+                    "authorized_model": True,
+                    "auth_epoch": 1,
+                    "initiative_id": "haiyan",
+                    "candidates": [
+                        {
+                            "issue_id": "haiyan-snapshot",
+                            "aspect_key": "snapshot_days",
+                            "scope": "production",
+                            "active_version": 1,
+                            "resolved_state": "active",
+                            "alert_kind": "numeric_diff",
+                            "has_local_diff_signal": True,
+                            "minimal_facts": [{"value": "三十天", "numeric_value": 30, "unit": "天"}],
+                        }
+                    ],
+                },
+            )
+            clk.advance(3.2)
+            self.assertTrue(rt_nomodel.step_in_meeting_reminders(actors=[actor]))
+            self.assertEqual(len(stub.published_reminders), 1)
+            self.assertEqual(stub.published_reminders[0]["headline"], "快照保留期与现行定案不同")
+
 
 if __name__ == "__main__":
     unittest.main()

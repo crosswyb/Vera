@@ -2342,6 +2342,362 @@ class MemoryEvolutionCoreTests(unittest.TestCase):
         cards = select_resolved_ask_cards([], [huge_fact], project_id="domain-a", max_card_chars=120)
         self.assertEqual(cards, [])
 
+    def test_wave35_non_env_subscope_exclusion_and_lookup_target_code_model_inference(self) -> None:
+        # 1. Aspect alias normalization (`db_replica_num` -> `replica_count`, M42)
+        self.assertEqual(
+            normalize_aspect_key("db_replica_num", existing_keys=["replica_count"], value="两只读副本"),
+            "replica_count",
+        )
+
+        # 2. Sub-scope hard exclusion: `dr_site` utterance MUST NOT cross-hit `core_network` sibling (M28)
+        core_target = LookupTarget(
+            target_id="amber-cipher-appliance",
+            project_id="domain-a",
+            initiative_id="amber",
+            initiative_name="琥珀",
+            issue_id="amber-cipher-appliance",
+            subject="琥珀",
+            aspect_key="appliance_sets",
+            scope="core_network",
+            unit="套",
+            value="四套",
+            numeric_value=4,
+        )
+        sel_dr = select_candidates("琥珀灾备站今天按三套备机走流程。", [core_target], project_id="domain-a")
+        self.assertEqual(sel_dr.matched, ())
+        self.assertIn(("amber-cipher-appliance", "subscope_conflict"), [(e.target_id, e.exclude_reason) for e in sel_dr.excluded])
+
+        # 3. LookupTarget auto-extracts contract code from `role="contract"` qualifier & device model from `scope="gw-200"` (M43)
+        homo_a = LookupTarget(
+            target_id="qingshan-homo-gw200-warranty",
+            project_id="domain-a",
+            initiative_id="qingshan_homo",
+            initiative_name="清山",
+            issue_id="qingshan-homo-gw200-warranty",
+            subject="清山",
+            aspect_key="warranty_months",
+            scope="gw-200",
+            unit="月",
+            value="二十四个月",
+            numeric_value=24,
+            qualifiers=(Qualifier(role="contract", text="QSH-8820"),),
+        )
+        self.assertEqual(homo_a.business_codes, ("QSH-8820",))
+        self.assertEqual(homo_a.equipment_models, ("gw-200",))
+        sel_code = select_candidates("核对合同号 QSH-8820，清山项目 GW-200 网关质保如果按十二个月录系统……", [homo_a], project_id="domain-a")
+        self.assertEqual(sel_code.level, "exact")
+        self.assertEqual(sel_code.matched[0].target.target_id, "qingshan-homo-gw200-warranty")
+
+    def test_wave35_bitemporal_out_of_order_precursor_and_untrusted_precedence_over_future(self) -> None:
+        f1_nov10 = MemoryFact(
+            id="cr-f1",
+            project_id="domain-a",
+            initiative_id="coral",
+            issue_id="coral-dr-bandwidth",
+            modality="confirmed",
+            scope="disaster_recovery",
+            aspect_key="bandwidth_mbps",
+            value="三百兆",
+            numeric_value=300,
+            unit="兆",
+            qualifiers=(Qualifier(role="topology", text="双路由热备"),),
+            occurred_at="2026-11-10T10:00:00+08:00",
+            effective_from="2026-11-10T10:00:00+08:00",
+            known_at="2026-11-10T11:00:00+08:00",
+            source_root="rec-cr-1",
+        )
+        f2_dec01 = MemoryFact(
+            id="cr-f2",
+            project_id="domain-a",
+            initiative_id="coral",
+            issue_id="coral-dr-bandwidth",
+            modality="confirmed",
+            scope="disaster_recovery",
+            aspect_key="bandwidth_mbps",
+            value="五百兆",
+            numeric_value=500,
+            unit="兆",
+            qualifiers=(Qualifier(role="topology", text="双路由热备"),),
+            changes=(FactChange(relation="replace", target="cr-f1", aspect_key="bandwidth_mbps"),),
+            occurred_at="2026-11-25T15:00:00+08:00",
+            effective_from="2026-12-01T00:00:00+08:00",
+            known_at="2026-12-08T10:00:00+08:00",
+            has_explicit_effective_window=True,
+            source_root="rec-cr-2",
+        )
+        f3_untrusted_200m = MemoryFact(
+            id="cr-f3",
+            project_id="domain-a",
+            initiative_id="coral",
+            issue_id="coral-dr-bandwidth",
+            modality="confirmed",
+            scope="disaster_recovery",
+            aspect_key="bandwidth_mbps",
+            value="二百兆",
+            numeric_value=200,
+            unit="兆",
+            occurred_at=None,
+            effective_from=None,
+            known_at="2026-12-10T10:00:00+08:00",
+            time_trusted=False,
+            source_root="rec-cr-3",
+        )
+
+        # 1. Point-in-time Nov 6 before f1_nov10 occurred, while f3 is still untrusted -> `historical_only` (NOT `future`!)
+        r_nov6 = resolve_issue(
+            [f1_nov10, f2_dec01, f3_untrusted_200m],
+            issue_id="coral-dr-bandwidth",
+            aspect_key="bandwidth_mbps",
+            scope="disaster_recovery",
+            effective_at="2026-11-06T10:00:00+08:00",
+            known_at="2026-12-11T10:00:00+08:00",
+        )
+        self.assertEqual(r_nov6.status, "historical_only")
+        self.assertIsNone(r_nov6.current_value)
+        self.assertEqual([f.id for f in r_nov6.untrusted_historical_facts], ["cr-f3"])
+
+        # 2. Retroactive date confirmation of `cr-f3` to Nov 5 + late Dec 18 backfill of Oct 20 `150M` -> settles as superseded precursors!
+        f3_confirmed_nov5 = MemoryFact(
+            **{
+                **f3_untrusted_200m.__dict__,
+                "occurred_at": "2026-11-05T10:00:00+08:00",
+                "effective_from": "2026-11-05T10:00:00+08:00",
+                "time_source": "user_confirmed",
+                "time_trusted": True,
+            }
+        )
+        f6_oct20_backfill = MemoryFact(
+            id="cr-f6",
+            project_id="domain-a",
+            initiative_id="coral",
+            issue_id="coral-dr-bandwidth",
+            modality="confirmed",
+            scope="disaster_recovery",
+            aspect_key="bandwidth_mbps",
+            value="一百五十兆",
+            numeric_value=150,
+            unit="兆",
+            occurred_at="2026-10-20T10:00:00+08:00",
+            effective_from="2026-10-20T10:00:00+08:00",
+            known_at="2026-12-18T10:00:00+08:00",
+            time_trusted=True,
+            source_root="rec-cr-6",
+        )
+        r_dec18 = resolve_issue(
+            [f1_nov10, f2_dec01, f3_confirmed_nov5, f6_oct20_backfill],
+            issue_id="coral-dr-bandwidth",
+            aspect_key="bandwidth_mbps",
+            scope="disaster_recovery",
+            effective_at="2026-12-18T12:00:00+08:00",
+            known_at="2026-12-18T12:00:00+08:00",
+        )
+        self.assertEqual(r_dec18.status, "active")
+        self.assertEqual(r_dec18.current_value, "五百兆")
+        self.assertTrue({"cr-f1", "cr-f3", "cr-f6"}.issubset({h.id for h in r_dec18.historical_facts}))
+
+    def test_wave35_transitive_supplement_retirement_on_replace(self) -> None:
+        qs_f1 = MemoryFact(
+            id="qs-f1",
+            project_id="domain-a",
+            initiative_id="qingshan",
+            issue_id="qingshan-prototype-acceptance",
+            modality="confirmed",
+            scope="prototype",
+            aspect_key="required_documents",
+            value="复核单与温升记录",
+            occurred_at="2026-11-03T10:00:00+08:00",
+            effective_from="2026-11-03T10:00:00+08:00",
+            known_at="2026-11-03T11:00:00+08:00",
+            source_root="rec-qs-1",
+        )
+        qs_f2 = MemoryFact(
+            id="qs-f2",
+            project_id="domain-a",
+            initiative_id="qingshan",
+            issue_id="qingshan-prototype-acceptance",
+            modality="confirmed",
+            scope="prototype",
+            aspect_key="required_documents",
+            value="复核单与温升记录",
+            changes=(FactChange(relation="supplement", target="qs-f1", aspect_key="required_documents"),),
+            occurred_at="2026-11-06T15:00:00+08:00",
+            effective_from="2026-11-06T15:00:00+08:00",
+            known_at="2026-11-06T16:00:00+08:00",
+            source_root="rec-qs-2",
+        )
+        qs_f4 = MemoryFact(
+            id="qs-f4",
+            project_id="domain-a",
+            initiative_id="qingshan",
+            issue_id="qingshan-prototype-acceptance",
+            modality="confirmed",
+            scope="prototype",
+            aspect_key="required_documents",
+            value="复核单、温升记录与气密性抽检单",
+            changes=(FactChange(relation="replace", target="qs-f2", aspect_key="required_documents"),),
+            occurred_at="2026-11-19T14:00:00+08:00",
+            effective_from="2026-11-19T14:00:00+08:00",
+            known_at="2026-11-19T15:00:00+08:00",
+            source_root="rec-qs-4",
+        )
+        res = resolve_issue(
+            [qs_f1, qs_f2, qs_f4],
+            issue_id="qingshan-prototype-acceptance",
+            aspect_key="required_documents",
+            scope="prototype",
+            effective_at="2026-11-19T16:00:00+08:00",
+        )
+        self.assertEqual(res.status, "active")
+        self.assertEqual(res.current_value, "复核单、温升记录与气密性抽检单")
+        assert res.active_fact is not None
+        self.assertEqual(res.active_fact.id, "qs-f4")
+        self.assertIn("qs-f1", {h.id for h in res.historical_facts})
+
+    def test_wave35_lifecycle_control_chain_dereferencing_and_qualified_exemption_supplement(self) -> None:
+        # 1. Control chain: `st-f1` <- `suspend` <- `resume` <- `revoke`, then `reapprove` (M25/M26)
+        st_f1 = MemoryFact(
+            id="st-f1",
+            project_id="domain-a",
+            initiative_id="songtao",
+            issue_id="songtao-box",
+            modality="confirmed",
+            scope="batch_1",
+            aspect_key="box_quantity",
+            value="六套",
+            numeric_value=6,
+            unit="套",
+            occurred_at="2026-11-02T10:00:00+08:00",
+            effective_from="2026-11-02T10:00:00+08:00",
+            known_at="2026-11-02T11:00:00+08:00",
+            source_root="r-st-1",
+        )
+        st_f2_susp = MemoryFact(
+            id="st-f2-susp",
+            project_id="domain-a",
+            initiative_id="songtao",
+            issue_id="songtao-box",
+            modality="confirmed",
+            scope="batch_1",
+            aspect_key="box_quantity",
+            value="六套（已暂停）",
+            changes=(FactChange(relation="suspend", target="st-f1", aspect_key="box_quantity"),),
+            occurred_at="2026-11-07T10:00:00+08:00",
+            effective_from="2026-11-07T10:00:00+08:00",
+            known_at="2026-11-07T11:00:00+08:00",
+            source_root="r-st-2",
+        )
+        st_f4_res = MemoryFact(
+            id="st-f4-res",
+            project_id="domain-a",
+            initiative_id="songtao",
+            issue_id="songtao-box",
+            modality="confirmed",
+            scope="batch_1",
+            aspect_key="box_quantity",
+            value="六套",
+            numeric_value=6,
+            unit="套",
+            changes=(FactChange(relation="resume", target="st-f2-susp", aspect_key="box_quantity"),),
+            occurred_at="2026-11-16T14:00:00+08:00",
+            effective_from="2026-11-16T14:00:00+08:00",
+            known_at="2026-11-16T14:30:00+08:00",
+            source_root="r-st-4",
+        )
+        st_f5_rev = MemoryFact(
+            id="st-f5-rev",
+            project_id="domain-a",
+            initiative_id="songtao",
+            issue_id="songtao-box",
+            modality="confirmed",
+            scope="batch_1",
+            aspect_key="box_quantity",
+            value="已撤销",
+            changes=(FactChange(relation="revoke", target="st-f4-res", aspect_key="box_quantity"),),
+            occurred_at="2026-11-23T10:00:00+08:00",
+            effective_from="2026-11-23T10:00:00+08:00",
+            known_at="2026-11-23T11:00:00+08:00",
+            source_root="r-st-5",
+        )
+        st_f6_new = MemoryFact(
+            id="st-f6-new",
+            project_id="domain-a",
+            initiative_id="songtao",
+            issue_id="songtao-box",
+            modality="confirmed",
+            scope="batch_1",
+            aspect_key="box_quantity",
+            value="四套",
+            numeric_value=4,
+            unit="套",
+            changes=(FactChange(relation="add", target=None, aspect_key="box_quantity"),),
+            occurred_at="2026-12-01T10:00:00+08:00",
+            effective_from="2026-12-01T10:00:00+08:00",
+            known_at="2026-12-01T11:00:00+08:00",
+            source_root="r-st-6",
+        )
+        r_resumed = resolve_issue([st_f1, st_f2_susp, st_f4_res], issue_id="songtao-box", aspect_key="box_quantity", scope="batch_1", effective_at="2026-11-16T15:00:00+08:00")
+        self.assertEqual(r_resumed.status, "active")
+        self.assertEqual(r_resumed.current_value, "六套")
+        self.assertIn("st-f4-res", r_resumed.dependency_version_ids)
+
+        r_revoked = resolve_issue([st_f1, st_f2_susp, st_f4_res, st_f5_rev, st_f6_new], issue_id="songtao-box", aspect_key="box_quantity", scope="batch_1", effective_at="2026-11-28T10:00:00+08:00")
+        self.assertEqual(r_revoked.status, "revoked")
+        self.assertIsNone(r_revoked.current_value)
+
+        r_reapproved = resolve_issue([st_f1, st_f2_susp, st_f4_res, st_f5_rev, st_f6_new], issue_id="songtao-box", aspect_key="box_quantity", scope="batch_1", effective_at="2026-12-01T12:00:00+08:00")
+        self.assertEqual(r_reapproved.status, "active")
+        self.assertEqual(r_reapproved.current_value, "四套")
+
+        # 1b. Missing intermediate `resume` node (`st_f4_res` absent/excluded): `st_f5_rev` still revokes sole earlier root `st_f1`!
+        r_reapproved_no_resume = resolve_issue([st_f1, st_f2_susp, st_f5_rev, st_f6_new], issue_id="songtao-box", aspect_key="box_quantity", scope="batch_1", effective_at="2026-12-01T12:00:00+08:00")
+        self.assertEqual(r_reapproved_no_resume.status, "active")
+        self.assertEqual(r_reapproved_no_resume.current_value, "四套")
+
+        # 2. `modality="qualified"` + `exemption_scope` + `relation="supplement"` overrides general rule only in window (M27)
+        eg_gen = MemoryFact(
+            id="eg-f1",
+            project_id="domain-a",
+            initiative_id="egret",
+            issue_id="egret-review",
+            modality="confirmed",
+            scope="general",
+            aspect_key="approval_mode",
+            value="双人人工复核",
+            occurred_at="2026-11-03T10:00:00+08:00",
+            effective_from="2026-11-03T10:00:00+08:00",
+            source_root="r-eg-1",
+        )
+        eg_exc = MemoryFact(
+            id="eg-f2",
+            project_id="domain-a",
+            initiative_id="egret",
+            issue_id="egret-review",
+            modality="qualified",
+            scope="pilot_group_a",
+            aspect_key="approval_mode",
+            value="单人自动放行",
+            qualifiers=(Qualifier(role="exemption_scope", text="仅限白鹭甲区试点组12月豁免"),),
+            changes=(FactChange(relation="supplement", target="eg-f1", aspect_key="approval_mode"),),
+            occurred_at="2026-11-26T14:00:00+08:00",
+            effective_from="2026-12-01T00:00:00+08:00",
+            effective_to="2027-01-01T00:00:00+08:00",
+            has_explicit_effective_window=True,
+            is_exception=True,
+            source_root="r-eg-2",
+        )
+        r_dec_pilot = resolve_issue([eg_gen, eg_exc], issue_id="egret-review", aspect_key="approval_mode", scope="pilot_group_a", effective_at="2026-12-10T10:00:00+08:00")
+        self.assertEqual(r_dec_pilot.status, "active")
+        self.assertEqual(r_dec_pilot.current_value, "单人自动放行")
+        self.assertTrue(r_dec_pilot.applied_exception)
+
+        r_dec_reg = resolve_issue([eg_gen, eg_exc], issue_id="egret-review", aspect_key="approval_mode", scope="regular_group_b", effective_at="2026-12-15T10:00:00+08:00")
+        self.assertEqual(r_dec_reg.status, "active")
+        self.assertEqual(r_dec_reg.current_value, "双人人工复核")
+
+        r_jan_pilot = resolve_issue([eg_gen, eg_exc], issue_id="egret-review", aspect_key="approval_mode", scope="pilot_group_a", effective_at="2027-01-06T10:00:00+08:00")
+        self.assertEqual(r_jan_pilot.status, "active")
+        self.assertEqual(r_jan_pilot.current_value, "双人人工复核")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -793,6 +793,39 @@ class MemoryV31MinutesAndAskTest(unittest.TestCase):
         self.assertTrue(r_m30["consent_required"])
         self.assertNotIn("青杉", r_m30["answer"])
 
+        # Re-enable assist and verify explicit `aspect_key="counterexample"` & on-time zero-delay counterexamples (M47)
+        self._enable_assist(allow_history_default=True)
+        m_ontime = self._create_ended_meeting(
+            "翠竹按期上线复盘",
+            [("s1", "翠竹批处理提前使用模拟桩联调按期零延误上线。")],
+            occurred_at="2026-12-02T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_ontime,
+            [{
+                "id": "f-bamboo-counter",
+                "modality": "progress",
+                "kind": "action_item",
+                "initiative": "翠竹",
+                "subject": "翠竹",
+                "issue_id": "bamboo-cutover-ontime",
+                "aspect_key": "counterexample",
+                "scope": "production",
+                "value": "提前使用模拟桩联调按期上线",
+                "source_root": "root-bamboo-4",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+        )
+        r_m47 = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "过去几个项目暂停或顺延，有哪些重复出现的原因及反例？"},
+        ).json
+        self.assertGreaterEqual(len(r_m47["recurring_patterns"]), 1)
+        self.assertTrue(any(c["initiative"] == "翠竹" for c in r_m47["counterexamples"]), r_m47["counterexamples"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1089,6 +1089,298 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         )
         self.assertTrue(ret["retracted"])
 
+    def test_wave35_lifecycle_deref_supplement_backfill_exemption_disputed_guard_and_zero_dirty_cache(self):
+        """Cover Wave 3.5 root-cause fixes: M24 cache zero-dirty-read, M07 supplement transitive retirement,
+        M02/M44/M55 out-of-order backfill, M25/M26 modifier chain deref + revoked reminder, M27 exemption/fallback,
+        M04 partial qualifier loss -> incomplete_evidence_suspended, and M28 disputed sibling cross-slot guard."""
+        self._enable_cross_meeting_assist()
+
+        # 1) M07 transitive supplement retirement: f4 replace -> f2 (where f2 supplement -> f1) must retire f1!
+        m_sup1 = self._create_ended_meeting(
+            "青杉试制一审", [("s1", "青杉试制机交验附复核单与温升记录。")], occurred_at="2026-11-03T10:00:00+08:00"
+        )
+        m_sup2 = self._create_ended_meeting(
+            "青杉试制二审", [("s1", "青杉试制机交验继续维持复核单与温升记录。")], occurred_at="2026-11-06T10:00:00+08:00"
+        )
+        m_sup4 = self._create_ended_meeting(
+            "青杉试制四审", [("s1", "青杉试制机交验改为复核单、温升记录与气密性抽检单。")], occurred_at="2026-11-19T10:00:00+08:00"
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_sup1,
+            [{"id": "qs-t1", "modality": "confirmed", "kind": "decision", "initiative": "青杉", "subject": "青杉",
+              "issue_id": "qs-proto-accept", "aspect_key": "required_documents", "scope": "prototype",
+              "value": "复核单与温升记录", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-03T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_sup2,
+            [{"id": "qs-t2", "modality": "confirmed", "kind": "decision", "initiative": "青杉", "subject": "青杉",
+              "issue_id": "qs-proto-accept", "aspect_key": "required_documents", "scope": "prototype",
+              "value": "复核单与温升记录",
+              "changes": [{"relation": "supplement", "target": "qs-t1", "aspect_key": "required_documents"}],
+              "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-06T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_sup4,
+            [{"id": "qs-t4", "modality": "confirmed", "kind": "decision", "initiative": "青杉", "subject": "青杉",
+              "issue_id": "qs-proto-accept", "aspect_key": "required_documents", "scope": "prototype",
+              "value": "复核单、温升记录与气密性抽检单",
+              "changes": [{"relation": "replace", "target": "qs-t2", "aspect_key": "required_documents"}],
+              "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-19T10:30:00+08:00",
+        )
+        res_m07 = self.wb.business_memory.resolve_issue_state(
+            self.owner, "qs-proto-accept", "required_documents", "prototype", effective_at="2026-11-20"
+        )
+        self.assertEqual(res_m07["status"], "active")
+        self.assertEqual(res_m07["active"]["id"], "qs-t4")
+
+        # 2) M25 / M26 modifier chain dereferencing (suspend -> resume -> revoke -> re-approve) + revoked live reminder
+        m_st1 = self._create_ended_meeting("松涛立项", [("s1", "松涛采集箱定为 6 套。")], occurred_at="2026-11-02T10:00:00+08:00")
+        m_st2 = self._create_ended_meeting("松涛暂停", [("s1", "松涛采集箱 6 套先暂停。")], occurred_at="2026-11-07T10:00:00+08:00")
+        m_st4 = self._create_ended_meeting("松涛恢复", [("s1", "认证通过，松涛采集箱恢复 6 套。")], occurred_at="2026-11-16T10:00:00+08:00")
+        m_st5 = self._create_ended_meeting("松涛撤销", [("s1", "松涛采集箱原采购全部撤销作废。")], occurred_at="2026-11-23T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_st1,
+            [{"id": "st-1", "modality": "confirmed", "kind": "decision", "initiative": "松涛", "subject": "松涛采集箱",
+              "issue_id": "st-box", "aspect_key": "box_quantity", "scope": "batch_1",
+              "value": "6 套", "numeric_value": 6, "unit": "套", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-02T10:40:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_st2,
+            [{"id": "st-2", "modality": "confirmed", "kind": "decision", "initiative": "松涛", "subject": "松涛采集箱",
+              "issue_id": "st-box", "aspect_key": "box_quantity", "scope": "batch_1",
+              "value": "6 套（暂停）", "changes": [{"relation": "suspend", "target": "st-1"}], "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-07T10:40:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_st4,
+            [{"id": "st-4", "modality": "confirmed", "kind": "decision", "initiative": "松涛", "subject": "松涛采集箱",
+              "issue_id": "st-box", "aspect_key": "box_quantity", "scope": "batch_1",
+              "value": "6 套", "numeric_value": 6, "unit": "套",
+              "changes": [{"relation": "resume", "target": "st-2"}], "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-16T10:40:00+08:00",
+        )
+        self.assertEqual(
+            self.wb.business_memory.resolve_issue_state(self.owner, "st-box", "box_quantity", "batch_1", effective_at="2026-11-18")["status"],
+            "active",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_st5,
+            [{"id": "st-5", "modality": "confirmed", "kind": "decision", "initiative": "松涛", "subject": "松涛采集箱",
+              "issue_id": "st-box", "aspect_key": "box_quantity", "scope": "batch_1",
+              "value": "已撤销", "changes": [{"relation": "revoke", "target": "st-4"}], "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-23T10:40:00+08:00",
+        )
+        self.assertEqual(
+            self.wb.business_memory.resolve_issue_state(self.owner, "st-box", "box_quantity", "batch_1", effective_at="2026-11-25")["status"],
+            "revoked",
+        )
+        m_st_live = self.wb.create(
+            self.owner,
+            NewMeeting(
+                title="松涛付款核对",
+                occurred_at="2026-11-25T10:00:00+08:00",
+                time_source="session_clock",
+                time_trusted=True,
+                permissions=MeetingPermissions(model=True, model_recipient=self.rid),
+            ),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_st_live, Utterance(segment_id="st-l1", text="财务今天把松涛那 6 套采集箱货款直接打过去下单吧。"))
+        scr_rev = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_st_live, [{"segment_id": "st-l1", "revision": 1, "text": "财务今天把松涛那 6 套采集箱货款直接打过去下单吧。"}], self.rid
+        )
+        self.assertEqual(len(scr_rev["candidates"]), 1)
+        self.assertEqual(scr_rev["candidates"][0]["resolved_state"], "revoked")
+        pub_rev = self.wb.business_memory.publish_in_meeting_reminder(
+            self.owner, m_st_live,
+            {
+                "issue_id": "st-box",
+                "aspect_key": "box_quantity",
+                "scope": "batch_1",
+                "active_id": "st-5",
+                "active_version": 1,
+                "alert_kind": "decision_reversal",
+                "trigger_segment_id": "st-l1",
+                "trigger_revision": 1,
+            },
+        )
+        self.assertTrue(pub_rev["published"], pub_rev)
+        self.assertEqual(pub_rev["reminder"]["resolved_state"], "revoked")
+
+        # 3) M27 time-bounded sub-scope exemption + general scope fallback
+        m_eg1 = self._create_ended_meeting("白鹭变更基线", [("s1", "白鹭全组变更执行双人人工复核。")], occurred_at="2026-11-03T10:00:00+08:00")
+        m_eg2 = self._create_ended_meeting("白鹭试点豁免", [("s1", "仅限白鹭甲区试点组12月豁免改走单人自动放行。")], occurred_at="2026-11-26T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_eg1,
+            [{"id": "eg-1", "modality": "confirmed", "kind": "rule", "initiative": "白鹭", "subject": "白鹭",
+              "issue_id": "eg-review", "aspect_key": "approval_mode", "scope": "general",
+              "value": "双人人工复核", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-03T10:40:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_eg2,
+            [{"id": "eg-2", "modality": "qualified", "kind": "rule", "initiative": "白鹭", "subject": "白鹭",
+              "issue_id": "eg-review", "aspect_key": "approval_mode", "scope": "pilot_group_a",
+              "value": "单人自动放行", "is_exception": True,
+              "effective_from": "2026-12-01T00:00:00+08:00", "effective_to": "2027-01-01T00:00:00+08:00",
+              "has_explicit_effective_window": True,
+              "qualifiers": [{"role": "exemption_scope", "text": "仅限白鹭甲区试点组12月豁免", "evidence_ids": [1]}],
+              "changes": [{"relation": "supplement", "target": "eg-1"}], "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-26T10:40:00+08:00",
+        )
+        self.assertEqual(
+            self.wb.business_memory.resolve_issue_state(self.owner, "eg-review", "approval_mode", "pilot_group_a", effective_at="2026-12-10")["active"]["text"],
+            "白鹭：单人自动放行（仅限白鹭甲区试点组12月豁免）。",
+        )
+        self.assertIn(
+            "双人人工复核",
+            self.wb.business_memory.resolve_issue_state(self.owner, "eg-review", "approval_mode", "regular_group_b", effective_at="2026-12-10")["active"]["text"],
+        )
+        self.assertIn(
+            "双人人工复核",
+            self.wb.business_memory.resolve_issue_state(self.owner, "eg-review", "approval_mode", "pilot_group_a", effective_at="2027-01-06")["active"]["text"],
+        )
+
+        # 4) M02 / M44 / M55 out-of-order historical backfill & untrusted precedence
+        m_cr1 = self._create_ended_meeting("珊瑚带宽一", [("s1", "珊瑚灾备带宽定为 300 兆。")], occurred_at="2026-11-10T10:00:00+08:00")
+        m_cr_old = self._create_ended_meeting("珊瑚十月旧会补录", [("s1", "珊瑚灾备带宽先按 150 兆跑。")], occurred_at="2026-10-20T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_cr1,
+            [{"id": "cr-300", "modality": "confirmed", "kind": "decision", "initiative": "珊瑚", "subject": "珊瑚",
+              "issue_id": "cr-bw", "aspect_key": "bandwidth_mbps", "scope": "dr",
+              "value": "300 兆", "numeric_value": 300, "unit": "兆", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-10T10:40:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_cr_old,
+            [{"id": "cr-150", "modality": "confirmed", "kind": "decision", "initiative": "珊瑚", "subject": "珊瑚",
+              "issue_id": "cr-bw", "aspect_key": "bandwidth_mbps", "scope": "dr",
+              "value": "150 兆", "numeric_value": 150, "unit": "兆", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-12-18T10:00:00+08:00",
+        )
+        res_backfill = self.wb.business_memory.resolve_issue_state(self.owner, "cr-bw", "bandwidth_mbps", "dr", effective_at="2026-12-19")
+        self.assertEqual(res_backfill["status"], "active")
+        self.assertEqual(res_backfill["active"]["id"], "cr-300")
+
+        # 5) M28 disputed sibling slot guard + M24 cache zero-dirty-read on exclusion
+        m_am_core = self._create_ended_meeting("琥珀核心网", [("s1", "琥珀核心网密码机定为 4 套。")], occurred_at="2026-11-14T10:00:00+08:00")
+        m_am_dr1 = self._create_ended_meeting("琥珀灾备A", [("s1", "琥珀灾备站备机定为 3 套。")], occurred_at="2026-11-28T10:00:00+08:00")
+        m_am_dr2 = self._create_ended_meeting("琥珀灾备B", [("s1", "琥珀灾备站备机定为 5 套。")], occurred_at="2026-11-28T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_am_core,
+            [{"id": "am-core4", "modality": "confirmed", "kind": "decision", "initiative": "琥珀", "subject": "琥珀核心网",
+              "issue_id": "amber-core", "aspect_key": "appliance_sets", "scope": "core_network",
+              "value": "4 套", "numeric_value": 4, "unit": "套", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-14T10:40:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_am_dr1,
+            [{"id": "am-dr3", "modality": "confirmed", "kind": "decision", "initiative": "琥珀", "subject": "琥珀灾备站",
+              "issue_id": "amber-dr", "aspect_key": "appliance_sets", "scope": "dr_site",
+              "value": "3 套", "numeric_value": 3, "unit": "套", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-28T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_am_dr2,
+            [{"id": "am-dr5", "modality": "confirmed", "kind": "decision", "initiative": "琥珀", "subject": "琥珀灾备站",
+              "issue_id": "amber-dr", "aspect_key": "appliance_sets", "scope": "dr_site",
+              "value": "5 套", "numeric_value": 5, "unit": "套", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-28T10:35:00+08:00",
+        )
+        m_am_live = self.wb.create(
+            self.owner,
+            NewMeeting(title="琥珀跟进会", permissions=MeetingPermissions(model=True, model_recipient=self.rid)),
+            require_recipient=True,
+        )["id"]
+        # Disputed dr_site utterance must stay silent and NEVER cross-slot match core_network!
+        scr_dr = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_am_live, [{"segment_id": "am-1", "revision": 1, "text": "琥珀灾备站今天按 3 套备机走流程。"}], self.rid
+        )
+        self.assertEqual(scr_dr["candidates"], [])
+        # Core network conflict utterance DOES match amber-core (warming lookup cache)
+        scr_core = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_am_live, [{"segment_id": "am-2", "revision": 1, "text": "琥珀核心网今天按 2 套密码机排期。"}], self.rid
+        )
+        self.assertEqual(len(scr_core["candidates"]), 1)
+        self.assertEqual(scr_core["candidates"][0]["issue_id"], "amber-core")
+        # Zero-dirty-read proof: excluding m_am_core immediately invalidates the lookup cache!
+        self.wb.business_memory.exclude(self.owner, m_am_core, True)
+        scr_after_excl = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_am_live, [{"segment_id": "am-3", "revision": 1, "text": "琥珀核心网今天按 2 套密码机排期。"}], self.rid
+        )
+        self.assertEqual(scr_after_excl["candidates"], [])
+
+        # 6) Exclusion qualifier (`role="exclusion"`) must NOT trigger omitted-qualifier false alarm on consistent utterance
+        m_qs_rep = self._create_ended_meeting(
+            "青杉维修规范", [("s1", "青杉样机返厂维修附故障诊断单，不适用样机验收复核单。")], occurred_at="2026-11-12T10:00:00+08:00"
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_qs_rep,
+            [{"id": "qs-rep-1", "modality": "confirmed", "kind": "decision", "initiative": "青杉", "subject": "青杉样机",
+              "issue_id": "qs-proto-repair", "aspect_key": "required_documents", "scope": "prototype",
+              "value": "故障诊断单",
+              "qualifiers": [{"role": "exclusion", "text": "不适用样机验收复核单", "evidence_ids": [1]}],
+              "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-12T10:30:00+08:00",
+        )
+        m_qs_live = self.wb.create(
+            self.owner,
+            NewMeeting(title="青杉售后会", permissions=MeetingPermissions(model=True, model_recipient=self.rid)),
+            require_recipient=True,
+        )["id"]
+        scr_excl_q = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_qs_live, [{"segment_id": "qsr-1", "revision": 1, "text": "青杉样机返厂维修这边只附故障诊断单走售后通道。"}], self.rid
+        )
+        self.assertEqual(scr_excl_q["candidates"], [])
+
+        # 7) `chapter_complete=False` / incomplete conditional chapter must suspend into `incomplete_evidence_suspended` (silent!)
+        m_cs_brk = self._create_ended_meeting(
+            "云帆二期残缺会", [("s1", "云帆二期退货单可自动审核（第二章限定条件转写未完成）。")], occurred_at="2026-11-20T10:00:00+08:00"
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_cs_brk,
+            [{"id": "cs-inc", "modality": "confirmed", "kind": "rule", "initiative": "云帆", "subject": "云帆",
+              "issue_id": "cs-refund", "aspect_key": "audit_policy", "scope": "refund",
+              "value": "可自动审核", "chapter_complete": False, "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-20T10:30:00+08:00",
+        )
+        self.assertEqual(
+            self.wb.business_memory.resolve_issue_state(self.owner, "cs-refund", "audit_policy", "refund")["status"],
+            "incomplete_evidence_suspended",
+        )
+        m_cs_live = self.wb.create(
+            self.owner,
+            NewMeeting(title="云帆退货会", permissions=MeetingPermissions(model=True, model_recipient=self.rid)),
+            require_recipient=True,
+        )["id"]
+        scr_inc = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_cs_live, [{"segment_id": "cs-1", "revision": 1, "text": "云帆二期退货单先全部走人工审核。"}], self.rid
+        )
+        self.assertEqual(scr_inc["candidates"], [])
+
+        # 8) Cross-year target execution date in utterance ("1月6日...排期") during a Dec 29 meeting uses post-expiry general rule
+        m_eg_dec29 = self.wb.create(
+            self.owner,
+            NewMeeting(
+                title="白鹭跨年排期会",
+                occurred_at="2026-12-29T10:00:00+08:00",
+                time_source="session_clock",
+                time_trusted=True,
+                permissions=MeetingPermissions(model=True, model_recipient=self.rid),
+            ),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_eg_dec29, Utterance(segment_id="eg-jan6", text="1月6日白鹭甲区试点组继续按单人自动放行排期吧。"))
+        scr_jan6 = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner, m_eg_dec29, [{"segment_id": "eg-jan6", "revision": 1, "text": "1月6日白鹭甲区试点组继续按单人自动放行排期吧。"}], self.rid
+        )
+        self.assertEqual(len(scr_jan6["candidates"]), 1)
+        self.assertEqual(scr_jan6["candidates"][0]["active_id"], "eg-1")
+
 
 if __name__ == "__main__":
     unittest.main()

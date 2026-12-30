@@ -575,6 +575,10 @@ class BusinessMemory:
         self._ordered_cache_lock = threading.Lock()
         self._ordered_cache = None
         self._meta_rows_cache = None
+        self._lookup_target_cache_lock = threading.Lock()
+        self._lookup_target_cache = {}
+        self._aspect_norm_cache = {}
+        self._phonetic_cache = {}
         bm_ref = weakref.ref(self)
 
         def _clear_ordered_cache(external=False):
@@ -584,6 +588,8 @@ class BusinessMemory:
                     with inst._ordered_cache_lock:
                         inst._ordered_cache = None
                         inst._meta_rows_cache = None
+                    with inst._lookup_target_cache_lock:
+                        inst._lookup_target_cache.clear()
 
         self.store.add_invalidation_listener(_clear_ordered_cache)
         with self.store.transaction() as db:
@@ -2524,6 +2530,7 @@ class BusinessMemory:
                 source.pop("allow_archive_sources")
                 source.pop("archive_version", None)
                 self.store._put(db, _SOURCE, key, source)
+                self._clear_v31_lookup_cache()
                 self._strip_source(db, project, mid, archive_only=True)
                 self._cancel(db, project, mid)
                 if enabled and self._read(db, _JOB, key):
@@ -2606,10 +2613,12 @@ class BusinessMemory:
                 # Retain eligibility separately from a source grant. Deleting
                 # this row would let a later scan or meeting end use broad consent.
                 self.store._put(db, _SOURCE, key, {"excluded": False, "reopen_id": uuid4().hex})
+                self._clear_v31_lookup_cache()
                 return {"excluded": False}
             else:
                 return {"excluded": False}
             self.store._put(db, _SOURCE, key, source)
+            self._clear_v31_lookup_cache()
             return {"excluded": True}
 
     def backfill(self, principal, recipient_id, meeting_ids, *, allow_archive_sources=False, include_view=True):
@@ -2777,6 +2786,7 @@ class BusinessMemory:
             source["archive_revisions_version"] = self._revisions_version(archive)
         self.store._put(db, _SOURCE, key, source)
         self._remember_source_receipt(db, key, meeting, source)
+        self._clear_v31_lookup_cache()
         return source
 
     def schedule(self, db, meeting, *, history_backfill=False):
@@ -4660,10 +4670,15 @@ class BusinessMemory:
             return "claim_wording_mismatch"
         return None
 
+    def _clear_v31_lookup_cache(self):
+        with self._lookup_target_cache_lock:
+            self._lookup_target_cache.clear()
+
     def _bump_memory(self, db, project):
         config = self._config(db, project)
         config["memory_revision"] = uuid4().hex
         self.store._put(db, _SETTINGS, project, config)
+        self._clear_v31_lookup_cache()
 
     def _save_entry(self, db, project, entry):
         project_key = _entry_key(project, entry["id"])
@@ -4944,6 +4959,7 @@ class BusinessMemory:
         self._purge_v31_meeting(db, project_id, meeting_id, delete_job=True)
         self._delete(db, _SOURCE, _entry_key(project_id, meeting_id))
         self._delete(db, _JOB, _entry_key(project_id, meeting_id))
+        self._clear_v31_lookup_cache()
 
     def invalidate_source(self, db, meeting, *, segment_id=None):
         project, mid = meeting["project_id"], meeting["id"]
@@ -6364,6 +6380,12 @@ class BusinessMemory:
         "预发环境": "staging",
         "预发": "staging",
         "staging": "staging",
+        "general": "",
+        "all_groups": "",
+        "全组": "",
+        "全量": "",
+        "全局": "",
+        "默认": "",
     }
 
     @staticmethod
@@ -6418,29 +6440,45 @@ class BusinessMemory:
         cleaned = folded(str(raw_aspect or "")).strip()
         if not cleaned:
             return "general"
+        if not existing_keys:
+            cached = self._aspect_norm_cache.get(cleaned)
+            if cached is not None:
+                return cached
         evo = self._load_evolution_module()
+        result = None
         if evo is not None and hasattr(evo, "normalize_aspect_key"):
             try:
                 norm = evo.normalize_aspect_key(raw_aspect, existing_keys=tuple(existing_keys))
                 if isinstance(norm, str) and norm.strip():
-                    return norm.strip()
+                    result = norm.strip()
             except (TypeError, ValueError):
                 try:
                     norm = evo.normalize_aspect_key(raw_aspect)
                     if isinstance(norm, str) and norm.strip():
-                        return norm.strip()
+                        result = norm.strip()
                 except Exception:
                     pass
-        for existing in existing_keys:
-            ex_clean = folded(str(existing or "")).strip()
-            if ex_clean and (ex_clean == cleaned or self._V11_ASPECT_SYNONYMS.get(ex_clean) == self._V11_ASPECT_SYNONYMS.get(cleaned) and cleaned in self._V11_ASPECT_SYNONYMS):
-                return str(existing).strip()
-        if cleaned in self._V11_ASPECT_SYNONYMS:
-            return self._V11_ASPECT_SYNONYMS[cleaned]
-        for phrase, target in self._V11_ASPECT_SYNONYMS.items():
-            if len(phrase) >= 2 and phrase in cleaned:
-                return target
-        return _canonical(cleaned) or "general"
+        if result is None:
+            for existing in existing_keys:
+                ex_clean = folded(str(existing or "")).strip()
+                if ex_clean and (ex_clean == cleaned or self._V11_ASPECT_SYNONYMS.get(ex_clean) == self._V11_ASPECT_SYNONYMS.get(cleaned) and cleaned in self._V11_ASPECT_SYNONYMS):
+                    result = str(existing).strip()
+                    break
+        if result is None:
+            if cleaned in self._V11_ASPECT_SYNONYMS:
+                result = self._V11_ASPECT_SYNONYMS[cleaned]
+            else:
+                for phrase, target in self._V11_ASPECT_SYNONYMS.items():
+                    if len(phrase) >= 2 and phrase in cleaned:
+                        result = target
+                        break
+        if result is None:
+            result = _canonical(cleaned) or "general"
+        if not existing_keys:
+            if len(self._aspect_norm_cache) >= 1024:
+                self._aspect_norm_cache.clear()
+            self._aspect_norm_cache[cleaned] = result
+        return result
 
     @classmethod
     def _normalize_scope_slot(cls, raw_scope):
@@ -6535,6 +6573,39 @@ class BusinessMemory:
             out[target_id] = doc
         return out
 
+    def _slot_issue_key_for_v11_fact(self, fact):
+        raw_iid = str((fact or {}).get("issue_id") or "").strip()
+        if raw_iid:
+            return raw_iid
+        return self._canonical_issue_slot(
+            issue_id=None,
+            initiative=(fact or {}).get("initiative"),
+            subject=(fact or {}).get("subject"),
+            aspect_key=(fact or {}).get("aspect_key"),
+        )
+
+    @staticmethod
+    def _deref_v11_lifecycle_chain(target_id, facts_by_id):
+        """Follow suspend/resume/revoke modifier chains back to the root decision without looping on cycles."""
+        chain = []
+        cur = target_id
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            doc = facts_by_id.get(cur)
+            if not isinstance(doc, dict):
+                break
+            nxt = None
+            for ch in doc.get("changes") or ():
+                if ch.get("relation") in {"suspend", "resume", "revoke"} and ch.get("target"):
+                    nxt = ch["target"]
+                    break
+            if not nxt:
+                break
+            cur = nxt
+        return chain
+
     @staticmethod
     def _bump_bm_epoch(db):
         db.execute("UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1")
@@ -6553,6 +6624,7 @@ class BusinessMemory:
                 doc["updated_at"] = time.time()
                 self.store._put(db, _ISSUE, row_id, doc)
         self._bump_bm_epoch(db)
+        self._clear_v31_lookup_cache()
 
     def _reconcile_v31_restrictions_on_init(self, db):
         """Re-apply retirement & tombstone restrictions across projects on startup or restore (M23 / M37 / M39)."""
@@ -8116,6 +8188,12 @@ class BusinessMemory:
                 diagnostics["rejected"].append({"index": idx, "reason": "forgotten_memory"})
                 continue
 
+            chap_complete = bool(raw.get("chapter_complete", True) is not False)
+            cond_complete = bool(
+                chap_complete
+                and raw.get("conditions_complete", True) is not False
+                and "限定条件转写未完成" not in joined_quotes
+            )
             fact_doc = {
                 "id": fact_id,
                 "version": int(raw.get("version") or 1),
@@ -8150,6 +8228,8 @@ class BusinessMemory:
                 "time_precision": fact_time_precision,
                 "time_trusted": fact_time_trusted,
                 "is_exception": bool(raw.get("is_exception")),
+                "chapter_complete": chap_complete,
+                "conditions_complete": cond_complete,
                 "source_root": str(raw.get("source_root") or source_root),
                 "evidence": bound_evidence,
                 "evidence_ids": [ev["ref"] for ev in bound_evidence],
@@ -8174,15 +8254,16 @@ class BusinessMemory:
                     if not target_id:
                         continue
                     if rel == "resume":
-                        marker = self._read(db, _CONTROL, f"{project}:retired:{target_id}")
-                        if marker and marker.get("relation") == "suspend":
-                            self._delete(db, _CONTROL, f"{project}:retired:{target_id}")
-                            self._delete(db, _FORGOTTEN, f"{project}:v31-retired:{target_id}")
-                            if target_id in v10_by_id and v10_by_id[target_id].get("status") == "disabled":
-                                self._revise(
-                                    db, project, v10_by_id[target_id],
-                                    status="active", superseded_on=None, superseded_by=None,
-                                )
+                        for cid in self._deref_v11_lifecycle_chain(target_id, v11_by_id):
+                            marker = self._read(db, _CONTROL, f"{project}:retired:{cid}")
+                            if marker and marker.get("relation") == "suspend":
+                                self._delete(db, _CONTROL, f"{project}:retired:{cid}")
+                                self._delete(db, _FORGOTTEN, f"{project}:v31-retired:{cid}")
+                                if cid in v10_by_id and v10_by_id[cid].get("status") == "disabled":
+                                    self._revise(
+                                        db, project, v10_by_id[cid],
+                                        status="active", superseded_on=None, superseded_by=None,
+                                    )
                         continue
                     if rel not in {"replace", "revoke", "suspend"}:
                         continue
@@ -8204,11 +8285,28 @@ class BusinessMemory:
                         if outcome == "protected_manual_v10":
                             diagnostics["protected_manual_v10"] += 1
                     elif target_id in v11_by_id:
-                        self._retire_v11_target_in(
-                            db, project, v11_by_id[target_id],
-                            relation=rel, by_fact_id=fact_id, effective_on=eff_date,
-                            actor_origin=fact_origin,
-                        )
+                        chain_ids = self._deref_v11_lifecycle_chain(target_id, v11_by_id)
+                        # Also propagate across non-exception supplement predecessors (M07: f4 replace -> f2 supplement -> f1)
+                        sup_queue = list(chain_ids)
+                        seen_ret = set(chain_ids)
+                        while sup_queue:
+                            cur_tid = sup_queue.pop()
+                            cur_doc = v11_by_id.get(cur_tid)
+                            if not isinstance(cur_doc, dict) or cur_doc.get("is_exception"):
+                                continue
+                            for sub_ch in cur_doc.get("changes") or ():
+                                stid = sub_ch.get("target")
+                                if sub_ch.get("relation") == "supplement" and stid and stid not in seen_ret and stid in v11_by_id:
+                                    seen_ret.add(stid)
+                                    chain_ids.append(stid)
+                                    sup_queue.append(stid)
+                        for cid in chain_ids:
+                            if cid in v11_by_id:
+                                self._retire_v11_target_in(
+                                    db, project, v11_by_id[cid],
+                                    relation=rel, by_fact_id=fact_id, effective_on=eff_date,
+                                    actor_origin=fact_origin, retired_known_at=known_iso,
+                                )
 
             self._touch_v11_issue_in(db, project, fact_doc)
             accepted.append(fact_doc)
@@ -8218,7 +8316,7 @@ class BusinessMemory:
             self._bump_memory(db, project)
         return {"accepted": accepted, "diagnostics": diagnostics}
 
-    def _retire_v11_target_in(self, db, project, target_fact, *, relation, by_fact_id, effective_on, actor_origin):
+    def _retire_v11_target_in(self, db, project, target_fact, *, relation, by_fact_id, effective_on, actor_origin, retired_known_at=None):
         if target_fact.get("origin") in {"manual", "corrected"} and actor_origin == "learned":
             return "protected_manual_v11"
         tid = target_fact["id"]
@@ -8228,12 +8326,15 @@ class BusinessMemory:
             "target_gen": "v11",
             "issue_id": target_fact.get("issue_id", ""),
             "aspect_key": target_fact.get("aspect_key", ""),
-            "scope_digest": _token(_claim_text(target_fact.get("scope", ""))),
+            "scope_digest": _token(_claim_text(self._normalize_scope_slot(target_fact.get("scope", "")))),
             "relation": relation,
             "retired_by": by_fact_id,
             "effective_on": effective_on,
+            "retired_known_at": retired_known_at,
             "retired_at": time.time(),
         })
+        self._bump_bm_epoch(db)
+        self._clear_v31_lookup_cache()
         return "retired"
 
     @staticmethod
@@ -8573,27 +8674,33 @@ class BusinessMemory:
             if affected_sids is not None and not any(ev.get("segment_id") in affected_sids for ev in ev_list):
                 continue
             rebound_list = []
+            surviving_evs = []
             failed = False
             for ev in ev_list:
                 seg = self._segment(db, mid, ev["segment_id"])
                 if not seg:
                     failed = True
-                    break
+                    continue
                 if seg["revision"] == ev["revision"]:
                     off, ln = ev.get("offset", 0), ev.get("length", len(seg["text"]))
                     if _token(seg["text"][off:off + ln]) == ev["quote_hash"]:
                         rebound_list.append(ev)
+                        surviving_evs.append(ev)
                         continue
                 # Attempt strict semantic-preserving rebind (§10.2 / M20).
                 rebound_ev = self._try_rebind_single_evidence(evo, ev, seg, subject=fact.get("subject", ""))
                 if rebound_ev is None:
                     failed = True
-                    break
+                    continue
                 rebound_list.append(rebound_ev)
+                surviving_evs.append(rebound_ev)
             if failed:
                 db.execute("PRAGMA secure_delete=ON")
                 fact["status"] = "disabled"
                 fact["invalidated_reason"] = "evidence_changed"
+                fact["conditions_complete"] = False
+                if surviving_evs and fact.get("qualifiers"):
+                    fact["surviving_evidence"] = surviving_evs
                 fact["version"] = int(fact.get("version") or 1) + 1
                 fact["updated_at"] = time.time()
                 self.store._put(db, _FACT, row_id, fact)
@@ -8780,14 +8887,44 @@ class BusinessMemory:
     # v11 Fact Validation, Deterministic Settlement, and Unified Ask Top-3
     # ------------------------------------------------------------------
 
-    def _valid_project_v11_facts(self, db, project, config, *, artifact=False, known_at=None):
+    @staticmethod
+    def _batch_get_json_records_in(db, kind, ids):
+        """Batch-fetch `records` rows by primary key `(kind, id)` in chunks of 400 to eliminate N+1 point queries."""
+        if not ids:
+            return {}
+        unique_ids = list(dict.fromkeys(ids))
+        out = {}
+        chunk_size = 400
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start:start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            for row_id, raw in db.execute(
+                f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                (kind, *chunk),
+            ):
+                try:
+                    out[row_id] = json.loads(raw)
+                except ValueError:
+                    continue
+        return out
+
+    def _valid_project_v11_facts(self, db, project, config, *, artifact=False, known_at=None, include_incomplete=None):
         if not self._memory_evolution_enabled() or self._is_restore_fenced(db, project):
             return []
+        allow_incomplete = (
+            bool(known_at is not None and not artifact)
+            if include_incomplete is None
+            else bool(include_incomplete and not artifact)
+        )
         known_ts = self._ts_from_iso(known_at) if known_at is not None else None
         prefix, upper = project + ":", project + ";"
         memo = self._new_memo()
         tombstones = [t for t in self._project_rows(db, _FORGOTTEN, project) if not t.get("retirement_only")]
-        valid = []
+
+        candidates_raw = []
+        wanted_mids = set()
+        wanted_seg_keys = set()
+
         for _, raw in db.execute(
             "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
             (_FACT, prefix, upper),
@@ -8796,7 +8933,16 @@ class BusinessMemory:
                 fact = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(fact, dict) or fact.get("status") != "active":
+            if not isinstance(fact, dict):
+                continue
+            f_status = fact.get("status")
+            is_partial_cond_disabled = (
+                allow_incomplete
+                and f_status == "disabled"
+                and fact.get("invalidated_reason") == "evidence_changed"
+                and bool(fact.get("qualifiers"))
+            )
+            if f_status != "active" and not is_partial_cond_disabled:
                 continue
             if known_ts is not None:
                 f_known = self._ts_from_iso(fact.get("known_at"))
@@ -8817,8 +8963,32 @@ class BusinessMemory:
 
             mid = fact.get("meeting_id")
             if mid:
-                meeting = self._meeting(db, project, mid)
-                if not meeting or meeting["state"] != "ended" or meeting.get("mode") == "demo":
+                wanted_mids.add(mid)
+                for ev in fact.get("evidence") or ():
+                    sid = ev.get("segment_id", "")
+                    if sid:
+                        wanted_seg_keys.add(f"{mid}:{sid}")
+            candidates_raw.append((fact, is_partial_cond_disabled))
+
+        if not candidates_raw:
+            return []
+
+        meetings_by_id = self._batch_get_json_records_in(db, "wb_meeting", wanted_mids)
+        sources_by_key = (
+            {}
+            if artifact
+            else self._batch_get_json_records_in(
+                db, _SOURCE, [_entry_key(project, mid) for mid in wanted_mids],
+            )
+        )
+        segments_by_key = self._batch_get_json_records_in(db, "wb_segment", wanted_seg_keys)
+
+        valid = []
+        for fact, is_partial_cond_disabled in candidates_raw:
+            mid = fact.get("meeting_id")
+            if mid:
+                meeting = meetings_by_id.get(mid)
+                if not meeting or meeting.get("project_id") != project or meeting.get("state") != "ended" or meeting.get("mode") == "demo":
                     continue
                 if artifact:
                     src = self._artifact_source(
@@ -8829,21 +8999,31 @@ class BusinessMemory:
                     if not src:
                         continue
                 else:
-                    src = self._read(db, _SOURCE, _entry_key(project, mid))
+                    src = sources_by_key.get(_entry_key(project, mid))
                     if not self._source_allowed(src, config, meeting) or src.get("grant_id") != fact.get("grant_id"):
                         continue
+                ev_list = fact.get("evidence") or ()
+                valid_evs = []
                 ev_ok = True
-                for ev in fact.get("evidence") or ():
-                    seg = self._segment(db, mid, ev.get("segment_id", ""))
-                    if not seg or seg["revision"] != ev.get("revision"):
+                for ev in ev_list:
+                    sid = ev.get("segment_id", "")
+                    seg = segments_by_key.get(f"{mid}:{sid}")
+                    if not seg or seg.get("type", "transcript.final") != "transcript.final" or seg.get("transcript_disputed"):
                         ev_ok = False
-                        break
+                        continue
+                    if seg.get("revision") != ev.get("revision"):
+                        ev_ok = False
+                        continue
                     off, ln = int(ev.get("offset", 0)), int(ev.get("length", len(seg["text"])))
                     if _token(seg["text"][off:off + ln]) != ev.get("quote_hash"):
                         ev_ok = False
-                        break
+                        continue
+                    valid_evs.append(ev)
                 if not ev_ok:
-                    continue
+                    if is_partial_cond_disabled and valid_evs:
+                        fact = {**fact, "conditions_complete": False, "evidence": valid_evs}
+                    else:
+                        continue
 
             probe = {
                 "id": fact["id"],
@@ -8918,44 +9098,96 @@ class BusinessMemory:
         eff_day = self._date_prefix(effective_at, _today())
         norm_aspect = self._normalize_aspect_slot(aspect_key)
         norm_scope = self._normalize_scope_slot(scope)
+        query_key_fold = folded(str(issue_or_subject or "")).strip()
         slot_issue = self._canonical_issue_slot(
             issue_id=issue_or_subject, initiative=issue_or_subject,
             subject=issue_or_subject, aspect_key=norm_aspect,
         )
 
-        antecedents = [
-            a for a in self.list_v10_antecedents(
-                db, project, config=config, as_of=eff_day, artifact=artifact,
-            )
-            if (a["issue_slot"] == slot_issue or folded(a["subject"]) == folded(str(issue_or_subject)))
-            and a["aspect_key"] == norm_aspect
-            and a["scope_slot"] == norm_scope
-        ]
-        all_v11 = self._valid_project_v11_facts(
-            db, project, config, artifact=artifact, known_at=known_at,
+        all_ants = self.list_v10_antecedents(
+            db, project, config=config, as_of=eff_day, artifact=artifact,
         )
-        slot_facts = [
-            f for f in all_v11
-            if (
-                f.get("issue_id") == issue_or_subject
-                or self._canonical_issue_slot(
-                    issue_id=f.get("issue_id"),
-                    initiative=f.get("initiative"),
-                    subject=f.get("subject"),
-                    aspect_key=f.get("aspect_key"),
-                ) == slot_issue
-            )
-            and self._normalize_aspect_slot(f.get("aspect_key")) == norm_aspect
-            and self._normalize_scope_slot(f.get("scope", "")) == norm_scope
-        ]
+        all_v11 = self._valid_project_v11_facts(
+            db, project, config, artifact=artifact, known_at=known_at, include_incomplete=True,
+        )
         retired_map = self._retired_controls(db, project)
-        return self._settle_slot_items(
-            antecedents=antecedents,
-            facts=slot_facts,
+        src_invalid_map = self._source_invalidated_map_in(db, project)
+
+        exact_issue_match = any(
+            folded(str(f.get("issue_id") or "")).strip() == query_key_fold
+            for f in all_v11
+            if query_key_fold
+        )
+
+        def _collect_for_scope(target_scope):
+            ants = [
+                a for a in all_ants
+                if (a["issue_slot"] == slot_issue or folded(a["subject"]).strip() == query_key_fold)
+                and a["aspect_key"] == norm_aspect
+                and a["scope_slot"] == target_scope
+            ]
+            if exact_issue_match:
+                facts = [
+                    f for f in all_v11
+                    if folded(str(f.get("issue_id") or "")).strip() == query_key_fold
+                    and self._normalize_aspect_slot(f.get("aspect_key")) == norm_aspect
+                    and self._normalize_scope_slot(f.get("scope", "")) == target_scope
+                ]
+            else:
+                facts = [
+                    f for f in all_v11
+                    if (
+                        folded(str(f.get("issue_id") or "")).strip() == query_key_fold
+                        or self._canonical_issue_slot(
+                            issue_id=f.get("issue_id"),
+                            initiative=f.get("initiative"),
+                            subject=f.get("subject"),
+                            aspect_key=f.get("aspect_key"),
+                        ) == slot_issue
+                    )
+                    and self._normalize_aspect_slot(f.get("aspect_key")) == norm_aspect
+                    and self._normalize_scope_slot(f.get("scope", "")) == target_scope
+                ]
+            return ants, facts
+
+        slot_key_issue = str(issue_or_subject) if exact_issue_match else slot_issue
+        ants_s, facts_s = _collect_for_scope(norm_scope)
+        primary = self._settle_slot_items(
+            antecedents=ants_s,
+            facts=facts_s,
             retired_map=retired_map,
             eff_day=eff_day,
-            slot_key=(slot_issue, norm_aspect, norm_scope),
+            slot_key=(slot_key_issue, norm_aspect, norm_scope),
+            known_at=known_at,
         )
+        if primary["status"] in {"empty", "history_only"} and (
+            (slot_key_issue, norm_aspect, norm_scope) in src_invalid_map
+            or (slot_issue, norm_aspect, norm_scope) in src_invalid_map
+        ):
+            primary = {**primary, "status": "incomplete_evidence_suspended", "active": None}
+            return primary
+
+        # M27 general scope fallback: when a sub-scope has no active/revoked/suspended/conflict/incomplete rule
+        # (e.g. a sub-group not granted an exemption, or after a time-bounded exemption expired), fall back to general scope `""`.
+        if norm_scope != "" and primary["status"] in {"empty", "history_only"}:
+            ants_g, facts_g = _collect_for_scope("")
+            if ants_g or facts_g:
+                fallback = self._settle_slot_items(
+                    antecedents=ants_g,
+                    facts=facts_g,
+                    retired_map=retired_map,
+                    eff_day=eff_day,
+                    slot_key=(slot_key_issue, norm_aspect, ""),
+                    known_at=known_at,
+                )
+                if fallback["status"] == "active" and fallback.get("active"):
+                    return {
+                        **fallback,
+                        "slot_key": (slot_key_issue, norm_aspect, norm_scope),
+                        "inherited_from_general": True,
+                        "history_only": [*primary.get("history_only", ()), *fallback.get("history_only", ())],
+                    }
+        return primary
 
     @staticmethod
     def _graph_reaches(adj, start_node, goal_node):
@@ -8975,15 +9207,24 @@ class BusinessMemory:
                     stack.append(nxt)
         return False
 
-    def _settle_slot_items(self, *, antecedents, facts, retired_map, eff_day, slot_key):
-        """Pure per-slot settlement enforcing F2 (manual v10 protection), F5 (time_trusted=False isolation), and M21 (no resurrection)."""
+    def _settle_slot_items(self, *, antecedents, facts, retired_map, eff_day, slot_key, known_at=None):
+        """Pure per-slot settlement enforcing F2 (manual v10 protection), F5 (time_trusted=False isolation), M21, M02/M55, M07, M25-M27."""
         history_only = []
         proposals = []
         progress = []
         future_scheduled = []
         trusted_facts = []
+        incomplete_facts = []
+        known_ts = self._ts_from_iso(known_at) if known_at is not None else None
 
         for f in facts:
+            if (
+                f.get("conditions_complete") is False
+                or f.get("chapter_complete") is False
+                or f.get("status") == "disabled"
+            ):
+                incomplete_facts.append(f)
+                continue
             mod = f.get("modality")
             if mod == "proposed":
                 proposals.append(f)
@@ -9009,6 +9250,9 @@ class BusinessMemory:
         curated_v10 = [a for a in antecedents if a["curated"]]
         learned_v10 = [a for a in antecedents if not a["curated"]]
 
+        trusted_by_id = {f["id"]: f for f in trusted_facts}
+        all_slot_facts_by_id = {f["id"]: f for f in facts if isinstance(f, dict) and f.get("id")}
+
         # Build full directed relation graph first and reject all SCC / cyclic edges unbiasedly (M28).
         raw_adj = {}
         for f in trusted_facts:
@@ -9033,13 +9277,35 @@ class BusinessMemory:
         suspended_targets = {}
         resumed_targets = {}
         supplements_by_target = {}
+        revoking_facts = []
+
+        all_slot_ids = set(all_slot_facts_by_id.keys()) | {a["id"] for a in antecedents if a.get("id")}
+        slot_scope_digest = _token(_claim_text(slot_key[2]))
 
         for tid, marker in retired_map.items():
+            if tid not in all_slot_ids:
+                m_aspect = self._normalize_aspect_slot(marker.get("aspect_key")) if marker.get("aspect_key") else ""
+                if m_aspect != slot_key[1]:
+                    continue
+                m_issue = str(marker.get("issue_id") or "").strip()
+                if m_issue and m_issue != slot_key[0] and self._canonical_issue_slot(
+                    issue_id=m_issue, initiative=m_issue, subject=m_issue, aspect_key=slot_key[1],
+                ) != slot_key[0]:
+                    continue
+                if marker.get("scope_digest") and marker.get("scope_digest") != slot_scope_digest:
+                    continue
             by_id = marker.get("retired_by")
             if by_id and (by_id, tid) in cyclic_edges:
                 continue
             m_eff = marker.get("effective_on") or ""
             if m_eff and m_eff > eff_day:
+                continue
+            m_known = self._ts_from_iso(marker.get("retired_known_at"))
+            if known_ts is not None and m_known is not None and m_known > known_ts:
+                continue
+            # If `by_id` is present in `facts` (not purged/deleted), let chronological replay of `trusted_facts`
+            # decide its point-in-time state so future/resumed modifiers don't shadow earlier point-in-time queries.
+            if by_id in all_slot_facts_by_id:
                 continue
             m_rel = marker.get("relation")
             if m_rel == "replace":
@@ -9049,10 +9315,32 @@ class BusinessMemory:
             elif m_rel == "suspend":
                 suspended_targets[tid] = by_id
 
-        for f in sorted(trusted_facts, key=lambda x: (x.get("occurred_at") or "", x.get("known_at") or "", x["id"])):
+        ordered_trusted = sorted(
+            trusted_facts,
+            key=lambda x: (
+                self._date_prefix(x.get("effective_from") or x.get("occurred_at"), ""),
+                x.get("occurred_at") or "",
+                x.get("known_at") or "",
+                x["id"],
+            ),
+        )
+        _STANDALONE_REVOKE_VALUES = frozenset({"已撤销", "已作废", "撤销", "作废", "全部撤销", "撤销作废"})
+        seen_prior_confirmed_ids = []
+        for f in ordered_trusted:
             f_mod = f.get("modality")
             f_origin = f.get("origin", "learned")
-            for ch in f.get("changes") or ():
+            f_changes = f.get("changes") or ()
+            if (
+                f_mod == "confirmed"
+                and not f_changes
+                and _claim_text(f.get("value", "")) in _STANDALONE_REVOKE_VALUES
+            ):
+                revoking_facts.append(f)
+                for pid in seen_prior_confirmed_ids:
+                    revoked_targets[pid] = f["id"]
+                    suspended_targets.pop(pid, None)
+                continue
+            for ch in f_changes:
                 rel = ch.get("relation")
                 target = ch.get("target")
                 if not target or (f["id"], target) in cyclic_edges:
@@ -9060,20 +9348,52 @@ class BusinessMemory:
                 if any(a["id"] == target for a in curated_v10) and f_origin == "learned":
                     continue
                 if f_mod == "confirmed":
+                    chain_ids = self._deref_v11_lifecycle_chain(target, trusted_by_id)
                     if rel == "replace":
-                        superseded_targets[target] = f["id"]
+                        for cid in chain_ids:
+                            superseded_targets[cid] = f["id"]
                     elif rel == "revoke":
-                        revoked_targets[target] = f["id"]
+                        revoking_facts.append(f)
+                        for cid in chain_ids:
+                            revoked_targets[cid] = f["id"]
+                            suspended_targets.pop(cid, None)
                     elif rel == "suspend":
-                        suspended_targets[target] = f["id"]
+                        for cid in chain_ids:
+                            if cid not in revoked_targets:
+                                suspended_targets[cid] = f["id"]
                     elif rel == "resume":
-                        if target in suspended_targets and target not in revoked_targets:
-                            suspended_targets.pop(target, None)
-                            resumed_targets[target] = f["id"]
+                        for cid in chain_ids:
+                            if cid in suspended_targets and cid not in revoked_targets:
+                                suspended_targets.pop(cid, None)
+                                resumed_targets[cid] = f["id"]
                     elif rel == "supplement":
-                        supplements_by_target.setdefault(target, []).append(f)
+                        if not f.get("is_exception"):
+                            supplements_by_target.setdefault(target, []).append(f)
                 elif f_mod == "qualified" and rel in {"supplement", "add"}:
-                    supplements_by_target.setdefault(target, []).append(f)
+                    if not f.get("is_exception"):
+                        supplements_by_target.setdefault(target, []).append(f)
+            if f_mod == "confirmed":
+                seen_prior_confirmed_ids.append(f["id"])
+
+        # M07 transitive supplement retirement: if `f4 replace -> f2` and `f2 supplement -> f1` (non-exception),
+        # `f1` is transitively superseded/revoked/suspended along with `f2`.
+        for state_map in (superseded_targets, revoked_targets, suspended_targets):
+            queue = list(state_map.keys())
+            while queue:
+                cur_id = queue.pop()
+                by_val = state_map[cur_id]
+                cur_doc = trusted_by_id.get(cur_id)
+                if isinstance(cur_doc, dict) and not cur_doc.get("is_exception"):
+                    for ch in cur_doc.get("changes") or ():
+                        stid = ch.get("target")
+                        if ch.get("relation") == "supplement" and stid and stid not in state_map:
+                            state_map[stid] = by_val
+                            queue.append(stid)
+                for sup_doc in supplements_by_target.get(cur_id, ()):
+                    sid = sup_doc["id"]
+                    if not sup_doc.get("is_exception") and sid not in state_map:
+                        state_map[sid] = by_val
+                        queue.append(sid)
 
         if curated_v10:
             surviving_curated = [
@@ -9116,21 +9436,61 @@ class BusinessMemory:
                     "future": future_scheduled,
                 }
 
-        # Filter active confirmed v11 candidates & active learned v10 antecedents.
-        # Pure lifecycle modifier facts (revoke / suspend / resume / supplement targeting an existing version)
-        # mutate their target's state or qualifiers rather than competing as a separate standalone value.
-        confirmed_v11 = [
-            f for f in trusted_facts
-            if f.get("modality") == "confirmed"
-            and not any(
+        # Filter active confirmed v11 candidates (plus active time-bounded exception facts, M27) & active learned v10 antecedents.
+        def _is_standalone_value_candidate(f):
+            if f.get("is_exception") and f.get("modality") in {"confirmed", "qualified"} and f.get("value"):
+                return True
+            if f.get("modality") != "confirmed":
+                return False
+            if not (f.get("changes") or ()) and _claim_text(f.get("value", "")) in _STANDALONE_REVOKE_VALUES:
+                return False
+            return not any(
                 ch.get("relation") in {"revoke", "suspend", "resume", "supplement"} and ch.get("target")
                 for ch in (f.get("changes") or ())
             )
+
+        confirmed_v11 = [
+            f for f in trusted_facts
+            if _is_standalone_value_candidate(f)
             and f["id"] not in superseded_targets
             and f["id"] not in revoked_targets
         ]
         suspended_now = [f for f in confirmed_v11 if f["id"] in suspended_targets]
         confirmed_v11 = [f for f in confirmed_v11 if f["id"] not in suspended_targets]
+
+        # M27: Within the same sub-scope & effective window, an active exception rule overrides a general base rule.
+        if any(f.get("is_exception") for f in confirmed_v11) and any(not f.get("is_exception") for f in confirmed_v11):
+            confirmed_v11 = [f for f in confirmed_v11 if f.get("is_exception")]
+
+        # M02 / M55 out-of-order historical backfill: an earlier-dated decision `H` (`eff_H < eff_M`)
+        # that was ingested/date-confirmed AFTER a later-dated confirmed decision `M` (`known_H > known_M`)
+        # could not have been explicitly targeted by `M`'s `replace` edge at `M`'s extraction time,
+        # so `H` is archived into `history_only` rather than freezing the slot as concurrent `conflict`.
+        if len(confirmed_v11) > 1:
+            all_confirmed_lineage = [
+                f for f in trusted_facts
+                if f.get("modality") == "confirmed" and f["id"] not in revoked_targets
+            ]
+            backfilled_old_ids = set()
+            for h in confirmed_v11:
+                h_eff = self._date_prefix(h.get("effective_from") or h.get("occurred_at"), "")
+                h_known = self._ts_from_iso(h.get("known_at"))
+                if not h_eff or h_known is None:
+                    continue
+                h_targets = {ch.get("target") for ch in (h.get("changes") or ()) if ch.get("target")}
+                for m in all_confirmed_lineage:
+                    if m["id"] == h["id"] or m["id"] in h_targets:
+                        continue
+                    m_eff = self._date_prefix(m.get("effective_from") or m.get("occurred_at"), "")
+                    m_known = self._ts_from_iso(m.get("known_at"))
+                    if m_eff and m_known is not None and h_eff < m_eff and h_known > m_known:
+                        backfilled_old_ids.add(h["id"])
+                        break
+            if backfilled_old_ids and len(backfilled_old_ids) < len(confirmed_v11):
+                for h in confirmed_v11:
+                    if h["id"] in backfilled_old_ids:
+                        history_only.append(h)
+                confirmed_v11 = [f for f in confirmed_v11 if f["id"] not in backfilled_old_ids]
 
         active_learned_v10 = [
             a for a in learned_v10
@@ -9148,7 +9508,7 @@ class BusinessMemory:
                 if not sup_f.get("qualifiers") and sup_f.get("value"):
                     extra_quals.append({"role": "condition", "text": sup_f["value"]})
             for q_f in trusted_facts:
-                if q_f.get("modality") == "qualified" and not q_f.get("changes"):
+                if q_f.get("modality") == "qualified" and not q_f.get("changes") and not q_f.get("is_exception"):
                     extra_quals.extend(q_f.get("qualifiers") or [{"role": "condition", "text": q_f["value"]}])
             rendered = self._render_v11_card_text(f, extra_qualifiers=extra_quals)
             candidates.append({
@@ -9192,19 +9552,39 @@ class BusinessMemory:
             })
 
         if not candidates:
-            # Check if slot was explicitly revoked, suspended, retired-with-deleted-successor (M21), future, or history-only.
-            slot_scope_digest = _token(_claim_text(slot_key[2]))
             has_retired_in_slot = any(
-                m.get("aspect_key") == slot_key[1] and m.get("scope_digest") == slot_scope_digest
-                for m in retired_map.values()
+                (
+                    tid in all_slot_ids
+                    or (
+                        self._normalize_aspect_slot(m.get("aspect_key")) == slot_key[1]
+                        and (
+                            not m.get("issue_id")
+                            or m.get("issue_id") == slot_key[0]
+                            or self._canonical_issue_slot(
+                                issue_id=m.get("issue_id"),
+                                initiative=m.get("issue_id"),
+                                subject=m.get("issue_id"),
+                                aspect_key=slot_key[1],
+                            ) == slot_key[0]
+                        )
+                        and m.get("scope_digest") == slot_scope_digest
+                    )
+                )
+                for tid, m in retired_map.items()
             )
-            if any(
+            has_untrusted_history = any(not self._fact_has_trusted_effective_window(f) for f in history_only)
+            if incomplete_facts:
+                status = "incomplete_evidence_suspended"
+            elif any(
                 any(ch.get("relation") == "revoke" for ch in (f.get("changes") or ()))
                 for f in trusted_facts if f.get("modality") == "confirmed"
             ) or revoked_targets:
                 status = "revoked"
             elif suspended_now or suspended_targets:
                 status = "suspended"
+            elif has_untrusted_history:
+                # M44: untrusted historical backfill takes precedence over future scheduled items at earlier dates!
+                status = "history_only"
             elif future_scheduled:
                 status = "future"
             elif history_only or has_retired_in_slot:
@@ -9217,6 +9597,9 @@ class BusinessMemory:
                 "status": status,
                 "slot_key": slot_key,
                 "active": None,
+                "revoking_fact": revoking_facts[-1] if revoking_facts else None,
+                "suspended_fact": suspended_now[-1] if suspended_now else None,
+                "slot_facts": trusted_facts,
                 "history_only": history_only,
                 "proposals": proposals,
                 "progress": progress,
@@ -9230,6 +9613,7 @@ class BusinessMemory:
                 "slot_key": slot_key,
                 "active": None,
                 "conflicts": candidates,
+                "slot_facts": trusted_facts,
                 "history_only": history_only,
                 "proposals": proposals,
                 "progress": progress,
@@ -9266,20 +9650,17 @@ class BusinessMemory:
         retired_map = self._retired_controls(db, project)
 
         # Group v10 antecedents & v11 facts into unified (issue_slot, aspect_slot, scope_slot) buckets.
-        # If a v11 fact explicitly references a v10 antecedent ID in changes[*].target, merge into the v11 fact's slot!
+        # Preserve distinct explicit v11 `issue_id`s while aligning v10 antecedents via explicit target or unique (entity, aspect, scope).
         v10_slot_override = {}
         ant_by_id = {a["id"]: a for a in antecedents}
+        v11_slots_by_eas = {}
         for f in v11_facts:
-            f_slot = (
-                self._canonical_issue_slot(
-                    issue_id=f.get("issue_id"),
-                    initiative=f.get("initiative"),
-                    subject=f.get("subject"),
-                    aspect_key=f.get("aspect_key"),
-                ),
-                self._normalize_aspect_slot(f.get("aspect_key")),
-                self._normalize_scope_slot(f.get("scope", "")),
-            )
+            n_asp = self._normalize_aspect_slot(f.get("aspect_key"))
+            n_scp = self._normalize_scope_slot(f.get("scope", ""))
+            f_slot = (self._slot_issue_key_for_v11_fact(f), n_asp, n_scp)
+            e_root = self._normalize_entity_root(f.get("initiative") or f.get("subject"))
+            if e_root != "unassigned":
+                v11_slots_by_eas.setdefault((e_root, n_asp, n_scp), set()).add(f_slot)
             for ch in f.get("changes") or ():
                 tid = ch.get("target")
                 if tid and tid in ant_by_id:
@@ -9288,19 +9669,21 @@ class BusinessMemory:
         buckets = {}
         root_surfaces = {}
         for a in antecedents:
-            slot = v10_slot_override.get(a["id"]) or (a["issue_slot"], a["aspect_key"], a["scope_slot"])
+            slot = v10_slot_override.get(a["id"])
+            if slot is None:
+                e_root = self._normalize_entity_root(a["subject"])
+                matching_v11_slots = v11_slots_by_eas.get((e_root, a["aspect_key"], a["scope_slot"]))
+                if matching_v11_slots and len(matching_v11_slots) == 1:
+                    slot = next(iter(matching_v11_slots))
+                else:
+                    slot = (a["issue_slot"], a["aspect_key"], a["scope_slot"])
             buckets.setdefault(slot, {"antecedents": [], "facts": []})["antecedents"].append(a)
             e_root = self._normalize_entity_root(a["subject"])
             if e_root != "unassigned":
                 root_surfaces.setdefault(e_root, set()).update([e_root, folded(a["subject"]).strip()])
         for f in v11_facts:
             slot = (
-                self._canonical_issue_slot(
-                    issue_id=f.get("issue_id"),
-                    initiative=f.get("initiative"),
-                    subject=f.get("subject"),
-                    aspect_key=f.get("aspect_key"),
-                ),
+                self._slot_issue_key_for_v11_fact(f),
                 self._normalize_aspect_slot(f.get("aspect_key")),
                 self._normalize_scope_slot(f.get("scope", "")),
             )
@@ -9320,8 +9703,19 @@ class BusinessMemory:
 
         ranked = []
         for slot, items in buckets.items():
-            slot_entity = slot[0].split(":", 1)[0]
-            if mentioned_roots and slot_entity not in {"unassigned", "issue"} and slot_entity not in mentioned_roots:
+            slot_entities = {
+                self._normalize_entity_root(f.get("initiative") or f.get("subject"))
+                for f in items["facts"]
+            } | {
+                self._normalize_entity_root(a["subject"])
+                for a in items["antecedents"]
+            }
+            slot_entities.discard("unassigned")
+            if not slot_entities:
+                raw_ent = slot[0].split(":", 1)[0]
+                if raw_ent not in {"unassigned", "issue"}:
+                    slot_entities.add(raw_ent)
+            if mentioned_roots and slot_entities and not (slot_entities & mentioned_roots):
                 continue
             resolved = self._settle_slot_items(
                 antecedents=items["antecedents"],
@@ -9404,6 +9798,8 @@ class BusinessMemory:
             "reason": reason,
             "invalidated_at": time.time(),
         })
+        self._bump_bm_epoch(db)
+        self._clear_v31_lookup_cache()
 
     def _source_invalidated_map_in(self, db, project):
         prefix = f"{project}:src_invalid:"
@@ -9446,28 +9842,254 @@ class BusinessMemory:
                     continue
         return out
 
-    def _build_project_lookup_targets_in(self, db, project, config, *, recipient_id="", artifact=False):
+    @staticmethod
+    def _extract_lookup_codes_and_models(fact):
+        codes = []
+        models = []
+        for q in fact.get("qualifiers") or ():
+            if not isinstance(q, dict):
+                continue
+            q_role = str(q.get("role") or "").strip().lower()
+            q_txt = str(q.get("text") or "").strip()
+            if not q_txt:
+                continue
+            if q_role in {"contract", "business_code", "contract_code", "code"}:
+                codes.append(q_txt)
+            for m_code in re.findall(r"\b[A-Z]{2,8}-\d{3,8}\b", q_txt):
+                if m_code not in codes:
+                    codes.append(m_code)
+        for field_val in (fact.get("scope") or "", fact.get("subject") or ""):
+            for eq in re.findall(r"\b[A-Za-z]{2,6}-\d{2,6}\b", str(field_val)):
+                eq_up = eq.upper()
+                if eq_up not in codes and eq_up not in models:
+                    models.append(eq_up)
+        return tuple(codes), tuple(models)
+
+    _GENERIC_SHORTLIST_BIGRAMS = frozenset({
+        "项目", "工程", "系统", "平台", "环境", "生产", "测试", "预发", "线上",
+        "服务", "务器", "主机", "设备", "集群", "网关", "二期", "一期", "三期",
+    })
+
+    def _build_shortlist_index(self, all_targets, evo):
+        by_init = {}
+        gram_to_inits = {}
+        pinyin_to_inits = {}
+        skel_to_inits = {}
+        has_py = evo is not None and hasattr(evo, "toneless_pinyin_variants")
+        has_sk = evo is not None and hasattr(evo, "phonetic_skeleton_variants")
+        stop_bg = self._GENERIC_SHORTLIST_BIGRAMS
+
+        def _index_surface(surface, init_id):
+            s = folded(str(surface or "")).strip()
+            if len(s) < 2:
+                return
+            for run in re.findall(r"[\u4e00-\u9fff]{2,16}", s):
+                for idx in range(len(run) - 1):
+                    bg = run[idx:idx + 2]
+                    if bg not in stop_bg:
+                        gram_to_inits.setdefault(bg, set()).add(init_id)
+            for asc in re.findall(r"[a-z0-9_-]{2,24}", s):
+                gram_to_inits.setdefault(asc, set()).add(init_id)
+                if len(asc) >= 3:
+                    gram_to_inits.setdefault(asc[:3], set()).add(init_id)
+
+        seen_init_names = set()
+        for tgt in all_targets:
+            iid = tgt.initiative_id
+            if not iid:
+                continue
+            by_init.setdefault(iid, []).append(tgt)
+            _index_surface(tgt.initiative_name, iid)
+            for al in tgt.confirmed_aliases or ():
+                _index_surface(al, iid)
+            for bc in tgt.business_codes or ():
+                _index_surface(bc, iid)
+            name_key = (iid, tgt.initiative_name)
+            if tgt.initiative_name and name_key not in seen_init_names:
+                seen_init_names.add(name_key)
+                cached_ph = self._phonetic_cache.get(tgt.initiative_name)
+                if cached_ph is None:
+                    pys = tuple(evo.toneless_pinyin_variants(tgt.initiative_name, max_variants=4)) if has_py else ()
+                    sks = tuple(evo.phonetic_skeleton_variants(tgt.initiative_name, max_variants=4)) if has_sk else ()
+                    if len(self._phonetic_cache) >= 2048:
+                        self._phonetic_cache.clear()
+                    cached_ph = (pys, sks)
+                    self._phonetic_cache[tgt.initiative_name] = cached_ph
+                for py in cached_ph[0]:
+                    pinyin_to_inits.setdefault(py, set()).add(iid)
+                for sk in cached_ph[1]:
+                    skel_to_inits.setdefault(sk, set()).add(iid)
+
+        return {
+            "by_init": by_init,
+            "gram_to_inits": gram_to_inits,
+            "pinyin_to_inits": pinyin_to_inits,
+            "skel_to_inits": skel_to_inits,
+        }
+
+    @staticmethod
+    def _shortlist_lookup_targets(shortlist_index, texts, evo):
+        """O(utterance_len) lossless shortlist preserving all exact, alias, code, context, and homophone-colliding targets."""
+        by_init = shortlist_index["by_init"]
+        if len(by_init) <= 12:
+            out = []
+            for group in by_init.values():
+                out.extend(group)
+            return out
+
+        gram_to_inits = shortlist_index["gram_to_inits"]
+        pinyin_to_inits = shortlist_index["pinyin_to_inits"]
+        skel_to_inits = shortlist_index["skel_to_inits"]
+        has_py = evo is not None and hasattr(evo, "toneless_pinyin_variants")
+        has_sk = evo is not None and hasattr(evo, "phonetic_skeleton_variants")
+
+        candidate_inits = set()
+        cjk_grams_for_phonetic = set()
+
+        for raw_txt in texts:
+            if not raw_txt:
+                continue
+            s = folded(str(raw_txt))
+            for run in re.findall(r"[\u4e00-\u9fff]{2,20}", s):
+                rlen = len(run)
+                for idx in range(rlen - 1):
+                    bg = run[idx:idx + 2]
+                    hits = gram_to_inits.get(bg)
+                    if hits:
+                        candidate_inits.update(hits)
+                    for glen in (2, 3, 4):
+                        if idx + glen <= rlen:
+                            cjk_grams_for_phonetic.add(run[idx:idx + glen])
+            for asc in re.findall(r"[a-z0-9_-]{2,24}", s):
+                hits = gram_to_inits.get(asc)
+                if hits:
+                    candidate_inits.update(hits)
+                if len(asc) >= 3:
+                    hits3 = gram_to_inits.get(asc[:3])
+                    if hits3:
+                        candidate_inits.update(hits3)
+                if len(asc) >= 4 and asc.isalpha():
+                    py_hits = pinyin_to_inits.get(asc)
+                    if py_hits:
+                        candidate_inits.update(py_hits)
+
+        if (pinyin_to_inits or skel_to_inits) and cjk_grams_for_phonetic:
+            for gram in cjk_grams_for_phonetic:
+                if has_py and pinyin_to_inits:
+                    for py in evo.toneless_pinyin_variants(gram, max_variants=4):
+                        py_hits = pinyin_to_inits.get(py)
+                        if py_hits:
+                            candidate_inits.update(py_hits)
+                if has_sk and skel_to_inits:
+                    for sk in evo.phonetic_skeleton_variants(gram, max_variants=4):
+                        sk_hits = skel_to_inits.get(sk)
+                        if sk_hits:
+                            candidate_inits.update(sk_hits)
+
+        if not candidate_inits:
+            return []
+        out = []
+        for iid in candidate_inits:
+            out.extend(by_init.get(iid, ()))
+        return out
+
+    @staticmethod
+    def _referenced_segments_signature_in(db, project):
+        row = db.execute(
+            """SELECT COUNT(*), COALESCE(SUM(m.event_seq), 0), COALESCE(SUM(m.text_len), 0)
+               FROM wb_business_memory_seg_ref AS r
+               JOIN wb_segment_meta AS m
+                 ON m.id = (r.meeting_id || ':' || r.segment_id)
+               WHERE r.project = ? AND r.segment_id != ? AND m.type = 'transcript.final' AND m.transcript_disputed = 0""",
+            (project, _MEETING_REF_SENTINEL),
+        ).fetchone()
+        return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)) if row else (0, 0, 0)
+
+    def _build_project_lookup_targets_in(
+        self,
+        db,
+        project,
+        config,
+        *,
+        recipient_id="",
+        artifact=False,
+        as_of=None,
+        include_non_active=False,
+        return_bundle=False,
+    ):
         evo = self._load_evolution_module()
         if evo is None or not hasattr(evo, "LookupTarget"):
-            return [], {}
-        antecedents = self.list_v10_antecedents(db, project, config=config, artifact=artifact)
-        v11_facts = self._valid_project_v11_facts(db, project, config, artifact=artifact)
+            empty_bundle = {
+                "active_targets": (),
+                "all_targets": (),
+                "target_meta": {},
+                "src_invalid_map": {},
+                "neg_bindings": (),
+                "shortlist_active": {"by_init": {}, "gram_to_inits": {}, "pinyin_to_inits": {}, "skel_to_inits": {}},
+                "shortlist_all": {"by_init": {}, "gram_to_inits": {}, "pinyin_to_inits": {}, "skel_to_inits": {}},
+            }
+            return empty_bundle if return_bundle else ([], {})
+
+        eff_day = self._date_prefix(as_of, _today())
+        self.store.sync_external_version()
+        cur_ext = getattr(self.store, "external_version", 0)
+        bm_epoch = self._hotwords_epoch(db, for_cache=True)
+        has_dirty_seg = (
+            db.execute("SELECT 1 FROM wb_business_memory_seg_ref_dirty LIMIT 1").fetchone() is not None
+            if bm_epoch is not None
+            else True
+        )
+        invariant_key = (
+            project,
+            config.get("epoch", ""),
+            config.get("memory_revision", ""),
+            config.get("artifact_grant", ""),
+            bool(config.get("enabled")),
+            bool(config.get("cross_meeting_assist")),
+            recipient_id or "",
+            bool(artifact),
+            eff_day,
+        )
+        if bm_epoch is not None and not has_dirty_seg:
+            with self._lookup_target_cache_lock:
+                cached_entry = self._lookup_target_cache.get(invariant_key)
+            if cached_entry is not None:
+                c_bm_epoch, c_ext, c_ref_sig, cached_bundle = cached_entry
+                if c_bm_epoch == bm_epoch and c_ext == cur_ext:
+                    if return_bundle:
+                        return cached_bundle
+                    chosen = cached_bundle["all_targets"] if include_non_active else cached_bundle["active_targets"]
+                    return list(chosen), cached_bundle["target_meta"]
+                # If `bm_epoch` rotated solely due to a new active meeting (`wb.create`) or active reminder publish
+                # in the same process (`c_ext == cur_ext`, cache not cleared by any memory/source/control write),
+                # verify referenced historical segments did not change via raw SQL before reusing!
+                if c_ext == cur_ext and self._referenced_segments_signature_in(db, project) == c_ref_sig:
+                    with self._lookup_target_cache_lock:
+                        if self._lookup_target_cache.get(invariant_key) is cached_entry:
+                            self._lookup_target_cache[invariant_key] = (bm_epoch, cur_ext, c_ref_sig, cached_bundle)
+                    if return_bundle:
+                        return cached_bundle
+                    chosen = cached_bundle["all_targets"] if include_non_active else cached_bundle["active_targets"]
+                    return list(chosen), cached_bundle["target_meta"]
+
+        antecedents = self.list_v10_antecedents(db, project, config=config, as_of=eff_day, artifact=artifact)
+        v11_facts = self._valid_project_v11_facts(
+            db, project, config, artifact=artifact, include_incomplete=(not artifact),
+        )
         retired_map = self._retired_controls(db, project)
-        eff_day = _today()
+        src_invalid_map = self._source_invalidated_map_in(db, project)
+        neg_bindings = tuple(self._load_negative_bindings_in(db, project, evo=evo))
 
         v10_slot_override = {}
         ant_by_id = {a["id"]: a for a in antecedents}
+        v11_slots_by_eas = {}
         for f in v11_facts:
-            f_slot = (
-                self._canonical_issue_slot(
-                    issue_id=f.get("issue_id"),
-                    initiative=f.get("initiative"),
-                    subject=f.get("subject"),
-                    aspect_key=f.get("aspect_key"),
-                ),
-                self._normalize_aspect_slot(f.get("aspect_key")),
-                self._normalize_scope_slot(f.get("scope", "")),
-            )
+            n_asp = self._normalize_aspect_slot(f.get("aspect_key"))
+            n_scp = self._normalize_scope_slot(f.get("scope", ""))
+            f_slot = (self._slot_issue_key_for_v11_fact(f), n_asp, n_scp)
+            e_root = self._normalize_entity_root(f.get("initiative") or f.get("subject"))
+            if e_root != "unassigned":
+                v11_slots_by_eas.setdefault((e_root, n_asp, n_scp), set()).add(f_slot)
             for ch in f.get("changes") or ():
                 tid = ch.get("target")
                 if tid and tid in ant_by_id:
@@ -9475,24 +10097,82 @@ class BusinessMemory:
 
         buckets = {}
         for a in antecedents:
-            slot = v10_slot_override.get(a["id"]) or (a["issue_slot"], a["aspect_key"], a["scope_slot"])
+            slot = v10_slot_override.get(a["id"])
+            if slot is None:
+                e_root = self._normalize_entity_root(a["subject"])
+                matching_v11_slots = v11_slots_by_eas.get((e_root, a["aspect_key"], a["scope_slot"]))
+                if matching_v11_slots and len(matching_v11_slots) == 1:
+                    slot = next(iter(matching_v11_slots))
+                else:
+                    slot = (a["issue_slot"], a["aspect_key"], a["scope_slot"])
             buckets.setdefault(slot, {"antecedents": [], "facts": []})["antecedents"].append(a)
         for f in v11_facts:
             slot = (
-                self._canonical_issue_slot(
-                    issue_id=f.get("issue_id"),
-                    initiative=f.get("initiative"),
-                    subject=f.get("subject"),
-                    aspect_key=f.get("aspect_key"),
-                ),
+                self._slot_issue_key_for_v11_fact(f),
                 self._normalize_aspect_slot(f.get("aspect_key")),
                 self._normalize_scope_slot(f.get("scope", "")),
             )
             buckets.setdefault(slot, {"antecedents": [], "facts": []})["facts"].append(f)
 
-        targets = []
+        active_targets = []
+        all_targets = []
         target_meta = {}
         fact_by_id = {f["id"]: f for f in v11_facts}
+
+        def _make_v11_lt(f, slot, val_override=None, vid_override=None):
+            quals = []
+            if hasattr(evo, "Qualifier"):
+                for q in f.get("qualifiers") or ():
+                    if isinstance(q, dict) and q.get("text"):
+                        try:
+                            quals.append(evo.Qualifier(
+                                role=q.get("role", "requirement"),
+                                text=q["text"],
+                                evidence_ids=tuple(str(x) for x in (q.get("evidence_ids") or ())),
+                            ))
+                        except Exception:
+                            pass
+            init_name = f.get("initiative") or f.get("subject") or ""
+            init_id = f.get("initiative_id") or self._normalize_entity_root(init_name)
+            b_codes, eq_models = self._extract_lookup_codes_and_models(f)
+            # Collect confirmed aliases across all facts in this slot so later replacements inherit confirmed initiative/issue aliases.
+            slot_aliases = list(dict.fromkeys(
+                al
+                for sf in buckets[slot]["facts"]
+                for al in (sf.get("aliases") or ())
+                if isinstance(al, str) and al
+            ))
+            raw_issue = f.get("issue_id") or slot[0]
+            uniq_tid = f"{raw_issue}@{slot[2]}" if slot[2] else raw_issue
+            val_text = val_override if val_override is not None else (f.get("value") or "")
+            # Inherit unit from slot lineage if modifier fact (e.g. revoke) had empty unit
+            raw_unit = f.get("unit") or next((sf.get("unit") for sf in buckets[slot]["facts"] if sf.get("unit")), "")
+            return evo.LookupTarget(
+                target_id=uniq_tid,
+                project_id=project,
+                initiative_id=init_id,
+                initiative_name=init_name,
+                issue_id=raw_issue,
+                subject=f.get("subject") or init_name,
+                aspect_key=slot[1],
+                scope=f.get("scope") or "",
+                action=str(f.get("action") or raw_issue or ""),
+                confirmed_aliases=tuple(slot_aliases),
+                business_codes=b_codes,
+                equipment_models=eq_models,
+                unit=self._normalize_v11_unit(raw_unit, val_text),
+                value=val_text,
+                numeric_value=f.get("numeric_value"),
+                qualifiers=tuple(quals),
+                modality="confirmed",
+                writer_pipeline=V11_REVIEW_PIPELINE,
+                target_version_id=vid_override or f["id"],
+                last_active_at=f.get("occurred_at") or f.get("effective_from") or "",
+                known_at=f.get("known_at"),
+                recipient_ids=(f.get("recipient_id"),) if f.get("recipient_id") else ((recipient_id,) if recipient_id else ()),
+                source_version=int(f.get("version") or 1),
+            )
+
         for slot, items in buckets.items():
             resolved = self._settle_slot_items(
                 antecedents=items["antecedents"],
@@ -9501,96 +10181,113 @@ class BusinessMemory:
                 eff_day=eff_day,
                 slot_key=slot,
             )
+            st = resolved.get("status")
             active = resolved.get("active")
-            if resolved.get("status") != "active" or not active:
-                continue
-            aid = active["id"]
-            if active["generation"] == "v11" and aid in fact_by_id:
-                f = fact_by_id[aid]
-                quals = []
-                if hasattr(evo, "Qualifier"):
-                    for q in f.get("qualifiers") or ():
-                        if isinstance(q, dict) and q.get("text"):
-                            try:
-                                quals.append(evo.Qualifier(
-                                    role=q.get("role", "requirement"),
-                                    text=q["text"],
-                                    evidence_ids=tuple(str(x) for x in (q.get("evidence_ids") or ())),
-                                ))
-                            except Exception:
-                                pass
-                init_name = f.get("initiative") or f.get("subject") or ""
-                init_id = f.get("initiative_id") or self._normalize_entity_root(init_name)
-                lt = evo.LookupTarget(
-                    target_id=f.get("issue_id") or slot[0],
-                    project_id=project,
-                    initiative_id=init_id,
-                    initiative_name=init_name,
-                    issue_id=f.get("issue_id") or slot[0],
-                    subject=f.get("subject") or init_name,
-                    aspect_key=slot[1],
-                    scope=f.get("scope") or "",
-                    confirmed_aliases=tuple(f.get("aliases") or ()),
-                    unit=self._normalize_v11_unit(f.get("unit"), f.get("value") or active["text"]),
-                    value=f.get("value") or active["text"],
-                    numeric_value=f.get("numeric_value"),
-                    qualifiers=tuple(quals),
-                    modality="confirmed",
-                    writer_pipeline=V11_REVIEW_PIPELINE,
-                    target_version_id=aid,
-                    last_active_at=f.get("occurred_at") or f.get("effective_from") or "",
-                    known_at=f.get("known_at"),
-                    recipient_ids=(f.get("recipient_id"),) if f.get("recipient_id") else ((recipient_id,) if recipient_id else ()),
-                    source_version=int(f.get("version") or 1),
+            if st == "active" and active:
+                aid = active["id"]
+                if active["generation"] == "v11" and aid in fact_by_id:
+                    f = fact_by_id[aid]
+                    lt = _make_v11_lt(f, slot, val_override=f.get("value") or active["text"], vid_override=aid)
+                    active_targets.append(lt)
+                    all_targets.append(lt)
+                    target_meta[aid] = {
+                        "version": int(f.get("version") or 1),
+                        "generation": "v11",
+                        "resolved": resolved,
+                        "fact": f,
+                        "slot": slot,
+                    }
+                elif active["generation"] == "v10" and aid in ant_by_id:
+                    a = ant_by_id[aid]
+                    init_name = a["subject"]
+                    init_id = self._normalize_entity_root(init_name)
+                    figs = sorted(_extract_figures(a["text"]))
+                    num_val = float(figs[0]) if len(figs) == 1 and re.fullmatch(r"\d+(?:\.\d+)?", figs[0]) else None
+                    if num_val is not None and num_val.is_integer():
+                        num_val = int(num_val)
+                    uniq_tid = f"{slot[0]}@{slot[2]}" if slot[2] else slot[0]
+                    lt = evo.LookupTarget(
+                        target_id=uniq_tid,
+                        project_id=project,
+                        initiative_id=init_id,
+                        initiative_name=init_name,
+                        issue_id=slot[0],
+                        subject=a["subject"],
+                        aspect_key=slot[1],
+                        scope=a["scope"] or "",
+                        action=slot[0],
+                        confirmed_aliases=tuple(a.get("aliases") or ()),
+                        unit=self._normalize_v11_unit("", a["text"]) if num_val is not None else "",
+                        value=a["text"],
+                        numeric_value=num_val,
+                        modality="confirmed",
+                        writer_pipeline=REVIEW_PIPELINE,
+                        target_version_id=aid,
+                        last_active_at=a.get("effective_on") or "",
+                        recipient_ids=(recipient_id,) if recipient_id else (),
+                        source_version=int(a.get("version") or 1),
+                    )
+                    active_targets.append(lt)
+                    all_targets.append(lt)
+                    target_meta[aid] = {
+                        "version": int(a.get("version") or 1),
+                        "generation": "v10",
+                        "resolved": resolved,
+                        "antecedent": a,
+                        "slot": slot,
+                    }
+            elif st in {"conflict", "revoked", "suspended", "incomplete_evidence_suspended"} and items["facts"]:
+                # Retain non-active slots in `all_targets` so sibling sub-scopes (M28 disputed dr_site vs core_network)
+                # and revoked plans (M26) participate in same-initiative disambiguation instead of leaking cross-slot!
+                rep_fact = (
+                    resolved.get("revoking_fact")
+                    or resolved.get("suspended_fact")
+                    or items["facts"][-1]
                 )
-                targets.append(lt)
-                target_meta[aid] = {
-                    "version": int(f.get("version") or 1),
+                vid = f"nonactive:{slot[0]}:{slot[1]}:{slot[2]}:{rep_fact['id']}"
+                lt = _make_v11_lt(rep_fact, slot, val_override=rep_fact.get("value") or "", vid_override=vid)
+                all_targets.append(lt)
+                target_meta[vid] = {
+                    "version": int(rep_fact.get("version") or 1),
                     "generation": "v11",
                     "resolved": resolved,
-                    "fact": f,
+                    "fact": rep_fact,
                     "slot": slot,
                 }
-            elif active["generation"] == "v10" and aid in ant_by_id:
-                a = ant_by_id[aid]
-                init_name = a["subject"]
-                init_id = self._normalize_entity_root(init_name)
-                figs = sorted(_extract_figures(a["text"]))
-                num_val = float(figs[0]) if len(figs) == 1 and re.fullmatch(r"\d+(?:\.\d+)?", figs[0]) else None
-                if num_val is not None and num_val.is_integer():
-                    num_val = int(num_val)
-                lt = evo.LookupTarget(
-                    target_id=slot[0],
-                    project_id=project,
-                    initiative_id=init_id,
-                    initiative_name=init_name,
-                    issue_id=slot[0],
-                    subject=a["subject"],
-                    aspect_key=slot[1],
-                    scope=a["scope"] or "",
-                    confirmed_aliases=tuple(a.get("aliases") or ()),
-                    unit=self._normalize_v11_unit("", a["text"]) if num_val is not None else "",
-                    value=a["text"],
-                    numeric_value=num_val,
-                    modality="confirmed",
-                    writer_pipeline=REVIEW_PIPELINE,
-                    target_version_id=aid,
-                    last_active_at=a.get("effective_on") or "",
-                    recipient_ids=(recipient_id,) if recipient_id else (),
-                    source_version=int(a.get("version") or 1),
-                )
-                targets.append(lt)
-                target_meta[aid] = {
-                    "version": int(a.get("version") or 1),
-                    "generation": "v10",
-                    "resolved": resolved,
-                    "antecedent": a,
-                    "slot": slot,
-                }
-        return targets, target_meta
 
-    @staticmethod
-    def _classify_utterance_alert(utterance_text, target_info):
+        bundle = {
+            "active_targets": tuple(active_targets),
+            "all_targets": tuple(all_targets),
+            "target_meta": target_meta,
+            "src_invalid_map": src_invalid_map,
+            "neg_bindings": neg_bindings,
+            "shortlist_active": self._build_shortlist_index(active_targets, evo),
+            "shortlist_all": self._build_shortlist_index(all_targets, evo),
+        }
+        if bm_epoch is not None and not has_dirty_seg:
+            ref_sig = self._referenced_segments_signature_in(db, project)
+            with self._lookup_target_cache_lock:
+                self._lookup_target_cache.pop(invariant_key, None)
+                while len(self._lookup_target_cache) >= 16:
+                    self._lookup_target_cache.pop(next(iter(self._lookup_target_cache)))
+                self._lookup_target_cache[invariant_key] = (bm_epoch, cur_ext, ref_sig, bundle)
+
+        if return_bundle:
+            return bundle
+        chosen = bundle["all_targets"] if include_non_active else bundle["active_targets"]
+        return list(chosen), target_meta
+
+    _POLICY_OPPOSITE_PAIRS = (
+        ("单人", "双人"),
+        ("自动放行", "人工复核"),
+        ("自动审核", "人工复核"),
+        ("中午", "凌晨"),
+        ("白天", "凌晨"),
+        ("白天", "夜间"),
+    )
+
+    @classmethod
+    def _classify_utterance_alert(cls, utterance_text, target_info):
         """Fast local signal classifier for in-meeting candidate screening (< 1 ms)."""
         u_fold = folded(utterance_text or "")
         if not u_fold:
@@ -9598,6 +10295,7 @@ class BusinessMemory:
         fact = target_info.get("fact")
         ant = target_info.get("antecedent")
         active_text = (fact.get("value") if fact else None) or (ant.get("text") if ant else "") or ""
+        a_fold = folded(active_text)
         active_figs = _extract_figures(active_text)
         u_figs = _extract_figures(u_fold)
         if fact and fact.get("numeric_value") is not None:
@@ -9610,22 +10308,111 @@ class BusinessMemory:
         a_pcts = extract_percentages(active_text)
         if u_pcts and a_pcts and u_pcts != a_pcts:
             return "numeric_diff"
-        if bool(_NEGATED.search(u_fold)) != bool(_NEGATED.search(folded(active_text))):
+        for left, right in cls._POLICY_OPPOSITE_PAIRS:
+            if (left in u_fold and right in a_fold and right not in u_fold) or (
+                right in u_fold and left in a_fold and left not in u_fold
+            ):
+                return "decision_reversal"
+        if bool(_NEGATED.search(u_fold)) != bool(_NEGATED.search(a_fold)):
             if any(tok in u_fold for tok in ("不用", "取消", "不再", "改回", "改为", "改成", "推翻", "作废")):
                 return "decision_reversal"
         if fact and fact.get("qualifiers"):
             missing_quals = [
                 q.get("text", "")
                 for q in fact["qualifiers"]
-                if isinstance(q, dict) and q.get("text") and not any(
-                    term in u_fold for term in _recall_query_terms(folded(q["text"]))
+                if isinstance(q, dict)
+                and q.get("role") not in {"contract", "exclusion", "exemption_scope"}
+                and q.get("text")
+                and not any(
+                    neg_p in folded(str(q["text"]))
+                    for neg_p in ("不适用", "无需", "不含", "免除", "不需要", "不用附")
                 )
+                and not any(term in u_fold for term in _recall_query_terms(folded(q["text"])))
             ]
-            if missing_quals and any(tok in u_fold for tok in ("直接", "全部", "都按", "一律", "所有", "进场", "排期", "上线", "出厂")):
+            if missing_quals and any(
+                tok in u_fold
+                for tok in ("直接", "全部", "都按", "一律", "所有", "进场", "排期", "上线", "出厂", "只带", "仅带", "只附", "仅附", "放行")
+            ):
                 return "qualifier_omitted"
-        if any(tok in u_fold for tok in ("改为", "改成", "改回", "调回", "调整为", "还是按", "变更为")):
+        if any(tok in u_fold for tok in ("改为", "改成", "改回", "调回", "调整为", "改到", "还是按", "变更为")):
             return "decision_reversal"
         return None
+
+    @staticmethod
+    def _is_utterance_explicitly_consistent(utterance_text, target_info):
+        """Return True when the utterance explicitly states the active value and omits no required qualifiers."""
+        u_fold = folded(utterance_text or "")
+        if not u_fold:
+            return False
+        fact = target_info.get("fact")
+        ant = target_info.get("antecedent")
+        active_val = folded(str((fact.get("value") if fact else None) or (ant.get("text") if ant else "") or "")).strip()
+        if len(active_val) < 2 or active_val not in u_fold:
+            return False
+        idx = u_fold.find(active_val)
+        prefix = u_fold[max(0, idx - 4):idx]
+        if any(neg in prefix for neg in ("不", "别", "莫", "取消", "作废")):
+            return False
+        if fact and fact.get("qualifiers"):
+            for q in fact["qualifiers"]:
+                if not isinstance(q, dict) or not q.get("text"):
+                    continue
+                if q.get("role") in {"contract", "exclusion", "exemption_scope"}:
+                    continue
+                q_fold = folded(str(q["text"]))
+                if any(neg_p in q_fold for neg_p in ("不适用", "无需", "不含", "免除", "不需要", "不用附")):
+                    continue
+                if not any(term in u_fold for term in _recall_query_terms(q_fold)):
+                    return False
+        return True
+
+    @staticmethod
+    def _resolve_utterance_target_date(utterance_text, base_as_of):
+        """Extract explicit future execution date from an utterance (e.g. '1月6日...排期' during a Dec 29 meeting)."""
+        if not utterance_text or not base_as_of or len(base_as_of) < 10:
+            return base_as_of
+        u_str = str(utterance_text)
+        iso_m = re.search(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b", u_str)
+        if iso_m:
+            cand = f"{iso_m.group(1)}-{iso_m.group(2)}-{iso_m.group(3)}"
+            if cand >= base_as_of:
+                return cand
+        md_m = re.search(r"(?<![上昨前去]年)(?<!上次)(?<!之前)(?<!此前)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", u_str)
+        if md_m:
+            try:
+                b_year, b_month, b_day = int(base_as_of[:4]), int(base_as_of[5:7]), int(base_as_of[8:10])
+                m_val, d_val = int(md_m.group(1)), int(md_m.group(2))
+                if 1 <= m_val <= 12 and 1 <= d_val <= 31:
+                    t_year = b_year + 1 if (m_val, d_val) < (b_month, b_day) else b_year
+                    return f"{t_year:04d}-{m_val:02d}-{d_val:02d}"
+            except ValueError:
+                pass
+        return base_as_of
+
+    @staticmethod
+    def _is_subscope_exception_applicable(utterance_text, fact, slot_scope):
+        """Verify an `is_exception=True` sub-scope rule actually matches the sub-group named in the utterance."""
+        if not fact or not fact.get("is_exception") or not slot_scope:
+            return True
+        u_fold = folded(utterance_text or "")
+        raw_scope = folded(str(fact.get("scope") or "")).strip()
+        if raw_scope and len(raw_scope) >= 2 and raw_scope in u_fold:
+            return True
+        init_fold = folded(str(fact.get("initiative") or fact.get("subject") or "")).strip()
+        markers = set()
+        for q in fact.get("qualifiers") or ():
+            if isinstance(q, dict) and q.get("role") == "exemption_scope" and q.get("text"):
+                qt = folded(str(q["text"]))
+                if init_fold:
+                    qt = qt.replace(init_fold, " ")
+                for sw in ("仅限", "豁免", "期间", "临时", "适用", "范围", "12月", "11月", "1月"):
+                    qt = qt.replace(sw, " ")
+                for run in re.findall(r"[\u4e00-\u9fff]{2,8}", qt):
+                    for idx in range(len(run) - 1):
+                        markers.add(run[idx:idx + 2])
+        if markers:
+            return any(m in u_fold for m in markers)
+        return False
 
     def _serialize_fact_source_refs_in(self, db, project, fact_or_ant, *, generation="v11"):
         refs = []
@@ -9762,10 +10549,22 @@ class BusinessMemory:
                     return None
 
             evo = self._load_evolution_module()
-            targets, target_meta = self._build_project_lookup_targets_in(
-                db, project, config, recipient_id=rid or config.get("recipient_id", ""),
+            base_as_of = self._date_prefix(
+                meeting.get("occurred_at") if meeting.get("time_trusted") else None, _today(),
             )
-            if not targets or evo is None or not hasattr(evo, "select_candidates"):
+            meeting_as_of = self._resolve_utterance_target_date(str(latest.get("text") or ""), base_as_of)
+            bundle = self._build_project_lookup_targets_in(
+                db,
+                project,
+                config,
+                recipient_id=rid or config.get("recipient_id", ""),
+                as_of=meeting_as_of,
+                include_non_active=True,
+                return_bundle=True,
+            )
+            all_targets = bundle["all_targets"]
+            target_meta = bundle["target_meta"]
+            if not all_targets or evo is None or not hasattr(evo, "select_candidates"):
                 return {
                     "authorized_local": auth_local,
                     "authorized_model": auth_model,
@@ -9774,25 +10573,40 @@ class BusinessMemory:
                     "candidates": [],
                 }
 
-            src_invalid_map = self._source_invalidated_map_in(db, project)
-            neg_bindings = self._load_negative_bindings_in(db, project, evo=evo)
+            src_invalid_map = bundle["src_invalid_map"]
+            neg_bindings = bundle["neg_bindings"]
             prior_turns = []
+            shortlist_texts = [str(latest.get("text") or "")]
             if hasattr(evo, "TopicTurn"):
                 title = str(meeting.get("title") or "").strip()
                 if title:
                     prior_turns.append(evo.TopicTurn(segment_id="__title__", text=title, timestamp_seconds=0.0))
+                    shortlist_texts.append(title)
                 for pseg in final_segs[:-1][-8:]:
+                    p_txt = str(pseg.get("text") or "")
                     ts_sec = float(pseg.get("audio_end_ms") or pseg.get("audio_start_ms") or 0) / 1000.0
                     prior_turns.append(evo.TopicTurn(
                         segment_id=str(pseg.get("segment_id") or pseg.get("id") or ""),
-                        text=str(pseg.get("text") or ""),
+                        text=p_txt,
                         timestamp_seconds=ts_sec,
                         speaker=pseg.get("speaker"),
                     ))
+                    shortlist_texts.append(p_txt)
+
+            shortlisted_targets = self._shortlist_lookup_targets(bundle["shortlist_all"], shortlist_texts, evo)
+            if not shortlisted_targets:
+                return {
+                    "authorized_local": auth_local,
+                    "authorized_model": auth_model,
+                    "auth_epoch": config.get("epoch", ""),
+                    "initiative_id": None,
+                    "candidates": [],
+                }
+
             cur_ts_sec = float(latest.get("audio_end_ms") or latest.get("audio_start_ms") or 0) / 1000.0
             selection = evo.select_candidates(
                 str(latest.get("text") or ""),
-                targets,
+                shortlisted_targets,
                 project_id=project,
                 prior_turns=prior_turns,
                 current_timestamp_seconds=cur_ts_sec if cur_ts_sec > 0 else None,
@@ -9816,6 +10630,28 @@ class BusinessMemory:
 
             active_rems = self._active_meeting_reminders_in(db, project, meeting_id)
             active_dedup_keys = {r.get("dedup_key") for r in active_rems}
+            latest_text = str(latest.get("text") or "")
+            u_fold = folded(latest_text)
+
+            # Pre-check if any active sub-scope exception (`is_exception=True`) explicitly applies to this utterance;
+            # if so, shadow the general base rule for `(issue_id, aspect_key)` during the exemption window!
+            shadowed_general_issues = set()
+            for hit in selection.matched:
+                if hit.initiative_level != "exact":
+                    continue
+                meta = target_meta.get(hit.target.target_version_id)
+                if not meta:
+                    continue
+                f_obj = meta.get("fact")
+                slot = meta["slot"]
+                if (
+                    meta["resolved"].get("status") == "active"
+                    and f_obj
+                    and f_obj.get("is_exception")
+                    and slot[2]
+                    and self._is_subscope_exception_applicable(latest_text, f_obj, slot[2])
+                ):
+                    shadowed_general_issues.add((slot[0], slot[1]))
 
             candidates = []
             seen_slots = set()
@@ -9829,18 +10665,95 @@ class BusinessMemory:
                 slot = meta["slot"]
                 if slot in seen_slots or slot in src_invalid_map:
                     continue
-                resolved = meta["resolved"]
-                active = resolved.get("active")
-                if resolved.get("status") != "active" or not active:
+                f_obj = meta.get("fact")
+                if f_obj and f_obj.get("is_exception") and slot[2]:
+                    if not self._is_subscope_exception_applicable(latest_text, f_obj, slot[2]):
+                        continue
+                elif slot[2] == "" and (slot[0], slot[1]) in shadowed_general_issues:
                     continue
-                alert_kind = self._classify_utterance_alert(latest.get("text", ""), meta)
-                if hit.level != "exact" and alert_kind is None:
+
+                resolved = meta["resolved"]
+                r_status = resolved.get("status")
+                # M28 / M04 / M25: Non-active disputed/suspended/incomplete slots intercept the utterance for this slot
+                # and stay strictly silent (preventing cross-slot false alarms on sibling issues!).
+                if r_status in {"conflict", "suspended", "incomplete_evidence_suspended", "history_only", "proposed_only", "empty"}:
+                    seen_slots.add(slot)
+                    continue
+
+                if r_status == "revoked":
+                    rev_fact = resolved.get("revoking_fact") or f_obj
+                    if not rev_fact:
+                        seen_slots.add(slot)
+                        continue
+                    has_exec_push = any(
+                        tok in u_fold
+                        for tok in ("打过去", "打款", "下单", "付款", "采购", "发招标", "签字", "放行", "上线", "排期", "执行", "推进")
+                    )
+                    if not has_exec_push:
+                        seen_slots.add(slot)
+                        continue
+                    seen_slots.add(slot)
+                    source_refs = self._serialize_fact_source_refs_in(db, project, rev_fact, generation="v11")
+                    if not source_refs:
+                        continue
+                    rev_ver = int(rev_fact.get("version") or 1)
+                    eff_alert = "decision_reversal"
+                    dedup_key = f"{meeting_id}:{slot[0]}:{slot[1]}:{rev_ver}:{eff_alert}"
+                    suppressed = (
+                        dedup_key in active_dedup_keys
+                        or self._is_reminder_ignored_in(
+                            db, project, meeting_id, slot[0], slot[1], rev_ver, eff_alert,
+                        )
+                    )
+                    minimal_fact = {
+                        "version_id": rev_fact["id"],
+                        "version": rev_ver,
+                        "generation": "v11",
+                        "subject": hit.target.subject,
+                        "aspect_key": slot[1],
+                        "scope": hit.target.scope,
+                        "value": rev_fact.get("value") or "已作废",
+                        "numeric_value": None,
+                        "unit": hit.target.unit,
+                        "qualifiers": [],
+                        "effective_on": self._date_prefix(rev_fact.get("effective_from") or rev_fact.get("occurred_at"), ""),
+                    }
+                    candidates.append({
+                        "issue_id": slot[0],
+                        "aspect_key": slot[1],
+                        "scope": hit.target.scope,
+                        "initiative_id": hit.target.initiative_id,
+                        "initiative_name": hit.target.initiative_name,
+                        "match_level": "exact",
+                        "active_id": rev_fact["id"],
+                        "active_version": rev_ver,
+                        "resolved_state": "revoked",
+                        "alert_kind": eff_alert,
+                        "has_local_diff_signal": True,
+                        "conflict_detected": True,
+                        "require_model_refinement": bool(auth_model),
+                        "minimal_facts": [minimal_fact],
+                        "source_refs": source_refs,
+                        "already_suppressed": suppressed,
+                    })
+                    continue
+
+                active = resolved.get("active")
+                if r_status != "active" or not active:
+                    continue
+                alert_kind = self._classify_utterance_alert(latest_text, meta)
+                if alert_kind is None and self._is_utterance_explicitly_consistent(latest_text, meta):
+                    seen_slots.add(slot)
+                    continue
+                # Unique single-issue exact initiative match with clear local diff can proceed even when aspect synonyms didn't hit
+                single_slot_for_init = sum(1 for h in selection.matched if h.target.initiative_id == selection.initiative_id) == 1
+                if hit.level != "exact" and not (single_slot_for_init and alert_kind is not None):
                     continue
                 if alert_kind is None and not auth_model:
                     continue
                 seen_slots.add(slot)
                 eff_alert = alert_kind or "candidate_check"
-                source_obj = meta.get("fact") or meta.get("antecedent")
+                source_obj = f_obj or meta.get("antecedent")
                 source_refs = self._serialize_fact_source_refs_in(
                     db, project, source_obj, generation=meta["generation"],
                 )
@@ -9852,6 +10765,11 @@ class BusinessMemory:
                     or self._is_reminder_ignored_in(
                         db, project, meeting_id, slot[0], slot[1], active["version"], eff_alert,
                     )
+                )
+                local_unambiguous_push = bool(
+                    alert_kind == "numeric_diff"
+                    and hit.target.numeric_value is not None
+                    and any(tok in u_fold for tok in ("排期", "准备", "部署", "下单", "采购", "走流程", "发版", "执行", "推进", "就按", "直接按"))
                 )
                 minimal_fact = {
                     "version_id": active["id"],
@@ -9873,11 +10791,16 @@ class BusinessMemory:
                     "issue_id": slot[0],
                     "aspect_key": slot[1],
                     "scope": hit.target.scope,
+                    "initiative_id": hit.target.initiative_id,
+                    "initiative_name": hit.target.initiative_name,
+                    "match_level": "exact",
                     "active_id": active["id"],
                     "active_version": active["version"],
                     "resolved_state": resolved["status"],
                     "alert_kind": eff_alert,
                     "has_local_diff_signal": alert_kind is not None,
+                    "conflict_detected": alert_kind is not None,
+                    "require_model_refinement": bool(auth_model and not local_unambiguous_push),
                     "minimal_facts": [minimal_fact],
                     "source_refs": source_refs,
                     "already_suppressed": suppressed,
@@ -9962,10 +10885,26 @@ class BusinessMemory:
             if (issue_id, aspect_key, scope_slot) in src_invalid_map:
                 return {"published": False, "reason": "source_invalidated"}
 
-            resolved = self._resolve_issue_state_in(db, project, issue_id, aspect_key, scope)
+            base_as_of = self._date_prefix(
+                meeting.get("occurred_at") if meeting.get("time_trusted") else None, _today(),
+            )
+            trig_text = (cur_seg or {}).get("text", "") if trig_sid else ""
+            meeting_as_of = self._resolve_utterance_target_date(trig_text, base_as_of)
+            resolved = self._resolve_issue_state_in(
+                db, project, issue_id, aspect_key, scope, effective_at=meeting_as_of,
+            )
+            r_status = resolved.get("status")
             active = resolved.get("active")
-            if resolved.get("status") != "active" or not active:
-                return {"published": False, "reason": f"issue_not_active:{resolved.get('status')}"}
+            if r_status == "revoked" and resolved.get("revoking_fact"):
+                rev_f = resolved["revoking_fact"]
+                active = {
+                    "id": rev_f["id"],
+                    "version": int(rev_f.get("version") or 1),
+                    "generation": "v11",
+                    "text": "该事项此前已确认作废",
+                }
+            elif r_status != "active" or not active:
+                return {"published": False, "reason": f"issue_not_active:{r_status}"}
 
             expected_active_id = reminder_payload.get("active_id")
             expected_ver = reminder_payload.get("active_version")
@@ -10020,10 +10959,14 @@ class BusinessMemory:
                     self.store._put(db, _CONTROL, row_id, ex)
 
             reminder_id = str(reminder_payload.get("id") or f"rem-{uuid4().hex[:12]}")
-            title = str(reminder_payload.get("title") or "与上次定案不同").strip()
+            title = str(reminder_payload.get("title") or ("该事项已作废" if r_status == "revoked" else "与上次定案不同")).strip()
             body = str(
                 reminder_payload.get("body")
-                or f"上次定案：{active['text']} 这次要调整吗？"
+                or (
+                    "此前记录显示该事项已撤销作废，请核实是否重新立项。"
+                    if r_status == "revoked"
+                    else f"上次定案：{active['text']} 这次要调整吗？"
+                )
             ).strip()
             reminder_doc = {
                 "id": reminder_id,
@@ -10033,6 +10976,8 @@ class BusinessMemory:
                 "issue_id": issue_id,
                 "aspect_key": aspect_key,
                 "scope": scope,
+                "resolved_state": r_status,
+                "effective_as_of": meeting_as_of,
                 "active_id": active["id"],
                 "active_version": active["version"],
                 "active_generation": active["generation"],
@@ -10203,33 +11148,45 @@ class BusinessMemory:
 
         evo = self._load_evolution_module()
         rid = config.get("recipient_id", "")
-        targets, target_meta = self._build_project_lookup_targets_in(db, project, config, recipient_id=rid)
-        src_invalid_map = self._source_invalidated_map_in(db, project)
-        neg_bindings = self._load_negative_bindings_in(db, project, evo=evo)
+        meeting_as_of = self._date_prefix(
+            meeting.get("occurred_at") if meeting.get("time_trusted") else None, _today(),
+        )
+        bundle = self._build_project_lookup_targets_in(
+            db, project, config, recipient_id=rid, as_of=meeting_as_of, return_bundle=True,
+        )
+        targets = bundle["active_targets"]
+        target_meta = bundle["target_meta"]
+        src_invalid_map = bundle["src_invalid_map"]
+        neg_bindings = bundle["neg_bindings"]
         ordered_segs = self._ordered_segments(db, mid)
 
         # Determine exact single initiative for this meeting (silent for generic titles like "周会" until speech confirms).
         matched_init_id = None
         matched_init_name = None
         if evo is not None and hasattr(evo, "select_candidates"):
-            probe_targets = list(targets)
-            # Also include source-invalidated issues so we can inform the owner if the only decisive source was deleted!
-            for row_issue in self._project_rows(db, _ISSUE, project):
-                iid = row_issue.get("issue_id", "")
-                init_id = row_issue.get("initiative_id") or ""
-                init_name = row_issue.get("initiative") or row_issue.get("subject") or ""
-                if init_id and init_name and not any(t.initiative_id == init_id for t in probe_targets):
-                    probe_targets.append(evo.LookupTarget(
-                        target_id=iid or init_id,
-                        project_id=project,
-                        initiative_id=init_id,
-                        initiative_name=init_name,
-                        issue_id=iid,
-                        subject=row_issue.get("subject") or init_name,
-                    ))
+            title_str = str(meeting.get("title") or "")
+            shortlisted_title = self._shortlist_lookup_targets(bundle["shortlist_active"], [title_str], evo)
+            probe_targets = list(shortlisted_title)
+            if not probe_targets:
+                # Only scan _ISSUE fallback when title matches an invalidated issue with 0 active targets
+                present_iids = set(bundle["shortlist_active"]["by_init"].keys())
+                for row_issue in self._project_rows(db, _ISSUE, project):
+                    iid = row_issue.get("issue_id", "")
+                    init_id = row_issue.get("initiative_id") or ""
+                    init_name = row_issue.get("initiative") or row_issue.get("subject") or ""
+                    if init_id and init_name and init_id not in present_iids and _has(init_name[:2], title_str):
+                        probe_targets.append(evo.LookupTarget(
+                            target_id=iid or init_id,
+                            project_id=project,
+                            initiative_id=init_id,
+                            initiative_name=init_name,
+                            issue_id=iid,
+                            subject=row_issue.get("subject") or init_name,
+                        ))
+                        present_iids.add(init_id)
             if probe_targets:
                 title_sel = evo.select_candidates(
-                    str(meeting.get("title") or ""),
+                    title_str,
                     probe_targets,
                     project_id=project,
                     recipient_id=rid,
@@ -10241,32 +11198,38 @@ class BusinessMemory:
                     and not title_sel.mixed_initiatives
                 ):
                     matched_init_id = title_sel.initiative_id
-                elif ordered_segs:
-                    for idx in range(len(ordered_segs) - 1, max(-1, len(ordered_segs) - 13), -1):
-                        cur_seg = ordered_segs[idx]
-                        prior_turns = [
-                            evo.TopicTurn(
-                                segment_id=str(ps.get("segment_id") or ""),
-                                text=str(ps.get("text") or ""),
-                                timestamp_seconds=float(ps.get("audio_end_ms") or 0) / 1000.0,
-                            )
-                            for ps in ordered_segs[max(0, idx - 4):idx]
-                        ] if hasattr(evo, "TopicTurn") else ()
-                        seg_sel = evo.select_candidates(
-                            str(cur_seg.get("text") or ""),
-                            probe_targets,
-                            project_id=project,
-                            prior_turns=prior_turns,
-                            recipient_id=rid,
-                            negative_bindings=neg_bindings,
+            if not matched_init_id and ordered_segs:
+                for idx in range(len(ordered_segs) - 1, max(-1, len(ordered_segs) - 13), -1):
+                    cur_seg = ordered_segs[idx]
+                    seg_texts = [str(cur_seg.get("text") or "")] + [
+                        str(ps.get("text") or "") for ps in ordered_segs[max(0, idx - 4):idx]
+                    ]
+                    seg_probe = self._shortlist_lookup_targets(bundle["shortlist_active"], seg_texts, evo)
+                    if not seg_probe:
+                        continue
+                    prior_turns = [
+                        evo.TopicTurn(
+                            segment_id=str(ps.get("segment_id") or ""),
+                            text=str(ps.get("text") or ""),
+                            timestamp_seconds=float(ps.get("audio_end_ms") or 0) / 1000.0,
                         )
-                        if (
-                            seg_sel.initiative_level == "exact"
-                            and seg_sel.initiative_id
-                            and not seg_sel.mixed_initiatives
-                        ):
-                            matched_init_id = seg_sel.initiative_id
-                            break
+                        for ps in ordered_segs[max(0, idx - 4):idx]
+                    ] if hasattr(evo, "TopicTurn") else ()
+                    seg_sel = evo.select_candidates(
+                        str(cur_seg.get("text") or ""),
+                        seg_probe,
+                        project_id=project,
+                        prior_turns=prior_turns,
+                        recipient_id=rid,
+                        negative_bindings=neg_bindings,
+                    )
+                    if (
+                        seg_sel.initiative_level == "exact"
+                        and seg_sel.initiative_id
+                        and not seg_sel.mixed_initiatives
+                    ):
+                        matched_init_id = seg_sel.initiative_id
+                        break
 
         if matched_init_id:
             for t in targets:
@@ -10361,8 +11324,17 @@ class BusinessMemory:
                     db, project, mid, r_issue, r_aspect, rem.get("active_version"), rem.get("alert_kind", ""),
                 ):
                     continue
-                resolved = self._resolve_issue_state_in(db, project, r_issue, r_aspect, r_scope)
+                resolved = self._resolve_issue_state_in(
+                    db, project, r_issue, r_aspect, r_scope, effective_at=rem.get("effective_as_of") or meeting_as_of,
+                )
                 active = resolved.get("active")
+                if resolved.get("status") == "revoked" and resolved.get("revoking_fact"):
+                    rev_f = resolved["revoking_fact"]
+                    active = {
+                        "id": rev_f["id"],
+                        "version": int(rev_f.get("version") or 1),
+                        "generation": "v11",
+                    }
                 if not active or active["id"] != rem.get("active_id") or int(active["version"]) != int(rem.get("active_version", 0)):
                     continue
                 src_doc = (
@@ -11115,6 +12087,7 @@ class BusinessMemory:
                             reason="wrong_link_excluded",
                         )
                 self._bump_bm_epoch(db)
+                self._clear_v31_lookup_cache()
                 return {
                     "applied": True,
                     "action": "wrong_link",
@@ -11190,6 +12163,7 @@ class BusinessMemory:
                     issue_doc["updated_at"] = now
                     self.store._put(db, _ISSUE, _entry_key(project, target_id), issue_doc)
                 self._bump_bm_epoch(db)
+                self._clear_v31_lookup_cache()
                 return {
                     "applied": True,
                     "action": "undo_correction",
@@ -11216,6 +12190,7 @@ class BusinessMemory:
                         self._delete(db, _CONTROL, row_id)
                         removed.append(nb["binding_id"])
                 self._bump_bm_epoch(db)
+                self._clear_v31_lookup_cache()
                 return {"applied": True, "action": "relink", "target_id": target_id, "removed_bindings": removed}
 
             if action == "pin":

@@ -1,0 +1,959 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../lib/api'
+import type {
+  AskTurn,
+  LocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState,
+  MeetingContinuityPayload,
+  MeetingRecord,
+  MeetingSnapshot,
+} from '../lib/types'
+import { TopBar } from '../components/layout/TopBar'
+import { Sidebar } from '../components/layout/Sidebar'
+import { MeetingView } from '../components/meeting/MeetingView'
+import { MinutesWorkspace } from '../components/meeting/MinutesWorkspace'
+import { QuestionsPane } from '../components/meeting/QuestionsPane'
+import { VeraChatView, type VeraChatViewProps } from '../components/views/VeraChatView'
+import {
+  DataFlowCapsule,
+  OriginalDateModal,
+  PreMeetingSummaryCard,
+  SourceQuoteDrawer,
+  resolveEffectiveLocalOnlyState,
+} from '../components/meeting/continuity'
+import { buildMeetingViewProps } from './componentsFixture'
+import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
+
+function makeMeeting(overrides: Partial<MeetingRecord> = {}): MeetingRecord {
+  return {
+    id: 'm-star-7',
+    title: '星桥生产部署同步',
+    state: 'active',
+    data_scope: 'real',
+    input_kind: 'live',
+    created_at: 1_767_000_000,
+    permissions: {
+      model: true,
+      search: false,
+      auto_search: false,
+    },
+    ...overrides,
+  }
+}
+
+describe('V3.1 Production Frontend: DataFlowCapsule, TopBar & Sidebar', () => {
+  it.each([
+    [
+      'blocks premature local_only flash when native cloudStopped is false',
+      {
+        targetMeetingId: 'm-star-7',
+        nativeSwitch: {
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: false,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        } as LocalOnlySwitchNativeState,
+        backendStatus: null,
+        pendingSwitchMeetingId: 'm-star-7',
+      },
+      'stopping_external',
+    ],
+    [
+      'shows local_only only after verified cloudStopped && bufferCleared receipt',
+      {
+        targetMeetingId: 'm-star-7',
+        nativeSwitch: {
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        } as LocalOnlySwitchNativeState,
+        backendStatus: { active: true, state: 'local_only', verified: true } as LocalOnlyStatusResponse,
+        pendingSwitchMeetingId: null,
+      },
+      'local_only',
+    ],
+    [
+      'stays pending_verification if backend reports pending_verification',
+      {
+        targetMeetingId: 'm-star-7',
+        nativeSwitch: {
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        } as LocalOnlySwitchNativeState,
+        backendStatus: { active: true, state: 'pending_verification', verified: false } as LocalOnlyStatusResponse,
+        pendingSwitchMeetingId: null,
+      },
+      'pending_verification',
+    ],
+    [
+      'stays stopping_external while pendingSwitchMeetingId awaits receipt',
+      {
+        targetMeetingId: 'm-star-7',
+        nativeSwitch: null,
+        backendStatus: { active: true, state: 'stopping_external', verified: false } as LocalOnlyStatusResponse,
+        pendingSwitchMeetingId: 'm-star-7',
+      },
+      'stopping_external',
+    ],
+  ] as const)('resolveEffectiveLocalOnlyState: %s', (_label, input, expected) => {
+    expect(resolveEffectiveLocalOnlyState(input)).toBe(expected)
+  })
+
+  it('binds TopBar emergency stop to active recording meeting while browsing historical meeting, and supports channel-separated restore', async () => {
+    const liveStar = makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' })
+    const histQingshan = makeMeeting({ id: 'm-qingshan-1', title: '青杉样机验收评审', state: 'ended' })
+    const onSwitch = vi.fn()
+    const onReverify = vi.fn()
+    const onResume = vi.fn().mockResolvedValue(undefined)
+
+    const view = render(
+      <TopBar
+        route="meeting"
+        meeting={histQingshan}
+        effectiveTheme="light"
+        themePreference="light"
+        layout="a"
+        nativeState={{ captureState: 'listening', meetingId: 'm-star-7' }}
+        searchQuery=""
+        searchInputRef={{ current: null }}
+        meetingSearchResult={null}
+        meetingSearchLoading={false}
+        meetingSearchOpen={false}
+        onSearchChange={vi.fn()}
+        onSearchOpenChange={vi.fn()}
+        onSelectSearchSegment={vi.fn()}
+        onSelectSearchQuestion={vi.fn()}
+        onOpenFullMeetingSearch={vi.fn()}
+        onBackToMeetings={vi.fn()}
+        onLayoutChange={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onOpenUpdateSettings={vi.fn()}
+        onSelectAudioSource={vi.fn()}
+        flowTargetMeeting={liveStar}
+        isControllingBackgroundRecording
+        modelRecipientName="DeepSeek"
+        modelRecipientUrl="https://api.deepseek.com"
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    // Clicking '切到仅本机' while viewing 青杉 stops the active recording 星桥!
+    fireEvent.click(screen.getByRole('button', { name: '切到仅本机' }))
+    expect(onSwitch).toHaveBeenCalledWith(liveStar)
+
+    // Pending verification exposes ONE single '重新核实' control
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording
+        effectiveTheme="dark"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'pending_verification',
+          label: '停止状态待核实',
+          cloudStopped: false,
+          bufferCleared: false,
+          fallbackProvider: null,
+          reason: 'timeout',
+        }}
+        backendStatus={{ active: true, state: 'pending_verification', verified: false }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+    const reverifyButtons = screen.getAllByRole('button', { name: '重新核实' })
+    expect(reverifyButtons).toHaveLength(1)
+    fireEvent.click(reverifyButtons[0])
+    expect(onReverify).toHaveBeenCalledWith(liveStar)
+
+    // Verified local_only -> open explicit channel-separated restore modal (cloud audio OFF by default)
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="light"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={{
+          active: true,
+          state: 'local_only',
+          verified: true,
+          restricted_segment_count: 2,
+        }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    expect(screen.queryByTestId('local-only-restore-modal')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+    expect(screen.getByTestId('local-only-restore-modal')).toBeVisible()
+
+    const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes[0].checked).toBe(true) // text model checked by default
+    expect(checkboxes[1].checked).toBe(false) // cloud audio unchecked by default!
+
+    // Restore cloud audio ONLY
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(checkboxes[1])
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
+    })
+    expect(onResume).toHaveBeenCalledWith(liveStar, {
+      resumeTextModel: false,
+      resumeCloudAudio: true,
+    })
+    expect(screen.queryByTestId('local-only-restore-modal')).toBeNull()
+  })
+
+  it('masks Sidebar live and recent meeting titles under displayShared without mutating meeting data', () => {
+    const meetings = [
+      makeMeeting({ id: 'm-live', title: '星桥机密架构对齐', state: 'active' }),
+      makeMeeting({ id: 'm-old', title: '青杉样机验收评审', state: 'ended' }),
+    ]
+    render(
+      <Sidebar
+        collapsed={false}
+        onToggleCollapsed={vi.fn()}
+        route="meetings"
+        activeMeetingId=""
+        isOwner
+        appVersion="0.3.1"
+        meetings={meetings}
+        recentIds={['m-old']}
+        nativeState={{ captureState: 'listening', meetingId: 'm-live' }}
+        serverOffsetMs={0}
+        onNavigate={vi.fn()}
+        onOpenNewMeeting={vi.fn()}
+        onOpenImportAudio={vi.fn()}
+        displayShared
+      />,
+    )
+    expect(screen.queryByText(/星桥机密架构对齐/)).toBeNull()
+    expect(screen.queryByText(/青杉样机验收评审/)).toBeNull()
+    expect(screen.getByText('当前进行中的会议')).toBeVisible()
+    expect(screen.getByText('最近会议 1')).toBeVisible()
+    expect(meetings[0].title).toBe('星桥机密架构对齐')
+    expect(meetings[1].title).toBe('青杉样机验收评审')
+  })
+})
+
+describe('V3.1 Production Frontend: Meeting Continuity, Reminders, Undo, Original Date & R4-M3', () => {
+  it('renders <=3-line PreMeetingSummaryCard, stays silent on generic meetings, hides in shared mode, and opens non-blocking SourceQuoteDrawer', () => {
+    const onInspect = vi.fn()
+    const continuity: MeetingContinuityPayload = {
+      meeting_id: 'm-star-7',
+      consent_mode: 'enabled',
+      initiative_id: 'init-star',
+      initiative: '星桥',
+      pre_meeting_summary: {
+        status: 'active',
+        lines: [
+          '生产环境定为三台，要求保留扩容位。',
+          '进度：已到货待安排部署（尚未确认最终闭环）',
+          '第三行额外内容',
+          '第四行不应显示',
+        ],
+        source_refs: [
+          {
+            meeting_id: 'm-star-prev',
+            meeting_title: '星桥生产配置定案会',
+            meeting_date: '2026-11-25',
+            segment_id: 'seg-e5',
+            quote: '因为上次压测没过，生产环境最终改为三台，留扩容位。',
+          },
+        ],
+      },
+    }
+
+    const view = render(
+      <PreMeetingSummaryCard
+        continuity={continuity}
+        onInspectQuotes={onInspect}
+      />,
+    )
+    expect(screen.getByTestId('pre-meeting-summary-card')).toBeVisible()
+    expect(screen.getByText(/生产环境定为三台/)).toBeVisible()
+    expect(screen.queryByText('第四行不应显示')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '看当时原话' }))
+    expect(onInspect).toHaveBeenCalledTimes(1)
+
+    // Generic meeting without pre_meeting_summary stays completely silent
+    view.rerender(
+      <PreMeetingSummaryCard
+        continuity={{ meeting_id: 'm-weekly', consent_mode: 'enabled', pre_meeting_summary: null }}
+        onInspectQuotes={onInspect}
+      />,
+    )
+    expect(screen.queryByTestId('pre-meeting-summary-card')).toBeNull()
+
+    // Shared mode hides private summary and offers exit button
+    const onExit = vi.fn()
+    view.rerender(
+      <PreMeetingSummaryCard
+        continuity={continuity}
+        displayShared
+        onExitDisplayShared={onExit}
+        onInspectQuotes={onInspect}
+      />,
+    )
+    expect(screen.getByTestId('pre-meeting-shared-hidden')).toBeVisible()
+    expect(screen.queryByText(/生产环境定为三台/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '切回私人视图' }))
+    expect(onExit).toHaveBeenCalledOnce()
+  })
+
+  it('unmounts SourceQuoteDrawer on close / Esc / displayShared and restores focus', () => {
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    try {
+      const onClose = vi.fn()
+      const view = render(
+        <SourceQuoteDrawer
+          open
+          title="星桥 · 当时原话"
+          quotes={[
+            {
+              meeting_id: 'm-star-prev',
+              meeting_title: '星桥生产配置定案会',
+              meeting_date: '2026-11-25',
+              segment_id: 'seg-e5',
+              quote: '生产环境最终改为三台。',
+            },
+          ]}
+          isRecordingLive
+          returnFocusTo={trigger}
+          onClose={onClose}
+        />,
+      )
+      expect(screen.getByTestId('source-quote-drawer')).toBeVisible()
+      expect(screen.getByText(/查看原话不中断录音/)).toBeVisible()
+      fireEvent.keyDown(window, { key: 'Escape' })
+      expect(onClose).toHaveBeenCalledOnce()
+
+      view.rerender(
+        <SourceQuoteDrawer
+          open={false}
+          title="星桥 · 当时原话"
+          quotes={[]}
+          returnFocusTo={trigger}
+          onClose={onClose}
+        />,
+      )
+      expect(screen.queryByTestId('source-quote-drawer')).toBeNull()
+      expect(document.activeElement).toBe(trigger)
+    } finally {
+      trigger.remove()
+    }
+  })
+
+  it('caps in-meeting reminders at 1, handles wrong_link -> 5s undo -> 409 conflict & timeout relink with fake timers', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+        if (url === '/live/v2/business-memory/corrections' && opts?.body?.action === 'wrong_link') {
+          return { applied: true, undo_token: 'tok-undo-1', undo_window_seconds: 5 }
+        }
+        if (url === '/live/v2/business-memory/corrections' && opts?.body?.action === 'undo_correction') {
+          throw new ApiError('记录已变化，暂时无法恢复', 409)
+        }
+        return { applied: true }
+      }) as unknown as LocalApi
+
+      const continuity: MeetingContinuityPayload = {
+        meeting_id: 'm-star-7',
+        consent_mode: 'enabled',
+        active_reminders: [
+          {
+            id: 'rem-1',
+            issue_id: 'issue-star',
+            aspect_key: 'server_count',
+            scope: '生产环境',
+            active_version: 2,
+            headline: '数量和上次定案不同',
+            body: '11 月 25 日定为三台，本次提到两台。',
+            source_refs: [{ meeting_id: 'm-star-prev', segment_id: 'seg-e5', quote: '改为三台' }],
+          },
+          {
+            id: 'rem-2',
+            issue_id: 'issue-second',
+            headline: '第二条不应同时展示',
+            body: '超限提醒',
+          },
+        ],
+      }
+
+      const onInspect = vi.fn()
+      render(
+        <QuestionsPane
+          questions={[]}
+          meetingId="m-star-7"
+          selectedQuestionId={null}
+          filter="all"
+          isEnded={false}
+          isOwner
+          effectiveTheme="light"
+          onFilterChange={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          localApi={api}
+          continuity={continuity}
+          onInspectContinuityQuotes={onInspect}
+        />,
+      )
+
+      // Strict max-1 reminder on screen!
+      expect(screen.getAllByTestId('in-meeting-reminder-card')).toHaveLength(1)
+      expect(screen.getByText('数量和上次定案不同')).toBeVisible()
+      expect(screen.queryByText('第二条不应同时展示')).toBeNull()
+
+      // Trigger '记错了' -> 5s undo countdown bar appears
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '记错了' }))
+      })
+      expect(screen.getByTestId('reminder-undo-bar')).toBeVisible()
+      expect(screen.getByText(/5 秒后生效/)).toBeVisible()
+
+      // Advance 2 seconds -> local countdown updates cleanly to 3s
+      act(() => {
+        vi.advanceTimersByTime(2000)
+      })
+      expect(screen.getByText(/3 秒后生效/)).toBeVisible()
+
+      // Click '撤销' -> server returns 409 -> honest refusal error shown!
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '撤销' }))
+      })
+      expect(screen.getByTestId('reminder-feedback-error')).toHaveTextContent('记录已变化，暂时无法恢复')
+      expect(screen.queryByTestId('reminder-undo-bar')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('transitions expired 5s wrong_link undo to relink entry in source details', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn(async (_url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (opts?.body?.action === 'wrong_link') {
+          return { applied: true, undo_token: 'tok-expire', undo_window_seconds: 5 }
+        }
+        return { applied: true }
+      }) as unknown as LocalApi
+
+      const onInspect = vi.fn()
+      render(
+        <QuestionsPane
+          questions={[]}
+          meetingId="m-star-7"
+          selectedQuestionId={null}
+          filter="all"
+          isEnded={false}
+          isOwner
+          effectiveTheme="light"
+          onFilterChange={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          localApi={api}
+          continuity={{
+            meeting_id: 'm-star-7',
+            active_reminders: [
+              {
+                id: 'rem-exp',
+                issue_id: 'issue-star',
+                headline: '数量和上次定案不同',
+                body: '11 月 25 日定为三台。',
+                source_refs: [{ meeting_id: 'm-star-prev', segment_id: 'seg-e5', quote: '三台' }],
+              },
+            ],
+          }}
+          onInspectContinuityQuotes={onInspect}
+        />,
+      )
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '记错了' }))
+      })
+      act(() => {
+        vi.advanceTimersByTime(5000)
+      })
+      expect(screen.getByTestId('reminder-excluded-bar')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: '在来源详情中重新指定关系' }))
+      expect(onInspect).toHaveBeenCalledTimes(1)
+      const relink = onInspect.mock.calls[0][0].relinkAction
+      expect(relink).toBeTruthy()
+      await act(async () => {
+        relink.onRelink()
+      })
+      expect(api).toHaveBeenLastCalledWith(
+        '/live/v2/business-memory/corrections',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.objectContaining({ action: 'relink', target_id: 'issue-star', meeting_id: 'm-star-7' }),
+        }),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps 5s undo countdown monotonically expiring under 1s parent poll rerenders with zero React console.error and never resurrects expired token', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const api = vi.fn(async (_url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (opts?.body?.action === 'wrong_link') {
+          return { applied: true, undo_token: 'tok-poll-safe', undo_window_seconds: 5 }
+        }
+        return { applied: true }
+      }) as unknown as LocalApi
+
+      const makeProps = (pendingUndoToken?: string) => ({
+        questions: [],
+        meetingId: 'm-star-7',
+        selectedQuestionId: null,
+        filter: 'all' as const,
+        isEnded: false,
+        isOwner: true,
+        effectiveTheme: 'light' as const,
+        onFilterChange: vi.fn(),
+        onSelectQuestion: vi.fn(),
+        localApi: api,
+        continuity: {
+          meeting_id: 'm-star-7',
+          active_reminders: [
+            {
+              id: 'rem-poll',
+              issue_id: 'issue-star',
+              headline: '数量和上次定案不同',
+              body: '11 月 25 日定为三台。',
+              source_refs: [{ meeting_id: 'm-star-prev', segment_id: 'seg-e5', quote: '三台' }],
+            },
+          ],
+          pending_undo: pendingUndoToken
+            ? { undo_token: pendingUndoToken, remaining_seconds: 4, target_id: 'issue-star', issue_id: 'issue-star' }
+            : null,
+        },
+        onInspectContinuityQuotes: vi.fn(),
+      })
+
+      const view = render(<QuestionsPane {...makeProps()} />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '记错了' }))
+      })
+      expect(screen.getByText(/5 秒后生效/)).toBeVisible()
+
+      // Simulate 1-second snapshot polling rerenders (brand new continuity object & callback each tick!)
+      for (let sec = 4; sec >= 1; sec--) {
+        act(() => {
+          vi.advanceTimersByTime(1000)
+        })
+        view.rerender(<QuestionsPane {...makeProps('tok-poll-safe')} />)
+        expect(screen.getByText(new RegExp(`${sec} 秒后生效`))).toBeVisible()
+      }
+
+      // Final 5th second expires cleanly!
+      act(() => {
+        vi.advanceTimersByTime(1000)
+      })
+      expect(screen.queryByTestId('reminder-undo-bar')).toBeNull()
+      expect(screen.getByTestId('reminder-excluded-bar')).toBeVisible()
+
+      // Subsequent poll still carrying stale undo_token MUST NOT resurrect the expired undo bar!
+      view.rerender(<QuestionsPane {...makeProps('tok-poll-safe')} />)
+      expect(screen.queryByTestId('reminder-undo-bar')).toBeNull()
+      expect(screen.getByTestId('reminder-excluded-bar')).toBeVisible()
+
+      // Zero React render-phase setState or console.error warnings!
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('submits OriginalDateModal cleanly without fabricating today when left empty (M44/M55)', async () => {
+    const api = vi.fn().mockResolvedValue({ meeting: {}, continuity: {} }) as unknown as LocalApi
+    const onUpdated = vi.fn()
+    const onClose = vi.fn()
+
+    const view = render(
+      <OriginalDateModal
+        open
+        api={api}
+        meetingId="m-import-1"
+        meetingTitle="青杉旧沟通录音"
+        initialOccurredAt={null}
+        onUpdated={onUpdated}
+        onClose={onClose}
+      />,
+    )
+    // Saving blank keeps unknown / time_trusted=false
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存并重算' }))
+    })
+    expect(api).toHaveBeenCalledWith('/live/v2/meetings/m-import-1/original-date', {
+      method: 'POST',
+      body: {
+        occurred_at: null,
+        time_source: 'unknown',
+        time_trusted: false,
+        time_precision: 'unknown',
+      },
+    })
+
+    // Saving explicit date sets user_confirmed / time_trusted=true
+    view.rerender(
+      <OriginalDateModal
+        open
+        api={api}
+        meetingId="m-import-1"
+        meetingTitle="青杉旧沟通录音"
+        initialOccurredAt={null}
+        onUpdated={onUpdated}
+        onClose={onClose}
+      />,
+    )
+    fireEvent.change(screen.getByLabelText(/原始会议日期/), { target: { value: '2026-11-10' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存并重算' }))
+    })
+    expect(api).toHaveBeenLastCalledWith('/live/v2/meetings/m-import-1/original-date', {
+      method: 'POST',
+      body: {
+        occurred_at: '2026-11-10',
+        time_source: 'user_confirmed',
+        time_trusted: true,
+        time_precision: 'day',
+      },
+    })
+  })
+
+  it('R4-M3: shows consistent live-recording guide on summary tab while meeting is active instead of ended contradiction', () => {
+    const snapshot: MeetingSnapshot = {
+      meeting: makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' }),
+      capabilities: { model_enabled: true, minutes_v2: true },
+      segments: [],
+      questions: [],
+      documents: [],
+    }
+    const props = buildMeetingViewProps(
+      snapshot,
+      { captureState: 'listening', meetingId: 'm-star-7' },
+      { meetingTab: 'summary', localApi: vi.fn() as unknown as LocalApi },
+    )
+    render(<MeetingView {...props} />)
+    expect(screen.getByTestId('minutes-live-in-progress')).toBeVisible()
+    expect(screen.getByText(/本场收音中 · 结束会议后生成正式纪要/)).toBeVisible()
+    expect(screen.queryByText('已结束')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '结束本场会议并生成纪要' }))
+    expect(props.onOpenEndMeetingDialog).toHaveBeenCalledOnce()
+  })
+})
+
+describe('V3.1 Production Frontend: Minutes Private Continuity Delta & Sync-Memory Correction', () => {
+  it('renders owner-only PrivateContinuityDelta outside minutes draft, prioritizes source_invalidated badge, and previews dry_run sync on edit save', async () => {
+    const api = vi.fn(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (url.includes('/minutes?section=focus')) {
+        return {
+          enabled: true,
+          meeting_id: 'm-star-7',
+          revision: 1,
+          total: 0,
+          items: [],
+          draft: {
+            markdown: '# 核心结论\n- 星桥生产环境本次正式改回两台部署。',
+            revision: 1,
+            manual: false,
+            stale: false,
+          },
+        }
+      }
+      if (url.includes('/continuity')) {
+        return {
+          meeting_id: 'm-star-7',
+          consent_mode: 'enabled',
+          private_delta: [
+            {
+              issue_id: 'issue-star',
+              subject: '星桥 · 生产环境服务器',
+              status: 'source_invalidated',
+              source_invalidated: true,
+              badge: '现行有效',
+              previous: '原定案依据来源已删除',
+              current: '讨论过调回两台',
+              unconfirmed: '原定案来源已删除',
+            },
+            {
+              issue_id: 'issue-backfill',
+              subject: '星桥 · 初始估算',
+              status: 'backfill',
+              is_backfill: true,
+              previous: '11 月 1 日初估两台',
+              current: '归档为历史轨迹',
+              unconfirmed: '按原发生日期排序',
+            },
+          ],
+        }
+      }
+      if (url.endsWith('/minutes/draft') && opts?.method === 'PUT') {
+        return { revision: 2, file_state: 'saved' }
+      }
+      if (url.endsWith('/minutes/sync-memory-correction')) {
+        if (opts?.body?.dry_run === true) {
+          return {
+            substantive_change: true,
+            synced: false,
+            diff: {
+              issue_id: 'issue-star',
+              subject: '星桥 · 生产环境服务器',
+              scope: '生产环境',
+              previous_value: '三台，保留扩容位',
+              proposed_value: '星桥生产环境改为五台部署',
+            },
+          }
+        }
+        return { substantive_change: true, synced: true, fact_id: 'fact-new' }
+      }
+      return {}
+    }) as unknown as LocalApi
+
+    render(
+      <MinutesWorkspace
+        api={api}
+        meetingId="m-star-7"
+        native={false}
+        onLocate={vi.fn()}
+        isEnded
+        isOwner
+        localOnlyActive
+      />,
+    )
+
+    // Private delta renders cleanly with strict source_invalidated priority & backfill badge!
+    const deltaBox = await screen.findByTestId('minutes-private-continuity-delta')
+    expect(deltaBox).toBeVisible()
+    expect(deltaBox).toHaveTextContent('依据失效 · 当前无法确认')
+    expect(deltaBox).not.toHaveTextContent('现行有效')
+    expect(deltaBox).toHaveTextContent('补录')
+    expect(screen.getByTestId('minutes-local-only-notice')).toBeVisible()
+
+    // Edit & save minutes -> triggers dry_run: true -> displays banner -> confirm posts dry_run: false
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    fireEvent.change(screen.getByLabelText('编辑纪要正文'), {
+      target: { value: '# 核心结论\n- 星桥生产环境改为五台部署。' },
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    })
+    const syncBanner = await screen.findByTestId('minutes-sync-memory-banner')
+    expect(syncBanner).toHaveTextContent('星桥 · 生产环境服务器')
+    expect(syncBanner).toHaveTextContent('五台部署')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '同时更正这项记忆' }))
+    })
+    await waitFor(() => expect(screen.queryByTestId('minutes-sync-memory-banner')).toBeNull())
+    expect(api).toHaveBeenCalledWith(
+      '/live/v2/meetings/m-star-7/minutes/sync-memory-correction',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.objectContaining({ dry_run: false }),
+      }),
+    )
+  })
+})
+
+describe('V3.1 Production Frontend: VeraChatView Dynamic Scope, Structured Evolution, Cross-Project & Turn-Scoped Grants', () => {
+  it('renders dynamic authorization_scope_label, source_invalidated evolution badge, and strictly turn-scoped one-time grants', async () => {
+    const turnA: AskTurn = {
+      turn_id: 'a'.repeat(32),
+      question: '蓝鲸延期的原因是什么？',
+      status: 'local',
+      ask_kind: 'evolution_approval_required',
+      purpose: 'evolution_ask',
+      answer: '蓝鲸二期架构对齐设为每次询问，需单独授权。',
+      pending_grant_meetings: [
+        { meeting_id: 'm-bluewhale', title: '蓝鲸二期架构对齐', purpose: 'evolution_ask', turn_id: 'a'.repeat(32) },
+      ],
+    }
+    const turnB: AskTurn = {
+      turn_id: 'b'.repeat(32),
+      question: '过去几个项目延期，哪些原因反复出现？',
+      status: 'local',
+      ask_kind: 'cross_project_review',
+      purpose: 'cross_project_ask',
+      authorization_scope_label: '已筛选范围（2 个已获准项目）',
+      authorized_initiatives: ['星桥', '青杉', '蓝鲸'],
+      included_initiatives: ['星桥', '青杉'],
+      answer: '在已筛选范围（2 个已获准项目）中，可核实到 1 项反复出现的因素。',
+      recurring_patterns: [
+        {
+          pattern_key: 'test_delay',
+          label: '压测或样机复测未一次通过',
+          independent_case_count: 2,
+          cases: [
+            { initiative: '星桥', summary: '压测未过改三台顺延两周' },
+            { initiative: '青杉', summary: '补测 48 小时温升顺延 5 天' },
+          ],
+        },
+      ],
+      counterexamples: [{ initiative: '蓝鲸', summary: '压测一次通过，上游板卡顺延一周' }],
+      pending_grant_meetings: [
+        { meeting_id: 'm-bluewhale', title: '蓝鲸二期架构对齐', purpose: 'cross_project_ask', turn_id: 'b'.repeat(32) },
+      ],
+    }
+
+    const askCalls: Array<Record<string, unknown>> = []
+    const api = vi.fn(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (url === '/live/v2/ask/sessions') {
+        return { sessions: [{ session_id: 's'.repeat(32), title: '跨项目复盘' }] }
+      }
+      if (url === '/live/v2/ask/models') {
+        return { profiles: [{ id: 'p'.repeat(64), name: 'DeepSeek', version: 'v'.repeat(64) }] }
+      }
+      if (url.startsWith('/live/v2/ask/session/')) {
+        return { session_id: 's'.repeat(32), turns: [turnA, turnB] }
+      }
+      if (url === '/live/v2/ask' && opts?.method === 'POST') {
+        askCalls.push(opts.body ?? {})
+        return { ...turnB, pending_grant_meetings: [] }
+      }
+      return {}
+    }) as unknown as VeraChatViewProps['api']
+
+    const view = render(
+      <VeraChatView
+        api={api}
+        meetings={[makeMeeting()]}
+        initialSessionId={'s'.repeat(32)}
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+      />,
+    )
+
+    // Codex Round-5 Minor: header scope dynamically reflects backend authorization_scope_label!
+    expect(await screen.findByTestId('ask-scope-label')).toHaveTextContent(
+      '范围：已筛选范围（2 个已获准项目）',
+    )
+    expect(screen.getByTestId('vera-v31-crossproject')).toBeVisible()
+    expect(screen.getByText('反例（分项目单列）')).toBeVisible()
+
+    // Click one-time grant strictly inside Turn B -> sends Turn B's exact turn_id & purpose!
+    const grantBoxB = screen.getByTestId(`turn-pending-grants-${turnB.turn_id}`)
+    await act(async () => {
+      fireEvent.click(grantBoxB.querySelector('button')!)
+    })
+    expect(askCalls[0]).toEqual(
+      expect.objectContaining({
+        turn_id: turnB.turn_id,
+        grant_meeting_id: 'm-bluewhale',
+        grant_purpose: 'cross_project_ask',
+      }),
+    )
+
+    // Shared display hides entire conversation view cleanly
+    const onExit = vi.fn()
+    view.rerender(
+      <VeraChatView
+        api={api}
+        meetings={[makeMeeting()]}
+        initialSessionId={'s'.repeat(32)}
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+        displayShared
+        onExitDisplayShared={onExit}
+      />,
+    )
+    expect(screen.getByTestId('vera-chat-shared-hidden')).toBeVisible()
+    expect(screen.queryByTestId('vera-v31-crossproject')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '切回私人视图' }))
+    expect(onExit).toHaveBeenCalledOnce()
+  })
+
+  it('prioritizes 依据失效 · 当前无法确认 over efficacy badges in Ask evolution view and updates dynamic scope when excluded', async () => {
+    const evoTurn: AskTurn = {
+      turn_id: 'e'.repeat(32),
+      question: '星桥之前是不是定过四台？',
+      status: 'local',
+      ask_kind: 'evolution',
+      source_invalidated: true,
+      status_badge: '现行有效',
+      answer: '11 月 20 日曾有人提议四台；后续定案依据失效。',
+      timeline: [
+        {
+          fact_id: 'f-e5',
+          date: '2026-11-25',
+          modality: 'confirmed',
+          status_badge: '现行有效',
+          source_invalidated: true,
+          summary: '三台，保留扩容位',
+          quotes: [],
+        },
+      ],
+    }
+
+    const api = vi.fn(async (url: string) => {
+      if (url === '/live/v2/ask/sessions') return { sessions: [{ session_id: 's'.repeat(32) }] }
+      if (url === '/live/v2/ask/models') return { profiles: [] }
+      if (url.startsWith('/live/v2/ask/session/')) return { session_id: 's'.repeat(32), turns: [evoTurn] }
+      return {}
+    }) as unknown as VeraChatViewProps['api']
+
+    render(
+      <VeraChatView
+        api={api}
+        meetings={[makeMeeting()]}
+        initialSessionId={'s'.repeat(32)}
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+      />,
+    )
+
+    const evoBox = await screen.findByTestId('vera-v31-evolution')
+    expect(evoBox).toHaveTextContent('依据失效 · 当前无法确认')
+    expect(evoBox).not.toHaveTextContent('现行有效')
+    expect(evoBox).not.toHaveTextContent('三台，保留扩容位')
+  })
+})

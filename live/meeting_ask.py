@@ -2625,15 +2625,38 @@ class MeetingAsk:
                 citations_out = []
 
                 for f, refs in allowed_facts:
+                    if f.get("modality") == "proposed":
+                        continue
                     init_name = f.get("initiative") or f.get("subject") or f.get("initiative_id") or ""
                     filtered_inits.add(init_name)
                     used_fids.append(f["id"])
+                    aspect_raw = folded(str(f.get("aspect_key") or "")).strip()
+                    issue_raw = folded(str(f.get("issue_id") or "")).strip()
                     combined = " ".join([f.get("value", ""), f.get("reason", ""), *(r["quote"] for r in refs)])
                     c_fold = folded(combined)
+                    explicit_counter_slot = (
+                        aspect_raw in {"counterexample", "counter_example", "positive_counterexample", "ontime", "on_time", "反例"}
+                        or "counterexample" in aspect_raw
+                        or "反例" in aspect_raw
+                        or issue_raw.endswith(("-ontime", "_ontime", "-counter", "_counter"))
+                    )
+                    ontime_counter_signal = any(
+                        tok in c_fold
+                        for tok in (
+                            "一次通过", "未出现压测问题", "按期上线", "按期交付",
+                            "零延误", "未延期", "未顺延", "如期上线", "如期交付", "准时上线",
+                        )
+                    )
+                    diff_cause_counter_signal = (
+                        ("板卡" in c_fold or "供应链" in c_fold or "上游" in c_fold)
+                        and "压测未过" not in c_fold
+                        and "温升" not in c_fold
+                        and "复测" not in c_fold
+                    )
                     is_counter = bool(
-                        ("一次通过" in c_fold or "未出现压测问题" in c_fold)
-                        or ("板卡" in c_fold or "供应链" in c_fold or "上游" in c_fold)
-                        and "压测未过" not in c_fold and "温升" not in c_fold and "复测" not in c_fold
+                        explicit_counter_slot
+                        or ontime_counter_signal
+                        or diff_cause_counter_signal
                     )
                     entry_item = {
                         "initiative": init_name,
@@ -2656,12 +2679,16 @@ class MeetingAsk:
                     if is_counter:
                         counterexamples.append(entry_item)
                     else:
-                        if any(k in c_fold for k in ("压测", "温升", "复测", "测试未过", "补测")):
+                        if any(
+                            k in c_fold
+                            for k in ("压测", "温升", "复测", "测试未过", "测试未通过", "前置认证", "联调未过", "补测")
+                        ):
                             cat_key = "test_or_retest_delay"
-                            cat_label = "压测或样机复测未一次通过导致配置调整并顺延交付"
+                            cat_label = "前置认证、压测或样机复测未一次通过导致顺延交付"
                         else:
-                            cat_key = f"cause:{f.get('aspect_key') or 'general'}"
-                            cat_label = f.get("aspect_key") or "项目阶段变更因素"
+                            raw_asp = str(f.get("aspect_key") or "general").strip()
+                            cat_key = f"cause:{raw_asp}"
+                            cat_label = "项目阶段延期或变更因素" if raw_asp.isascii() else raw_asp
                         cause_buckets.setdefault(cat_key, {"label": cat_label, "cases": []})["cases"].append(entry_item)
 
                 recurring_patterns = []

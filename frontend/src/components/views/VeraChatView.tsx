@@ -3,9 +3,12 @@ import {useSpeakerLease,validStamp} from '../../lib/speakerViewLease'
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
+  EyeOff,
+  FileText,
   MessageSquarePlus,
   PanelLeft,
   Plus,
+  Quote,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -121,6 +124,8 @@ export interface VeraChatViewProps {
     sourceMeetingId?: string
   }) => void
   onOpenManualQuestion?: (meetingId: string, prefill: string) => void
+  displayShared?: boolean
+  onExitDisplayShared?: () => void
 }
 
 interface VeraChatComposerHandle {
@@ -145,6 +150,8 @@ interface VeraChatComposerProps {
   onSelectEffort: (effort: string) => void
   onSubmitQuestion: (question: string) => Promise<void>
   onOpenManualQuestion?: (meetingId: string, prefill: string) => void
+  displayShared?: boolean
+  onExitDisplayShared?: () => void
 }
 
 const VeraChatComposer = React.memo(
@@ -531,6 +538,436 @@ const VeraSessionItem = React.memo(function VeraSessionItem({
   )
 })
 
+interface V31QuoteRef {
+  meeting_id?: string
+  meeting_title?: string
+  date?: string
+  segment_id?: string
+  revision?: number
+  quote?: string
+}
+
+interface V31PendingGrant {
+  meeting_id: string
+  title: string
+  purpose?: string
+  turn_id?: string
+}
+
+interface V31TimelineItem {
+  fact_id?: string
+  date?: string
+  modality?: string
+  status_badge?: string
+  source_invalidated?: boolean
+  summary?: string
+  quotes?: V31QuoteRef[]
+}
+
+interface V31CrossCase {
+  initiative: string
+  initiative_id?: string
+  fact_id?: string
+  meeting_id?: string
+  summary: string
+  quotes?: V31QuoteRef[]
+}
+
+interface V31RecurringPattern {
+  pattern_key?: string
+  label: string
+  independent_case_count: number
+  cases: V31CrossCase[]
+}
+
+function asArray<T>(val: unknown): T[] {
+  return Array.isArray(val) ? (val as T[]) : []
+}
+
+function resolveTurnDynamicScopeLabel(
+  latestTurn: AskTurn | undefined,
+  scopeUnavailable: boolean,
+  scopeMeetingTitle: string | null | undefined,
+): string {
+  if (latestTurn) {
+    if (
+      typeof latestTurn.authorization_scope_label === 'string' &&
+      latestTurn.authorization_scope_label.trim()
+    ) {
+      return latestTurn.authorization_scope_label.trim()
+    }
+    const kind = typeof latestTurn.ask_kind === 'string' ? latestTurn.ask_kind : ''
+    if (kind === 'evolution_excluded') return '相关历史会议已排除（禁止引用原话）'
+    if (kind === 'consent_revoked') return '跨会辅助已撤权（已停止读取跨会历史）'
+    if (kind === 'cross_project_blocked_consent' || kind === 'evolution_blocked_consent') {
+      return '当前沿用原有范围（未启用跨会辅助）'
+    }
+    if (kind === 'cleaning_blocked') return '该事项已停止使用，正在清理'
+    if (kind === 'disambiguate') return '待明确项目归属（未引用历史记录）'
+  }
+  if (scopeUnavailable) return '请重新选择范围'
+  return scopeMeetingTitle ?? '全部会议与已授权记忆'
+}
+
+function VeraV31StructuredBody({
+  turn,
+  interactiveBusy,
+  onFollowupAction,
+  onCitationClick,
+}: {
+  turn: AskTurn
+  interactiveBusy: boolean
+  onFollowupAction: (payload: Record<string, unknown>, followupTurnId: string) => void
+  onCitationClick: (cit: AskCitation) => void
+}) {
+  const askKind = typeof turn.ask_kind === 'string' ? turn.ask_kind : ''
+  if (!askKind) return null
+
+  const pendingGrants = asArray<V31PendingGrant>(turn.pending_grant_meetings)
+  const turnPurpose = typeof turn.purpose === 'string' ? turn.purpose : 'ask'
+
+  const renderQuoteChip = (q: V31QuoteRef, label: string, key: string) => (
+    <button
+      key={key}
+      type="button"
+      onClick={() =>
+        onCitationClick({
+          meeting_id: q.meeting_id,
+          title: q.meeting_title,
+          date: q.date,
+          segment_id: q.segment_id,
+          revision: q.revision,
+          quote: q.quote,
+        })
+      }
+      className="mac-btn-secondary shrink-0"
+    >
+      <Quote className="w-3.5 h-3.5 text-[var(--muted)]" />
+      <span>{label}</span>
+    </button>
+  )
+
+  const renderPendingGrants = () =>
+    pendingGrants.length > 0 ? (
+      <div className="space-y-2" data-testid={`turn-pending-grants-${turn.turn_id}`}>
+        {pendingGrants.map((pm) => (
+          <div
+            key={`${pm.meeting_id}-${pm.purpose ?? turnPurpose}`}
+            className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+          >
+            <span className="text-[var(--body-ink)]">
+              「{pm.title}」设为「每次询问」，当前未纳入本条回答。
+            </span>
+            <button
+              type="button"
+              disabled={interactiveBusy}
+              data-grant-meeting-id={pm.meeting_id}
+              data-grant-turn-id={turn.turn_id}
+              onClick={() =>
+                onFollowupAction(
+                  {
+                    turn_id: turn.turn_id,
+                    grant_meeting_id: pm.meeting_id,
+                    grant_purpose: pm.purpose || turnPurpose,
+                  },
+                  turn.turn_id,
+                )
+              }
+              className="mac-btn-secondary shrink-0"
+            >
+              本次允许纳入「{pm.title}」
+            </button>
+          </div>
+        ))}
+      </div>
+    ) : null
+
+  if (askKind === 'evolution') {
+    const timeline = asArray<V31TimelineItem>(turn.timeline)
+    const sourceInvalidated = turn.source_invalidated === true
+    const primaryBadge = sourceInvalidated
+      ? '依据失效 · 当前无法确认'
+      : typeof turn.status_badge === 'string'
+        ? turn.status_badge
+        : ''
+
+    return (
+      <div className="space-y-2.5" data-testid="vera-v31-evolution">
+        {primaryBadge && (
+          <div>
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium ${
+                sourceInvalidated
+                  ? 'border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
+                  : primaryBadge === '已作废'
+                    ? 'border-[var(--danger-line)] bg-[var(--danger-bg)] text-[var(--danger)]'
+                    : primaryBadge.startsWith('现行')
+                      ? 'border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)]'
+                      : 'border-[var(--line)] bg-[var(--panel)] text-[var(--muted)]'
+              }`}
+            >
+              {primaryBadge}
+            </span>
+          </div>
+        )}
+        {timeline.length > 0 && (
+          <div className="space-y-2">
+            {timeline.map((item, idx) => {
+              const invalid = item.source_invalidated === true
+              // R4-M2: Source invalidation badge strictly overrides active/superseded/revoked!
+              const badgeText = invalid ? '依据失效 · 当前无法确认' : item.status_badge || ''
+              const quotes = asArray<V31QuoteRef>(item.quotes)
+              return (
+                <div
+                  key={`${item.fact_id ?? idx}-${idx}`}
+                  className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--text)]">
+                      {item.date || '日期未核实'}
+                      {item.modality === 'proposed'
+                        ? ' · 备选提议'
+                        : item.modality === 'progress'
+                          ? ' · 阶段进展'
+                          : ' · 正式定案'}
+                    </span>
+                    {badgeText && (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                          invalid
+                            ? 'border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
+                            : badgeText === '已作废'
+                              ? 'border-[var(--danger-line)] bg-[var(--danger-bg)] text-[var(--danger)]'
+                              : badgeText.startsWith('现行')
+                                ? 'border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)]'
+                                : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)]'
+                        }`}
+                      >
+                        {badgeText}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[13px] text-[var(--body-ink)] leading-relaxed">
+                    {invalid
+                      ? '该条记录所依赖的原话来源已删除或失效，正文已撤下。'
+                      : item.summary}
+                  </p>
+                  {!invalid && quotes.length > 0 && (
+                    <div className="pt-1 flex flex-wrap gap-2">
+                      {quotes.slice(0, 1).map((q, qi) =>
+                        renderQuoteChip(q, q.date ? `看 ${q.date} 原话` : '看当时原话', `${idx}-${qi}`),
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {renderPendingGrants()}
+      </div>
+    )
+  }
+
+  if (askKind === 'multisource_comparison') {
+    const docEv = turn.document_evidence as
+      | { file_name?: string; quote?: string; chunk_id?: string }
+      | null
+      | undefined
+    const meetEv = turn.meeting_evidence as
+      | { summary?: string; quote?: V31QuoteRef; revoked?: boolean }
+      | null
+      | undefined
+    const caveat = typeof turn.legal_boundary_caveat === 'string' ? turn.legal_boundary_caveat : ''
+
+    return (
+      <div className="space-y-2.5" data-testid="vera-v31-multisource">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {docEv && (
+            <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text)]">
+                <FileText className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                <span className="truncate">{docEv.file_name || '本场文档'}</span>
+              </div>
+              <p className="text-[13px] text-[var(--body-ink)] leading-relaxed">{docEv.quote}</p>
+            </div>
+          )}
+          {meetEv ? (
+            <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text)] truncate">
+                  {meetEv.quote?.meeting_title || '历史会议记录'}
+                </span>
+                {meetEv.revoked && (
+                  <span className="inline-flex items-center rounded-full border border-[var(--danger-line)] bg-[var(--danger-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)] shrink-0">
+                    已作废
+                  </span>
+                )}
+              </div>
+              <p className="text-[13px] text-[var(--body-ink)] leading-relaxed">{meetEv.summary}</p>
+              {meetEv.quote && (
+                <div className="pt-1">
+                  {renderQuoteChip(
+                    meetEv.quote,
+                    meetEv.quote.date ? `看 ${meetEv.quote.date} 原话` : '看当时原话',
+                    'ms-meet',
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 text-[12.5px] text-[var(--muted)]">
+              跨会会议来源已被排除、待询问或已失效，当前仅展示文档摘录。
+            </div>
+          )}
+        </div>
+        {caveat && (
+          <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px] text-[var(--muted)]">
+            {caveat}
+          </div>
+        )}
+        {renderPendingGrants()}
+      </div>
+    )
+  }
+
+  if (askKind === 'cross_project_review') {
+    const authInits = asArray<string>(turn.authorized_initiatives)
+    const includedInits = asArray<string>(turn.included_initiatives)
+    const patterns = asArray<V31RecurringPattern>(turn.recurring_patterns)
+    const singleCases = asArray<V31CrossCase>(turn.single_cases)
+    const counterexamples = asArray<V31CrossCase>(turn.counterexamples)
+    const cleaningNotices = asArray<string>(turn.cleaning_notices)
+    const isAllIncluded =
+      authInits.length > 0 && authInits.every((name) => includedInits.includes(name))
+
+    return (
+      <div className="space-y-2.5" data-testid="vera-v31-crossproject">
+        {authInits.length >= 2 && (
+          <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-[var(--line)] text-[12px]">
+            <span className="text-[var(--muted)]">本次整理范围：</span>
+            <button
+              type="button"
+              disabled={interactiveBusy}
+              onClick={() =>
+                onFollowupAction(
+                  { turn_id: turn.turn_id, scope_initiatives: authInits },
+                  turn.turn_id,
+                )
+              }
+              className={isAllIncluded ? 'mac-btn-primary' : 'mac-btn-secondary'}
+            >
+              全部已获准（{authInits.length} 个项目）
+            </button>
+            {authInits.length >= 3 && (
+              <button
+                type="button"
+                disabled={interactiveBusy}
+                onClick={() =>
+                  onFollowupAction(
+                    { turn_id: turn.turn_id, scope_initiatives: authInits.slice(0, 2) },
+                    turn.turn_id,
+                  )
+                }
+                className={!isAllIncluded ? 'mac-btn-primary' : 'mac-btn-secondary'}
+              >
+                仅 {authInits.slice(0, 2).join(' + ')}
+              </button>
+            )}
+          </div>
+        )}
+
+        {cleaningNotices.map((msg, i) => (
+          <div
+            key={i}
+            className="rounded-[10px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning)]"
+          >
+            {msg}
+          </div>
+        ))}
+
+        {renderPendingGrants()}
+
+        {patterns.map((pat, pIdx) => (
+          <div
+            key={`${pat.pattern_key ?? pIdx}`}
+            className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-[var(--text)]">{pat.label}</span>
+              <span className="inline-flex items-center rounded-full border border-[var(--accent-ring)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
+                {pat.independent_case_count} 个独立案例
+              </span>
+            </div>
+            <div className="divide-y divide-[var(--line)]">
+              {pat.cases.map((c, cIdx) => (
+                <div
+                  key={`${c.fact_id ?? cIdx}`}
+                  className="pt-2 first:pt-0 flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+                >
+                  <div className="min-w-0 flex-1 text-[var(--body-ink)]">
+                    <strong className="font-semibold text-[var(--text)]">{c.initiative}：</strong>
+                    {c.summary}
+                  </div>
+                  {c.quotes?.[0] && renderQuoteChip(c.quotes[0], `${c.initiative}依据`, `p-${pIdx}-${cIdx}`)}
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+
+        {singleCases.length > 0 && patterns.length === 0 && (
+          <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-1.5 text-[12.5px]">
+            <div className="font-semibold text-[var(--text)]">单项目记录（不足 2 例不作归纳）</div>
+            {singleCases.map((c, i) => (
+              <div key={i} className="flex flex-wrap items-center justify-between gap-2 text-[var(--body-ink)]">
+                <span>
+                  <strong className="font-semibold text-[var(--text)]">{c.initiative}：</strong>
+                  {c.summary}
+                </span>
+                {c.quotes?.[0] && renderQuoteChip(c.quotes[0], `${c.initiative}依据`, `s-${i}`)}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {counterexamples.length > 0 && (
+          <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-[var(--text)]">反例（分项目单列）</span>
+              <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)]">
+                {counterexamples.length} 项反例
+              </span>
+            </div>
+            {counterexamples.map((c, i) => (
+              <div
+                key={`${c.fact_id ?? i}`}
+                className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[var(--body-ink)]"
+              >
+                <span>
+                  <strong className="font-semibold text-[var(--text)]">{c.initiative}：</strong>
+                  {c.summary}
+                </span>
+                {c.quotes?.[0] && renderQuoteChip(c.quotes[0], `${c.initiative}依据`, `ce-${i}`)}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px] text-[var(--muted)]">
+          本次整理仅响应当前主动提问，不写入永久经验池，也不会自动带入其他会议提醒或纪要。
+        </div>
+      </div>
+    )
+  }
+
+  if (askKind === 'evolution_approval_required') {
+    return renderPendingGrants()
+  }
+
+  return renderPendingGrants()
+}
+
 interface VeraChatTurnCardProps {
   turn: AskTurn
   interactiveBusy: boolean
@@ -811,6 +1248,13 @@ const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
           />
         )}
 
+        <VeraV31StructuredBody
+          turn={turn}
+          interactiveBusy={interactiveBusy}
+          onFollowupAction={onFollowupAction}
+          onCitationClick={onCitationClick}
+        />
+
         {turn.uncertainty && turn.uncertainty.length > 0 && (
           <ul className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 space-y-1 text-[12.5px] text-[var(--muted)]">
             {turn.uncertainty.map((item, idx) => (
@@ -918,6 +1362,8 @@ export function VeraChatView({
   onOpenSummaryRevision,
   onOpenAnswerFeedback,
   onOpenManualQuestion,
+  displayShared = false,
+  onExitDisplayShared,
 }: VeraChatViewProps) {
   const meetings = useMemo(() => allMeetings.filter(m => m.mode !== 'demo'), [allMeetings])
   const effectiveEntryMeetingId = meetingEntryId || null
@@ -1473,6 +1919,7 @@ export function VeraChatView({
       const activeProfile = models.find((m) => m.id === selectedModelId)
       const body: Record<string, unknown> = {
         session_id: sid,
+        ...(displayShared ? { display_shared: true } : {}),
         ...extra,
       }
       // AskRequest.one_action forbids scope_meeting_id and model_profile_* on turn_id follow-up actions
@@ -1616,6 +2063,58 @@ export function VeraChatView({
     ? turns.slice(turnsVirtual.startIndex, turnsVirtual.endIndex)
     : turns
 
+  const latestTurn = turns.length > 0 ? turns[turns.length - 1] : undefined
+  const dynamicScopeLabel = useMemo(
+    () => resolveTurnDynamicScopeLabel(latestTurn, scopeUnavailable, scopeMeeting?.title),
+    [latestTurn, scopeUnavailable, scopeMeeting?.title],
+  )
+
+  if (displayShared) {
+    return (
+      <section
+        id="vera-view"
+        aria-labelledby="ask-heading"
+        data-testid="vera-chat-shared-hidden"
+        className="h-full min-h-0 flex flex-col bg-[var(--surface)]"
+      >
+        <header className="px-5 py-3 border-b border-[var(--line)] flex items-center justify-between gap-3 shrink-0">
+          <h1 id="ask-heading" className="text-[15.5px] font-semibold text-[var(--text)] flex items-center gap-2">
+            <img
+              src="/static/vera-icon.png"
+              alt=""
+              className="w-5 h-5 rounded-[5px] object-contain shrink-0"
+            />
+            Vera 对话
+          </h1>
+        </header>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-[440px] w-full rounded-[16px] border border-[var(--line)] bg-[var(--raised)] p-6 text-center space-y-3">
+            <div className="w-10 h-10 mx-auto rounded-full bg-[var(--panel)] border border-[var(--line)] flex items-center justify-center text-[var(--muted)]">
+              <EyeOff className="w-5 h-5" />
+            </div>
+            <h2 className="text-[15px] font-semibold text-[var(--text)]">
+              共享展示中，私人跨会对话已隐藏
+            </h2>
+            <p className="text-[13px] text-[var(--muted)] leading-relaxed">
+              已暂停显示历史会话、项目范围与原话出处。切回私人视图后可继续查阅。
+            </p>
+            {onExitDisplayShared && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={onExitDisplayShared}
+                  className="mac-btn-primary"
+                >
+                  切回私人视图
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    )
+  }
+
   return (
     <section
       id="vera-view"
@@ -1714,8 +2213,8 @@ export function VeraChatView({
                 />
                 Vera 对话
               </h1>
-              <p className="text-[12px] text-[var(--muted)] truncate">
-                范围：{scopeUnavailable ? '请重新选择范围' : scopeMeeting?.title ?? '全部会议与已授权记忆'}
+              <p data-testid="ask-scope-label" className="text-[12px] text-[var(--muted)] truncate">
+                范围：{dynamicScopeLabel}
               </p>
             </div>
           </div>

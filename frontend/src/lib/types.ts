@@ -1,3 +1,12 @@
+export * from './memoryV31Types'
+import type {
+  BusinessMemoryCapabilities,
+  LocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState,
+  MeetingContinuityPayload,
+  RecipientIdentityInfo,
+} from './memoryV31Types'
+
 export type RouteKind = 'meetings' | 'materials' | 'meeting' | 'vera' | 'guide' | 'settings'
 export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'speaker' | 'obsidian' | 'feishu' | 'general' | 'output'
 export type MeetingTabKey = 'transcript' | 'summary' | 'questions' | 'files'
@@ -330,6 +339,13 @@ export interface MeetingRecord {
   paused?: boolean
   research_paused?: boolean
   permissions?: MeetingPermissions
+  occurred_at?: string | null
+  time_source?: string | null
+  time_trusted?: boolean
+  time_precision?: string | null
+  display_shared?: boolean
+  local_only?: LocalOnlyStatusResponse | null
+  continuity?: MeetingContinuityPayload | null
   recordings?: RecordingInfo[]
   capture_epochs?: Record<string, CaptureEpochInfo>
   merged_audio?: MergedAudioInfo
@@ -717,6 +733,7 @@ export interface MeetingSnapshot {
     [key: string]: number | undefined
   }
   capabilities?: CapabilitiesInfo
+  continuity?: MeetingContinuityPayload | null
   feishu_pending_status?: FeishuPendingStatus
   feishu_pending_by_question?: Record<string, FeishuPendingJob[]>
   output_directory?: string
@@ -771,6 +788,7 @@ export interface SnapshotDeltaPayload {
   speech_gaps?: SpeechGapRecord[]
   counts?: MeetingSnapshot['counts']
   capabilities?: CapabilitiesInfo
+  continuity?: MeetingContinuityPayload | null
   feishu_pending_status?: FeishuPendingStatus
   feishu_pending_by_question?: Record<string, FeishuPendingJob[]>
   output_directory?: string
@@ -1100,6 +1118,7 @@ export interface NativeState {
     elapsed: string
   } | null
   audioFile?: NativeAudioFileInfo | null
+  localOnlySwitch?: LocalOnlySwitchNativeState | null
 }
 
 export interface ModelProfileOption {
@@ -1252,6 +1271,7 @@ export interface AskTurn {
   answer?: string
   answer_literals?: [number, number][]
   uncertainty?: string[]
+  authorization_scope_label?: string | null
   memory_basis?: { id: string; version: string | number; text: string; scope: string; effective_on: string }[]
   citations?: AskCitation[]
   candidates?: Array<{ meeting_id: string; title: string; date?: string; reason?: string }>
@@ -1340,6 +1360,11 @@ export interface BusinessMemorySnapshot {
   artifact_ask_available?: boolean
   artifact_authorized?: boolean
   enabled: boolean
+  cross_meeting_assist?: boolean
+  consent_mode?: 'legacy' | 'enabled' | 'revoked' | string
+  optin_dismissed_keep_old?: boolean
+  capabilities?: BusinessMemoryCapabilities
+  recipient_identity?: RecipientIdentityInfo | null
   realtime?: boolean
   history?: boolean
   recipient_match?: boolean

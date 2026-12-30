@@ -1716,10 +1716,40 @@ class TextModel:
             "turn_segments": list(turn_segments),
             "approved_project_facts": list(minimal_facts)[:3],
         }
+
+        def _parse_refinement(raw):
+            if not isinstance(raw, dict):
+                return InMeetingRefinementSchema.model_validate(raw)
+            normalized = dict(raw)
+            if "should_remind" not in normalized and "should_alert" in normalized:
+                normalized["should_remind"] = bool(normalized.pop("should_alert"))
+            else:
+                normalized.pop("should_alert", None)
+            if "disposition" not in normalized:
+                raw_disp = str(normalized.get("reason") or normalized.get("mode") or "")
+                allowed_disps = {
+                    "actionable_conflict",
+                    "quoting_history",
+                    "comparing_options",
+                    "explicit_new_decision",
+                    "already_explained",
+                    "different_scope",
+                    "insufficient_evidence",
+                }
+                if raw_disp in allowed_disps:
+                    normalized["disposition"] = raw_disp
+                elif normalized.get("should_remind"):
+                    normalized["disposition"] = "actionable_conflict"
+            normalized.pop("mode", None)
+            normalized.pop("reason", None)
+            normalized.pop("uncertainty", None)
+            return InMeetingRefinementSchema.model_validate(normalized)
+
         result = self._structured(
             IN_MEETING_REFINEMENT_SYSTEM,
             payload,
             InMeetingRefinementSchema,
+            parse=_parse_refinement,
             conversation_id=conversation_id,
             realtime=True,
             before_request=before_request,
@@ -2044,6 +2074,7 @@ class WorkbenchRuntime:
         self.next_refiner_check = 0
         self.reminder_coordinator = InMeetingReminderCoordinator(clock=self._clock)
         self._reminder_meeting_watermarks = {}
+        self._ephemeral_reminder_model = None
         # Keep the task identity until its local outcome has been recorded.
         # A done Future can still contain a failed SQLite write.
         self.worker_tasks = {}
@@ -2174,6 +2205,9 @@ class WorkbenchRuntime:
         self.audio_pool.shutdown(wait=False, cancel_futures=True)
         self.refiner_pool.shutdown(wait=False, cancel_futures=True)
         self.retire_configuration((self.model, self.researcher))
+        if isinstance(self._ephemeral_reminder_model, TextModel):
+            self._ephemeral_reminder_model.close()
+            self._ephemeral_reminder_model = None
         if close_vocab := getattr(self.wb, "close_vocab_sync", None):
             close_vocab()
         if self.lock.is_locked:
@@ -2953,7 +2987,25 @@ class WorkbenchRuntime:
             except TypeError:
                 return self._recipient_for(svc)
 
-        service = self.model if isinstance(self.model, TextModel) else None
+        def _get_reminder_service():
+            if isinstance(self.model, TextModel):
+                return self.model
+            if (
+                getattr(self.wb, "capabilities", {}).get("model_enabled")
+                and hasattr(self.wb, "provider_settings")
+                and self.wb.provider_settings.current.model.enabled
+            ):
+                cur_cfg = self.wb.provider_settings.current.model
+                eph = self._ephemeral_reminder_model
+                if not isinstance(eph, TextModel) or getattr(eph, "config", None) != cur_cfg:
+                    if isinstance(eph, TextModel):
+                        eph.close()
+                    eph = TextModel(ModelBudget(limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), cur_cfg)
+                    self._ephemeral_reminder_model = eph
+                return eph
+            return None
+
+        service = _get_reminder_service()
         recipient = ""
         if service is not None and hasattr(self.wb, "provider_settings") and hasattr(self.wb, "meeting_ask"):
             lock = self.wb.provider_settings.lock
@@ -3025,7 +3077,7 @@ class WorkbenchRuntime:
                 return memory.publish_in_meeting_reminder(actor, mid_pub, payload)
 
             def _refine(pending_cand):
-                active_svc = self.model if isinstance(self.model, TextModel) else None
+                active_svc = _get_reminder_service()
                 if active_svc is None or pending_cand.local_only or not pending_cand.authorized_model:
                     return None
 
