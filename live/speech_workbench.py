@@ -2000,8 +2000,8 @@ class SpeechWorkbench:
         orig_control = cls.__dict__.get('control')
         if callable(orig_control):
             @functools.wraps(orig_control)
-            def _guarded_control(self, principal, mid, action):
-                res = orig_control(self, principal, mid, action)
+            def _guarded_control(self, principal, mid, action, *args, **kwargs):
+                res = orig_control(self, principal, mid, action, *args, **kwargs)
                 if action == 'end':
                     reprojected = None
                     with self.store.transaction() as db:
@@ -2074,8 +2074,8 @@ class SpeechWorkbench:
             orig_prepare = cls.__dict__['_prepare_meeting_for_snapshot']
 
             @functools.wraps(orig_prepare)
-            def _guarded_prepare_snapshot(self, db, raw_meeting, actor):
-                projected = orig_prepare(self, db, raw_meeting, actor)
+            def _guarded_prepare_snapshot(self, db, raw_meeting, actor, *args, **kwargs):
+                projected = orig_prepare(self, db, raw_meeting, actor, *args, **kwargs)
                 if isinstance(raw_meeting.get('local_only'), dict):
                     projected['local_only'] = self._public_local_only_status(raw_meeting, actor['role'])
                 if 'authorization_generation' in raw_meeting:
