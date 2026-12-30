@@ -613,7 +613,10 @@ final class SystemAudioTap: TimestampedAudioSource {
                 self?.deliver(buffer, timing: timing)
             },
             onFailure: { [weak self] message in
-                self?.onFailure?(message)
+                // A disconnected output can fail rendering before Core Audio
+                // delivers its default-device notification.
+                if message.hasPrefix("AudioUnitRender failed") { self?.onRateChange?() }
+                else { self?.onFailure?(message) }
             }
         )
         self.ring = activeRing
@@ -664,7 +667,9 @@ final class SystemAudioTap: TimestampedAudioSource {
                 rateListener = (output, block)
             }
         }
-        let outputBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onRateChange?() }
+        let outputBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            if Self.defaultOutputUID() != outputUID { self?.onRateChange?() }
+        }
         var outputAddress = Self.outputAddress
         if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outputAddress, .main, outputBlock) == noErr {
             outputListener = outputBlock

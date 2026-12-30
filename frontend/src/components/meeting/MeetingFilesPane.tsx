@@ -16,6 +16,7 @@ import { MarkdownView } from '../common/MarkdownView'
 import { SummaryAction } from './SummaryAction'
 import { VaultMeetingTools } from './VaultMeetingTools'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { postNative } from '../../lib/nativeBridge'
 import type { CapabilitiesInfo, MeetingRecord, MergedAudioInfo, RecordingInfo } from '../../lib/types'
 import {
   formatBytes,
@@ -69,6 +70,7 @@ function mergedAudioStatusText(merged: MergedAudioInfo): string {
 }
 
 function recordingStatusText(rec: RecordingInfo, meetingEnded: boolean): string {
+  if (rec.recovery_pending) return '录音待核验'
   if (rec.state === 'recording' || rec.state === 'copying' || rec.state === 'missing') {
     return RECORDING_STATE_LABELS[rec.state]
   }
@@ -286,7 +288,9 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
     }
   }, [recordingsVirtual.isVirtualized, bindRecordingsScroll])
 
+  const pendingReview = recordings.some(rec => rec.recovery_pending)
   const canTriggerMerge =
+    !pendingReview &&
     isOwner &&
     meetingEnded &&
     meeting.input_kind !== 'audio_file' &&
@@ -508,6 +512,11 @@ export const MeetingFilesPane = memo(function MeetingFilesPane({
               <AudioLines className="w-4 h-4 text-[var(--accent)]" />
               <h3 className="text-[13.5px] font-semibold text-[var(--text)]">会议录音</h3>
             </div>
+            {pendingReview && nativeAvailable && isOwner && (
+              <button type="button" className="mac-btn-secondary" onClick={() => postNative({action: 'retryRecordingReview', meetingId: meeting.id})}>
+                重试核验
+              </button>
+            )}
             {canTriggerMerge && (
               <button
                 type="button"

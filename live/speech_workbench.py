@@ -20,7 +20,8 @@ from live.speech_settings import (
     PROVIDER_KINDS,
     DashScopeVocabularySync,
 )
-from live.store import encode, require
+from live.store import LiveError, encode, require
+from live.workbench_audio_codec import AudioCodecError, verify_interrupted_caf
 from live.workbench_contracts import has_consent_receipt
 
 
@@ -36,6 +37,11 @@ LOCAL_ONLY_LABELS = {
     'inactive': '常规模式',
 }
 _VOCAB_SYNC_LOCK = threading.Lock()
+
+
+def capture_released(epoch):
+    return (epoch['state'] in CAPTURE_SAVED or
+            (epoch['state'] == 'pending_review' and bool(epoch.get('release_evidence'))))
 
 
 class SpeechWorkbench:
@@ -292,12 +298,13 @@ class SpeechWorkbench:
 
     def _register_speech_capture(self, meeting, value):
         epochs = meeting.setdefault('capture_epochs', {})
-        require(all(epoch['state'] in CAPTURE_SAVED for epoch in epochs.values()), '请先完成上一轮录音收尾', 409)
+        require(all(capture_released(epoch) for epoch in epochs.values()), '请先完成上一轮录音收尾', 409)
         require(value.recording_id not in epochs, '录音标识已使用', 409)
         speech = self._configured_speech(meeting, value.provider, 'live', value.sources, value.settings_revision)
         if value.provider not in LOCAL_SPEECH_PROVIDERS:
             require(meeting['speech_authorization'].get('source_revision') == value.source_revision,
                     '收听音源已变化，请重新确认', 409)
+            speech['source_revision'] = value.source_revision
         epochs[value.recording_id] = {**speech, 'state': 'recording', 'sources': sorted(value.sources), 'gaps': [],
                                       'started_at': time.time()}
 
@@ -320,6 +327,8 @@ class SpeechWorkbench:
         require(scope.get('state') == 'authorized' and scope.get('version') == task.get('authorization_version'),
                 '音频上传授权已撤回或变更', 409)
         if renew:
+            require(value.source_revision is None and task.get('source_revision') == scope.get('source_revision'),
+                    '收听音源已变化，请重新确认', 409)
             require(task.get('lease_until', 0) > time.time(), '音频上传授权已到期，请重新开始', 409)
             # Reconfirmation may update the grant, but the native task still
             # holds the endpoint and credentials issued at its own revision.
@@ -329,7 +338,13 @@ class SpeechWorkbench:
                     '语音设置已更新，请重新确认音频上传并重新开始', 409)
             return meeting, task, {}, False, None
         settings = self.provider_settings.current
-        require(not task.get('lease_until'), '本任务已领取会话', 409)
+        if value.source_revision is not None:
+            require(value.kind == 'live' and task.get('lease_until')
+                    and value.source_revision == scope.get('source_revision')
+                    and value.source_revision != task.get('source_revision'),
+                    '请重新确认新的音频输入', 409)
+        else:
+            require(not task.get('lease_until'), '本任务已领取会话', 409)
         self._configured_speech(meeting, task['provider'], value.kind, value.sources,
                                 task['settings_revision'], settings=settings)
         result = {**settings.speech.session(task['provider'], value.kind), 'revision': settings.revision,
@@ -387,6 +402,8 @@ class SpeechWorkbench:
                     result['vocabulary_id'] = vocab_id
             elif need_vocab and self._collect_hotwords(db, meeting, settings=settings):
                 require(False, '语音设置已更新，请重试', 409)
+            if value.source_revision is not None:
+                task['source_revision'] = value.source_revision
             task['lease_until'] = time.time() + SPEECH_LEASE_SECONDS
             self._save(db, meeting)
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
@@ -398,7 +415,75 @@ class SpeechWorkbench:
             settings = self.provider_settings.current
         return settings.speech.cloud_hotwords_for_scope('dashscope', 'live')
 
+    def capture_release(self, principal, mid, value):
+        """The native owner has released the devices and retained the epoch journal.
+
+        Never infer this from a timeout, file absence or a failed finish. The
+        registration UUID is single use, even across retries and app restarts.
+        """
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'agent'})
+            key = value.capture_epoch
+            epoch = meeting.get('capture_epochs', {}).get(key)
+            require(epoch and sorted(value.sources) == sorted(epoch['sources']), '录音轮次或音源已变化', 409)
+            require(meeting['state'] in {'active', 'ended'}, '会议已清理', 409)
+            if capture_released(epoch):
+                return {'state': epoch['state']}
+            require(meeting['state'] == 'active', '会议已结束', 409)
+            if value.evidence == 'sealed':
+                require(epoch['state'] == 'failed', '尚未收到录音核验结果', 409)
+            tracks = [r for r in meeting.get('recordings', []) if r['epoch'] == key]
+            require(sorted(r['source'] for r in tracks) == sorted(value.sources), '录音登记不完整', 409)
+            now = time.time()
+            for track in tracks:
+                if self._recording_still_present(meeting, track):
+                    # Retain the original until all sources can be verified.
+                    track['state'] = 'partial'
+                elif not self._recording_closed_without_audio(meeting, track):
+                    if not track.get('closed_identity'):
+                        try:
+                            path = self.writer_for(meeting).path(track['path'])
+                            if path.is_file() and not path.is_symlink():
+                                track['recovery_identity'] = identity(path)
+                        except (LiveError, OSError, ValueError, RuntimeError):
+                            pass
+                    track.update(state='failed', recovery_pending=True, finished_at=now,
+                                 error='录音待核验，已保留本机记录。')
+            epoch.update(state='pending_review', release_evidence=value.evidence, finished_at=now)
+            epoch.pop('lease_until', None)
+            meeting['capture'] = {'status': 'stopped', 'updated_at': now}
+            if speakers := getattr(self, 'speaker_local', None):
+                speakers.finish_capture_in(db, mid, key, 'failed')
+            self._event(db, meeting, 'capture.released', {'capture_epoch': key, 'state': 'pending_review'})
+            self._save(db, meeting)
+            return {'state': 'pending_review'}
+
+    def _review_interrupted_tracks(self, principal, mid, key):
+        # Decode without holding a transaction. Recheck the frozen identity
+        # under the write lock before publishing a playable partial recording.
+        with self.store.read_transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, meeting['project_id'], {'agent'})
+            if meeting.get('capture_epochs', {}).get(key, {}).get('state') != 'pending_review':
+                return {}
+        verified = {}
+        for r in meeting.get('recordings', ()):
+            frozen = r.get('recovery_identity')
+            if r['epoch'] != key or not r.get('recovery_pending') or not frozen:
+                continue
+            if not self._recording_still_present(meeting, dict(r, state='partial', closed_identity=frozen)):
+                continue
+            try:
+                info = verify_interrupted_caf(self.writer_for(meeting).path(r['path']))
+                if not r.get('frames_received') or info.frames == r['frames_received']:
+                    verified[r['id']] = (frozen, info)
+            except (AudioCodecError, LiveError, OSError, ValueError, RuntimeError):
+                continue
+        return verified
+
     def capture_finish(self, principal, mid, value):
+        verified = self._review_interrupted_tracks(principal, mid, value.capture_epoch)
         with self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting['project_id'], {'agent'})
@@ -406,17 +491,33 @@ class SpeechWorkbench:
             require(epoch is not None, '未登记此轮录音', 409)
             if epoch['state'] in CAPTURE_SAVED:
                 return {'state': epoch['state'], 'gaps': epoch['gaps']}
-            require(meeting['state'] == 'active', '会议已结束', 409)
+            reviewing = epoch['state'] == 'pending_review'
+            require(meeting['state'] == 'active' or (reviewing and meeting['state'] == 'ended'), '会议已结束', 409)
             recordings = [r for r in meeting.get('recordings', []) if r['epoch'] == value.capture_epoch]
+            if reviewing:
+                # Only restore the exact closed file, never accept a replacement
+                # or reinterpret an unknown/missing track as an empty one.
+                for r in recordings:
+                    if r['id'] in verified and r.get('recovery_pending'):
+                        frozen, info = verified[r['id']]
+                        if frozen == r.get('recovery_identity') and self._recording_still_present(
+                                meeting, dict(r, state='partial', closed_identity=frozen)):
+                            r.update(closed_identity=frozen, bytes=frozen[2], frames_received=info.frames,
+                                     duration_ms=round(info.frames * 1000 / info.rate))
+                            r.pop('recovery_identity', None)
+                    if r.get('recovery_pending') and self._recording_still_present(meeting, dict(r, state='partial')):
+                        r.update(state='partial')
+                        r.pop('recovery_pending', None)
+                        r.pop('error', None)
             state = 'failed'
-            if value.no_audio and all(r['state'] != 'failed' for r in recordings):
+            if not reviewing and value.no_audio and all(r['state'] != 'failed' for r in recordings):
                 has_audio = any(r.get('frames_received', 0) or r.get('bytes', 0) or self.writer_for(meeting).path(r['path']).exists()
                                 for r in recordings)
                 require(not has_audio and not epoch.get('observed_audio'), '本轮已有录音内容，必须先保存', 409)
                 for recording in recordings:
                     recording['state'] = 'missing'
                 state = 'no_audio'
-            elif not value.no_audio and {r['source'] for r in recordings} == set(epoch['sources']):
+            elif (reviewing or not value.no_audio) and {r['source'] for r in recordings} == set(epoch['sources']):
                 confirmed = [r for r in recordings if self._recording_still_present(meeting, r)]
                 empty = [r for r in recordings if self._recording_closed_without_audio(meeting, r)]
                 if confirmed and len(confirmed) + len(empty) == len(recordings):
@@ -432,6 +533,13 @@ class SpeechWorkbench:
                     # Every selected source explicitly closed before receiving
                     # audio. Unknown/missing files alone never establish this.
                     state = 'no_audio'
+            if reviewing:
+                if state == 'failed':
+                    self._save(db, meeting)
+                    return {'state': 'pending_review', 'gaps': epoch['gaps']}
+                if meeting['state'] == 'ended':
+                    self._schedule_merged_audio_if_needed(meeting)
+                    self.store.notify_after_commit(db, lambda: self._notify_work('audio'))
             epoch.update(state=state, finished_at=time.time())
             if speakers := getattr(self, "speaker_local", None):
                 speakers.finish_capture_in(db, mid, value.capture_epoch, state)
@@ -480,10 +588,12 @@ class SpeechWorkbench:
             legacy_recording = any(r['epoch'] == value.capture_epoch for r in meeting.get('recordings', []))
             require(not speech_event and (not epochs or legacy_recording), '不是已登记的采音轮次', 409)
             return None
-        require(epoch['state'] not in CAPTURE_SAVED, '本轮录音已收尾', 409)
+        require(not capture_released(epoch), '本轮录音已收尾', 409)
         control = value.stream_id == 'control-' + value.capture_epoch and value.type.startswith('audio.')
         require(control or value.source in epoch['sources'], '音源不属于本轮录音', 409)
-        if value.type.startswith('transcript.') or value.frames_received or value.audio_end_ms:
+        # Route downtime is a logical interval even if no input ever produced a frame.
+        route_gap = value.type == 'audio.gap' and value.code == 'route_interrupted'
+        if value.type.startswith('transcript.') or value.frames_received or (value.audio_end_ms and not route_gap):
             epoch['observed_audio'] = True
         return epoch
 

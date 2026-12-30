@@ -373,7 +373,7 @@ public final class LiveCaptureRecognition {
 
     private let config: AudioConfig
     private var speech: SpeechSessionConfig?
-    private let lease: SpeechLease?
+    private var lease: SpeechLease?
     private let makeSocket: ((URLRequest) -> any DashScopeSocket)?
     private let retryDelay: @Sendable (Int) -> Duration
     private let onModelStatus: (String) -> Void
@@ -1772,6 +1772,47 @@ public final class LiveCaptureRecognition {
         guard pausedCode == nil else { return }
         invalidate()
         pause(code: "delivery_backlog")
+    }
+
+    private var awaitingDevice = false
+
+    func replaceCloudGrant(_ fresh: SpeechSessionConfig, lease newLease: SpeechLease) {
+        guard !stopping, lease != nil, newLease.isValid else { return }
+        invalidate()
+        clearTail()
+        nextFrame = capturedFrames
+        accountedThroughMS = max(accountedThroughMS, milliseconds(capturedFrames))
+        speech = fresh
+        lease = newLease
+        provider = fresh.provider
+        pausedCode = nil
+        retryAttempts = 0
+        if !awaitingDevice { start() }
+    }
+
+    func interruptForDeviceChange() {
+        guard !stopping, pausedCode == nil else { return }
+        invalidate()
+        clearTail()
+        reducer = TranscriptReducer()
+        applePCM = PCMConverter()
+        appendedSeconds = 0; speechStartedAt = nil
+        voiceSeconds = 0; silenceSeconds = 0; latestAppleText = ""
+        awaitingDevice = true
+    }
+
+    func resumeAfterDeviceChange(skipping frames: Int, rate: Double) {
+        captureRate = rate
+        advanceTimelineWithoutSending(frames: frames)
+        nextFrame = capturedFrames
+        generationOriginMS = milliseconds(nextFrame)
+        guard awaitingDevice, !stopping, pausedCode == nil else { return }
+        awaitingDevice = false
+        if let lease, !lease.isValid {
+            pause(code: "source_changed")
+            return
+        }
+        start()
     }
 
     func prepareToStop() { stopping = true }

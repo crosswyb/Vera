@@ -48,7 +48,7 @@ from live.feishu_receipts import fence_deleted_meeting
 from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
-from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
+from live.speech_workbench import SpeechWorkbench, capture_released
 from live.transcript_reading_archive import (IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
     LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
     enroll_reading, invalidate_reading, public_reading)
@@ -3779,6 +3779,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 control = value.stream_id == "control-" + value.capture_epoch
                 gap_sources = list(epoch.get("sources") or ()) if control else [value.source]
                 for src in gap_sources:
+                    if value.code == "route_interrupted":
+                        require(not control and value.audio_end_ms <= 1000 * (time.time() - epoch["started_at"] + 30),
+                                "设备中断时间超出本场收听范围", 409)
                     gap = {"source": src, "start_ms": value.audio_start_ms,
                            "end_ms": value.audio_end_ms, "code": value.code}
                     if gap not in epoch["gaps"]:
@@ -3791,7 +3794,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if gap not in tx_gaps:
                         tx_gaps.append(gap)
                     tx_src["updated_at"] = time.time()
-            if value.type not in {"audio.recording", "audio.model_status", "model.status"}:
+            local_gap = (value.type == "audio.gap" and epoch is not None
+                         and value.code == "route_interrupted" and not control)
+            if not local_gap and value.type not in {"audio.recording", "audio.model_status", "model.status"}:
                 prev_capture = m.get("capture") or {}
                 prev_interrupted = prev_capture.get("interrupted_code")
                 prev_interrupted_epoch = prev_capture.get("interrupted_epoch")
@@ -4547,15 +4552,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._notify_work("learning") if refreshed_learning else self._notify_work()
         return self._redact_question_for_role(q, actor["role"])
 
-    def control(self, principal, mid, action):
+    def control(self, principal, mid, action, *, capture_epoch=None):
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             actor = self.store._acl(db, principal, m["project_id"], {"owner", "member", "agent"})
             require(action in {"pause_research", "resume_research", "retry_coordinator", "end"}, "未知会议操作", 400)
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
+            if capture_epoch is not None:
+                recordings = m.get("recordings") or []
+                require(action == "end" and recordings and recordings[-1]["epoch"] == capture_epoch
+                        and capture_epoch in m.get("capture_epochs", {}), "本场收听已变化", 409)
+                if m["state"] == "ended":
+                    return self._redact_meeting_for_role(m, actor["role"])
             if action == "end":
                 require(m["state"] == "active", "会议已结束，可继续已有问题的查证", 409)
-                require(all(epoch['state'] in CAPTURE_SAVED for epoch in m.get('capture_epochs', {}).values()),
+                require(all(capture_released(epoch) for epoch in m.get('capture_epochs', {}).values()),
                         "录音仍在收尾或保存失败，请确认已保存再结束会议", 409)
                 require(m.get("audio_import", {}).get("state") != "processing", "请先等待导入保存完成", 409)
             if action == "retry_coordinator":
@@ -5903,10 +5914,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
                 epochs = m.get("capture_epochs") or {}
                 capture_open = m["state"] == "active" and (
-                    not epochs or any(ep.get("state") not in CAPTURE_SAVED for ep in epochs.values())
+                    not epochs or any(not capture_released(ep) for ep in epochs.values())
                 )
                 dual_pass_live = not importing and m["mode"] != "demo" and (
-                    any(ep.get("provider") == "qwen_local" and ep.get("state") not in CAPTURE_SAVED for ep in epochs.values())
+                    any(ep.get("provider") == "qwen_local" and not capture_released(ep) for ep in epochs.values())
                     or any(r.get("provider") == "qwen_local" and r.get("state") == "recording" for r in m.get("recordings", ()))
                     or any(
                         s.get("provider") == "qwen_local"

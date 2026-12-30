@@ -83,6 +83,10 @@ final class EchoBleedTracker: @unchecked Sendable {
     private let echoWindowNs: UInt64 = 260_000_000  // 260 ms acoustic room bleed tail
     private let minLeadNs: UInt64 = 4_000_000       // 4 ms minimum propagation
 
+    func resetPlayback() {
+        lock.withLock { systemHistory.removeAll(keepingCapacity: true) }
+    }
+
     func recordSystemPlayback(rms: Float, timestampNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         lock.lock()
         systemHistory.append(Sample(timestampNs: timestampNs, rms: rms))

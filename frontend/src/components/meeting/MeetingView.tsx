@@ -1022,6 +1022,15 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const isAudioFileMeeting = meeting.input_kind === 'audio_file'
   const isBoundToNative = nativeState?.meetingId === meeting.id
   const isListeningThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'listening'
+  const routeStates = isListeningThis ? nativeState?.routeStates : undefined
+  const waitingForDevice = routeStates?.microphone === 'waiting' || routeStates?.system === 'waiting'
+  const cloudOnHold = isListeningThis && nativeState?.routeRequiresConsent
+  const confirmNewRoute = cloudOnHold && !routeStates?.microphone && !routeStates?.system
+  const deviceNotice = routeStates?.microphone && routeStates.system
+    ? '正在等待音频设备，收听已中断。'
+    : routeStates?.microphone
+      ? '麦克风暂时不可用。' + (nativeState?.audioSource === 'both' ? '电脑声音仍在记录。' : '')
+      : '正在等待电脑声音。' + (nativeState?.audioSource === 'both' ? '麦克风仍在记录。' : '')
   const speakerLiveWarning = isListeningThis ? nativeState?.speakerMemory?.liveWarning : null
   const isStartingThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'starting'
   const isStoppingImportThis =
@@ -1275,6 +1284,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
       meeting.permissions.model_recipient === snapshot.capabilities.model_consent.recipient_id)
 
   type MeetingNoticeKey =
+    | 'route_change'
     | 'live_native_error'
     | 'import_progress'
     | 'unstarted_import'
@@ -1288,6 +1298,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
 
   const activeNoticeKeys: MeetingNoticeKey[] = []
   if (showLiveNativeError) activeNoticeKeys.push('live_native_error')
+  if (waitingForDevice || confirmNewRoute) activeNoticeKeys.push('route_change')
   if (showImportProgress && audioImport) activeNoticeKeys.push('import_progress')
   if (showUnstartedImportNotice) activeNoticeKeys.push('unstarted_import')
   if (!isListeningThis && !isStartingThis && !showLiveNativeError && interruptedBannerText) {
@@ -1756,6 +1767,22 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           </p>
         )}
 
+        {isNoticeVisible('route_change') && (
+          <div role="status" className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--body-ink)]">
+            <span className="flex-1">
+              {waitingForDevice ? deviceNotice : '音源已变化，录音保留在本机。'}
+              {cloudOnHold && '云端转写已暂停。'}
+            </span>
+            {waitingForDevice && (
+              <button type="button" className="mac-btn-secondary" onClick={() => postNative({action: 'retryRoutes', meetingId: meeting.id})}>
+                重新连接
+              </button>
+            )}
+            {confirmNewRoute && (
+              <button type="button" className="mac-btn-secondary" onClick={props.onStartListening}>确认云端转写</button>
+            )}
+          </div>
+        )}
         {isNoticeVisible('live_native_error') && (
           <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--danger)] inline-flex items-center gap-1.5">

@@ -31,6 +31,8 @@ export const SPEECH_SOURCE_LABELS: Record<string, string> = {
 export const SPEECH_GAP_REASONS: Record<string, string> = {
   system_sleep: '系统休眠导致本轮收听中断',
   device_changed: '音频设备切换导致本轮收听停止',
+  route_interrupted: '音频设备切换期间有录音缺口',
+  source_changed: '音源已变化，请重新确认云端转写',
   capture_overflow: '音频采集缓冲溢出导致收听中断',
   capture_failed: '音频设备采集异常停止',
   recording_failed: '本机录音写入异常停止',

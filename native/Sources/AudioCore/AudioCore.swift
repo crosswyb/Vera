@@ -8,6 +8,8 @@ import Foundation
 @MainActor
 public final class AudioCore {
     public var onEvent: ((AudioEvent) -> Void)?
+    public var onRouteState: ((AudioSourceKind, String, Bool) -> Void)?
+    private var captureLease: SpeechLease?
     public var onSpeakerAttached: ((_ meeting: String, _ epoch: String, _ sessionID: String, _ sources: [String]) -> Void)?
     public private(set) var state = "idle"
     private var config: AudioConfig?
@@ -78,6 +80,7 @@ public final class AudioCore {
         let token = UUID()
         generation = token; epoch = requested.captureEpoch ?? UUID().uuidString; controlSeq = 0
         config = requested; activeSpeechProvider = speech?.provider; state = "preparing"
+        captureLease = lease
         speakerSession = nil
         retiredSpeakerSessions.removeAll()
         if requested.speakerPrebufferEnabled, let sid = requested.speakerSessionID,
@@ -99,7 +102,12 @@ public final class AudioCore {
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
                 let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
-                                           source: makeSource(kind, requested),
+                                           makeSource: { [makeSource] in makeSource(kind, requested) },
+                                           onRoute: { [weak self] status in
+                    guard let self, self.generation == token else { return }
+                    if status == "reconnecting" { self.captureLease?.revoke() }
+                    self.onRouteState?(kind, status, self.captureLease != nil)
+                },
                                            echoTracker: echoTracker,
                                            speakerFeed: makeSpeakerFeed?(requested.meetingID, epoch, kind),
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
@@ -143,6 +151,31 @@ public final class AudioCore {
             await stop(graceful: false)
             throw error
         }
+    }
+
+    public func routeChanged(_ kind: AudioSourceKind) {
+        guard generation != nil, config?.sources.contains(kind) == true else { return }
+        if state == "preparing", let captureLease {
+            captureLease.revoke()
+            return
+        }
+        guard state == "running" else { return }
+        streams.first { $0.kind == kind }?.routeChanged()
+    }
+
+    public func retryRoutes() {
+        guard state == "running", generation != nil else { return }
+        for stream in streams where stream.isReconnecting { stream.routeChanged() }
+    }
+
+    public func replaceCloudGrant(epoch expected: String, speech: SpeechSessionConfig, lease: SpeechLease) -> Bool {
+        guard expected == epoch, state == "running", activeSpeechProvider == speech.provider,
+              captureLease?.isValid == false, lease.isValid,
+              !streams.contains(where: { $0.isReconnecting }) else { return false }
+        captureLease = lease
+        let now = DispatchTime.now().uptimeNanoseconds
+        for stream in streams { stream.replaceCloudGrant(speech, lease: lease, notBefore: now) }
+        return true
     }
 
     /// Device release occurs synchronously before the first await. Repeated stop is safe.
@@ -326,16 +359,26 @@ private final class CaptureStream {
     private let speakerFeed: SpeakerAudioFeed?
     #endif
     private let echoTracker: EchoBleedTracker
-    private let vad: AdaptiveSpeechVAD
+    private var vad: AdaptiveSpeechVAD
     private let onEvent: (AudioEvent) -> Void
     private let onFailure: (String, String) -> Void
-    private let source: any CapturedAudioSource
+    private var source: any CapturedAudioSource
+    private let makeSource: () -> any CapturedAudioSource
+    private let onRoute: (String) -> Void
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectDeadline: ContinuousClock.Instant?
+    private var interruptedAtMS: Int?
+    private var routeFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var hadRouteGap = false
+    private var cloudNotBefore: UInt64?
+    var isReconnecting: Bool { interruptedAtMS != nil }
     private var recognition: LiveCaptureRecognition?
     private var seq = 0
     private var inputTask: Task<Void, Never>?
     private var silenceWatchdog: Task<Void, Never>?
     private var input: AsyncStream<ConsentGatedSpeakerRelay.CapturePacket>.Continuation?
-    private let failureGate = FailureGate()
+    private var failureGate = FailureGate()
     private var consumedInputFrames: UInt64 = 0
     private var stopped = false
     private var failed = false
@@ -353,10 +396,12 @@ private final class CaptureStream {
     private let recording: CaptureRecording?
     private let liveSpeakerRelay = ConsentGatedSpeakerRelay()
 
-    init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
+    init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind,
+         makeSource: @escaping () -> any CapturedAudioSource, onRoute: @escaping (String) -> Void,
          echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
          onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
-        self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind; self.source = source
+        self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind
+        self.makeSource = makeSource; self.source = makeSource(); self.onRoute = onRoute
         self.speakerFeed = speakerFeed
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
@@ -370,11 +415,16 @@ private final class CaptureStream {
         let gate = failureGate
         let fail: (String, String) -> Void = { [weak self] code, detail in
             guard gate.claim(code, detail) else { return }
-            Task { @MainActor in self?.fail(code: code, detail: detail) }
+            Task { @MainActor in
+                guard let self, self.failureGate === gate, !self.stopped else { return }
+                if code == "device_changed" { self.routeChanged() }
+                else { self.fail(code: code, detail: detail) }
+            }
         }
         let timedSource = source as? any TimestampedAudioSource
         let usesDeviceClock = timedSource != nil || source.alignsToWallClock
         let receive: (AVAudioPCMBuffer, AudioCaptureTiming) -> Void = { [liveSpeakerRelay] buffer, timing in
+            guard gate.failure == nil else { return }
             let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: timing.firstSampleNs,
                                                         usesDeviceClock: usesDeviceClock, callbackNs: timing.callbackNs)
             if case .dropped = continuation.yield(packet) {
@@ -387,21 +437,41 @@ private final class CaptureStream {
             source.onAudio = { receive($0, .init(firstSampleHostTime: nil)) }
         }
         source.onFailure = { fail("capture_failed", $0) }
-        source.onRateChange = { fail("device_changed", "Audio device changed; restart capture to create a new epoch.") }
+        source.onRateChange = { fail("device_changed", "Input route changed.") }
         inputTask = Task { [weak self] in
             guard let self else { return }
             for await packet in buffers {
-                guard !Task.isCancelled else { break }
-                let buffer = packet.buffer
-                guard buffer.frameLength > 0 else { continue }
-                if self.sampleRate > 0, self.sampleRate != buffer.format.sampleRate {
-                    self.fail(code: "device_changed", detail: "Audio device changed; restart capture to create a new epoch.")
+                guard !Task.isCancelled, self.failureGate === gate else { break }
+                guard packet.buffer.frameLength > 0 else { continue }
+                if let current = self.routeFormat, current != packet.buffer.format {
+                    self.routeChanged()
                     break
                 }
+                self.routeFormat = packet.buffer.format
+                let buffer: AVAudioPCMBuffer
+                do { buffer = try self.normalize(packet.buffer) }
+                catch { self.routeChanged(); break }
+                guard buffer.frameLength > 0 else { continue }
                 let nowNs = packet.callbackNs
                 let rate = buffer.format.sampleRate
                 let bufDurNs = UInt64((Double(buffer.frameLength) / rate * 1_000_000_000.0).rounded())
                 let bufStartNs = nowNs > bufDurNs ? nowNs - bufDurNs : nowNs
+                let resuming = self.isReconnecting
+                if resuming {
+                    let start = packet.bufferStartNs ?? bufStartNs
+                    let elapsed = start > self.epochStartNs ? Double(start - self.epochStartNs) / 1e9 : 0
+                    // Jump the logical clock only. The raw recording stays
+                    // compact; the mixer and source player use the gap map.
+                    let target = max(self.frames, UInt64((elapsed * rate).rounded()))
+                    self.recognition?.resumeAfterDeviceChange(skipping: Int(target - self.frames), rate: rate)
+                    self.frames = target
+                    self.seconds = Double(target) / rate
+                    self.finishRouteGap(endMS: Int((self.seconds * 1000).rounded()))
+                    self.gapFillActive = false
+                    self.lastRealAudioNs = nowNs
+                    self.onRoute("running")
+                    if self.source.alignsToWallClock { self.startSilenceWatchdog() }
+                }
                 do {
                     if !self.hasReceivedRealAudio {
                         self.hasReceivedRealAudio = true
@@ -409,7 +479,7 @@ private final class CaptureStream {
                         self.sampleRate = rate
                         self.lastRealAudioNs = nowNs
                         if self.source.alignsToWallClock {
-                            if bufStartNs > self.epochStartNs {
+                            if !resuming, bufStartNs > self.epochStartNs {
                                 let leadingNs = bufStartNs - self.epochStartNs
                                 if leadingNs >= 120_000_000 {
                                     let leadingFrames = UInt64((Double(leadingNs) / 1_000_000_000.0 * rate).rounded())
@@ -443,11 +513,17 @@ private final class CaptureStream {
                     break
                 }
                 let sampleStart = self.frames
-                self.consumedInputFrames = packet.inputStartFrame + UInt64(buffer.frameLength)
+                self.consumedInputFrames = packet.inputStartFrame + UInt64(packet.buffer.frameLength)
                 let vadResult = self.vad.process(buffer)
                 self.observe(buffer, precomputedRMS: vadResult.rms)
                 var suspectedBleed = false
-                if self.kind == .system {
+                // A queued packet's callback time cannot prove capture after consent.
+                let mayRecognize = self.cloudNotBefore.map { fence in
+                    packet.bufferStartNs.map { $0 >= fence } ?? false
+                } ?? true
+                if !mayRecognize {
+                    self.recognition?.advanceTimelineWithoutSending(frames: Int(buffer.frameLength))
+                } else if self.kind == .system {
                     self.echoTracker.recordSystemPlayback(rms: vadResult.rms, timestampNs: nowNs)
                     self.recognition?.receive(buffer, voiced: vadResult.isSpeech)
                 } else {
@@ -460,16 +536,135 @@ private final class CaptureStream {
                 }
                 self.speakerFeed?.offer(buffer, meetingID: self.config.meetingID, epoch: self.epoch,
                                         source: self.kind, startFrame: sampleStart, suspectedBleed: suspectedBleed)
-                self.liveSpeakerRelay.enqueue(packet, startFrameSourceRate: sampleStart)
+                if self.converter == nil {
+                    self.liveSpeakerRelay.enqueue(packet, startFrameSourceRate: sampleStart)
+                }
                 await Task.yield()
             }
         }
         try source.start()
+        guard !isReconnecting else { return }
         var event = makeEvent(type: "audio.ready")
         event.state = "running"
         event.code = config.transcribe ? "transcription_requested" : "capture_only"
         event.detail = "Capture started; nonzero samples and transcription still require observation."
         onEvent(event)
+    }
+
+    // Recreate only this input. Each listener and consumer is scoped to a
+    // distinct gate so a late notification cannot tear down its successor.
+    func routeChanged() {
+        guard !stopped, !failed else { return }
+        if !isReconnecting {
+            interruptedAtMS = Int((seconds * 1000).rounded())
+            hadRouteGap = true
+            onRoute("reconnecting")
+            recognition?.interruptForDeviceChange()
+            vad = AdaptiveSpeechVAD(source: kind)
+            echoTracker.resetPlayback()
+        }
+        reconnectTask?.cancel()
+        detachRoute()
+        let deadline = reconnectDeadline ?? ContinuousClock.now.advanced(by: .seconds(8))
+        reconnectDeadline = deadline
+        reconnectTask = Task { @MainActor [weak self] in
+            for delay in [300, 500, 1000, 2000] {
+                guard ContinuousClock.now.advanced(by: .milliseconds(delay)) < deadline else { break }
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, !self.stopped, self.isReconnecting, !Task.isCancelled else { return }
+                self.source = self.makeSource()
+                do {
+                    try self.start()
+                    let started = DispatchTime.now().uptimeNanoseconds
+                    try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .seconds(2))), clock: .continuous)
+                    guard self.isReconnecting, !Task.isCancelled else { return }
+                    // A connected tap may have no callbacks until playback.
+                    // Keep the tap, without inventing a first hardware frame.
+                    if self.kind == .system, self.failureGate.failure == nil {
+                        self.resumeSilentTap(started: started)
+                        return
+                    }
+                } catch is CancellationError { return }
+                catch { if Task.isCancelled { return } }
+                self.detachRoute()
+            }
+            guard !Task.isCancelled else { return }
+            self?.reconnectDeadline = nil
+            self?.onRoute("waiting")
+        }
+    }
+
+    private func resumeSilentTap(started: UInt64) {
+        if let format = recordingFormat {
+            let rate = format.sampleRate
+            let elapsed = started > epochStartNs ? Double(started - epochStartNs) / 1e9 : 0
+            let target = max(frames, UInt64((elapsed * rate).rounded()))
+            recognition?.resumeAfterDeviceChange(skipping: Int(target - frames), rate: rate)
+            frames = target
+            seconds = Double(frames) / rate
+            finishRouteGap(endMS: Int((seconds * 1000).rounded()))
+            lastRealAudioNs = started
+            if source.alignsToWallClock { startSilenceWatchdog() }
+        } else {
+            // A track silent since launch still uses normal first-buffer
+            // alignment. There is no previous recording clock to advance.
+            recognition?.resumeAfterDeviceChange(skipping: 0, rate: 0)
+            interruptedAtMS = nil
+            reconnectDeadline = nil
+            reconnectTask = nil
+            hadRouteGap = false
+        }
+        onRoute("standby")
+    }
+
+    func replaceCloudGrant(_ speech: SpeechSessionConfig, lease: SpeechLease, notBefore: UInt64) {
+        cloudNotBefore = notBefore
+        recognition?.replaceCloudGrant(speech, lease: lease)
+    }
+
+    private func detachRoute() {
+        _ = failureGate.claim("device_changed", "")
+        failureGate = FailureGate()
+        inputTask?.cancel(); input?.finish()
+        silenceWatchdog?.cancel(); silenceWatchdog = nil
+        source.stop()
+        converter = nil; routeFormat = nil
+    }
+
+    private func finishRouteGap(endMS: Int) {
+        guard let start = interruptedAtMS else { return }
+        reconnectTask?.cancel(); reconnectTask = nil
+        reconnectDeadline = nil
+        interruptedAtMS = nil
+        var gap = makeEvent(type: "audio.gap")
+        gap.code = "route_interrupted"
+        gap.audioStartMS = start
+        gap.audioEndMS = max(start, endMS)
+        onEvent(gap)
+    }
+
+    // The CAF and recognition clock retain the first route's format.
+    // Conversion runs on the consumer, never the hardware callback.
+    private func normalize(_ input: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        guard let target = recordingFormat, target != input.format else { return input }
+        if converter == nil {
+            converter = AVAudioConverter(from: input.format, to: target)
+            converter?.primeMethod = .none
+            // The old voice grant is expressed in raw source frames.
+            liveSpeakerRelay.revoke()
+        }
+        let count = ceil(Double(input.frameLength) * target.sampleRate / input.format.sampleRate) + 64
+        guard count.isFinite, count > 0, count < Double(UInt32.max), let converter,
+              let result = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(count))
+        else { throw AudioCoreError.conversionFailed }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: result, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return input
+        }
+        guard status != .error, error == nil else { throw AudioCoreError.conversionFailed }
+        return result
     }
 
     func startRecognition(speech: SpeechSessionConfig?, lease: SpeechLease?,
@@ -576,11 +771,12 @@ private final class CaptureStream {
         if discardBuffered { inputTask?.cancel() }
         guard !stopped else { return }
         stopped = true
+        reconnectTask?.cancel(); reconnectTask = nil
         recognition?.prepareToStop()
         source.stop()
         // A synchronous final drain can overflow the bounded input before
         // the scheduled main-actor failure callback gets its turn.
-        if let (code, detail) = failureGate.failure {
+        if let (code, detail) = failureGate.failure, code != "device_changed" {
             fail(code: code, detail: detail)
         }
         input?.finish()
@@ -590,7 +786,9 @@ private final class CaptureStream {
         halt(discardBuffered: !graceful)
         await inputTask?.value
         async let finishSpeaker: Void = liveSpeakerRelay.finish()
-        if source.alignsToWallClock, graceful, hasReceivedRealAudio, !failed, !recordingWriteFailed,
+        let routeStillDown = isReconnecting
+        finishRouteGap(endMS: epochStopNs > epochStartNs ? Int((epochStopNs - epochStartNs) / 1_000_000) : 0)
+        if source.alignsToWallClock, graceful, !routeStillDown, hasReceivedRealAudio, !failed, !recordingWriteFailed,
            let format = recordingFormat, epochStopNs > epochStartNs {
             let targetEndFrames = UInt64((Double(epochStopNs - epochStartNs) / 1_000_000_000.0 * format.sampleRate).rounded())
             if targetEndFrames > frames {
@@ -612,7 +810,7 @@ private final class CaptureStream {
             } else if recording.frames == 0 && !failed {
                 event.state = "missing"
             } else if recording.hasReadableFrames() {
-                event.state = failed || !graceful ? "partial" : "saved"
+                event.state = failed || !graceful || hadRouteGap ? "partial" : "saved"
             } else {
                 event.state = "failed"
                 event.code = "recording_unreadable"

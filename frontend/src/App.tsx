@@ -1310,40 +1310,50 @@ export function App() {
    * for DesktopHost to release `meetingId` before mutating meeting lifecycle (`end` / `DELETE`).
    */
   const stopNativeCaptureAndWait = useCallback(
-    async (targetMeetingId: string) => {
+    async (targetMeetingId: string, endEpoch?: string) => {
       if (!nativeAvailable || !targetMeetingId) return
       const current = nativeStateRef.current
       if (
         !current ||
         current.meetingId !== targetMeetingId ||
-        !['listening', 'starting', 'importing', 'stopping'].includes(current.captureState || '')
+        (current.captureState === 'error' && !endEpoch) ||
+        !['listening', 'starting', 'importing', 'stopping', 'error'].includes(current.captureState || '')
       ) {
         return
       }
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
         let settled = false
-        const finish = () => {
+        const finish = (error?: Error) => {
           if (settled) return
           settled = true
           window.removeEventListener('zsjh-native-state', onNativeUpdate)
           window.clearTimeout(timer)
-          resolve()
+          if (error) reject(error)
+          else resolve()
         }
         const onNativeUpdate = (ev: Event) => {
           const detail = (ev as CustomEvent<NativeState | undefined>).detail
           if (!detail) return
+          if (endEpoch && detail.meetingId === targetMeetingId && detail.captureEpoch === endEpoch &&
+              detail.captureState === 'error') {
+            finish(new Error(detail.status || '录音交接失败，请重试保存。'))
+            return
+          }
           if (
             detail.meetingId !== targetMeetingId ||
-            detail.captureState === 'error' ||
             detail.captureState === 'stopped' ||
-            detail.captureState === 'idle'
+            detail.captureState === 'idle' ||
+            (detail.captureState === 'error' && detail.inputKind === 'audio_file')
           ) {
             finish()
           }
         }
-        const timer = window.setTimeout(finish, 12000)
+        const timer = window.setTimeout(() => finish(endEpoch
+          ? new Error('正在确认收听已停止，会议状态会自动更新。') : undefined), 12000)
         window.addEventListener('zsjh-native-state', onNativeUpdate)
-        if (current.captureState !== 'stopping') {
+        if (endEpoch) {
+          postNative({ action: 'endCapture', meetingId: targetMeetingId, requestId: endEpoch })
+        } else if (current.captureState !== 'stopping') {
           if (activeMeetingIdRef.current === targetMeetingId) {
             commitMeetingSelection(targetMeetingId)
           }
@@ -2962,6 +2972,15 @@ export function App() {
 
   const handleStartListening = () => {
     if (!activeMeetingId) return
+    const resumeRoute = nativeState?.meetingId === activeMeetingId && nativeState.routeRequiresConsent
+    const audioSource = nativeState?.audioSource || 'system'
+    const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
+    const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    if (resumeRoute && (!scope.requiresConsent ||
+        (nativeState.captureProvider && nativeState.captureProvider !== scope.provider))) {
+      notify('转写方式已更改。请暂停后继续收听，新设置会在下一轮生效。')
+      return
+    }
     if (nativeAvailable) {
       if (liveSpeechProvider === 'apple_local' && nativeState?.modelState === 'downloadable') {
         navigateTo('settings', 'audio')
@@ -2988,9 +3007,6 @@ export function App() {
         return
       }
     }
-    const audioSource = nativeState?.audioSource || 'system'
-    const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
-    const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
     if (cloudSettingsMissing(serviceSettings, scope)) {
       notify('无法确认云端转写设置，请检查语音转写设置后重试。')
       return
@@ -3001,7 +3017,10 @@ export function App() {
           activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting' ||
           speechInputsRef.current.live !== speechInputs.live) return false
       checkSpeechSettings(scope)
-      if ((nativeStateRef.current?.audioSource || 'system') !== audioSource) {
+      if ((nativeStateRef.current?.audioSource || 'system') !== audioSource ||
+          (resumeRoute && (nativeStateRef.current?.captureEpoch !== nativeState?.captureEpoch ||
+            !nativeStateRef.current?.routeRequiresConsent || nativeStateRef.current?.captureState !== 'listening')) ||
+          (scope.requiresConsent && nativeStateRef.current?.audioSourceRevision !== nativeState?.audioSourceRevision)) {
         throw new Error('收听音源已变化，请重新确认。')
       }
       return true
@@ -3010,10 +3029,14 @@ export function App() {
       if (!stillCurrent()) return
       commitMeetingSelection(activeMeetingId)
       lastLiveStart.current = nativeStateRef.current
+      if (resumeRoute) {
+        if (scope.requiresConsent) postNative({ action: 'resumeCloudRoute', meetingId: activeMeetingId })
+        return
+      }
       postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource, ...expectedSpeech(serviceSettings, scope) })
     }
     const speechAuth = activeSnapshot?.meeting.speech_authorization
-    if (scope.requiresConsent && (!matchesAuthorizedSpeechScope(speechAuth, scope) ||
+    if (scope.requiresConsent && (resumeRoute || !matchesAuthorizedSpeechScope(speechAuth, scope) ||
         !isAuthorizedSpeechRevisionValid(speechAuth, scope) ||
         speechAuth?.source_revision !== nativeState?.audioSourceRevision ||
         (speechInputs.live > 0 && !renewedGrants.current.live.has(activeMeetingId)))) {
@@ -4353,7 +4376,7 @@ export function App() {
   const wizard = setup?.wizard_enabled && nativeState
   const checks = setup?.checks_enabled && nativeState
   const captureIssue = checks && (checks.captureProblem || checks.captureFinish === 'failed')
-  const interrupted = checks && transcriptionInterrupted(checks)
+  const interrupted = checks && !checks.routeRequiresConsent && transcriptionInterrupted(checks)
   const openGuide = (page: Entry['page']) => {
     if (!setup) return
     setPreparation({page, mode:page === 'checks' ? nativeState?.audioSource ?? setup.progress.mode : setup.progress.mode})
@@ -5012,12 +5035,17 @@ export function App() {
           meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
           onConfirmEnd={async () => {
             if (!activeMeetingId) return
-            await stopNativeCaptureAndWait(activeMeetingId)
+            const current = nativeStateRef.current
+            const endEpoch = current?.meetingId === activeMeetingId && current.inputKind === 'live'
+              ? current.captureEpoch ?? undefined : undefined
+            await stopNativeCaptureAndWait(activeMeetingId, endEpoch)
             await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
               method: 'POST',
-              body: { action: 'end' },
+              body: { action: 'end', capture_epoch: endEpoch },
             })
-            notify('会议已结束并开始整理归档')
+            notify(nativeStateRef.current?.captureFinish === 'pending_review' &&
+              nativeStateRef.current.captureFinishMeetingId === activeMeetingId
+              ? '会议已结束，部分录音待核验' : '会议已结束并开始整理归档')
             await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
           }}
         />

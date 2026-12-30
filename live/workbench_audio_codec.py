@@ -229,6 +229,12 @@ def _identity(path):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
 
 
+def verify_interrupted_caf(path):
+    track = _track(path, 'caff', 'lpcm')
+    _check_decoded(path, track)
+    return track
+
+
 def verify_caf_archive(src, encoded, *, source=None):
     source = source if source is not None else _track(src, 'caff', 'lpcm')
     if _track(encoded, 'm4af', 'aac') != source:
@@ -327,13 +333,42 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
     clip_high = C.c_float(1.0)
     scale_i16 = C.c_float(32767.0)
 
-    def read_chunk(handle, buf):
-        count = C.c_uint32(chunk_frames)
-        blist = _BufferList(1, _AudioBuffer(1, chunk_frames * 4, C.addressof(buf)))
-        status = api['read'](handle, C.byref(count), C.byref(blist))
-        if status:
-            raise AudioCodecError(f'Core Audio could not decode track (OSStatus {status})')
-        return count.value
+    def aligned_reader(handle, intervals):
+        gaps = iter((round(a * sample_rate / 1000), round(b * sample_rate / 1000)) for a, b in intervals)
+        gap = next(gaps, None)
+        position = 0
+
+        def read_chunk(buf):
+            nonlocal position, gap
+            written = 0
+            while written < chunk_frames:
+                while gap and position >= gap[1]:
+                    gap = next(gaps, None)
+                target = C.addressof(buf) + written * 4
+                size = chunk_frames - written
+                if gap and position >= gap[0]:
+                    size = min(size, gap[1] - position)
+                    C.memset(target, 0, size * 4)
+                else:
+                    if gap:
+                        size = min(size, gap[0] - position)
+                    count = C.c_uint32(size)
+                    blist = _BufferList(1, _AudioBuffer(1, size * 4, target))
+                    status = api['read'](handle, C.byref(count), C.byref(blist))
+                    if status:
+                        raise AudioCodecError(f'Core Audio could not decode track (OSStatus {status})')
+                    size = count.value
+                    if not size:
+                        # The closing time is rounded to milliseconds.
+                        if gap and 0 < gap[0] - position <= sample_rate // 1000:
+                            size = min(gap[0] - position, chunk_frames - written)
+                            C.memset(target, 0, size * 4)
+                        else:
+                            break
+                position += size
+                written += size
+            return written
+        return read_chunk
 
     def emit_int16(caf_fp, float_ptr, count):
         vdsp['vclip'](float_ptr, 1, C.byref(clip_low), C.byref(clip_high), float_ptr, 1, count)
@@ -365,12 +400,15 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
                 mic_h = _open_audio_reader(api, stack, tracks['microphone'], float_mono, 'microphone audio') if 'microphone' in tracks else None
                 if sys_h is None and mic_h is None:
                     raise AudioCodecError('No playable audio track in epoch')
+                intervals = tracks.get('interruptions', {})
+                read_system = aligned_reader(sys_h, intervals.get('system', ()))
+                read_mic = aligned_reader(mic_h, intervals.get('microphone', ()))
 
                 if sys_h is not None and mic_h is not None:
                     mic_gain = 1.0
                     while True:
-                        n_sys = read_chunk(sys_h, sys_buf)
-                        n_mic = read_chunk(mic_h, mic_buf)
+                        n_sys = read_system(sys_buf)
+                        n_mic = read_mic(mic_buf)
                         n = max(n_sys, n_mic)
                         if n == 0:
                             break
@@ -407,9 +445,9 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
                         emit_int16(caf_fp, _float_ptr(mix_buf, 0), n)
                         total_frames += n
                 else:
-                    sole_h = sys_h if sys_h is not None else mic_h
+                    read_single = read_system if sys_h is not None else read_mic
                     while True:
-                        n = read_chunk(sole_h, mix_buf)
+                        n = read_single(mix_buf)
                         if n == 0:
                             break
                         _soft_limit_slice(vdsp, mix_buf, 0, n, peak_out, lim_scratch)
@@ -437,6 +475,8 @@ def merge_audio_tracks(epoch_groups, dest: Path, *, sample_rate: int = 48000, ep
                 normalized[source] = Path(tracks[source]).absolute()
         if not normalized:
             continue
+        if isinstance(group, dict) and group.get('interruptions'):
+            normalized['interruptions'] = group['interruptions']
         normalized_epochs.append(normalized)
     if not normalized_epochs:
         raise AudioCodecError('No playable tracks supplied for merge')

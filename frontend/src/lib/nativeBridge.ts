@@ -45,6 +45,10 @@ export type NativeAction =
   | 'stopTranscriptSource'
   | 'startCapture'
   | 'stopCapture'
+  | 'endCapture'
+  | 'retryRoutes'
+  | 'resumeCloudRoute'
+  | 'retryRecordingReview'
   | 'checkModel'
   | 'installModel'
   | 'checkQwenModel'
@@ -153,6 +157,7 @@ export function sanitizeNativePayload(payload: NativeCommandPayload): Record<str
     : payload.action === 'switchToLocalOnly' || payload.action === 'reverifyLocalOnly' ? LOCAL_ONLY_SWITCH_KEYS
     : payload.action === 'resumeFromLocalOnly' ? RESUME_LOCAL_ONLY_KEYS
     : payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
+    : payload.action === 'endCapture' ? new Set(['action', 'meetingId', 'requestId'])
     : payload.action === 'stopTranscriptSource' ? REQUEST_ID_KEYS
     : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS
       : payload.action === 'saveMarkdown' ? SAVE_MARKDOWN_KEYS

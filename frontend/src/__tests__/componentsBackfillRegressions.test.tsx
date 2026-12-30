@@ -116,6 +116,39 @@ vi.mock('../components/liquid-glass/controls/Switch', () => ({
   ),
 }))
 
+describe('Meeting device changes', () => {
+  it('keeps end and pause available, shows one recovery action and clears it on recovery', () => {
+    vi.useFakeTimers()
+    try {
+      const snapshot: MeetingSnapshot = {
+        meeting: {id: 'm-route', title: '音源切换测试', state: 'active', data_scope: 'real', input_kind: 'live'},
+        segments: [], questions: [], documents: [],
+      }
+      const confirm = vi.fn()
+      const view = (native: Partial<NativeState>) => <MeetingView {...buildMeetingViewProps(snapshot, {
+        ready: true, meetingId: 'm-route', captureState: 'listening', audioSource: 'both', ...native,
+      }, {onStartListening: confirm})} />
+      const {rerender} = render(view({routeStates: {microphone: 'reconnecting'}}))
+      expect(screen.queryByText('重新连接')).toBeNull()
+      expect(screen.getByText('暂停收听').closest('button')).toBeEnabled()
+      expect(screen.getByText('结束会议').closest('button')).toBeEnabled()
+      rerender(view({routeStates: {microphone: 'waiting'}, routeRequiresConsent: true}))
+      expect(screen.getByText(/电脑声音仍在记录/)).toBeInTheDocument()
+      expect(screen.getByText('重新连接')).toBeInTheDocument()
+      expect(screen.queryByText('确认云端转写')).toBeNull()
+      rerender(view({routeRequiresConsent: true}))
+      expect(screen.queryByText('重新连接')).toBeNull()
+      fireEvent.click(screen.getByText('确认云端转写'))
+      expect(confirm).toHaveBeenCalledTimes(1)
+      rerender(view({}))
+      expect(screen.queryByText(/云端转写已暂停/)).toBeNull()
+      expect(screen.getByText('结束会议').closest('button')).toBeEnabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('Build 77 exception-path regressions', () => {
   it('distinguishes no_audio, failed, saving, and multi-round system_sleep save states', () => {
     const multiSleepSnapshot: MeetingSnapshot = {

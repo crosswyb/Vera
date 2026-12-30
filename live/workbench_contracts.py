@@ -266,9 +266,16 @@ class SpeechAuthorization(Contract):
 
 
 class SpeechSessionRequest(Contract):
+    source_revision: int | None = Field(default=None, strict=True, ge=0, le=2**53 - 1)
     kind: Literal["live", "file"]
     task_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
     sources: list[Literal["system", "microphone", "file"]] = Field(min_length=1, max_length=2)
+
+
+class CaptureRelease(Contract):
+    capture_epoch: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    sources: list[Literal["system", "microphone"]] = Field(min_length=1, max_length=2)
+    evidence: Literal["sealed", "helper_exited", "inputs_stopped"]
 
 
 class CaptureFinish(Contract):
@@ -371,6 +378,7 @@ class QuestionAction(Contract):
 
 class MeetingControl(Contract):
     action: Literal["pause_research", "resume_research", "retry_coordinator", "end"]
+    capture_epoch: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class AudioEvent(Contract):
@@ -407,6 +415,10 @@ class AudioEvent(Contract):
 
     @model_validator(mode="after")
     def transcript(self):
+        if self.type == "audio.gap" and self.code == "route_interrupted":
+            if (self.audio_start_ms is None or self.audio_end_ms is None
+                    or not self.audio_start_ms <= self.audio_end_ms <= 2**53 - 1):
+                raise ValueError("invalid source interruption interval")
         if self.paragraph_breaks is not None and (
                 self.type != "transcript.final" or self.source == "file" or not self.text
                 or self.paragraph_breaks != sorted(set(self.paragraph_breaks))
