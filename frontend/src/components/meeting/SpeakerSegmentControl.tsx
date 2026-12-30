@@ -18,11 +18,14 @@ import type {
 } from '../../lib/types'
 import { audioWindow, GroupChangeNotice, groupChanged, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
 import { SpeakerVoiceprintForm } from './SpeakerVoiceprintForm'
+import { RememberVoice, useVoiceConsent, type VoiceDays } from './RememberVoice'
 
 const COMPACT_SELECT_CHEVRON =
   "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%236e7582' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")"
 
 export interface SpeakerLabelPayload {
+  remember_days?: VoiceDays
+  voice_scope_token?: string
   action:
     | 'name_group'
     | 'name_segment'
@@ -470,6 +473,13 @@ export function SpeakerSegmentPopover({
     }
   }, [anchored, expired, recomputePosition, onClose])
 
+  const example = scope === 'segment' ? info?.voice_example : undefined
+  const shared = scope === 'segment' && info?.voice_scope?.name === nameInput.trim()
+    && (info.voice_scope.profile_id ?? '') === selectedProfileId ? info.voice_scope : undefined
+  const consent = useVoiceConsent(modelsInstalled && panelTab === 'label'
+    ? JSON.stringify([meetingId, segmentId, nameInput, selectedProfileId, scope, shared?.token, example?.token,
+        scope === 'group' ? currentGroup?.group_state_token : info?.segment_state_token])
+    : '')
   if (expired) return null
 
   const changed = segmentUpdated || groupUpdated
@@ -499,6 +509,7 @@ export function SpeakerSegmentPopover({
   function saveName(clear = false) {
     if (!allowEdit || (!clear && !nameInput.trim())) return
     const name = clear ? {} : {
+      ...(consent.checked ? { remember_days: consent.days, voice_scope_token: shared?.token ?? example?.token } : {}),
       display_name: nameInput.trim(), ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
     }
     if (scope === 'group') {
@@ -648,6 +659,8 @@ export function SpeakerSegmentPopover({
             </button>
           </div>
 
+          {modelsInstalled && <RememberVoice consent={consent} count={shared?.count ?? count ?? 1} confirmed={Boolean(shared)} example={example} disabled={!allowEdit} />}
+
           {/* Row 3: Compact Saved Voiceprint Pills */}
           {activeProfiles.length > 0 && (
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -719,7 +732,7 @@ export function SpeakerSegmentPopover({
                 className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)] transition-colors cursor-pointer shrink-0"
               >
                 <Fingerprint className="w-3 h-3" strokeWidth={1.7} />
-                <span>记住声纹</span>
+                <span>单独选样</span>
               </button>
               {otherGroups.length > 0 && currentGroup && original.group && (
                 <select
@@ -786,7 +799,7 @@ export function SpeakerSegmentPopover({
             </p>
           ) : !info?.can_enroll ? (
             <p className="text-[12px] text-[var(--muted)] leading-relaxed">
-              当前发言暂不满足声纹提取条件（需至少 2.5 秒单人清晰原话，且对应录音已保存在本机）。请选择更长的单人原话段落再试。
+              单独选样需要已保存的清晰原话。返回命名，勾选「记住声纹」即可自动处理。
             </p>
           ) : (
             <SpeakerVoiceprintForm

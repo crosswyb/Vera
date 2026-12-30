@@ -35,7 +35,10 @@ export type SpeakerFilterValue = 'all' | 'overlap' | `group:${string}`
 
 const DEFAULT_VISIBLE_GROUPS = 8
 
+import { RememberVoice, useVoiceConsent } from './RememberVoice'
+
 export interface SpeakerLocalBarProps {
+  onCancelVoice?: (profileId: string, sampleId: string) => Promise<void>
   meetingId: string
   view: SpeakerLocalMeetingView | null
   profiles?: SpeakerLocalProfile[]
@@ -83,6 +86,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
   onAnalyze,
   onUndo,
   onApplyLabel,
+  onCancelVoice,
   onEnrollVoiceprint,
   onOpenSpeakerSettings,
   onNamedExport,
@@ -326,6 +330,9 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     return hidden
   }, [tentativeGroups, visibleGroups])
 
+  const consent = useVoiceConsent(modelsInstalled && inlinePanel === 'rename'
+    ? JSON.stringify([meetingId, selectedGroup?.group_state_token, renameInput, renameProfileId])
+    : '')
   if (!view || !view.feature_enabled) return null
 
   const analysisState = view.analysis?.state ?? 'idle'
@@ -432,6 +439,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     if (!panelActive || !accepted?.group_state_token || !onApplyLabel || (!clear && !renameInput.trim())) return
     const name = clear ? {} : {
       display_name: renameInput.trim(),
+      ...(consent.checked ? { remember_days: consent.days } : {}),
       ...(renameProfileId ? { profile_id: renameProfileId } : {}),
     }
     void run('rename', async () => {
@@ -461,6 +469,13 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
       data-glass-skip=""
       className="relative border-b border-[var(--line)] bg-[var(--surface)] shrink-0 z-20"
     >
+      {view.voice_pending?.map(item => (
+        <div key={item.sample_id} role="status" className="flex items-center gap-2 px-5 py-1 text-[12px] text-[var(--muted)]">
+          <span>{item.name} · {item.message}</span>
+          {onCancelVoice && <button type="button" className="text-[var(--accent)]"
+            onClick={() => void onCancelVoice(item.profile_id, item.sample_id)}>取消登记</button>}
+        </div>
+      ))}
       {/* Primary Single Row (~40px) */}
       <div className="relative px-5 min-h-[40px] py-1.5 flex items-center justify-between gap-2">
         {!modelsInstalled ? (
@@ -1079,6 +1094,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
 
           {inlinePanel === 'rename' && panelActive && originalGroup && onApplyLabel ? (
             <div className="space-y-1.5">
+              {modelsInstalled && <RememberVoice consent={consent} count={selectedGroup.segment_count} disabled={busyAction !== null} />}
               {changed && <GroupChangeNotice original={originalGroup} current={selectedGroup} />}
               {changed && originalPreview?.segment_id !== preview?.segment_id && (
                 <SpeakerExcerpt label="原组发言" segment={originalPreview} />

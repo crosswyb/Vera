@@ -57,6 +57,27 @@ function fixture() {
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
 
 describe('发言人操作范围', () => {
+  it('录音尚未封存时可在命名面板一次保存，换人或改期限清除勾选', () => {
+    const { popover, onApplyLabel, onEnrollVoiceprint } = fixture()
+    render(<SpeakerSegmentPopover {...popover} info={{ ...popover.info, can_enroll: false }} />)
+    const checkbox = screen.getByRole('checkbox', { name: /记住声纹/ })
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    fireEvent.change(screen.getByLabelText('发言人称呼'), { target: { value: '合成甲' } })
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    fireEvent.change(screen.getByLabelText(/保管期限/), { target: { value: '90' } })
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    click('保存')
+    expect(onApplyLabel).toHaveBeenCalledTimes(1)
+    expect(onApplyLabel).toHaveBeenCalledWith({
+      action: 'name_segment', segment_id: 's1', display_name: '合成甲',
+      expected_segment_token: 'segment-one', remember_days: 90,
+    })
+    expect(onEnrollVoiceprint).not.toHaveBeenCalled()
+  })
+
   it('本机模型就绪时立即测量首次挂载的标签栏', () => {
     const { bar } = fixture()
     const width = vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(600)

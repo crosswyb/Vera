@@ -1052,6 +1052,8 @@ export interface SpeakerLocalSegmentInfo {
   legacy_review_name?: string | null
   legacy_review_profile_id?: string | null
   voiced_ms: number
+  voice_example?: { token: string; text: string; start_ms: number; end_ms: number }
+  voice_scope?: { token: string; count: number; name: string; profile_id?: string | null }
   can_enroll: boolean
   segment_state_token?: string
   group_state_token?: string
@@ -1065,6 +1067,9 @@ export interface SpeakerLocalAnalysisJob {
 }
 
 export interface SpeakerLocalMeetingView {
+  voice_registered?: string[]
+  voice_notice?: string
+  voice_pending?: { sample_id: string; profile_id: string; name: string; message: string }[]
   schema_version?: number
   feature_enabled: boolean
   enabled: boolean

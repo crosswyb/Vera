@@ -1,4 +1,5 @@
 import Accelerate
+import CryptoKit
 import AudioCore
 import AVFoundation
 import CoreML
@@ -2914,6 +2915,7 @@ private struct EmbedCutRequest: Decodable {
     let start_ms: Int
     let end_ms: Int
     let full_decode_reference: Bool?
+    let bounded: Bool?
 }
 
 private struct EmbedCutResponse: Encodable {
@@ -3667,7 +3669,38 @@ private final class UtilityModelCache {
     }
 }
 
-private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?) throws -> EmbedCutResponse {
+// Read only the approved interval. The general purpose sequential reader prefetches
+// outside the cut and must not be used for a bounded enrollment.
+private func readEnrollmentCut(_ url: URL, start: Int, end: Int) throws -> [Float] {
+    let file = try AVAudioFile(forReading: url)
+    let format = file.processingFormat
+    let first = Int64(ceil(Double(start) * format.sampleRate / 1000))
+    let last = Int64(floor(Double(end) * format.sampleRate / 1000))
+    guard first >= 0, last > first, last <= file.length, last - first <= 3_840_000,
+          let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(last - first)),
+          let mono = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+          let converter = AVAudioConverter(from: format, to: mono),
+          let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount((end - start) * 16))
+    else { throw WorkerEngineError.audioLoadFailed }
+    file.framePosition = first
+    guard file.framePosition == first else { throw WorkerEngineError.audioLoadFailed }
+    try file.read(into: input, frameCount: input.frameCapacity)
+    guard input.frameLength == input.frameCapacity else { throw WorkerEngineError.audioLoadFailed }
+    var supplied = false
+    var error: NSError?
+    let status = converter.convert(to: output, error: &error) { _, state in
+        if supplied { state.pointee = .endOfStream; return nil }
+        supplied = true
+        state.pointee = .haveData
+        return input
+    }
+    guard status != .error, output.frameLength == output.frameCapacity,
+          let samples = output.floatChannelData?[0] else { throw WorkerEngineError.audioLoadFailed }
+    return Array(UnsafeBufferPointer(start: samples, count: Int(output.frameLength)))
+}
+
+private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?,
+                             snapshot: [Float]? = nil) throws -> EmbedCutResponse {
     let duration = req.end_ms - req.start_ms
     guard req.start_ms >= 0, duration >= 2_500, duration <= 30_000 else {
         throw WorkerEngineError.invalidRequest("window_duration")
@@ -3679,9 +3712,14 @@ private func executeEmbedCut(_ req: EmbedCutRequest, cache: UtilityModelCache?) 
     // Reject truncated, missing, or silent cuts (<2s above hard 0.0016 speechRMS floor) in ~1-2ms
     // BEFORE loading LS-EEND, FBank, or Embedding CoreML models.
     let decodeStart = DispatchTime.now().uptimeNanoseconds
-    let prerollStartMS = max(0, req.start_ms - 500)
+    let prerollStartMS = req.bounded == true ? req.start_ms : max(0, req.start_ms - 500)
     let decoded16k: [Float]
-    if req.full_decode_reference == true {
+    if let snapshot {
+        guard req.bounded == true, snapshot.count == duration * 16 else { throw WorkerEngineError.audioLoadFailed }
+        decoded16k = snapshot
+    } else if req.bounded == true {
+        decoded16k = try readEnrollmentCut(audioURL, start: req.start_ms, end: req.end_ms)
+    } else if req.full_decode_reference == true {
         decoded16k = try loadMonoAudioFullStreamSlice(audioURL, startMS: prerollStartMS, endMS: req.end_ms)
     } else {
         decoded16k = try loadMonoAudioWindow(audioURL, startMS: prerollStartMS, endMS: req.end_ms)
@@ -4460,7 +4498,8 @@ private final class LiveAudioState: @unchecked Sendable {
 
     func extractWindowWithStatus(
         startMS: Int,
-        endMS: Int
+        endMS: Int,
+        exact: Bool = false
     ) -> (samples: [Float]?, summary: MaskWindowSummary, maskEpoch: UInt64, audioIncomplete: Bool, masksIncomplete: Bool, ambientNoise: Double?) {
         cond.lock()
         var holdingCond = true
@@ -4615,6 +4654,9 @@ private final class LiveAudioState: @unchecked Sendable {
         let coverageRatio = Double(validFrames) / Double(wantCount)
 
         // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
+        if exact && (validFrames != wantCount || coveredSteps != neededSteps || audioIncomplete) {
+            return (nil, .empty, currentEpoch, true, false, currentAmbient)
+        }
         guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
             return (nil, .empty, currentEpoch, audioIncomplete, false, currentAmbient)
         }
@@ -4800,6 +4842,33 @@ private func handleLiveSession(_ firstLine: Data) throws {
             let flips = clusterer.updateAnchoredGroups(rawGroups)
             for flip in flips {
                 foldSlotState(mergedFrom: [flip.from], into: flip.into)
+            }
+            continue
+        }
+        if cmd.cmd == "enroll_window", let id = cmd.request_id,
+           let start = cmd.start_ms, let end = cmd.end_ms, start >= 0, end > start,
+           end <= Int.max / 16, (2500...10000).contains(end - start) {
+            do {
+                let cut = state.extractWindowWithStatus(startMS: start, endMS: end, exact: true)
+                guard let pcm = cut.samples, !cut.audioIncomplete, !cut.masksIncomplete,
+                      pcm.count == (end - start) * 16 else {
+                    throw WorkerEngineError.invalidRequest("window_missing")
+                }
+                // Seal a private snapshot before inference. Neither PCM nor the
+                // ephemeral key leaves this process or depends on the live ring.
+                let key = SymmetricKey(size: .bits256)
+                let context = Data(id.utf8)
+                let sealed = try AES.GCM.seal(pcm.withUnsafeBytes { Data($0) }, using: key, authenticating: context)
+                let bytes = try AES.GCM.open(sealed, using: key, authenticating: context)
+                let samples = bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let req = EmbedCutRequest(mode: "embed_cut", request_id: id, model_dir: cfg.model_dir,
+                                          audio_path: "", start_ms: start, end_ms: end,
+                                          full_decode_reference: false, bounded: true)
+                let response = try executeEmbedCut(req, cache: nil, snapshot: samples)
+                let encoded = try JSONEncoder().encode(response)
+                FileHandle.standardOutput.write(encoded + Data([10]))
+            } catch {
+                writeUtilityError(requestID: id, code: workerErrorCode(for: error))
             }
             continue
         }

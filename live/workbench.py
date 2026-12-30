@@ -3761,6 +3761,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         else:
             if value.type == "audio.recording":
                 self._recording_event(m, value)
+                if value.source != "file" and (speakers := getattr(self, "speaker_local", None)):
+                    speakers.recording_closed(db, m, value.capture_epoch, value.source)
                 if value.source == "file":
                     m["audio_import"]["original_state"] = value.state
             if value.type == "import.progress":

@@ -2299,6 +2299,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         onAnalyze={speakerLocal.triggerAnalyze}
                         onUndo={speakerLocal.undoLabel}
                         onApplyLabel={speakerLocal.applyLabel}
+                        onCancelVoice={speakerLocal.cancelVoice}
                         onEnrollVoiceprint={speakerLocal.enrollVoiceprint}
                         onOpenSpeakerSettings={props.onOpenSpeakerSettings ?? props.onOpenSettings}
                         onNamedExport={speakerLocal.namedExport}

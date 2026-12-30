@@ -116,6 +116,14 @@ export function useSpeakerLocalMeeting({
       ) {
         return
       }
+      if (nextView.version >= (currentView.current?.version ?? 0)) {
+        for (const pending of currentView.current?.voice_pending ?? []) {
+          if (nextView.voice_pending?.some(item => item.sample_id === pending.sample_id)) continue
+          notifyRef.current?.(nextView.voice_registered?.includes(pending.sample_id)
+            ? `已在本机记住${pending.name}的声纹`
+            : '本次未保存声纹，已保留本场称呼。')
+        }
+      }
       applyViewUpdate(nextView)
       if (nextProfiles) setProfiles(nextProfiles.profiles ?? [])
       return true
@@ -149,7 +157,7 @@ export function useSpeakerLocalMeeting({
   // Poll cleanly while background offline analysis is queued/running (primitive boolean dep).
   const analysisRunning =
     Boolean(enabledByContext && meetingId) &&
-    (view?.analysis?.state === 'queued' || view?.analysis?.state === 'running')
+    (view?.analysis?.state === 'queued' || view?.analysis?.state === 'running' || Boolean(view?.voice_pending?.length))
 
   useEffect(() => {
     if (!analysisRunning) return
@@ -277,13 +285,28 @@ export function useSpeakerLocalMeeting({
       postNative({ action: 'wakeSpeakerLocal' })
       if (meetingIdRef.current === meetingId && mSeq === mutationSeqRef.current) {
         applyViewUpdate(updated)
-        onNotify?.(payload.action === 'undo' ? '已撤销上一次标注。' : '发言人标注已更新。')
+        onNotify?.(updated.voice_notice ?? (payload.action === 'undo' ? '已撤销上一次标注。' : '发言人标注已更新。'))
+        if (updated.voice_notice) await refresh(true, true, true)
       }
     } catch (err) {
       await handleFailure(err, '更新发言人标注失败，请刷新后重试。')
       throw err
     }
-  }, [meetingId, onNotify, handleFailure, applyViewUpdate])
+  }, [meetingId, onNotify, handleFailure, applyViewUpdate, refresh])
+
+  const cancelVoice = useCallback(async (profileId: string, sampleId: string) => {
+    const fn = apiRef.current
+    if (!fn || !meetingId || meetingIdRef.current !== meetingId) return
+    try {
+      await fn(`/live/v2/speaker-local/profiles/${profileId}/samples/${sampleId}`, {
+        method: 'DELETE', body: {},
+      })
+      postNative({ action: 'wakeSpeakerLocal' })
+      if (meetingIdRef.current === meetingId) await refresh(true, true, true)
+    } catch (err) {
+      await handleFailure(err, '取消登记失败，请重试。')
+    }
+  }, [meetingId, refresh, handleFailure])
 
   const undoLabel = useCallback(() => applyLabel({ action: 'undo' }), [applyLabel])
 
@@ -330,6 +353,7 @@ export function useSpeakerLocalMeeting({
     triggerAnalyze,
     applyLabel,
     undoLabel,
+    cancelVoice,
     enrollVoiceprint,
     namedExport,
   }

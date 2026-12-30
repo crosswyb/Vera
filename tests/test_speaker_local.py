@@ -178,6 +178,109 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(response.status_code, status, response.get_data(as_text=True))
         return response.get_json()
 
+    def test_remember_during_capture(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            meeting["recordings"][0]["state"] = "recording"
+            self.wb.store._put(db, "wb_meeting", mid, meeting)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        self.assertFalse(self._speaker_view(mid)["segments"]["seg-1"]["can_enroll"])
+        view = self._label(mid, "name_segment", segment="seg-1", display_name="合成甲", remember_days=180)
+        self.assertIn("正在本机", view["voice_notice"])
+        legacy = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers())
+        self.assertEqual(legacy.get_json()["enrollments"], [])
+        response = self.client.get("/internal/live/v2/speaker-local/pending?bounded_voice=1", headers=self._native_headers())
+        item, = response.get_json()["enrollments"]
+        self.assertIsNone(item["audio_path"])
+        self.assertEqual(item["live_capture"]["session_id"], session)
+        with self.wb.store.read_transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM records WHERE kind=? AND id=?",
+                                         ("wb_voice_local_profile", item["profile_id"])).fetchone())
+        receipt = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{item['sample_id']}/receipt",
+            headers=self._native_headers(),
+            json={"outcome": "active", "sample_version": 1, "voiced_ms": 4000,
+                  "model_generation": "C01E0001-7EAB-44F3-B082-000000008201"},
+        )
+        self.assertEqual(receipt.status_code, 200, receipt.get_json())
+        self.assertEqual(self._record(item["profile_id"], "wb_voice_local_profile")["display_name"], "合成甲")
+
+    def test_short_sentence_freezes_displayed_example_not_future_speech(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        for key in ("seg-1", "seg-4"):
+            self._classify(mid, session, key)
+        row = self._speaker_view(mid)["segments"]["seg-4"]
+        example = row["voice_example"]
+        self.assertEqual(example["segment_id"], "seg-1")
+        view = self._label(mid, "name_segment", segment="seg-4", display_name="合成甲",
+                           remember_days=90, voice_scope_token=example["token"])
+        self.assertIn("正在本机", view["voice_notice"])
+        self._classify(mid, session, "seg-2")
+        pending = self.client.get("/internal/live/v2/speaker-local/pending?bounded_voice=1", headers=self._native_headers())
+        item, = pending.get_json()["enrollments"]
+        sample = self._record(item["sample_id"], "wb_voice_local_sample")
+        self.assertEqual(sample["segment_id"], "seg-1")
+        self.assertEqual(sample["choices"], [])
+
+    def test_short_sentence_uses_only_a_confirmed_frozen_selection(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        for key in ("seg-1", "seg-2", "seg-4"):
+            self._classify(mid, session, key)
+        view = self._label(mid, "name_group", group="L1_m_g1", display_name="合成乙")
+        scope = view["segments"]["seg-4"]["voice_scope"]
+        self.assertEqual(scope["count"], 3)
+        view = self._label(mid, "name_segment", segment="seg-4", display_name="合成乙",
+                           remember_days=90, voice_scope_token=scope["token"])
+        self.assertIn("正在本机", view["voice_notice"])
+        pending = self._speaker_view(mid)["voice_pending"]
+        self.assertEqual(len(pending), 1)
+        row = pending[0]
+        sid = row["sample_id"]
+        sample = self._record(sid, "wb_voice_local_sample")
+        self.assertIn(sample["segment_id"], ("seg-1", "seg-2"))
+        url = f"/internal/live/v2/speaker-local/samples/{sid}/receipt"
+        response = self.client.post(url, headers=self._native_headers(),
+                                    json={"outcome": "unsuitable", "sample_version": 1})
+        self.assertEqual(response.status_code, 200)
+        alternate = self._record(sid, "wb_voice_local_sample")
+        self.assertEqual({sample["segment_id"], alternate["segment_id"]}, {"seg-1", "seg-2"})
+        cancel = self.client.delete(f"/live/v2/speaker-local/profiles/{row['profile_id']}/samples/{sid}",
+                                    headers=self._owner_headers(), json={})
+        self.assertEqual(cancel.status_code, 200)
+        self.assertFalse(self._speaker_view(mid)["voice_pending"])
+        self.assertEqual(self.client.post(url, headers=self._native_headers(), json={
+            "outcome": "active", "sample_version": 2, "voiced_ms": 3500,
+            "model_generation": "C01E0001-7EAB-44F3-B082-000000008201",
+        }).status_code, 409)
+
+    def test_live_snapshot_missed_then_file_ready(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            meeting["recordings"][0]["state"] = "recording"
+            self.wb.store._put(db, "wb_meeting", mid, meeting)
+        self._label(mid, "name_segment", segment="seg-1", display_name="合成乙", remember_days=30)
+        def jobs():
+            return self.client.get("/internal/live/v2/speaker-local/pending?bounded_voice=1",
+                                   headers=self._native_headers()).get_json()["enrollments"]
+        self.assertFalse(jobs())
+        with self.wb.store.transaction() as db:
+            meeting["recordings"][0]["state"] = "saved"
+            self.wb.store._put(db, "wb_meeting", mid, meeting)
+            self.sl.recording_closed(db, meeting, "ep1", "microphone")
+        item, = jobs()
+        self.assertTrue(item["bounded"])
+        self.assertTrue(item["audio_path"])
+        self.assertNotIn("live_capture", item)
+
     def _live_session(self, mid):
         response = self.client.get(
             f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",

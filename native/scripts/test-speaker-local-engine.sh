@@ -562,6 +562,7 @@ with open(os.path.join(tmp, "embed_aac_req.json"), "w") as f:
         "mode": "embed_cut",
         "model_dir": os.path.join(tmp, "models"),
         "audio_path": os.path.join(tmp, "s1a.m4a"),
+        "bounded": True,
         "start_ms": 0,
         "end_ms": 4500,
     }, f)
@@ -841,6 +842,17 @@ try:
     assert payload["quality"] == "speech", payload
     assert payload["voiced_ms"] >= 1500, payload
     assert len(payload["embedding"]) == 256, len(payload["embedding"])
+    # Exercise a separate enrollment inference before capture stops. An
+    # unavailable tail must never pass as a complete bounded window.
+    for end, expected in [(dur_ms + 100, False), (dur_ms, True)]:
+        proc.stdin.write(json.dumps(dict(cmd, cmd="enroll_window", end_ms=end)) + "\n")
+        proc.stdin.flush()
+        cut = json.loads(proc.stdout.readline())
+        assert cut["request_id"] == cmd["request_id"] and cut["ok"] == expected, cut.get("error")
+        if expected:
+            assert len(cut["embedding"]) == 256 and cut["voiced_ms"] >= 2000
+        else:
+            assert cut["error"] == "window_missing"
     c2.close()
 
     # Terminate via SIGTERM (same path as coordinator teardown) and assert zero leaked scratch/staging dirs.

@@ -1909,6 +1909,7 @@ actor SpeakerLocalCoordinator {
                 URLQueryItem(name: "claim_token", value: token),
             ]
         }
+        pendingQuery.append(URLQueryItem(name: "bounded_voice", value: "1"))
         // A delayed poll may describe an older recording or claim. Never revoke
         // a task launched after that request left the coordinator.
         let queue: [String: Any]
@@ -2123,12 +2124,53 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private var liveCuts: [String: CheckedContinuation<Data, Error>] = [:]
+
+    private func finishCut(_ id: String, data: Data?) {
+        guard let continuation = liveCuts.removeValue(forKey: id) else { return }
+        if let data { continuation.resume(returning: data) }
+        else { continuation.resume(throwing: WorkerInvocationError.unavailable) }
+    }
+
+    private func liveCut(_ capture: [String: Any], start: Int, end: Int) async throws -> [String: Any] {
+        guard let mid = capture["meeting_id"] as? String, mid == liveMeetingID,
+              let epoch = capture["epoch"] as? String, epoch == liveEpoch,
+              let session = capture["session_id"] as? String, session == liveSessionID,
+              let raw = capture["source"] as? String, let source = AudioSourceKind(rawValue: raw),
+              let track = liveWorkers[source], track.process.isRunning else { throw WorkerInvocationError.unavailable }
+        let id = UUID().uuidString
+        let bytes = try JSONSerialization.data(withJSONObject: [
+            "cmd": "enroll_window", "request_id": id, "start_ms": start, "end_ms": end,
+        ]) + Data([10])
+        let handle = track.stdinHandle
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            liveCuts[id] = continuation
+            track.writes.async { [weak self] in
+                do { try handle.write(contentsOf: bytes) }
+                catch { Task { await self?.finishCut(id, data: nil) } }
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                await self?.finishCut(id, data: nil)
+            }
+        }
+        guard session == liveSessionID, epoch == liveEpoch, mid == liveMeetingID,
+              liveWorkers[source] === track,
+              let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw WorkerInvocationError.unavailable
+        }
+        if let code = result["error"] as? String {
+            throw WorkerInvocationError.workerFailed(exitCode: 69, errorCode: code)
+        }
+        return result
+    }
+
     private func enroll(_ item: [String: Any], key: String, worker: ActiveWorkerBox,
                         projectID: String, ownerID: String, modelDir: String,
                         activeSamples: [[String: Any]]) async {
         guard let sid = item["sample_id"] as? String, let pid = item["profile_id"] as? String,
               let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
-              let relPath = item["audio_path"] as? String, let startMS = item["start_ms"] as? Int,
+              let startMS = item["start_ms"] as? Int,
               let endMS = item["end_ms"] as? Int, !worker.wasCancelled,
               let encSID = try? Self.encodePathSegment(sid) else { return }
         let root = item["output_root"] as? String
@@ -2180,14 +2222,20 @@ actor SpeakerLocalCoordinator {
         var stagedGeneration: UUID?
         var activating = false
         do {
-            let audioURL = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath,
-                                                   identity: item["audio_identity"])
-            let output = try await runEmbedCut(payload: [
-                "mode": "embed_cut", "model_dir": modelDir, "audio_path": audioURL.path,
-                "start_ms": startMS, "end_ms": endMS,
-            ], timeoutSeconds: 60, trackBox: worker)
+            let output: [String: Any]
+            if let capture = item["live_capture"] as? [String: Any] {
+                output = try await liveCut(capture, start: startMS, end: endMS)
+            } else {
+                guard let relPath = item["audio_path"] as? String else { return }
+                let audioURL = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath,
+                                                       identity: item["audio_identity"])
+                output = try await runEmbedCut(payload: [
+                    "mode": "embed_cut", "model_dir": modelDir, "audio_path": audioURL.path,
+                    "start_ms": startMS, "end_ms": endMS, "bounded": item["bounded"] as? Bool ?? false,
+                ], timeoutSeconds: 60, trackBox: worker)
+                _ = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath, identity: item["audio_identity"])
+            }
             guard !Task.isCancelled, !worker.wasCancelled else { return }
-            _ = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath, identity: item["audio_identity"])
             guard let raw = output["embedding"] as? [NSNumber], raw.count == 256,
                   let genStr = output["model_generation"] as? String, let gen = UUID(uuidString: genStr),
                   gen == SpeakerModelManifest.productionEmbeddingGeneration else { throw SpeakerVaultError.corrupt }
@@ -2259,6 +2307,25 @@ actor SpeakerLocalCoordinator {
             }
             guard !worker.wasCancelled, !Task.isCancelled else { return }
 
+            if item["bounded"] as? Bool == true, stagedGeneration == nil {
+                let outcome: String?
+                if case WorkerInvocationError.workerFailed(_, let code) = error,
+                   code == "multi_speaker_segment" || code == "insufficient_speech" {
+                    outcome = "unsuitable"
+                } else {
+                    outcome = item["live_capture"] == nil ? nil : "await_file"
+                }
+                if let outcome {
+                    do {
+                        _ = try await apiJSON(base + "/receipt", method: "POST", body: [
+                            "sample_version": ver, "outcome": outcome,
+                        ])
+                    } catch {
+                        sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
+                    }
+                    return
+                }
+            }
             // Single-attempt fast-fail for deterministic acoustic purity rejections from SpeakerWorker.
             if case WorkerInvocationError.workerFailed(_, let errCode) = error {
                 if errCode == "multi_speaker_segment" {
@@ -3004,6 +3071,10 @@ actor SpeakerLocalCoordinator {
                     if chunk.isEmpty { break }
                     splitter.append(chunk) { line in
                         if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                           let id = obj["request_id"] as? String {
+                            let data = Data(line)
+                            Task { await self?.finishCut(id, data: data) }
+                        } else if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                            obj["type"] as? String == "segment_result",
                            let res = obj["result"] as? [String: Any] {
                             Task {
@@ -3443,6 +3514,7 @@ actor SpeakerLocalCoordinator {
     }
 
     private func clearLiveSession() {
+        for id in Array(liveCuts.keys) { finishCut(id, data: nil) }
         allocationGeneration &+= 1
         templateTask?.cancel()
         templateTask = nil
