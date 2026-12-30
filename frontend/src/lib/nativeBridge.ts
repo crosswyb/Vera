@@ -42,6 +42,10 @@ export type NativeAction =
   | 'stopTranscriptSource'
   | 'startCapture'
   | 'stopCapture'
+  | 'endCapture'
+  | 'retryRoutes'
+  | 'resumeCloudRoute'
+  | 'retryRecordingReview'
   | 'checkModel'
   | 'installModel'
   | 'checkQwenModel'
@@ -143,6 +147,7 @@ export function sanitizeNativePayload(payload: NativeCommandPayload): Record<str
     : payload.action === 'importAudioFile' ? IMPORT_AUDIO_KEYS
     : payload.action === 'startCapture' ? START_CAPTURE_KEYS
     : payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
+    : payload.action === 'endCapture' ? new Set(['action', 'meetingId', 'requestId'])
     : payload.action === 'stopTranscriptSource' ? REQUEST_ID_KEYS
     : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS
       : payload.action === 'saveMarkdown' ? SAVE_MARKDOWN_KEYS

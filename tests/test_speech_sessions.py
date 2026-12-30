@@ -241,6 +241,22 @@ class SpeechSessionTest(unittest.TestCase):
         self.assertEqual(register(2).status_code, 200)
         self.assertEqual(self.session().status_code, 200)
 
+    def test_physical_source_switch_requires_new_grant_and_rejects_old_renewal(self):
+        self.assertEqual(self.authorize().status_code, 200)
+        self.assertEqual(self.capture().status_code, 200)
+        self.assertEqual(self.session().status_code, 200)
+        def resume(revision):
+            return self.client.post(self.url('speech-session'), headers=self.native_headers,
+                                    json={'kind': 'live', 'task_id': 'run-1', 'sources': ['system'],
+                                          'source_revision': revision})
+        self.assertEqual(resume(3).status_code, 409)
+        self.assertEqual(self.authorize(source_revision=3).status_code, 200)
+        self.assertEqual(self.session(renew=True).status_code, 409)
+        self.assertEqual(resume(2).status_code, 409)
+        self.assertEqual(resume(3).status_code, 200)
+        self.assertEqual(resume(3).status_code, 409)
+        self.assertEqual(self.session(renew=True).status_code, 200)
+
     def test_source_revision_is_live_only_and_a_nonnegative_safe_integer(self):
         for invalid in (-1, True, 1.5, 2 ** 53):
             with self.subTest(value=invalid):
@@ -654,6 +670,77 @@ class SpeechSessionTest(unittest.TestCase):
         self.assertEqual(self.seal().get_json()['state'], 'with_gaps')
         self.assertEqual(self.end().status_code, 200)
         self.assertTrue(path.is_file())
+
+    def test_route_mapping_seeks_compact_source_and_preserves_next_epoch_offset(self):
+        from live.meeting_archive import render_transcript
+        from live.recording_archive import transcript_playback
+        self.assertEqual(self.capture(provider='apple_local').status_code, 200)
+        self.confirm_recording('system')
+        meeting = self.snapshot()['meeting']
+        meeting['recordings'][0]['duration_ms'] = 57000
+        meeting['capture_epochs']['run-1']['gaps'] = [
+            {'source': 'system', 'code': 'route_interrupted', 'start_ms': 12000, 'end_ms': 15000}]
+        segment = dict(capture_epoch='run-1', source='system', audio_start_ms=20000, audio_end_ms=20500)
+        playback = transcript_playback(meeting, segment, self.wb.writer_for(meeting))
+        self.assertEqual((playback['playback_start_ms'], playback['playback_end_ms']), (17000, 17500))
+        crossing = dict(segment, audio_start_ms=11000)
+        self.assertIsNone(transcript_playback(meeting, crossing, self.wb.writer_for(meeting))['recording_id'])
+        next_segment = dict(segment, id='fixture', revision=1, text='第二段', capture_epoch='run-2', audio_start_ms=0)
+        self.assertIn('00:01:00', render_transcript(meeting, [next_segment]))
+
+    def test_route_gap_is_local_and_does_not_invent_frames_before_first_input(self):
+        self.assertEqual(self.capture(provider='apple_local', sources=('system', 'microphone')).status_code, 200)
+        self.assertEqual(self.send(self.event('audio.status', state='running')).status_code, 200)
+        gap = self.event('audio.gap', source='microphone', code='route_interrupted',
+                         audio_start_ms=0, audio_end_ms=3100)
+        self.assertEqual(self.send(gap).status_code, 200)
+        self.assertEqual(self.snapshot()['meeting']['capture']['status'], 'running')
+        for source in ('system', 'microphone'):
+            self.assertEqual(self.send(self.event('audio.recording', seq=2, source=source,
+                                                  state='missing', frames_received=0)).status_code, 200)
+        reply = self.seal(no_audio=True).get_json()
+        self.assertEqual(reply['state'], 'no_audio')
+        self.assertEqual([g['source'] for g in reply['gaps']], ['microphone'])
+        self.assertEqual(self.end().status_code, 200)
+
+    def test_ended_review_only_restores_original_closed_identity(self):
+        self.assertEqual(self.capture(provider='apple_local').status_code, 200)
+        path = self.confirm_recording('system')
+        moved = path.rename(path.with_suffix('.moved'))
+        self.assertEqual(self.seal().get_json()['state'], 'failed')
+        release = self.client.post(self.url('capture/release', internal=True), headers=self.native_headers,
+                                   json={'capture_epoch': 'run-1', 'sources': ['system'], 'evidence': 'helper_exited'})
+        self.assertEqual(release.get_json()['state'], 'pending_review')
+        self.assertEqual(self.end().status_code, 200)
+        path.write_bytes(moved.read_bytes())
+        self.assertEqual(self.seal().get_json()['state'], 'pending_review')
+        moved.replace(path)
+        self.assertEqual(self.seal().get_json()['state'], 'with_gaps')
+        self.assertEqual(self.snapshot()['meeting']['state'], 'ended')
+
+    def test_failed_track_needs_native_handoff_but_does_not_lock_next_capture(self):
+        sources = ('system', 'microphone')
+        self.assertEqual(self.capture(provider='apple_local', sources=sources).status_code, 200)
+        path = self.confirm_recording('system')
+        self.assertEqual(self.send(self.event('audio.recording', source='microphone', state='failed',
+                                            code='recording_unreadable', frames_received=0)).status_code, 200)
+        self.assertEqual(self.seal().get_json()['state'], 'failed')
+        self.assertEqual(self.end().status_code, 409)
+        def release(headers, epoch='run-1'):
+            return self.client.post(self.url('capture/release', internal=True), headers=headers,
+                                    json={'capture_epoch': epoch, 'sources': list(sources), 'evidence': 'sealed'})
+        self.assertEqual(release(self.agent_headers).status_code, 403)
+        self.assertEqual(release(self.native_headers, 'other').status_code, 409)
+        self.assertEqual(release(self.native_headers).get_json()['state'], 'pending_review')
+        self.assertEqual(self.capture('run-2', provider='apple_local').status_code, 200)
+        self.assertEqual(release(self.native_headers).get_json()['state'], 'pending_review')
+        self.assertEqual(self.end().status_code, 409)
+        self.assertEqual(self.send(self.event('audio.status', state='running', seq=3)).status_code, 409)
+        self.assertEqual(self.seal('run-2', no_audio=True).get_json()['state'], 'no_audio')
+        self.assertEqual(self.end().status_code, 200)
+        self.assertEqual(path.read_bytes(), b'fixture closed recording')
+        self.assertEqual(release(self.native_headers).get_json()['state'], 'pending_review')
+        self.assertEqual(self.snapshot()['meeting']['state'], 'ended')
 
     def test_write_failure_without_frames_is_not_a_successful_empty_capture(self):
         self.assertEqual(self.capture(provider='apple_local').status_code, 200)

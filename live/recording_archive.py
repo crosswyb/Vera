@@ -194,11 +194,37 @@ def merged_audio_fallback_track(meeting, epoch, source, root):
             "state": "saved", "path": merged["path"], "duration_ms": merged.get("duration_ms") or 0}
 
 
+def route_intervals(meeting, epoch, source):
+    """Coalesce overlapping downtime on one source, in logical epoch milliseconds."""
+    rows = meeting.get('capture_epochs', {}).get(epoch, {}).get('gaps', ())
+    result = []
+    for start, end in sorted((r['start_ms'], r['end_ms']) for r in rows
+                             if r.get('code') == 'route_interrupted' and r.get('source') == source
+                             and isinstance(r.get('start_ms'), int) and isinstance(r.get('end_ms'), int)):
+        if end <= start:
+            continue
+        if result and start <= result[-1][1]:
+            result[-1] = (result[-1][0], max(end, result[-1][1]))
+        else:
+            result.append((start, end))
+    return result
+
+
+def logical_track_duration(meeting, recording):
+    gaps = route_intervals(meeting, recording['epoch'], recording.get('source'))
+    return int(recording.get('duration_ms') or 0) + sum(b - a for a, b in gaps)
+
+
 def transcript_playback(meeting, segment, writer):
     epoch, source, end = segment.get("capture_epoch"), segment.get("source"), segment["audio_end_ms"]
+    start = segment.get("audio_start_ms", 0)
+    gaps = route_intervals(meeting, epoch, source)
+    if any(a < end and b > start for a, b in gaps):
+        return {"recording_id": None, "audio_unavailable_reason": "这段发言跨越设备切换，录音不完整。"}
+    skipped = sum(b - a for a, b in gaps if b <= start)
 
-    def available(record):
-        if (record.get("duration_ms") or 0) + 50 < end:
+    def available(record, required_end=end):
+        if (record.get("duration_ms") or 0) + 50 < required_end:
             return None
         try:
             writer.path(record.get("path") or "")
@@ -213,8 +239,9 @@ def transcript_playback(meeting, segment, writer):
     for record in meeting.get("recordings", ()):
         if (record.get("epoch") == epoch and record.get("source") == source
                 and record.get("state") in {"saved", "partial"} and record.get("id")
-                and (token := available(record))):
-            return {"recording_id": record["id"], "playback_identity": token}
+                and (token := available(record, end - skipped))):
+            offsets = {"playback_start_ms": start - skipped, "playback_end_ms": end - skipped} if skipped else {}
+            return {"recording_id": record["id"], "playback_identity": token, **offsets}
     merged = meeting.get("merged_audio") or {}
     if (merged_audio_fallback_track(meeting, epoch, source, writer.root)
             and (token := available(merged))):
@@ -291,6 +318,7 @@ class RecordingArchive:
     @classmethod
     def _merge_candidate(cls, meeting):
         return (meeting.get('state') == 'ended'
+                and not any(r.get('recovery_pending') for r in meeting.get('recordings', ()))
                 and meeting.get('input_kind', 'live') == 'live'
                 and len(cls._playable_live_recordings(meeting)) >= 2)
 
@@ -497,6 +525,7 @@ class RecordingArchive:
         alignment_warning = False
         for ep in order:
             tracks = {}
+            interruptions = {}
             durations = []
             for rec in grouped[ep]['records']:
                 path = writer.path(rec['path'])
@@ -521,11 +550,14 @@ class RecordingArchive:
                 require(not mix_path.is_symlink() and mix_path.lstat().st_dev == root_dev,
                         '分轨录音所在卷异常，不能合成', 409)
                 tracks[rec['source']] = mix_path
+                gaps = route_intervals(meeting, ep, rec['source'])
+                if gaps:
+                    interruptions[rec['source']] = gaps
                 if rec.get('duration_ms'):
-                    durations.append(rec['duration_ms'])
+                    durations.append(rec['duration_ms'] + sum(b - a for a, b in gaps))
             if len(durations) >= 2 and abs(max(durations) - min(durations)) > 5000:
                 alignment_warning = True
-            epoch_groups.append({'tracks': tracks})
+            epoch_groups.append({'tracks': tracks, **({'interruptions': interruptions} if interruptions else {})})
         return epoch_groups, alignment_warning
 
     @staticmethod

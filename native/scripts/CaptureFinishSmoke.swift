@@ -28,11 +28,28 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
         }
         precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-agent")
         let isFinish = path.hasSuffix("/capture/finish")
-        precondition(isFinish || path.hasSuffix("/audio-events"))
+        if path.hasSuffix("/capture/release") {
+            precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech")
+            if path.contains("/synthetic-route/") {
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"state":"pending_review"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            // A rejected handoff must still block quit and retain the journal.
+            let response = HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        precondition(isFinish || path.hasSuffix("/audio-events") || path.hasSuffix("/synthetic-route/controls"))
         if isFinish { precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech") }
         Self.lock.lock()
         let fixtureReply: String
-        if path == "/live/v2/meetings/synthetic-quit/capture/finish" {
+        if path == "/live/v2/meetings/synthetic-route/capture/finish" {
+            fixtureReply = #"{"state":"failed"}"#
+        } else if path == "/live/v2/meetings/synthetic-quit/capture/finish" {
             Self.quitFinishAttempts += 1
             fixtureReply = Self.quitFinishAttempts == 1 ? #"{"state":"failed"}"# : #"{"state":"complete"}"#
         } else {
@@ -893,6 +910,40 @@ extension DesktopController {
         await host.replayTask?.value
         precondition(FixtureCaptureAck.paths.count == 3 && FixtureCaptureAck.paths.last?.hasSuffix("/audio-events") == true)
         precondition(host.captureFinish == "failed" && FileManager.default.fileExists(atPath: old.path))
+        for sealed in [true, false] {
+            let id = UUID().uuidString, mid = "synthetic-route"
+            let folder = host.outboxRoot.appendingPathComponent(id)
+            let manifest = CaptureEventOutbox.Manifest(meetingID: mid, epoch: id, sources: [.microphone])
+            try manifest.write(to: folder)
+            if sealed {
+                let journal = CaptureEventOutbox.Writer(directory: folder, manifest: manifest)
+                var failed = AudioEvent(meetingID: mid, captureEpoch: id, streamID: "mic", seq: 1,
+                                        type: "audio.recording", source: .microphone)
+                failed.state = "failed"
+                journal.submit(failed); journal.seal(); try await journal.flush()
+            } else {
+                let result = try await host.drainOutbox(manifest, directory: folder)
+                precondition(result == nil)
+                host.markRelease(folder, manifest, evidence: "helper_exited")
+            }
+            host.activeMeeting = mid; host.activeEpoch = id; host.activeOutbox = folder
+            host.captureState = "listening"
+            host.audioLine(try JSONSerialization.data(withJSONObject: ["type":"capture.route", "capture_epoch": id,
+                "source":"microphone", "state":"reconnecting", "cloud":true, "route_token":"scope"]))
+            precondition(host.routeRequiresConsent && host.routeStates["microphone"] == "reconnecting")
+            host.audioLine(try JSONSerialization.data(withJSONObject: ["type":"capture.route", "capture_epoch": interrupted,
+                "source":"microphone", "state":"running"]))
+            precondition(host.routeStates["microphone"] == "reconnecting")
+            try Data(id.utf8).write(to: folder.appendingPathComponent("end.request"), options: .atomic)
+            host.processActiveOutbox(manifest, directory: folder)
+            let limit = ContinuousClock.now.advanced(by: .seconds(2))
+            while host.activeMeeting != nil && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+            precondition(host.captureFinish == "pending_review" && host.activeMeeting == nil)
+            precondition(!host.routeRequiresConsent && host.routeStates.isEmpty)
+            precondition(FileManager.default.fileExists(atPath: folder.path))
+            precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("end.request").path))
+            precondition(FixtureCaptureAck.paths.last?.hasSuffix("/synthetic-route/controls") == true)
+        }
         print("Config-recovery receipt passed: refused transport=0 with useful reason; ready->sealed replay 1 event + 1 ACK; unsealed replay only 1 known event, never complete.")
     }
 

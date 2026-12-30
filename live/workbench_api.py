@@ -23,7 +23,7 @@ from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, S
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
 from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
-from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
+from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, CaptureRelease, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
     EditQuestion, MeetingControl, MeetingDefaultsUpdate, MeetingPermissions, MeetingPermissionsUpdate, NewMeeting, NewQuestion,
     QuestionAction, RecordingStart,
@@ -948,6 +948,11 @@ def register_workbench(app, store):
         require_native_speech()
         return jsonify(wb.speech_session(g.member, mid, body(SpeechSessionRequest), renew=renew))
 
+    @app.post("/internal/live/v2/meetings/<mid>/capture/release")
+    def workbench_capture_release(mid):
+        require_native_speech()
+        return jsonify(wb.capture_release(g.member, mid, body(CaptureRelease)))
+
     @app.post("/live/v2/meetings/<mid>/capture/finish")
     def workbench_capture_finish(mid):
         require_native_speech()
@@ -1087,7 +1092,8 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/controls")
     def workbench_controls(mid):
-        return jsonify(wb.control(g.member, mid, body(MeetingControl).action))
+        command = body(MeetingControl)
+        return jsonify(wb.control(g.member, mid, command.action, capture_epoch=command.capture_epoch))
 
     @app.post('/live/v2/meetings/<mid>/detection-tasks/<tid>/retry')
     def workbench_retry_detection_task(mid, tid):

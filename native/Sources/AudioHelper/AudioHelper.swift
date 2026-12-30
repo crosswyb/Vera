@@ -16,6 +16,8 @@ private struct Command: Decodable {
     var processID: Int32?
     var recordingDirectory: String?
     var captureEpoch: String?
+    var routeToken: String?
+    var routeIDs: [String: String]?
     var outbox: String?
     var speech: SpeechSessionConfig?
     var leaseExpiresUptime: Double?
@@ -30,6 +32,8 @@ private struct Command: Decodable {
         case command, source, sources, locale, seconds, outbox, speech, kind, localProvider
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
         case sampleVersion = "sample_version"
+        case routeToken = "route_token"
+        case routeIDs = "route_ids"
         case meetingID = "meeting_id", allowDownload = "allow_download"
         case processID = "process_id"
         case recordingDirectory = "recording_directory", captureEpoch = "capture_epoch"
@@ -179,10 +183,19 @@ private final class Host {
     private var probeID: String?
     private var readiness: Task<Void, Never>?
     private var readinessID: String?
+    private var lastDevices: [String: String] = [:]
+    private var routeToken: String?
     private lazy var devices = ReadinessDevices { [weak self] in self?.reportDevices() }
     private var sealingTask: Task<Void, Never>?
 
     init() {
+        core.onRouteState = { [weak self] source, state, cloud in
+            guard let self, let epoch = self.currentEpoch else { return }
+            if cloud && (state == "reconnecting" || state == "consent") { self.routeToken = UUID().uuidString }
+            self.writer.write(["type": "capture.route", "capture_epoch": epoch,
+                               "source": source.rawValue, "state": state, "cloud": cloud,
+                               "route_token": self.routeToken ?? ""])
+        }
         core.onSpeakerAttached = { [weak self] meeting, epoch, sid, sources in
             guard let self, self.currentEpoch == epoch else { return }
             self.writer.write([
@@ -244,7 +257,14 @@ private final class Host {
     }
 
     private func reportDevices() {
-        writer.write(["type": "readiness.devices", "devices": devices.snapshot()])
+        let current = devices.snapshot()
+        let previous = lastDevices
+        lastDevices = current
+        if !previous.isEmpty {
+            if current["inputDeviceID"] != previous["inputDeviceID"] { core.routeChanged(.microphone) }
+            if current["outputDeviceID"] != previous["outputDeviceID"] { core.routeChanged(.system) }
+        }
+        writer.write(["type": "readiness.devices", "devices": current])
     }
 
     private func startReadiness(_ command: Command) {
@@ -310,6 +330,8 @@ private final class Host {
                 guard let meeting = command.meetingID else {
                     core.reportError(code: "invalid_command", detail: "start requires meeting_id."); return
                 }
+                reportDevices()
+                routeToken = nil
                 currentEpoch = command.captureEpoch
                 sealingTask?.cancel(); sealingTask = nil
                 let sources = command.sources ?? [command.source ?? .system]
@@ -325,6 +347,13 @@ private final class Host {
                 lease?.revoke()
                 if let speech = command.speech, speech.provider != "qwen_local" && speech.provider != "apple_local" {
                     lease = SpeechLease(seconds: remainingLease(command))
+                    for source in sources {
+                        let key = source == .microphone ? "inputDeviceID" : "outputDeviceID"
+                        if let expected = command.routeIDs,
+                           expected[key] != lastDevices[key] || lastDevices[key]?.isEmpty != false {
+                            lease?.revoke()
+                        }
+                    }
                 } else {
                     lease = nil
                 }
@@ -341,6 +370,12 @@ private final class Host {
                             speakerLiveTargets: command.speakerTracks ?? [],
                             speakerPrebufferEnabled: command.speakerPrebufferEnabled ?? false,
                             speakerSessionID: command.speakerSessionID), speech: command.speech, lease: lease)
+                        if currentEpoch == command.captureEpoch, core.state == "running",
+                           lease?.isValid == false, let first = sources.first {
+                            // A route changed while waiting for permission or
+                            // between registration and command delivery.
+                            core.onRouteState?(first, "consent", true)
+                        }
                     } catch AudioCoreError.microphoneDenied {
                         core.reportError(code: "microphone_denied", detail: "麦克风权限未开启，请在系统设置中允许真实交互使用麦克风，再重新开始收听。")
                     } catch AudioCoreError.systemAudioDenied {
@@ -380,7 +415,21 @@ private final class Host {
             case "speech_probe": startProbe(command)
             case "cancel_speech_probe":
                 if command.testID == probeID { probe?.cancel() }
+            case "resume_cloud":
+                reportDevices()
+                guard let epoch = command.captureEpoch, epoch == currentEpoch,
+                      let token = command.routeToken, token == routeToken,
+                      let speech = command.speech else { return }
+                let fresh = SpeechLease(seconds: remainingLease(command))
+                if core.replaceCloudGrant(epoch: epoch, speech: speech, lease: fresh) {
+                    lease = fresh
+                    routeToken = nil
+                    writer.write(["type": "capture.cloud_resumed", "capture_epoch": epoch, "route_token": token])
+                }
+            case "retry_routes":
+                if command.captureEpoch == currentEpoch { core.retryRoutes() }
             case "stop":
+                if let epoch = command.captureEpoch, epoch != currentEpoch { return }
                 startTask?.cancel()
                 Task { await core.stop() }
             case "status": core.reportStatus()

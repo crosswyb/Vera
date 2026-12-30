@@ -17,7 +17,7 @@ from difflib import SequenceMatcher
 
 from live.artifact_writer import digest
 from live.meeting_references import has_local_material
-from live.recording_archive import RecordingArchive, identity
+from live.recording_archive import RecordingArchive, identity, logical_track_duration
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.transcript_reading_archive import TranscriptReadingArchive, public_reading, reading_source_signature
 from live.store import LiveError, WB_MEETING_SUMMARY_ACTIVE_WHERE, database_files_signature, encode, match_if_none_match, require, uid
@@ -170,7 +170,7 @@ def render_transcript(meeting, segments):
             epoch_order.append(ep)
             epoch_durations[ep] = 0
         if rec.get("state") != "missing":
-            epoch_durations[ep] = max(epoch_durations[ep], int(rec.get("duration_ms") or 0))
+            epoch_durations[ep] = max(epoch_durations[ep], logical_track_duration(meeting, rec))
     for s in segments:
         ep = s.get("capture_epoch")
         if not ep or ep == "manual" or s.get("source") == "file":

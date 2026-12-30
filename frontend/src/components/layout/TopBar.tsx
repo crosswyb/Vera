@@ -149,6 +149,13 @@ export const TopBar = React.memo(function TopBar({
   )
 
   const isListening = nativeState?.captureState === 'listening'
+  const changingDevice = isListening && Object.keys(nativeState?.routeStates ?? {}).length > 0
+  const audioLabel = changingDevice && Object.values(nativeState?.routeStates ?? {}).includes('waiting') ? '等待音源'
+    : changingDevice ? '音源切换中'
+    : isListening ? '收音中'
+    : nativeState?.captureState === 'stopping' ? '正在停止'
+    : nativeState?.captureState === 'error' || nativeState?.captureState === 'stopped' ? '已停止收听'
+    : '音频就绪'
   const currentAudioSource = nativeState?.audioSource || 'system'
   const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
 
@@ -417,7 +424,7 @@ export const TopBar = React.memo(function TopBar({
                 backdrop="header"
                 optics={TOPBAR_GLASS_OPTICS}
               />
-              {isListening ? (
+              {isListening && !changingDevice ? (
                 <span
                   className="inline-flex items-end gap-[2px] h-3.5 w-3.5 justify-center relative z-10"
                   aria-hidden="true"
@@ -430,7 +437,7 @@ export const TopBar = React.memo(function TopBar({
                 <Mic className="w-4 h-4 text-[var(--muted)] relative z-10" strokeWidth={1.8} />
               )}
               <span className="hidden lg:inline relative z-10">
-                {isListening ? '收音中' : '音频就绪'}
+                {audioLabel}
               </span>
             </button>
 
@@ -459,6 +466,12 @@ export const TopBar = React.memo(function TopBar({
                     )}
                   </div>
 
+                  {nativeState?.inputDevice && currentAudioSource !== 'system' && (
+                    <p className="text-[12px] text-[var(--muted)] break-all">麦克风 · {nativeState.inputDevice}</p>
+                  )}
+                  {nativeState?.outputDevice && currentAudioSource !== 'microphone' && (
+                    <p className="text-[12px] text-[var(--muted)] break-all">输出 · {nativeState.outputDevice}</p>
+                  )}
                   <AudioLevelMeters fallbackLevels={nativeState?.sourceLevels} />
 
                   <div className="pt-2.5 border-t border-[var(--line)] space-y-1.5">

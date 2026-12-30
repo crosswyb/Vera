@@ -66,6 +66,7 @@ export interface CapabilitiesInfo {
 }
 
 export interface RecordingInfo {
+  recovery_pending?: boolean
   id: string
   path?: string
   state?: string
@@ -1078,6 +1079,7 @@ export interface NativeState {
   speechFileProvider?: string
   captureFinish?: string | null
   captureFinishMeetingId?: string | null
+  captureEpoch?: string | null
   speechTestError?: string | null
   transcription?: Record<string, Record<string, string>>
   canStart?: boolean
@@ -1093,6 +1095,8 @@ export interface NativeState {
   sourceFrames?: Record<string, number>
   captureProblem?: string | null
   captureProblemCode?: string | null
+  routeStates?: Partial<Record<'system' | 'microphone', 'reconnecting' | 'waiting'>>
+  routeRequiresConsent?: boolean
   backgroundRecording?: {
     meetingId: string
     captureState: string

@@ -36,7 +36,7 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
-from live.recording_archive import audio_file_identity, merged_audio_fallback_track, same_persisted_identity
+from live.recording_archive import audio_file_identity, logical_track_duration, merged_audio_fallback_track, same_persisted_identity
 from live.speaker_attribution import LOCAL_CLIENTS, _get
 from live.store import LiveError, match_if_none_match, require
 
@@ -2419,7 +2419,7 @@ class SpeakerLocalService:
                 epoch_order.append(ep)
                 epoch_durations[ep] = 0
             if rec.get("state") != "missing":
-                epoch_durations[ep] = max(epoch_durations[ep], int(rec.get("duration_ms") or 0))
+                epoch_durations[ep] = max(epoch_durations[ep], logical_track_duration(meeting, rec))
         for s in segments:
             ep = s.get("capture_epoch")
             if not ep or ep == "manual" or s.get("source") == "file":

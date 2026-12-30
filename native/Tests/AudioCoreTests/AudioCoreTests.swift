@@ -179,9 +179,84 @@ final class TimelineAlignmentTests: XCTestCase {
         var onRateChange: (() -> Void)?
         var onFailure: ((String) -> Void)?
         var alignsToWallClock: Bool { true }
-        func start() throws {}
-        func stop() {}
+        var starts = 0
+        var stops = 0
+        func start() throws { starts += 1 }
+        func stop() { stops += 1 }
         func push(_ buffer: AVAudioPCMBuffer) { onAudio?(buffer) }
+    }
+
+    private func chunk(_ rate: Double) throws -> AVAudioPCMBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024))
+        buffer.frameLength = 1024
+        buffer.floatChannelData![0].initialize(repeating: 0.25, count: 1024)
+        return buffer
+    }
+
+    @MainActor
+    func testDeviceSwitchReplacesOnlyChangedTrackAndRejectsOldCallbacks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mic = MockSource(), replacement = MockSource(), system = MockSource()
+        let core = AudioCore(makeSource: { kind, _ in
+            kind == .system ? system : (mic.starts == 0 ? mic : replacement)
+        }, requestMicrophoneAccess: { true })
+        var events: [AudioEvent] = []
+        var states: [String] = []
+        core.onEvent = { events.append($0) }
+        core.onRouteState = { _, status, _ in states.append(status) }
+        try await core.start(.init(meetingID: "fixture", sources: [.system, .microphone],
+                                   transcribe: false, recordingDirectory: directory, captureEpoch: "switch"))
+        let original = try chunk(48000)
+        mic.push(original)
+        system.push(original)
+        try await Task.sleep(for: .milliseconds(40))
+        let oldNotification = mic.onRateChange
+        oldNotification?()
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(replacement.starts, 1)
+        XCTAssertEqual(system.stops, 0)
+        system.push(original)
+        replacement.push(try chunk(16000))
+        oldNotification?()
+        mic.onFailure?("late failure")
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(states, ["reconnecting", "running"])
+        XCTAssertEqual(core.state, "running")
+        XCTAssertEqual(replacement.stops, 0)
+        await core.stop()
+        let tracks = events.filter { $0.type == "audio.recording" }
+        XCTAssertEqual(tracks.first { $0.source == .system }?.state, "saved")
+        let input = try XCTUnwrap(tracks.first { $0.source == .microphone })
+        XCTAssertEqual(input.state, "partial")
+        XCTAssertEqual(input.sampleRate, 48000)
+        XCTAssertGreaterThan(input.nonSilentFrames ?? input.framesReceived ?? 0, 1024)
+        // Two short packets separated by a real route gap. The raw CAF must
+        // not grow by the duration of the reconnect delay.
+        XCTAssertLessThan(input.framesReceived ?? 0, 12_000)
+        XCTAssertEqual(events.filter { $0.type == "audio.gap" }.map(\.source), [.microphone])
+        XCTAssertEqual(replacement.stops, 1)
+    }
+
+    @MainActor
+    func testStopDuringRouteChangeBeforeFirstFrameDoesNotRestartOrFailRecording() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mic = MockSource()
+        let core = AudioCore(makeSource: { _, _ in mic }, requestMicrophoneAccess: { true })
+        var events: [AudioEvent] = []
+        core.onEvent = { events.append($0) }
+        try await core.start(.init(meetingID: "fixture", sources: [.microphone], transcribe: false,
+                                   recordingDirectory: directory, captureEpoch: "empty"))
+        core.routeChanged(.microphone)
+        await core.stop()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(mic.starts, 1)
+        XCTAssertEqual(core.state, "stopped")
+        XCTAssertEqual(events.first { $0.type == "audio.recording" }?.state, "missing")
     }
 
     @MainActor

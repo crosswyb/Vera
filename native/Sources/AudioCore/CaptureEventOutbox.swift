@@ -8,11 +8,16 @@ public enum CaptureEventOutbox {
         public let meetingID: String
         public let epoch: String
         public let sources: [AudioSourceKind]
+        public let helperPID: Int32?
+        public let ownerPID: Int32?
 
-        public init(meetingID: String, epoch: String, sources: [AudioSourceKind]) {
+        public init(meetingID: String, epoch: String, sources: [AudioSourceKind],
+                    helperPID: Int32? = nil, ownerPID: Int32? = nil) {
             self.meetingID = meetingID
             self.epoch = epoch
             self.sources = sources
+            self.helperPID = helperPID
+            self.ownerPID = ownerPID
         }
 
         public func write(to directory: URL) throws {

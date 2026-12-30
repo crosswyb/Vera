@@ -160,6 +160,42 @@ class MergedMeetingAudioTest(unittest.TestCase):
         self.assertLessEqual(max(abs(x) for x in r2), 1.0)
 
     @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
+    def test_interrupted_unsealed_caf_recovers_as_partial_only_after_decode(self):
+        from live.workbench_contracts import CaptureFinish, CaptureRelease
+        self.wb.start_recording(self.agent, self.mid, RecordingStart(
+            recording_id='interrupted', sources=['microphone'], provider='apple_local',
+            settings_revision=self.wb.provider_settings.current.revision))
+        path = self.wb.writer.path(self._meeting()['recordings'][0]['path'])
+        _write_tone_caf(path, [(1, 440, 0.35)], sample_rate=16000)
+        result = self.wb.capture_release(self.agent, self.mid, CaptureRelease(
+            capture_epoch='interrupted', sources=['microphone'], evidence='helper_exited'))
+        self.assertEqual(result['state'], 'pending_review')
+        self.wb.control(self.owner, self.mid, 'end')
+        result = self.wb.capture_finish(self.agent, self.mid, CaptureFinish(capture_epoch='interrupted', saved=False))
+        self.assertEqual(result['state'], 'with_gaps')
+        track = self._meeting()['recordings'][0]
+        self.assertEqual((track['state'], track['duration_ms']), ('partial', 1000))
+        self.assertTrue(path.is_file())
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
+    def test_route_downtime_is_inserted_only_on_affected_source(self):
+        system, mic = self.root / 'system.caf', self.root / 'mic.caf'
+        _write_tone_caf(system, [(3.0, 440.0, 0.35)], sample_rate=48000)
+        _write_tone_caf(mic, [(2.0, 880.0, 0.35)], sample_rate=16000)
+        output = self.root / 'aligned.m4a'
+        result = merge_audio_tracks([{'tracks': {'system': system, 'microphone': mic},
+                                      'interruptions': {'microphone': [(1000, 2000)]}}], output)
+        self.assertAlmostEqual(result['duration_ms'], 3000, delta=20)
+        samples = _decode_m4a_samples(output, sample_rate=48000)
+        for second in range(3):
+            region = samples[second * 48000 + 9600:second * 48000 + 38400]
+            self.assertGreater(_tone_rms(region, 440.0), 0.15)
+            if second == 1:
+                self.assertLess(_tone_rms(region, 880.0), 0.01)
+            else:
+                self.assertGreater(_tone_rms(region, 880.0), 0.15)
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
     def test_multi_epoch_concatenation_with_half_second_gap(self):
         ep1_sys = self.root / "ep1_sys.caf"
         ep1_mic = self.root / "ep1_mic.caf"
