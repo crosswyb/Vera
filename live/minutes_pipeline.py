@@ -1695,10 +1695,11 @@ def _draft_bytes(text):
 
 
 def draft_input_limit(model):
-    # Bound serialized transcript bytes, not tokens. Only opt in a tested
-    # model/endpoint pair; compatible gateways can have smaller windows.
+    # Bound serialized transcript bytes, not tokens. Only opt in the tested
+    # route with reasoning off; other configurations may need more headroom.
     if (getattr(model, "name", None) == "deepseek-v4.1-flash"
             and getattr(model, "provider", None) == "openai_compatible"
+            and getattr(model, "thinking", None) == "disabled"
             and getattr(model, "base_url", "") == "https://opencode.ai/zen/go/v1"):
         return _LONG_DRAFT_BYTES
     return _DRAFT_BYTES

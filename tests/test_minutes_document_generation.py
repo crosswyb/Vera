@@ -251,10 +251,24 @@ class DocumentWritingTests(TestCase):
         self.assertEqual((1, len(json.dumps(expected, ensure_ascii=False).encode()) - 2),
                          minutes_budget.segment_estimate_stats(segments, draft=True, model=self.model.config))
 
+    def test_long_prompt_uses_escaped_input_size(self):
+        self.model.config = long_context_model()
+        for extra in ("", "a"):
+            with self.subTest(extra=extra):
+                self.work["segments"] = [{"text": '"' * 32_000 + extra}]
+
+                def answer(stage, system, data):
+                    self.assertEqual("summary_overview", stage)
+                    self.assertEqual(bool(extra), "长会先核对" in system)
+                    return {"markdown": "合成讨论。"}
+
+                self.write(answer)
+
     def test_long_context_is_scoped_to_route_and_model(self):
         profile = long_context_model()
         self.work["segments"] = [{"text": "刚才的安排全部撤回。" * 2400}]
-        for changes in ({"name": "synthetic"}, {"base_url": "https://example.invalid/zen/go/v1"}):
+        for changes in ({"name": "synthetic"}, {"base_url": "https://example.invalid/zen/go/v1"},
+                        {"provider": "deepseek"}, {"thinking": "enabled"}):
             self.model.config = profile.model_copy(update=changes)
             with self.assertRaises(LiveError) as raised:
                 self.write(lambda *_: self.fail("未知容量不能直接发送长文"))
@@ -453,6 +467,34 @@ class DocumentTransportTests(TestCase):
         self.assertEqual({"metered": 1}, self.charges)
         self.assertEqual(1, self.attempt["request_no"])
         self.assertEqual(0, self.pages)
+
+    def test_draft_estimate_and_checkpoint_after_changing_settings(self):
+        profile = long_context_model().model_copy(update={"api_key": "fixture"})
+        self.queue_long_meeting(profile.model_copy(update={"thinking": "enabled"}))
+        wb = self.wb
+        work = wb.summary_work(self.agent)
+        settings = wb.provider_settings
+        original = settings.current
+        changed = original.model_copy(update={"model": profile, "revision": original.revision + 1})
+        wb.capabilities.update(original.capabilities())
+        key = (READING_PASS, 1)
+        old = minutes_service.page_callbacks(wb, self.agent, work)
+        old["save_page"](*key, {"evidence_ids": [1]})
+        self.assertIsNotNone(old["load_page"](*key))
+
+        # Same SQLite snapshot. A model change alone must invalidate the estimate.
+        with wb.store.read_transaction(fenced=True) as db:
+            def estimate():
+                return minutes_service._budget_estimate_stats(wb, db, work["meeting"])[0]
+
+            self.assertEqual(3, estimate())
+            settings.current = changed
+            wb.capabilities.update(changed.capabilities())
+            self.assertEqual(1, estimate())
+        with self.assertRaises(LiveError):
+            old["load_page"](*key)
+        new = minutes_service.page_callbacks(wb, self.agent, work)
+        self.assertIsNone(new["load_page"](*key))
 
     def test_refusal_after_one_correction_keeps_last_good_document_and_revision(self):
         self.launch()
