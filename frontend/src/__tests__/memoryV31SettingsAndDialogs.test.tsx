@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
+import { formatIssueScopeLabel } from '../components/settings/memory/memoryHelpers'
 import { SettingsView } from '../components/settings/SettingsView'
 import { ImportAudioDialog, StartMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import type { NativeState, ServiceSettingsResponse } from '../lib/types'
@@ -748,6 +749,122 @@ describe('V3.1 MemorySettingsTab: F7 opt-in, M31 capabilities, timeline, search,
       expect(errSpy).not.toHaveBeenCalled()
     } finally {
       errSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('hides default general scope enum, localizes known environment scopes (M1), and keeps header badge/switch consistent on recipientMismatch (M3)', async () => {
+    expect(formatIssueScopeLabel('general')).toBe('')
+    expect(formatIssueScopeLabel('default')).toBe('')
+    expect(formatIssueScopeLabel('')).toBe('')
+    expect(formatIssueScopeLabel('internal_scope_v2')).toBe('')
+    expect(formatIssueScopeLabel('production')).toBe('生产环境')
+    expect(formatIssueScopeLabel('testing')).toBe('测试环境')
+    expect(formatIssueScopeLabel('test')).toBe('测试环境')
+    expect(formatIssueScopeLabel('staging')).toBe('预发环境')
+    expect(formatIssueScopeLabel('dev')).toBe('开发环境')
+    expect(formatIssueScopeLabel('development')).toBe('开发环境')
+    expect(formatIssueScopeLabel('pilot')).toBe('试点范围')
+    expect(formatIssueScopeLabel('dr_site')).toBe('灾备站')
+    expect(formatIssueScopeLabel('core_network')).toBe('核心网')
+    expect(formatIssueScopeLabel('华东机房')).toBe('华东机房')
+
+    vi.useFakeTimers()
+    try {
+      const puts: Array<Record<string, unknown>> = []
+      const api = vi.fn(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+        if (path === '/live/v2/settings/business-memory' && opts?.method === 'PUT') {
+          puts.push(opts.body ?? {})
+          return {
+            enabled: false,
+            recipient_match: true,
+            cross_meeting_assist: false,
+            consent_mode: 'legacy',
+            recipient_identity: { recipient_id: REC_ID, name: '合成推理服务', interface: 'https://model.example.invalid/v1' },
+            entries: [],
+            sources: [],
+          }
+        }
+        if (path === '/live/v2/settings/business-memory') {
+          return {
+            enabled: true,
+            recipient_match: false,
+            cross_meeting_assist: true,
+            consent_mode: 'enabled',
+            recipient_identity: { recipient_id: REC_ID, name: '合成推理服务', interface: 'https://model.example.invalid/v1' },
+            entries: [],
+            sources: [],
+          }
+        }
+        if (path === '/live/v2/settings/memory/history') return { meetings: [] }
+        if (path.startsWith('/live/v2/business-memory/cleanups')) return { cleanups: [] }
+        if (path.startsWith('/live/v2/settings/business-memory/issues')) {
+          return buildIssuesFixture({
+            groups: [
+              {
+                initiative_id: 'init-qingshan',
+                initiative: '青杉',
+                issue_count: 2,
+                issues: [
+                  {
+                    issue_id: 'iss-general',
+                    subject: '样机验收要求',
+                    aspect_key: 'acceptance_rule',
+                    scope: 'general',
+                    status: 'superseded',
+                    status_label: '仅历史可核实',
+                    current_summary: '首轮验收按实验室标准执行。',
+                    timeline: [],
+                  },
+                  {
+                    issue_id: 'iss-prod',
+                    subject: '主干部署节点',
+                    aspect_key: 'deploy_nodes',
+                    scope: 'production',
+                    status: 'active',
+                    status_label: '现行有效',
+                    current_summary: '保持双机热备。',
+                    timeline: [],
+                  },
+                ],
+              },
+            ],
+          })
+        }
+        return {}
+      })
+
+      render(
+        <MemorySettingsTab
+          api={api as never}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+
+      // M1: 'general' must never appear in UI; 'production' maps to '生产环境'
+      expect(screen.getByText('样机验收要求')).toBeInTheDocument()
+      expect(screen.queryByText('general')).not.toBeInTheDocument()
+      expect(screen.getByText('主干部署节点')).toBeInTheDocument()
+      expect(screen.getByText('生产环境')).toBeInTheDocument()
+
+      // M3: recipientMismatch shows amber '待重新授权模型' (never green '已启用跨会辅助')
+      // and top-right switch stays semantically consistent with enabled=true + '停用记忆'
+      expect(screen.getByText('待重新授权模型')).toBeInTheDocument()
+      expect(screen.queryByText('已启用跨会辅助')).not.toBeInTheDocument()
+      expect(screen.getByText('使用记忆（已暂停待授权）')).toBeInTheDocument()
+      const masterSwitch = screen.getByRole('switch', { name: '使用记忆' })
+      expect(masterSwitch).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('当前文字模型尚未授权使用业务记忆')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '停用记忆' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '授权当前模型' })).toBeInTheDocument()
+
+      // Toggling the ON switch turns off business memory consistently with '停用记忆'
+      fireEvent.click(masterSwitch)
+      await flushMicrotasks()
+      expect(puts[0]).toMatchObject({ enabled: false })
+    } finally {
       vi.useRealTimers()
     }
   })

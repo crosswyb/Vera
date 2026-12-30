@@ -5,7 +5,7 @@ import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../../lib/glassOpti
 import type { BusinessMemoryIssueRecord, MemoryRecoveryItem, RecipientIdentityInfo } from '../../../lib/memoryV31Types'
 import {
   BADGE_TONE, BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, FOCUS_RING,
-  formatRecipientLine, normalizeRecoveryCategory, type MemoryApi,
+  formatIssueScopeLabel, formatRecipientLine, normalizeRecoveryCategory, type MemoryApi,
 } from './memoryHelpers'
 
 export type MemoryModalState =
@@ -95,8 +95,9 @@ export function MemoryDialogsModals({
   }
 
   if (modal.kind === 'revoke') {
+    const scopeLabel = formatIssueScopeLabel(modal.issue.scope)
     return (
-      <ModalShell effectiveTheme={effectiveTheme} title="将当前方案标为作废？" description={`仅停止使用「${modal.issue.subject || '当前事项'}」${modal.issue.scope ? `（范围：${modal.issue.scope}）` : ''}的当前定案。`} onClose={onClose}
+      <ModalShell effectiveTheme={effectiveTheme} title="将当前方案标为作废？" description={`仅停止使用「${modal.issue.subject || '当前事项'}」${scopeLabel ? `（范围：${scopeLabel}）` : ''}的当前定案。`} onClose={onClose}
         footer={<><button type="button" disabled={busy} onClick={onClose} className={BTN_SECONDARY}>取消</button><button type="button" disabled={busy} onClick={() => void run(() => onConfirmRevoke(modal.issue), '操作失败')} className={BTN_DANGER}>{busy ? '处理中…' : '确认标为作废'}</button></>}>
         <p className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 text-[12.5px] leading-relaxed">作废后立即停止会中差异提醒，对应版本标为「已作废」，且不会自动回退到更早旧方案；历史讨论与原话依据仍保留可查。</p>
         {modalError && <p role="alert" className="text-[12px] text-[var(--danger)]">{modalError}</p>}

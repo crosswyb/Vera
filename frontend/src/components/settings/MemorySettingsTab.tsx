@@ -303,17 +303,25 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
     </div>
   )
 
+  const headerBadge = consentMode === 'revoked'
+    ? { label: '已撤权停止', tone: BADGE_TONE.danger }
+    : recipientMismatch
+      ? { label: '待重新授权模型', tone: BADGE_TONE.warning }
+      : crossMeetingAssist && snap?.enabled !== false
+        ? { label: '已启用跨会辅助', tone: BADGE_TONE.success }
+        : { label: '当前沿用原有范围', tone: BADGE_TONE.neutral }
+
   return (
     <section id="memory-view" data-glass-skip="" className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-[15.5px] font-semibold text-[var(--text)] tracking-normal">业务记忆</h2>
-            <span className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${crossMeetingAssist ? BADGE_TONE.success : consentMode === 'revoked' ? BADGE_TONE.danger : BADGE_TONE.neutral}`}>{consentMode === 'revoked' ? '已撤权停止' : crossMeetingAssist ? '已启用跨会辅助' : '当前沿用原有范围'}</span>
+            <span className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${headerBadge.tone}`}>{headerBadge.label}</span>
           </div>
           <p className="text-[12.5px] text-[var(--muted)] mt-0.5">{recipientInfo.name !== '当前已选文字服务' ? `当前学习接收模型：${recipientInfo.name}${recipientInfo.address ? ` · ${recipientInfo.address}` : ''}` : '用于检索、核对与纠错；综合理解历史结论请直接使用 Vera 对话。'}</p>
         </div>
-        <div className="flex items-center gap-3"><span className="text-[12.5px] font-medium text-[var(--body-ink)]">使用记忆</span><SettingsSwitch checked={Boolean(snap?.enabled && !recipientMismatch)} disabled={!snap || busy} ariaLabel="使用记忆" onChange={handleToggleMaster} /></div>
+        <div className="flex items-center gap-3"><span className="text-[12.5px] font-medium text-[var(--body-ink)]">{recipientMismatch ? '使用记忆（已暂停待授权）' : '使用记忆'}</span><SettingsSwitch checked={Boolean(snap?.enabled)} disabled={!snap || busy} ariaLabel="使用记忆" onChange={handleToggleMaster} /></div>
       </div>
 
       {view === 'home' && consentMode === 'legacy' && !optinDismissed && (

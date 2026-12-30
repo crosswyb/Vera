@@ -208,7 +208,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   let fullSummary = `${audioLabel} · ${textLabel} · ${searchLabel}`
   let compactSummary = isCloudAudioActive
-    ? '含云端音频'
+    ? '含云音频'
     : isTextModelActive
       ? '含外部文字'
       : '仅本机'
@@ -219,7 +219,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   if (effectiveState === 'stopping_external') {
     fullSummary = '正在停止外部处理 · 已阻断新发送'
-    compactSummary = '正在停止外发'
+    compactSummary = '停止外发中'
     actionLabel = '停止中…'
     actionDisabled = true
     dotColor = 'bg-[var(--accent)]'
@@ -229,13 +229,13 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
       nativeSwitch?.fallbackProvider === 'local_asr_unavailable'
         ? '已切到仅本机 · 云转写已停，本机转写暂不可用'
         : `已切到仅本机 · ${fallbackEngineLabel}`
-    compactSummary = '已切到仅本机'
+    compactSummary = '已切仅本机'
     actionLabel = '恢复对外处理'
     dotColor = 'bg-[var(--success)]'
     capsuleBorder = 'border-[var(--success-line)]'
   } else if (effectiveState === 'pending_verification') {
     fullSummary = '停止状态待核实 · 新发送已关闭'
-    compactSummary = '停止状态待核实'
+    compactSummary = '状态待核实'
     actionLabel = '重新核实'
     dotColor = 'bg-[var(--warning)]'
     capsuleBorder = 'border-[var(--warning-line)]'
@@ -291,7 +291,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
         id="data-flow-capsule"
         data-local-only-state={effectiveState}
         data-target-meeting-id={targetMeeting.id}
-        className={`relative inline-flex items-center h-10 rounded-full border ${capsuleBorder} pl-3 pr-1 gap-1.5 max-w-full shrink-0`}
+        className={`relative inline-flex items-center h-10 rounded-full border ${capsuleBorder} pl-2.5 xl:pl-3 pr-1 gap-1 xl:gap-1.5 shrink-0`}
         data-glass-host=""
       >
         <GlassLayer
@@ -308,11 +308,13 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           aria-expanded={popoverOpen}
           aria-label="查看本场数据流向与分通道状态"
           onClick={() => setPopoverOpen((v) => !v)}
-          className="relative z-10 inline-flex items-center gap-2 h-8 px-1 rounded-full text-[12.5px] font-medium text-[var(--text)] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] min-w-0"
+          className="relative z-10 inline-flex items-center gap-1.5 xl:gap-2 h-8 px-1 rounded-full text-[12.5px] font-medium text-[var(--text)] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] min-w-0 shrink-0"
         >
           <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0`} aria-hidden="true" />
-          <span className="hidden xl:inline truncate max-w-[330px]">{fullSummary}</span>
-          <span className="xl:hidden truncate max-w-[132px]">{compactSummary}</span>
+          <span className="hidden xl:inline truncate max-w-[270px] min-[1400px]:max-w-[330px]">
+            {fullSummary}
+          </span>
+          <span className="xl:hidden whitespace-nowrap">{compactSummary}</span>
           <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
         </button>
 
@@ -322,7 +324,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           type="button"
           disabled={actionDisabled}
           onClick={handlePrimaryAction}
-          className={`relative z-10 inline-flex items-center justify-center h-8 px-3 rounded-full text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-55 disabled:cursor-not-allowed shrink-0 ${
+          className={`relative z-10 inline-flex items-center justify-center h-8 px-2.5 xl:px-3 rounded-full text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:opacity-55 disabled:cursor-not-allowed shrink-0 ${
             effectiveState === 'pending_verification'
               ? 'bg-[var(--warning-bg)] text-[var(--warning)] border border-[var(--warning-line)]'
               : effectiveState === 'local_only'

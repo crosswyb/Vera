@@ -127,6 +127,19 @@ export function validateMemoryDraft(d: Pick<MemoryEditDraft, 'subject' | 'key' |
 export const formatRecipientLine = (identity?: RecipientIdentityInfo | null, fallback?: { label?: string; name?: string; base_url?: string; endpoint?: string } | null) =>
   ({ name: identity?.name || fallback?.label || fallback?.name || '当前已选文字服务', address: identity?.interface || identity?.base_url || identity?.endpoint || fallback?.base_url || fallback?.endpoint || '' })
 export const formatHumanAspect = (v?: string) => { const t = (v || '').trim(); return !t || /^[a-z0-9_.:-]+$/i.test(t) ? '' : t }
+const ISSUE_SCOPE_LABELS: Record<string, string> = {
+  general: '', default: '', global: '', all: '', none: '', unknown: '',
+  production: '生产环境', prod: '生产环境', testing: '测试环境', test: '测试环境', qa: '测试环境',
+  staging: '预发环境', preprod: '预发环境', uat: '预发环境', dev: '开发环境', development: '开发环境',
+  pilot: '试点范围', dr_site: '灾备站', core_network: '核心网',
+}
+export function formatIssueScopeLabel(scope?: string | null): string {
+  const t = (scope || '').trim()
+  if (!t) return ''
+  const key = t.toLowerCase().replace(/[\s-]+/g, '_')
+  if (key in ISSUE_SCOPE_LABELS) return ISSUE_SCOPE_LABELS[key]
+  return /^[a-z0-9_.:-]+$/i.test(t) ? '' : t
+}
 
 export interface NormalizedTimelineRow {
   rowId: string; version: number; date: string; text: string; ownerNote: string

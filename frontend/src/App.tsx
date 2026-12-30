@@ -5351,8 +5351,14 @@ export function App() {
         />
       )}
 
-      {/* Positioned bottom-right with gather={false} so it never covers GlassSearch or ripples the calm workspace */}
-      <GlassToaster side="bottom" align="end" gather={false} optics={TOASTER_GLASS_OPTICS} />
+      {/* Positioned top-right below the 56px TopBar (+10px shell padding) with gather={false} so it never overlaps TopBar controls or meeting bottom-bar actions */}
+      <GlassToaster
+        side="top"
+        align="end"
+        gather={false}
+        optics={TOASTER_GLASS_OPTICS}
+        className="!top-[76px]"
+      />
     </div>
   )
 }

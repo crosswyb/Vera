@@ -3,7 +3,7 @@ import { MoreHorizontal, Pencil, Pin } from 'lucide-react'
 import type { BusinessMemoryIssueRecord } from '../../../lib/memoryV31Types'
 import {
   BADGE_TONE, BTN_GHOST, BTN_PRIMARY, BTN_SECONDARY, FOCUS_RING,
-  formatHumanAspect, highlightQueryParts, resolveIssueBadge, resolveTimelineRow,
+  formatHumanAspect, formatIssueScopeLabel, highlightQueryParts, resolveIssueBadge, resolveTimelineRow,
 } from './memoryHelpers'
 
 const EDIT_REASONS = ['更正文字', '调整归属', '变更决定', '停止使用'] as const
@@ -50,6 +50,7 @@ export function IssueTimelineCard({
     : issue.current_summary || issue.current_value || activeFact?.text || ''
   const titleText = issue.subject || formatHumanAspect(issue.aspect_key) || '未命名事项'
   const aspectLabel = formatHumanAspect(issue.aspect_key)
+  const scopeLabel = formatIssueScopeLabel(issue.scope)
 
   useEffect(() => {
     if (!menuOpen) return
@@ -84,7 +85,7 @@ export function IssueTimelineCard({
           <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-[14px] font-semibold text-[var(--text)] tracking-normal"><Hl text={titleText} q={searchQuery} /></h4>
             {aspectLabel && aspectLabel !== titleText && <span className="text-[12px] text-[var(--muted)]">{aspectLabel}</span>}
-            {issue.scope && <span className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium ${BADGE_TONE.neutral}`}>{issue.scope}</span>}
+            {scopeLabel && <span className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium ${BADGE_TONE.neutral}`}>{scopeLabel}</span>}
             <span className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium ${BADGE_TONE[badge.tone]}`}>{badge.label}</span>
             {issue.pinned && <span className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium ${BADGE_TONE.neutral}`}>已置顶</span>}
             {userEdited && !isInvalidated && <span className={`rounded-full px-2 py-0.5 text-[11.5px] font-medium ${BADGE_TONE.accent}`}>我修改的</span>}

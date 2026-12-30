@@ -13,6 +13,7 @@ import type {
 import { TopBar } from '../components/layout/TopBar'
 import { Sidebar } from '../components/layout/Sidebar'
 import { MeetingView } from '../components/meeting/MeetingView'
+import { MeetingLearning } from '../components/meeting/MeetingLearning'
 import { MinutesWorkspace } from '../components/meeting/MinutesWorkspace'
 import { QuestionsPane } from '../components/meeting/QuestionsPane'
 import { VeraChatView, type VeraChatViewProps } from '../components/views/VeraChatView'
@@ -1272,12 +1273,128 @@ describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_share
         url: '/live/v2/meetings/m-star-7/display-shared',
         body: { display_shared: false },
       })
+
+      // M2 visual QA: GlassToaster mounts at top-end (below TopBar), never bottom-end over meeting bottom bar
+      const toasterRegion = document.querySelector('[data-glass-skip]') as HTMLElement | null
+      expect(toasterRegion).not.toBeNull()
+      expect(toasterRegion?.style.top).toContain('16px')
+      expect(toasterRegion?.style.bottom).toBe('')
     } finally {
       globalThis.fetch = origFetch
       window.location.hash = origHash
       if (origToken === null) window.sessionStorage.removeItem('wb_access')
       else window.sessionStorage.setItem('wb_access', origToken)
       clearApiEtagCache()
+      vi.useRealTimers()
+    }
+  })
+
+  it('B1 visual QA: TopBar compact search trigger toggles cleanly while keeping DataFlowCapsule & single #library-search node intact', () => {
+    const liveStar = makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' })
+    const onSwitch = vi.fn()
+    const onSearchOpenChange = vi.fn()
+    const inputRef = { current: null as HTMLInputElement | null }
+
+    const renderBar = (displayShared = false) => (
+      <TopBar
+        route="meeting"
+        meeting={liveStar}
+        effectiveTheme="light"
+        themePreference="light"
+        layout="a"
+        nativeState={{ captureState: 'listening', meetingId: 'm-star-7' }}
+        searchQuery=""
+        searchInputRef={inputRef}
+        meetingSearchResult={null}
+        meetingSearchLoading={false}
+        meetingSearchOpen={false}
+        onSearchChange={vi.fn()}
+        onSearchOpenChange={onSearchOpenChange}
+        onSelectSearchSegment={vi.fn()}
+        onSelectSearchQuestion={vi.fn()}
+        onOpenFullMeetingSearch={vi.fn()}
+        onBackToMeetings={vi.fn()}
+        onLayoutChange={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onOpenUpdateSettings={vi.fn()}
+        onSelectAudioSource={vi.fn()}
+        displayShared={displayShared}
+        onToggleDisplayShared={vi.fn()}
+        flowTargetMeeting={liveStar}
+        modelRecipientName="DeepSeek"
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={vi.fn()}
+        onResumeFromLocalOnly={vi.fn().mockResolvedValue(undefined)}
+      />
+    )
+
+    const view = render(renderBar(false))
+    const inputBefore = document.getElementById('library-search') as HTMLInputElement
+    const trigger = document.getElementById('topbar-search-trigger') as HTMLButtonElement
+    const container = document.getElementById('topbar-search-container') as HTMLElement
+    const capsule = document.getElementById('data-flow-capsule') as HTMLElement
+    const stopBtn = document.getElementById('flow-action-btn') as HTMLButtonElement
+
+    expect(inputBefore).not.toBeNull()
+    expect(trigger).not.toBeNull()
+    expect(capsule).not.toBeNull()
+    expect(stopBtn).not.toBeNull()
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(container.getAttribute('data-compact-open')).toBe('false')
+
+    // Toggle compact search open -> focuses single preserved #library-search node; DataFlowCapsule remains clickable
+    fireEvent.click(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    expect(container.getAttribute('data-compact-open')).toBe('true')
+    expect(document.getElementById('library-search')).toBe(inputBefore)
+    expect(document.activeElement).toBe(inputBefore)
+
+    fireEvent.click(stopBtn)
+    expect(onSwitch).toHaveBeenCalledWith(liveStar)
+
+    // Escape closes compact search and returns focus to the trigger button
+    fireEvent.keyDown(inputBefore, { key: 'Escape' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(container.getAttribute('data-compact-open')).toBe('false')
+    expect(document.activeElement).toBe(trigger)
+
+    // Re-open then click outside -> closes cleanly
+    fireEvent.click(trigger)
+    expect(container.getAttribute('data-compact-open')).toBe('true')
+    fireEvent.mouseDown(document.body)
+    expect(container.getAttribute('data-compact-open')).toBe('false')
+
+    // Re-open then enter displayShared -> auto-collapses
+    fireEvent.click(trigger)
+    expect(container.getAttribute('data-compact-open')).toBe('true')
+    view.rerender(renderBar(true))
+    expect(container.getAttribute('data-compact-open')).toBe('false')
+  })
+
+  it('m4 visual QA: MeetingLearning refresh button renders as a bordered mac-btn-secondary action and triggers status refresh', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = vi.fn().mockResolvedValue({
+        state: 'done',
+        summary: '已更新星桥事项进展',
+      })
+      render(<MeetingLearning meetingId="m-star-7" api={api} />)
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      const refreshBtn = screen.getByRole('button', { name: '刷新学习状态' })
+      expect(refreshBtn.classList.contains('mac-btn-secondary')).toBe(true)
+
+      await act(async () => {
+        fireEvent.click(refreshBtn)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(api).toHaveBeenCalledTimes(2)
+    } finally {
       vi.useRealTimers()
     }
   })

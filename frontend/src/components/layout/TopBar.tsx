@@ -160,8 +160,10 @@ export const TopBar = React.memo(function TopBar({
   onResumeFromLocalOnly,
 }: TopBarProps) {
   const [audioOpen, setAudioOpen] = useState(false)
+  const [compactSearchOpen, setCompactSearchOpen] = useState(false)
   const popoverRef = useRef<HTMLDivElement | null>(null)
   const searchBoxRef = useRef<HTMLDivElement | null>(null)
+  const searchTriggerRef = useRef<HTMLButtonElement | null>(null)
   const audioBoxRef = useRef<HTMLDivElement | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
 
@@ -199,25 +201,56 @@ export const TopBar = React.memo(function TopBar({
   const currentAudioSource = nativeState?.audioSource || 'system'
   const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
 
+  // Focus search input when compact overlay search opens on narrow viewports
+  useEffect(() => {
+    if (!compactSearchOpen) return
+    searchInputRef.current?.focus()
+    searchInputRef.current?.select()
+  }, [compactSearchOpen, searchInputRef])
+
+  // Close compact search bar when entering shared display mode
+  useEffect(() => {
+    if (displayShared) setCompactSearchOpen(false)
+  }, [displayShared])
+
+  // Open compact search on ⌘K / Ctrl+K when viewport is below xl (< 1280px)
+  useEffect(() => {
+    const handleShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (typeof window !== 'undefined' && window.matchMedia?.('(max-width: 1279px)').matches) {
+          setCompactSearchOpen(true)
+        }
+      }
+    }
+    window.addEventListener('keydown', handleShortcut, true)
+    return () => window.removeEventListener('keydown', handleShortcut, true)
+  }, [])
+
   // Close search and audio popovers on outside click / Escape
   useEffect(() => {
-    if (!meetingSearchOpen && !audioOpen) return
+    if (!meetingSearchOpen && !audioOpen && !compactSearchOpen) return
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (
-        meetingSearchOpen &&
+        (meetingSearchOpen || compactSearchOpen) &&
         searchBoxRef.current &&
-        !searchBoxRef.current.contains(target)
+        !searchBoxRef.current.contains(target) &&
+        !searchTriggerRef.current?.contains(target)
       ) {
         onSearchOpenChange(false)
+        setCompactSearchOpen(false)
       }
       if (audioOpen && audioBoxRef.current && !audioBoxRef.current.contains(target)) {
         setAudioOpen(false)
       }
     }
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && audioOpen) {
-        setAudioOpen(false)
+      if (e.key === 'Escape') {
+        if (audioOpen) setAudioOpen(false)
+        if (compactSearchOpen) {
+          setCompactSearchOpen(false)
+          onSearchOpenChange(false)
+        }
       }
     }
     document.addEventListener('mousedown', handlePointerDown)
@@ -226,12 +259,17 @@ export const TopBar = React.memo(function TopBar({
       document.removeEventListener('mousedown', handlePointerDown)
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [meetingSearchOpen, audioOpen, onSearchOpenChange])
+  }, [meetingSearchOpen, audioOpen, compactSearchOpen, onSearchOpenChange])
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault()
       onSearchOpenChange(false)
+      if (compactSearchOpen) {
+        setCompactSearchOpen(false)
+        searchTriggerRef.current?.focus()
+        return
+      }
       const prev = previousFocusRef.current
       if (prev && document.contains(prev) && prev !== searchInputRef.current) {
         prev.focus()
@@ -244,6 +282,7 @@ export const TopBar = React.memo(function TopBar({
       first?.focus()
     } else if (e.key === 'Enter' && route === 'meeting' && searchQuery.trim()) {
       e.preventDefault()
+      setCompactSearchOpen(false)
       onOpenFullMeetingSearch()
     }
   }
@@ -270,9 +309,9 @@ export const TopBar = React.memo(function TopBar({
   }
 
   return (
-    <header className="vera-topbar-wash h-[56px] px-4 border-b border-[var(--line)] flex items-center justify-between gap-2.5 shrink-0 z-30 relative select-none">
-      {/* Leading context: Back navigation + permanent DataFlowCapsule for active/viewed meeting */}
-      <div className="flex items-center gap-2.5 min-w-0 shrink">
+    <header className="vera-topbar-wash h-[56px] px-3 xl:px-4 border-b border-[var(--line)] flex items-center justify-between gap-2.5 shrink-0 z-30 relative select-none">
+      {/* Leading context: Back navigation + permanent DataFlowCapsule (never shrunk/hidden on narrow windows) */}
+      <div className="flex items-center gap-2.5 shrink-0">
         {route === 'meeting' ? (
           <button
             id="back-library"
@@ -280,10 +319,10 @@ export const TopBar = React.memo(function TopBar({
             onClick={onBackToMeetings}
             aria-label="返回全部会议"
             title="返回全部会议"
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[9px] text-[13px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors duration-150 cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            className="inline-flex items-center justify-center gap-1.5 h-8 w-8 px-0 min-[1400px]:w-auto min-[1400px]:px-2.5 rounded-[9px] text-[13px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors duration-150 cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
-            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.9} />
-            <span className="hidden md:inline">全部会议</span>
+            <ArrowLeft className="w-3.5 h-3.5 shrink-0" strokeWidth={1.9} />
+            <span className="hidden min-[1400px]:inline">全部会议</span>
           </button>
         ) : null}
         {flowTargetMeeting && onSwitchToLocalOnly && onReverifyLocalOnly && onResumeFromLocalOnly && (
@@ -310,8 +349,17 @@ export const TopBar = React.memo(function TopBar({
         </span>
       </div>
 
-      {/* Center: 40px GlassInput search matching EVERY other 40px control in this row */}
-      <div ref={searchBoxRef} className="relative min-w-[140px] flex-1 max-w-[300px]">
+      {/* Center: inline 40px GlassInput on xl+, or clean full-width floating bar below TopBar when expanded on < xl */}
+      <div
+        ref={searchBoxRef}
+        id="topbar-search-container"
+        data-compact-open={compactSearchOpen ? 'true' : 'false'}
+        className={
+          compactSearchOpen
+            ? 'absolute left-3 right-3 top-[calc(100%+8px)] z-50 rounded-[18px] p-1.5 bg-[var(--raised)]/96 backdrop-blur-2xl border border-[var(--border)] shadow-[0_18px_46px_rgba(15,23,42,0.18)] xl:relative xl:left-auto xl:right-auto xl:top-auto xl:z-auto xl:rounded-none xl:p-0 xl:bg-transparent xl:backdrop-blur-none xl:border-0 xl:shadow-none xl:min-w-[176px] xl:flex-1 xl:max-w-[300px]'
+            : 'hidden xl:block relative min-w-[176px] flex-1 max-w-[300px]'
+        }
+      >
         <GlassInput
           ref={searchInputRef}
           id="library-search"
@@ -372,6 +420,7 @@ export const TopBar = React.memo(function TopBar({
                 type="button"
                 onClick={() => {
                   onSearchOpenChange(false)
+                  setCompactSearchOpen(false)
                   onOpenFullMeetingSearch()
                 }}
                 className="text-[var(--accent-ink)] hover:underline font-medium cursor-pointer"
@@ -396,6 +445,7 @@ export const TopBar = React.memo(function TopBar({
                   data-search-hit="question"
                   onClick={() => {
                     onSearchOpenChange(false)
+                    setCompactSearchOpen(false)
                     onSelectSearchQuestion(q.id)
                   }}
                   className="w-full text-left px-3 py-2 rounded-[10px] hover:bg-[var(--nav-hover)] focus:bg-[var(--nav-hover)] outline-none transition cursor-pointer"
@@ -417,6 +467,7 @@ export const TopBar = React.memo(function TopBar({
                     data-search-hit="segment"
                     onClick={() => {
                       onSearchOpenChange(false)
+                      setCompactSearchOpen(false)
                       onSelectSearchSegment(segId)
                     }}
                     className="w-full text-left px-3 py-2 rounded-[10px] hover:bg-[var(--nav-hover)] focus:bg-[var(--nav-hover)] outline-none transition cursor-pointer"
@@ -438,6 +489,51 @@ export const TopBar = React.memo(function TopBar({
 
       {/* Trailing controls — STRICT 40px uniform height & 10px (gap-2.5) spacing */}
       <div className="flex items-center justify-end gap-2.5 shrink-0">
+        {/* Compact 40x40 search trigger below xl (< 1280px) so DataFlowCapsule never gets squeezed */}
+        <button
+          ref={searchTriggerRef}
+          id="topbar-search-trigger"
+          type="button"
+          data-glass-host=""
+          aria-expanded={compactSearchOpen}
+          aria-controls="topbar-search-container"
+          aria-label={
+            compactSearchOpen
+              ? '收起搜索框'
+              : route === 'meeting'
+                ? '打开本场搜索'
+                : '打开会议或资料搜索'
+          }
+          title={route === 'meeting' ? '搜索本场发言或问题（⌘K）' : '搜索会议或资料（⌘K）'}
+          onClick={() => {
+            if (compactSearchOpen) {
+              setCompactSearchOpen(false)
+              onSearchOpenChange(false)
+            } else {
+              setCompactSearchOpen(true)
+            }
+          }}
+          className="relative inline-flex xl:hidden h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        >
+          <GlassLayer
+            material="clear"
+            tint={controlTint}
+            blur={6}
+            backdrop="header"
+            optics={TOPBAR_GLASS_OPTICS}
+          />
+          <Search
+            className={`w-4 h-4 relative z-10 ${searchQuery.trim() ? 'text-[var(--accent-ink)]' : 'text-[var(--text)]'}`}
+            strokeWidth={1.85}
+          />
+          {searchQuery.trim() && (
+            <span
+              className="absolute top-2 right-2 z-20 w-1.5 h-1.5 rounded-full bg-[var(--accent)]"
+              aria-hidden="true"
+            />
+          )}
+        </button>
+
         {onToggleDisplayShared && (
           <button
             id="btn-display-shared-toggle"
@@ -447,7 +543,7 @@ export const TopBar = React.memo(function TopBar({
             aria-label={displayShared ? '当前为共享展示，点击切回私人视图' : '当前为私人视图，点击切换共享展示'}
             title={displayShared ? '共享展示中（私人历史已隐藏）' : '切至共享展示以隐藏私人历史'}
             onClick={onToggleDisplayShared}
-            className={`inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium whitespace-nowrap outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+            className={`inline-flex h-10 w-10 px-0 min-[1400px]:w-auto min-[1400px]:px-3 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full text-[12.5px] font-medium whitespace-nowrap outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
               displayShared
                 ? 'border border-[var(--warning-line)] bg-[var(--warning-bg)] text-[var(--warning)]'
                 : 'text-[var(--text)]'
@@ -467,7 +563,7 @@ export const TopBar = React.memo(function TopBar({
             ) : (
               <Eye className="w-3.5 h-3.5 relative z-10 shrink-0 text-[var(--muted)]" strokeWidth={1.85} />
             )}
-            <span className="hidden md:inline relative z-10">
+            <span className="hidden min-[1400px]:inline relative z-10">
               {displayShared ? '共享展示中' : '私人视图'}
             </span>
           </button>
@@ -477,8 +573,22 @@ export const TopBar = React.memo(function TopBar({
           <button
             type="button"
             data-glass-host=""
+            aria-label={
+              updateInfo?.state === 'ready'
+                ? '安装更新'
+                : updateInfo?.state === 'downloading'
+                  ? '下载更新中'
+                  : '发现新版本'
+            }
+            title={
+              updateInfo?.state === 'ready'
+                ? '安装更新'
+                : updateInfo?.state === 'downloading'
+                  ? '下载更新中'
+                  : '发现新版本'
+            }
             onClick={onOpenUpdateSettings}
-            className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--accent-ink)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            className="inline-flex h-10 w-10 px-0 min-[1400px]:w-auto min-[1400px]:px-3.5 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full text-[12.5px] font-medium whitespace-nowrap text-[var(--accent-ink)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <GlassLayer
               material="clear"
@@ -487,8 +597,8 @@ export const TopBar = React.memo(function TopBar({
               backdrop="header"
               optics={TOPBAR_GLASS_OPTICS}
             />
-            <Download className="w-3.5 h-3.5 relative z-10" strokeWidth={1.9} />
-            <span className="relative z-10">
+            <Download className="w-3.5 h-3.5 relative z-10 shrink-0" strokeWidth={1.9} />
+            <span className="hidden min-[1400px]:inline relative z-10">
               {updateInfo?.state === 'ready'
                 ? '安装更新'
                 : updateInfo?.state === 'downloading'
@@ -505,9 +615,10 @@ export const TopBar = React.memo(function TopBar({
               type="button"
               data-glass-host=""
               aria-label="收听音源与实时电平"
+              title={audioLabel}
               aria-expanded={audioOpen}
               onClick={() => setAudioOpen((v) => !v)}
-              className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              className="inline-flex h-10 w-10 px-0 min-[1400px]:w-auto min-[1400px]:px-3.5 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full text-[12.5px] font-medium whitespace-nowrap text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <GlassLayer
                 material="clear"
@@ -528,7 +639,7 @@ export const TopBar = React.memo(function TopBar({
               ) : (
                 <Mic className="w-4 h-4 text-[var(--muted)] relative z-10" strokeWidth={1.8} />
               )}
-              <span className="hidden lg:inline relative z-10">
+              <span className="hidden min-[1400px]:inline relative z-10">
                 {audioLabel}
               </span>
             </button>

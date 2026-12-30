@@ -108,7 +108,7 @@ export function MeetingLearning({ api, meetingId, displayShared = false }: {
         <button type="button" className="mac-btn-primary shrink-0" disabled={busy || !agreed} onClick={() => agreed && void request(retry)}>{restart ? '确认重新学习' : '确认重试'}</button>
       </> : <>
         {retry && <button type="button" className="mac-btn-secondary shrink-0" disabled={busy} onClick={() => setConfirm(true)}>{receipt?.state === 'unknown' ? '重新学习' : restart ? '核对当前学习范围' : '重试本场学习'}</button>}
-        <button type="button" className="mac-btn-ghost text-[var(--accent-ink)] text-xs shrink-0" disabled={busy} onClick={() => void request(undefined, receipt)}>刷新学习状态</button>
+        <button type="button" className="mac-btn-secondary shrink-0" disabled={busy} onClick={() => void request(undefined, receipt)}>刷新学习状态</button>
         {refreshNote && <span role="status" className="text-[var(--muted)]">{refreshNote}</span>}
       </>}
     </div>
