@@ -875,7 +875,14 @@ class MeetingAsk:
                     return False
             else:
                 v10_entry = bm._read(db, "wb_business_memory_entry", f"{project}:{fid}")
-                if not v10_entry or v10_entry.get("status") != "active":
+                if (
+                    not v10_entry
+                    or v10_entry.get("status") != "active"
+                    or v10_entry.get("superseded_on")
+                ):
+                    return False
+                retired_ctrl = bm._read(db, "wb_memory_control", f"{project}:retired:{fid}")
+                if retired_ctrl and retired_ctrl.get("relation") in {"revoke", "suspend", "forget", "replace"}:
                     return False
                 if not bm._serialize_fact_source_refs_in(db, project, {"id": fid}, generation="v10"):
                     return False
@@ -2685,7 +2692,7 @@ class MeetingAsk:
 
         is_cross_project = bool(re.search(r"过去几个项目|多个项目|跨项目|哪些原因反复出现|反复出现|共性原因", q))
         is_multisource = bool(re.search(r"(?:pdf|配置清单|合同|文档|清单).*(?:一样|一致|不同|区别|差异)|(?:一样|一致|不同).*(?:pdf|配置清单|合同|文档)", q, re.IGNORECASE))
-        is_evolution = bool(re.search(r"之前是不是定过|是不是提过|历次变更|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗", q))
+        is_evolution = bool(re.search(r"之前[^，。？?\n]{0,10}定过|之前是不是定过|是不是提过|历次变更|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗", q))
 
         with self.lock, self.store.transaction() as db:
             project = principal["project_id"]
@@ -3162,6 +3169,77 @@ class MeetingAsk:
 
                 lt_vid_by_tid = {lt.target_id: lt.target_version_id for lt in lookup_targets}
 
+                # Collect known non-bucket workspace entities (other meetings, forgotten/cleaning issues, doc filenames)
+                # and linguistic proper-name detector so single-project fallback NEVER hijacks queries naming another entity!
+                workspace_other_entities = set()
+                for m_row in bm._project_rows(db, "wb_meeting", project):
+                    if not isinstance(m_row, dict):
+                        continue
+                    m_title = (m_row.get("title") or "").strip()
+                    if m_title:
+                        for m_cand in re.findall(r"^([\u4e00-\u9fff]{2,4})(?:项目|配置|清单|定案|评审|周会|同步|架构|讨论|复盘|方案|上线|验收|采购|二期|一期|历史|早期|扩容|部署|服务器|网关|样机)", m_title):
+                            workspace_other_entities.add(folded(m_cand))
+                for iss_row in bm._project_rows(db, "wb_memory_issue", project):
+                    if not isinstance(iss_row, dict):
+                        continue
+                    for raw_ie in (iss_row.get("initiative"), iss_row.get("subject"), (iss_row.get("id") or "").split(":", 1)[0]):
+                        ie = bm._normalize_entity_root(raw_ie)
+                        if ie and ie != "unassigned" and len(folded(ie)) >= 2:
+                            workspace_other_entities.add(folded(ie))
+                for (mat_fn,) in db.execute(
+                    """SELECT m.file_name FROM wb_local_material AS m
+                       JOIN records AS rm ON rm.kind='wb_meeting' AND rm.id=m.meeting_id
+                       WHERE json_extract(rm.data,'$.project_id')=?""",
+                    (project,),
+                ).fetchall():
+                    if mat_fn:
+                        for fn_cand in re.findall(r"^([\u4e00-\u9fff]{2,4})(?:项目|配置|清单|合同|方案|文档|_|-|\.)", str(mat_fn).strip()):
+                            workspace_other_entities.add(folded(fn_cand))
+
+                _GENERIC_NON_ENTITY_WORDS = frozenset({
+                    "之前", "以前", "上次", "上回", "当时", "目前", "当前", "现在", "今天", "昨天", "最近",
+                    "本场", "本次", "这次", "那次", "会上", "会议", "我们", "咱们", "你们", "他们", "这个",
+                    "那个", "哪个", "什么", "多少", "是否", "关于", "请问", "核对", "对比", "查看", "检查",
+                    "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "核心", "试点",
+                    "常规", "通用", "默认", "正式", "临时", "内部", "外部", "全量", "生产环境", "测试环境",
+                    "预发环境", "开发环境", "服务器", "应用", "数据库", "存储", "网络", "专线", "带宽",
+                    "网关", "集群", "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口", "模块",
+                    "组件", "版本", "配置", "清单", "合同", "文档", "文件", "附件", "材料", "单据", "报告",
+                    "方案", "项目", "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量", "窗口",
+                    "周期", "策略", "规则", "权限", "标准", "流程", "样机", "采集箱", "主机", "备机", "机柜",
+                    "交换机", "防火墙", "存储库", "核心网", "灾备站", "交付", "部署", "压测", "复测",
+                })
+                _EXPLICIT_ENTITY_CUE_RE = re.compile(
+                    r"(?:^|[《「『\s，。；：、问看查对与和跟])([\u4e00-\u9fff]{2,4}?)"
+                    r"(?:项目|配置清单|配置|清单|方案|部署|样机|系统|网关|集群|专线|服务器|存储|采集箱|"
+                    r"之前|是不是|历次变更|怎么演进|变化过程|定过|\.pdf|\.md|_v\d)",
+                    re.IGNORECASE,
+                )
+
+                def _has_conflicting_explicit_entity(sole_roots, sole_tokens, own_specific_tokens, *texts):
+                    allowed_self = {t for t in (*sole_roots, *sole_tokens, *own_specific_tokens) if t}
+                    other_known = {
+                        e for e in workspace_other_entities
+                        if e not in allowed_self and e not in _GENERIC_NON_ENTITY_WORDS
+                        and not any(e in s_tok or s_tok in e for s_tok in (*sole_roots, *sole_tokens) if len(s_tok) >= 2)
+                    }
+                    for raw_txt in texts:
+                        if not raw_txt:
+                            continue
+                        f_txt = folded(raw_txt)
+                        if any(oe in f_txt for oe in other_known):
+                            return True
+                        for m_ent in _EXPLICIT_ENTITY_CUE_RE.finditer(raw_txt):
+                            cand = folded(m_ent.group(1)).strip()
+                            if len(cand) < 2 or cand in _GENERIC_NON_ENTITY_WORDS or cand in allowed_self:
+                                continue
+                            if any(cand in g_w for g_w in _GENERIC_NON_ENTITY_WORDS if len(g_w) >= 3):
+                                continue
+                            if any(cand in s_tok or s_tok in cand for s_tok in allowed_self if len(s_tok) >= 2):
+                                continue
+                            return True
+                    return False
+
                 def _run_evo_candidate_scan(text_to_scan):
                     exact_scores = {}
                     hard_excl = set()
@@ -3176,9 +3254,26 @@ class MeetingAsk:
                     for exc in sel.excluded:
                         vid = lt_vid_by_tid.get(exc.target_id)
                         meta = target_meta.get(vid) if vid else None
-                        if meta and exc.exclude_reason in {"initiative_conflict", "environment_conflict", "subscope_conflict", "action_conflict", "unit_incompatible"}:
+                        if meta and exc.exclude_reason in {
+                            "initiative_conflict",
+                            "environment_conflict",
+                            "subscope_conflict",
+                            "action_conflict",
+                            "unit_incompatible",
+                            "unit_conflict",
+                        }:
                             hard_excl.add(meta["slot"])
                     return exact_scores, hard_excl
+
+                def _can_fallback_to_sole_initiative(primary_query, doc_header_and_text=""):
+                    all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
+                    if len(all_roots) != 1:
+                        return False
+                    sole_tokens = {t for sm in slot_meta.values() for t in sm["primary_init_tokens"] if t}
+                    own_spec = {t for sm in slot_meta.values() for t in sm["specific_tokens"] if t}
+                    return not _has_conflicting_explicit_entity(
+                        all_roots, sole_tokens, own_spec, primary_query, doc_header_and_text,
+                    )
 
                 def _select_matching_slots(primary_query, *, fallback_doc_text="", allow_single_init_fallback=False, prefer_progress=False, require_decision=False):
                     if not raw_buckets:
@@ -3203,6 +3298,12 @@ class MeetingAsk:
                         else:
                             init_slots = direct_init_slots
                     elif fallback_doc_text:
+                        # Before matching via fallback doc, ensure `primary_query` itself did NOT explicitly name a different unknown project!
+                        all_known_prim = {t for sm in slot_meta.values() for t in sm["primary_init_tokens"] if t}
+                        all_known_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
+                        all_known_spec = {t for sm in slot_meta.values() for t in sm["specific_tokens"] if t}
+                        if _has_conflicting_explicit_entity(all_known_roots, all_known_prim, all_known_spec, primary_query):
+                            return []
                         doc_fold = folded(fallback_doc_text)
                         doc_init_slots = [
                             s for s, sm in slot_meta.items()
@@ -3215,11 +3316,17 @@ class MeetingAsk:
                                 if (slot_meta[s]["init_roots"] & matched_roots) or s in doc_init_slots
                             ] if matched_roots else doc_init_slots
                         else:
-                            all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
-                            init_slots = list(raw_buckets.keys()) if (allow_single_init_fallback and len(all_roots) == 1) else []
+                            init_slots = (
+                                list(raw_buckets.keys())
+                                if (allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query, fallback_doc_text))
+                                else []
+                            )
                     else:
-                        all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
-                        init_slots = list(raw_buckets.keys()) if (allow_single_init_fallback and len(all_roots) == 1) else []
+                        init_slots = (
+                            list(raw_buckets.keys())
+                            if (allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query))
+                            else []
+                        )
 
                     if not init_slots:
                         return []
@@ -3417,16 +3524,9 @@ class MeetingAsk:
                                 if rel not in {"replace", "revoke"}:
                                     continue
                                 if a["curated"]:
+                                    # F2 / M38 (aligned with business_memory.py): automatic `origin == "learned"` v11 facts
+                                    # NEVER pre-retire owner manual/corrected v10 cards!
                                     if vf.get("origin") in {"manual", "corrected"} and (tgt == a["id"] or (vf_ts is not None and vf_ts > a_ts)):
-                                        ret_rel = rel
-                                        break
-                                    if (
-                                        tgt == a["id"]
-                                        and not (a_mids_set & {vf.get("meeting_id")})
-                                        and a_ts > 0
-                                        and vf_ts is not None
-                                        and vf_ts > a_ts
-                                    ):
                                         ret_rel = rel
                                         break
                                 else:
@@ -3607,10 +3707,27 @@ class MeetingAsk:
                         settled_candidates.append(s_info)
 
                     caveat = "是否已完成正式合同或采购单变更，请结合后续签署文件核实，Vera 不代作法律效力裁定。"
-                    active_slot_info = next(
-                        (si for si in settled_candidates if si["resolved"].get("status") == "active" and si["resolved"].get("active")),
-                        None,
-                    )
+                    # Never skip a top-ranked target slot whose settled status is `revoked`, `suspended`, `source_invalidated`,
+                    # `conflict`, `incomplete_evidence_suspended`, or `history_only` to grab a lower-ranked sibling slot!
+                    active_slot_info = None
+                    if settled_candidates:
+                        top_si = settled_candidates[0]
+                        top_st = top_si["resolved"].get("status", "empty")
+                        if top_st == "active" and top_si["resolved"].get("active"):
+                            active_slot_info = top_si
+                        elif top_st in {"empty", "proposed_only"}:
+                            # Only allow general-scope fallback within the SAME issue when a sub-scope had no decision rule
+                            top_issue = top_si["slot"][0]
+                            active_slot_info = next(
+                                (
+                                    si for si in settled_candidates[1:]
+                                    if si["slot"][0] == top_issue
+                                    and si["slot"][2] == ""
+                                    and si["resolved"].get("status") == "active"
+                                    and si["resolved"].get("active")
+                                ),
+                                None,
+                            )
                     if active_slot_info is not None:
                         s_res = active_slot_info["resolved"]
                         act = s_res["active"]
@@ -3740,7 +3857,20 @@ class MeetingAsk:
                     require_decision=(not is_progress_q),
                 )
                 if not matched_slots:
-                    return None
+                    return self._finalize_v31_local_turn(
+                        db, principal, session, turn,
+                        answer="当前已获准业务记忆中未找到与所问项目或事项匹配的演进定案记录。",
+                        structured={
+                            "ask_kind": "evolution",
+                            "purpose": "evolution_ask",
+                            "status_badge": "暂无记录",
+                            "source_invalidated": False,
+                            "timeline": [],
+                            "resolved_issues": [],
+                            "pending_grant_meetings": [],
+                        },
+                        requires_cross_meeting_assist=False,
+                    )
 
                 settled_slots = [_authorize_and_settle_slot(s_k, "evolution_ask") for s_k in matched_slots]
                 if any(si.get("cleaning") for si in settled_slots):

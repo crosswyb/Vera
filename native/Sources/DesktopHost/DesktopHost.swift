@@ -4063,6 +4063,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                                   providerName != "apple_local" else {
                                 throw DesktopError(message: "云端转写会话状态已变更，保持本机保护。")
                             }
+                            self.activeLiveProvider = providerName
                             self.sendHelper([
                                 "command": "resume_from_local_only",
                                 "meeting_id": meetingID,
@@ -4133,6 +4134,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             )
             self.localOnlySwitchState = resumedPayload
             self.dispatchLocalOnlyReceiptDOMEvent(resumedPayload)
+            self.publishNativeState()
         }
     }
 
@@ -4270,6 +4272,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
 
         if !needsBackendAck {
+            if activeMeeting == receipt.meetingID, activeInput == "live", activeEpoch == receipt.captureEpoch {
+                activeLiveProvider = receipt.fallbackProvider
+            }
             let finalPayload = Self.makeLocalOnlySwitchState(
                 meetingID: receipt.meetingID,
                 captureEpoch: receipt.captureEpoch,
@@ -4282,6 +4287,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             )
             localOnlySwitchState = finalPayload
             dispatchLocalOnlyReceiptDOMEvent(finalPayload)
+            publishNativeState()
             return
         }
 
@@ -4341,6 +4347,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 let ack = (try? JSONSerialization.jsonObject(with: resp) as? [String: Any]) ?? [:]
                 let backendState = (ack["state"] as? String) ?? "pending_verification"
                 let confirmed = backendState == "local_only"
+                if confirmed,
+                   self.activeMeeting == receipt.meetingID,
+                   self.activeInput == "live",
+                   self.activeEpoch == receipt.captureEpoch {
+                    self.activeLiveProvider = receipt.fallbackProvider
+                }
                 let settled = Self.makeLocalOnlySwitchState(
                     meetingID: receipt.meetingID,
                     captureEpoch: receipt.captureEpoch,
@@ -4353,6 +4365,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 )
                 self.localOnlySwitchState = settled
                 self.dispatchLocalOnlyReceiptDOMEvent(settled)
+                self.publishNativeState()
             } catch {
                 guard self.localOnlySwitchState?["meetingId"] as? String == receipt.meetingID,
                       self.localOnlySwitchState?["captureEpoch"] as? String == receipt.captureEpoch else { return }
@@ -6036,6 +6049,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 localOnlyMeetings.insert(mid)
                 let fallback = (localOnlySwitchState?["fallbackProvider"] as? String)
                     ?? resolvedLocalFallbackProvider(forFile: false)
+                if activeInput == "live" {
+                    activeLiveProvider = fallback
+                }
                 let downgraded = Self.makeLocalOnlySwitchState(
                     meetingID: mid,
                     captureEpoch: epoch,
@@ -6048,6 +6064,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 )
                 localOnlySwitchState = downgraded
                 dispatchLocalOnlyReceiptDOMEvent(downgraded)
+                publishNativeState()
                 if port > 0, !ownerToken.isEmpty {
                     Task { @MainActor [weak self] in
                         guard let self else { return }

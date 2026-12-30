@@ -194,6 +194,9 @@ private final class Host {
     private var routeToken: String?
     private lazy var devices = ReadinessDevices { [weak self] in self?.reportDevices() }
     private var sealingTask: Task<Void, Never>?
+    private var resumeSequence: UInt64 = 0
+    private var pendingResumeLeaseUptime: (epoch: String, expiresUptime: Double)?
+    var currentLeaseForTesting: SpeechLease? { lease }
 
     init() {
         core.onRouteState = { [weak self] source, state, cloud in
@@ -338,6 +341,8 @@ private final class Host {
                     core.reportError(code: "invalid_command", detail: "start requires meeting_id."); return
                 }
                 reportDevices()
+                resumeSequence &+= 1
+                pendingResumeLeaseUptime = nil
                 routeToken = nil
                 currentEpoch = command.captureEpoch
                 sealingTask?.cancel(); sealingTask = nil
@@ -390,12 +395,22 @@ private final class Host {
                     } catch { core.reportError(code: "start_rejected", detail: error.localizedDescription) }
                 }
             case "speech_lease":
-                if command.captureEpoch != nil, command.captureEpoch == currentEpoch {
-                    lease?.renew(seconds: remainingLease(command))
+                if let ep = command.captureEpoch, ep == currentEpoch {
+                    if let lease {
+                        lease.renew(seconds: remainingLease(command))
+                    } else if pendingResumeLeaseUptime?.epoch == ep, let exp = command.leaseExpiresUptime {
+                        pendingResumeLeaseUptime = (epoch: ep, expiresUptime: max(pendingResumeLeaseUptime?.expiresUptime ?? 0, exp))
+                    }
                 }
             case "speech_revoke":
-                if command.captureEpoch == currentEpoch { lease?.revoke() }
+                if command.captureEpoch == currentEpoch {
+                    resumeSequence &+= 1
+                    pendingResumeLeaseUptime = nil
+                    lease?.revoke()
+                }
             case "switch_to_local_only", "switchToLocalOnly", "reverify_local_only", "reverifyLocalOnly":
+                resumeSequence &+= 1
+                pendingResumeLeaseUptime = nil
                 let isReverify = (command.command == "reverify_local_only" || command.command == "reverifyLocalOnly")
                 let targetMeeting = command.meetingID ?? ""
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
@@ -408,6 +423,7 @@ private final class Host {
                     )
                     lease?.revoke()
                     lease = nil
+                    _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil)
                     let hooks = LocalHotTakeoverHooks(
                         preferredLocalProvider: command.preferredLocalProvider,
                         allowAppleFallback: command.fallbackToApple,
@@ -430,6 +446,13 @@ private final class Host {
                                 captureEpoch: requestedEpoch,
                                 hooks: hooks
                             )
+                        if self.currentEpoch == requestedEpoch {
+                            _ = self.core.updateCloudResumeGrant(
+                                epoch: requestedEpoch,
+                                lease: nil,
+                                provider: receipt.fallbackProvider
+                            )
+                        }
                         self.writer.write(receipt.eventDictionary())
                     }
                 } else {
@@ -443,44 +466,48 @@ private final class Host {
                     writer.write(mismatch.eventDictionary())
                 }
             case "resume_from_local_only", "resumeFromLocalOnly":
+                resumeSequence &+= 1
+                let expectedSeq = resumeSequence
                 let targetMeeting = command.meetingID ?? ""
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
-                let wantCloudAudio = command.resumeCloudAudio ?? false
-                var freshLease: SpeechLease?
-                var validCloudSpeech: SpeechSessionConfig?
-                if wantCloudAudio,
-                   !requestedEpoch.isEmpty,
-                   requestedEpoch == currentEpoch,
-                   let sp = command.speech,
-                   sp.provider != "qwen_local",
-                   sp.provider != "apple_local" {
-                    let remaining = remainingLease(command)
-                    if remaining > 0 {
-                        let candidateLease = SpeechLease(seconds: remaining)
-                        if candidateLease.isValid {
-                            freshLease = candidateLease
-                            validCloudSpeech = sp
+                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch, core.state == "preparing" {
+                    pendingResumeLeaseUptime = (epoch: requestedEpoch, expiresUptime: command.leaseExpiresUptime ?? 0)
+                    let startup = startTask
+                    Task { @MainActor [weak self] in
+                        await startup?.value
+                        guard let self, !self.closing else { return }
+                        let overrideUptime = (self.pendingResumeLeaseUptime?.epoch == requestedEpoch)
+                            ? self.pendingResumeLeaseUptime?.expiresUptime
+                            : nil
+                        if self.resumeSequence == expectedSeq {
+                            self.pendingResumeLeaseUptime = nil
                         }
+                        guard self.resumeSequence == expectedSeq, self.currentEpoch == requestedEpoch else {
+                            self.writer.write([
+                                "type": "speech.local_only_resumed",
+                                "meeting_id": targetMeeting,
+                                "capture_epoch": requestedEpoch,
+                                "cloud_audio_resumed": false,
+                                "buffer_cleared": false,
+                            ])
+                            return
+                        }
+                        self.finishResumeFromLocalOnly(
+                            command,
+                            targetMeeting: targetMeeting,
+                            requestedEpoch: requestedEpoch,
+                            overrideExpiresUptime: overrideUptime
+                        )
                     }
+                } else {
+                    pendingResumeLeaseUptime = nil
+                    finishResumeFromLocalOnly(
+                        command,
+                        targetMeeting: targetMeeting,
+                        requestedEpoch: requestedEpoch,
+                        overrideExpiresUptime: nil
+                    )
                 }
-                let res = LiveCaptureRecognition.resumeEpochFromLocalOnly(
-                    meetingID: targetMeeting,
-                    captureEpoch: requestedEpoch,
-                    resumeCloudAudio: wantCloudAudio && validCloudSpeech != nil && freshLease != nil,
-                    cloudConfig: validCloudSpeech,
-                    lease: freshLease
-                )
-                if res.cloudAudioResumed, let freshLease {
-                    lease?.revoke()
-                    lease = freshLease
-                }
-                writer.write([
-                    "type": "speech.local_only_resumed",
-                    "meeting_id": targetMeeting,
-                    "capture_epoch": requestedEpoch,
-                    "cloud_audio_resumed": res.cloudAudioResumed,
-                    "buffer_cleared": res.bufferCleared,
-                ])
             case "speaker_arm":
                 if let epoch = command.captureEpoch, epoch == currentEpoch,
                    let sid = command.speakerSessionID, !sid.isEmpty,
@@ -523,6 +550,8 @@ private final class Host {
                 if command.captureEpoch == currentEpoch { core.retryRoutes() }
             case "stop":
                 if let epoch = command.captureEpoch, epoch != currentEpoch { return }
+                resumeSequence &+= 1
+                pendingResumeLeaseUptime = nil
                 startTask?.cancel()
                 Task { await core.stop() }
             case "status": core.reportStatus()
@@ -551,8 +580,74 @@ private final class Host {
     }
 
     func shutdown() async {
-        closing = true; startTask?.cancel()
+        closing = true; resumeSequence &+= 1; pendingResumeLeaseUptime = nil; startTask?.cancel()
         await finish()
+    }
+
+    private func finishResumeFromLocalOnly(
+        _ command: Command,
+        targetMeeting: String,
+        requestedEpoch: String,
+        overrideExpiresUptime: Double?
+    ) {
+        let wantCloudAudio = command.resumeCloudAudio ?? false
+        var freshLease: SpeechLease?
+        var validCloudSpeech: SpeechSessionConfig?
+        if wantCloudAudio,
+           !requestedEpoch.isEmpty,
+           requestedEpoch == currentEpoch,
+           let sp = command.speech,
+           !sp.provider.isEmpty,
+           sp.provider != "qwen_local",
+           sp.provider != "apple_local",
+           sp.provider != "local_asr_unavailable" {
+            let effectiveUptime = max(command.leaseExpiresUptime ?? 0, overrideExpiresUptime ?? 0)
+            let remaining: Double
+            if effectiveUptime > 0 {
+                remaining = max(0, effectiveUptime - ProcessInfo.processInfo.systemUptime)
+            } else {
+                remaining = remainingLease(command)
+            }
+            if remaining > 0 {
+                let candidateLease = SpeechLease(seconds: remaining)
+                if candidateLease.isValid {
+                    freshLease = candidateLease
+                    validCloudSpeech = sp
+                }
+            }
+        }
+        let res = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+            meetingID: targetMeeting,
+            captureEpoch: requestedEpoch,
+            resumeCloudAudio: wantCloudAudio && validCloudSpeech != nil && freshLease != nil,
+            cloudConfig: validCloudSpeech,
+            lease: freshLease
+        )
+        if res.cloudAudioResumed, let freshLease, let validCloudSpeech {
+            lease?.revoke()
+            lease = freshLease
+            _ = core.updateCloudResumeGrant(
+                epoch: requestedEpoch,
+                lease: freshLease,
+                provider: validCloudSpeech.provider
+            )
+        } else {
+            freshLease?.revoke()
+            if wantCloudAudio {
+                lease?.revoke()
+                lease = nil
+                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+                    _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil)
+                }
+            }
+        }
+        writer.write([
+            "type": "speech.local_only_resumed",
+            "meeting_id": targetMeeting,
+            "capture_epoch": requestedEpoch,
+            "cloud_audio_resumed": res.cloudAudioResumed,
+            "buffer_cleared": res.bufferCleared,
+        ])
     }
 
     private func finish() async {

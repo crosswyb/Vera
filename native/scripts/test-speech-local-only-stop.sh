@@ -1249,10 +1249,11 @@ extension DesktopController {
         }), "Failed /speech-session must revoke backend speech-authorization to prevent false positive")
 
         // 8d: Full end-to-end cloud audio resume:
-        //     DesktopController acquires fresh /speech-session -> sends speech + lease_expires_uptime to AudioHelper ->
-        //     AudioHelper Host.dispatch purges pre-resume buffers (0 historical frames leaked!) AND restarts DashScopeRecognition
+        //     DesktopController acquires fresh /speech-session -> updates activeLiveProvider -> sends speech + lease_expires_uptime to AudioHelper ->
+        //     AudioHelper Host.dispatch purges pre-resume buffers (0 historical frames leaked!), updates AudioCore grant, AND restarts DashScopeRecognition
         //     even from `local_asr_unavailable` paused state -> new post-resume frames stream to the new cloud WebSocket!
         SlowBackendURLProtocol.failSpeechSession = false
+        controller.activeLiveProvider = "qwen_local"
         let helperHost = Host()
         let startHelperLine = String(data: try JSONSerialization.data(withJSONObject: [
             "command": "start",
@@ -1263,6 +1264,8 @@ extension DesktopController {
         ]), encoding: .utf8)!
         helperHost.dispatch(startHelperLine)
         try await Task.sleep(for: .milliseconds(35))
+        check(helperHost.currentLeaseForTesting == nil,
+              "Expected nil initial helper lease when starting capture without cloud speech")
 
         let pipeCloudResume = Pipe()
         controller.helperInput = pipeCloudResume.fileHandleForWriting
@@ -1291,6 +1294,8 @@ extension DesktopController {
         }
         check(!controller.localOnlyMeetings.contains("mtg-resume-1"),
               "Approved cloud-audio resume with valid /speech-session must lift localOnlyMeetings fence")
+        check(controller.activeLiveProvider == "dashscope",
+              "DesktopHost.activeLiveProvider must update to resumed cloud provider (dashscope), got \(String(describing: controller.activeLiveProvider))")
         check(controller.localOnlySwitchState?["state"] as? String == "normal"
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == false
               && controller.localOnlySwitchState?["reason"] is NSNull,
@@ -1302,6 +1307,9 @@ extension DesktopController {
             helperHost.dispatch(line)
         }
         try await Task.sleep(for: .milliseconds(30))
+        let resumedHelperLease = helperHost.currentLeaseForTesting
+        check(resumedHelperLease != nil && resumedHelperLease?.isValid == true,
+              "AudioHelper must install active freshLease upon successful cloud resume")
         check(resumedSockets.count == 2, "Expected new DashScopeRecognition WebSocket opened on cloud resume, got \(resumedSockets.count)")
         let newCloudSocket = resumedSockets[1]
         await newCloudSocket.waitForRunTask()
@@ -1322,9 +1330,215 @@ extension DesktopController {
         check(newCloudSocket.sentPCMBytes >= 6400,
               "Post-resume frames must stream to newly resumed DashScopeRecognition socket, got \(newCloudSocket.sentPCMBytes) bytes")
 
+        // 8f: Audio route change AFTER resuming cloud from a local-started epoch:
+        //     AudioCore.captureLease & activeSpeechProvider were updated via updateCloudResumeGrant, so route change
+        //     MUST synchronously revoke `resumedHelperLease` AND report `cloud == true` (enforcing route re-consent)!
+        var observedRouteChanges: [(source: AudioSourceKind, status: String, cloud: Bool)] = []
+        let prevOnRoute = helperHost.core.onRouteState
+        helperHost.core.onRouteState = { src, st, isCloud in
+            observedRouteChanges.append((src, st, isCloud))
+            prevOnRoute?(src, st, isCloud)
+        }
+        fixtureHelperSource.onRateChange?()
+        try await Task.sleep(for: .milliseconds(30))
+        check(resumedHelperLease?.isValid == false,
+              "Route change after cloud resume must synchronously revoke freshLease on AudioCore")
+        check(observedRouteChanges.contains(where: { $0.source == .system && $0.status == "reconnecting" && $0.cloud == true }),
+              "Route change after cloud resume from local-started epoch must emit cloud=true for re-consent, got \(observedRouteChanges)")
+
         await helperHost.core.stop(graceful: false)
         await recog.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
-        print("PASS 8/9: DesktopHost + AudioHelper + LiveCaptureRecognition end-to-end cloud-audio resume, fail-closed anti-false-positive guard, & M33 zero-replay buffer purge verified.")
+
+        // 8e: Adversarial fail-closed guards (matches.isEmpty, single-track startCloud failure, multi-track partial failure, & helper rejection rollback):
+        // (i) matches.isEmpty MUST return cloudAudioResumed=false and revoke candidate lease (never vacuously true!):
+        let emptyLease = SpeechLease(seconds: 25)
+        let emptyRes = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+            meetingID: "mtg-empty-ghost",
+            captureEpoch: "ep-empty-ghost",
+            resumeCloudAudio: true,
+            cloudConfig: try cloudSpeechConfig(fallbackToApple: false),
+            lease: emptyLease
+        )
+        check(emptyRes.matchedCount == 0 && emptyRes.cloudAudioResumed == false && !emptyLease.isValid,
+              "matches.isEmpty must fail closed with cloudAudioResumed=false and revoke lease, got \(emptyRes)")
+
+        let ghostHost = Host()
+        let startGhostLine = String(data: try JSONSerialization.data(withJSONObject: [
+            "command": "start",
+            "meeting_id": "mtg-empty-host",
+            "sources": ["system"],
+            "capture_epoch": "ep-empty-host",
+            "recording_directory": dir.path,
+        ]), encoding: .utf8)!
+        ghostHost.dispatch(startGhostLine)
+        try await Task.sleep(for: .milliseconds(25))
+        // Note: smoke fixture replaces transcribe with `transcribe: false` on Host.core, so 0 LiveCaptureRecognition exist for ep-empty-host!
+        let ghostResumeLine = String(data: try JSONSerialization.data(withJSONObject: [
+            "command": "resume_from_local_only",
+            "meeting_id": "mtg-empty-host",
+            "capture_epoch": "ep-empty-host",
+            "resume_cloud_audio": true,
+            "lease_expires_uptime": ProcessInfo.processInfo.systemUptime + 25.0,
+            "speech": [
+                "provider": "dashscope",
+                "api_key": "YOUR_SYNTHETIC_API_KEY",
+                "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+                "workspace": "",
+                "model": "paraformer-realtime-v2",
+                "fallback_to_apple": false,
+                "revision": 1,
+                "hotwords": [],
+            ] as [String: Any],
+        ]), encoding: .utf8)!
+        ghostHost.dispatch(ghostResumeLine)
+        check(ghostHost.currentLeaseForTesting == nil,
+              "AudioHelper with 0 matching recognizers must revoke freshLease and keep currentLease == nil")
+        await ghostHost.core.stop(graceful: false)
+
+        // (ii) Single-track `startCloud` synchronous/retryable failure (`recordingDirectory: nil` throws invalidConfiguration -> openNetwork):
+        //      Must NOT leave background `connecting` retry task alive, must revoke lease, and must keep `localOnlyEnforced == true`!
+        var singleFailSockets = 0
+        let singleFailRec = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-single-fail", sources: [.system], recordingDirectory: nil, captureEpoch: "ep-single-fail"),
+            speech: SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+            lease: nil,
+            makeSocket: { _ in
+                singleFailSockets += 1
+                return LocalOnlyFixtureSocket()
+            },
+            retryDelay: { _ in .milliseconds(15) },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        _ = await LiveCaptureRecognition.switchEpochToLocalOnly(
+            meetingID: "mtg-single-fail",
+            captureEpoch: "ep-single-fail",
+            hooks: LocalHotTakeoverHooks(preferredLocalProvider: "none", allowAppleFallback: false, checkQwenReady: { false }, checkAppleStatus: { _ in "downloadable" })
+        )
+        let singleFailLease = SpeechLease(seconds: 25)
+        let singleFailRes = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+            meetingID: "mtg-single-fail",
+            captureEpoch: "ep-single-fail",
+            resumeCloudAudio: true,
+            cloudConfig: try cloudSpeechConfig(fallbackToApple: true),
+            lease: singleFailLease
+        )
+        let singleFenceProbe = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-single-fail", sources: [.microphone], recordingDirectory: dir, captureEpoch: "ep-single-fail"),
+            speech: try cloudSpeechConfig(fallbackToApple: false),
+            lease: nil,
+            makeSocket: { _ in LocalOnlyFixtureSocket() },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        check(!singleFailRes.cloudAudioResumed
+              && !singleFailLease.isValid
+              && singleFailRec.localOnlyEnforced
+              && !singleFailRec.isCloudActiveForTesting
+              && !singleFailRec.hasPendingConnectForTesting
+              && !singleFailRec.hasActiveLeaseForTesting
+              && singleFenceProbe.localOnlyEnforced,
+              "Single-track startCloud failure must fail closed, revoke lease, cancel retry task, and keep epoch localOnlyEnforced")
+        await singleFenceProbe.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(50)))
+        try await Task.sleep(for: .milliseconds(45))
+        check(singleFailSockets == 0 && !singleFailRec.isCloudActiveForTesting && !singleFailRec.hasPendingConnectForTesting,
+              "No background cloud retry may fire after failed resume, sockets=\(singleFailSockets)")
+        await singleFailRec.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(100)))
+
+        // (iii) Multi-track partial failure: Track 1 (system, valid recordingDirectory) opens cloud socket,
+        //       Track 2 (microphone, nil recordingDirectory) fails startCloud -> MUST roll back Track 1 immediately!
+        var partialSockets: [LocalOnlyFixtureSocket] = []
+        let partialSys = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-partial-resume", sources: [.system], recordingDirectory: dir, captureEpoch: "ep-partial-resume"),
+            speech: SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+            lease: nil,
+            makeSocket: { _ in
+                let s = LocalOnlyFixtureSocket()
+                partialSockets.append(s)
+                return s
+            },
+            retryDelay: { _ in .milliseconds(15) },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        let partialMic = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-partial-resume", sources: [.microphone], recordingDirectory: nil, captureEpoch: "ep-partial-resume"),
+            speech: SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+            lease: nil,
+            makeSocket: { _ in
+                let s = LocalOnlyFixtureSocket()
+                partialSockets.append(s)
+                return s
+            },
+            retryDelay: { _ in .milliseconds(15) },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        _ = await LiveCaptureRecognition.switchEpochToLocalOnly(
+            meetingID: "mtg-partial-resume",
+            captureEpoch: "ep-partial-resume",
+            hooks: LocalHotTakeoverHooks(preferredLocalProvider: "none", allowAppleFallback: false, checkQwenReady: { false }, checkAppleStatus: { _ in "downloadable" })
+        )
+        let partialLease = SpeechLease(seconds: 25)
+        let partialRes = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+            meetingID: "mtg-partial-resume",
+            captureEpoch: "ep-partial-resume",
+            resumeCloudAudio: true,
+            cloudConfig: try cloudSpeechConfig(fallbackToApple: false),
+            lease: partialLease
+        )
+        let partialFenceProbe = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-partial-resume", sources: [.system], recordingDirectory: dir, captureEpoch: "ep-partial-resume"),
+            speech: try cloudSpeechConfig(fallbackToApple: false),
+            lease: nil,
+            makeSocket: { _ in LocalOnlyFixtureSocket() },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        check(!partialRes.cloudAudioResumed
+              && !partialLease.isValid
+              && partialSockets.count == 1
+              && partialSockets[0].closed
+              && partialSys.localOnlyEnforced
+              && partialMic.localOnlyEnforced
+              && !partialSys.isCloudActiveForTesting
+              && !partialMic.isCloudActiveForTesting
+              && !partialSys.hasPendingConnectForTesting
+              && !partialMic.hasPendingConnectForTesting
+              && !partialSys.hasActiveLeaseForTesting
+              && !partialMic.hasActiveLeaseForTesting
+              && partialFenceProbe.localOnlyEnforced,
+              "Partial multi-track resume failure must close Track 1 socket, revoke lease, cancel retries, and re-lock epoch localOnlyEnforced")
+        await partialFenceProbe.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(50)))
+        partialSys.receive(makeSinePCM(amplitude: 0.25), voiced: true)
+        try await Task.sleep(for: .milliseconds(45))
+        check(partialSockets.count == 1 && partialSockets[0].sentPCMBytes == 0,
+              "Rolled-back Track 1 must stream 0 PCM bytes after partial failure, sent=\(partialSockets[0].sentPCMBytes)")
+        await partialSys.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(100)))
+        await partialMic.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(100)))
+
+        // (iv) DesktopController rollback on helper `speech.local_only_resumed` (`cloud_audio_resumed: false`):
+        //      Must re-fence `localOnlyMeetings`, restore local `activeLiveProvider`, mark `cloudStopped=true`, and revoke backend `/speech-authorization`!
+        SlowBackendURLProtocol.reset()
+        let helperRejectEvent = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_resumed",
+            "meeting_id": "mtg-resume-1",
+            "capture_epoch": "ep-resume-1",
+            "cloud_audio_resumed": false,
+            "buffer_cleared": true,
+        ])
+        controller.audioLine(helperRejectEvent)
+        try await Task.sleep(for: .milliseconds(35))
+        check(controller.localOnlyMeetings.contains("mtg-resume-1")
+              && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
+              && controller.localOnlySwitchState?["reason"] as? String == "helper_cloud_resume_rejected"
+              && controller.activeLiveProvider != "dashscope",
+              "Helper cloud_audio_resumed=false must roll back DesktopController fence, cloudStopped, and activeLiveProvider: \(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider))")
+        check(SlowBackendURLProtocol.requests.contains(where: {
+            $0.method == "PUT" && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
+                && ($0.body["revoke"] as? Bool == true)
+        }), "Helper cloud_audio_resumed=false must revoke backend /speech-authorization")
+        print("PASS 8/9: DesktopHost + AudioHelper + LiveCaptureRecognition end-to-end cloud-audio resume, fail-closed partial/empty/retry rollback, route-change grant sync, & M33 zero-replay buffer purge verified.")
     }
 
     // 9. M4: Late / stale AudioHelper receipts from an older meeting or expired capture epoch

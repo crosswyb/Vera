@@ -2107,6 +2107,231 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertEqual(t_hc_forgotten["status"], "forgotten")
         self.assertNotIn("6 台", t_hc_forgotten["answer"])
 
+    def test_stage36_adversarial_single_project_fallback_guard_learned_v11_vs_manual_v10_and_top_slot_precedence(self):
+        """Adversarial recheck (#112) regressions for `live/meeting_ask.py`:
+        1) Single-initiative workspace (`青杉` 99 台 ONLY) NEVER cross-matches explicit another-project queries
+           (`《星桥配置清单.pdf》` or `星桥之前定过几台？`) onto `青杉`, while generic entity-free `之前服务器定过几台？` still falls back;
+        2) Automatic `origin="learned"` v11 facts (even newer timestamp + explicit `target=v10_id`) NEVER pre-retire
+           an owner manual/corrected v10 card (`wb_business_memory_entry`) in Ask, and `superseded_on` invalidates reload;
+        3) Multi-source comparison NEVER skips a top-ranked `revoked`/`suspended`/`source_invalidated` target slot
+           to return a lower-ranked active sibling slot as `meeting_evidence`.
+        """
+        import io
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # ------------------------------------------------------------------
+        # 1) Single-initiative DB (`青杉` 99 台 ONLY): explicit `星桥` ask / `星桥配置清单.pdf` MUST NOT hijack `青杉`!
+        # ------------------------------------------------------------------
+        m_qs_only = self._create_ended_meeting(
+            "青杉独有定案会",
+            [("s1", "青杉生产服务器正式定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_only,
+            [{
+                "id": "f-sole-qs-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "qingshan-sole-srv",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # (1a) Evolution ask naming unrecorded "星桥" -> empty timeline, ZERO "青杉" / "99 台"!
+        r_evo_other = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "星桥之前定过几台？"},
+        ).json
+        self.assertEqual(r_evo_other["ask_kind"], "evolution")
+        self.assertEqual(r_evo_other["timeline"], [])
+        self.assertNotIn("青杉", json.dumps(r_evo_other, ensure_ascii=False))
+        self.assertNotIn("99", json.dumps(r_evo_other, ensure_ascii=False))
+
+        # (1b) Entity-free generic question in single-project workspace STILL falls back to sole project `青杉`!
+        r_evo_generic = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "之前服务器定过几台？"},
+        ).json
+        self.assertEqual(r_evo_generic["ask_kind"], "evolution")
+        self.assertIn("99 台", r_evo_generic["answer"])
+
+        # (1c) Multi-source comparison with attached《星桥配置清单.pdf》in a single-project (`青杉`) DB -> `meeting_evidence` MUST be None!
+        m_doc_star = self._create_ended_meeting(
+            "外部材料导入会",
+            [("s1", "核对新收到的一份外部配置表。")],
+            occurred_at="2026-11-22T10:00:00+08:00",
+        )
+        r_att_other = self.client.post(
+            f"/live/v2/meetings/{m_doc_star}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("星桥生产服务器配置清单：2 台服务器。".encode("utf-8")), "星桥配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_other.status_code, 201)
+
+        for q_ms in ("星桥配置清单 PDF 和会议定的一样吗？", "配置清单和会上说的数量一样吗？"):
+            r_ms_other = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": q_ms},
+            ).json
+            self.assertEqual(r_ms_other["ask_kind"], "multisource_comparison", q_ms)
+            self.assertIsNone(r_ms_other["meeting_evidence"], q_ms)
+            self.assertNotIn("青杉", r_ms_other["answer"], q_ms)
+            self.assertNotIn("99", r_ms_other["answer"], q_ms)
+
+        # ------------------------------------------------------------------
+        # 2) Automatic `origin="learned"` v11 fact (newer timestamp + explicit `replace -> v10_id`)
+        #    MUST NEVER pre-retire an owner manual/corrected v10 card in Ask!
+        # ------------------------------------------------------------------
+        r_v10_man = self.client.post(
+            "/live/v2/settings/business-memory/entries",
+            headers=self.owner_h,
+            json={
+                "kind": "rule",
+                "subject": "金陵网关",
+                "key": "部署数量",
+                "scope": "生产环境",
+                "text": "金陵网关生产环境人工锁定 5 台。",
+                "aliases": ["金陵"],
+            },
+        )
+        self.assertEqual(r_v10_man.status_code, 201)
+        jl_v10_id = next(e["id"] for e in r_v10_man.json["entries"] if "金陵" in e["subject"])
+        # Backdate `asserted_at` / `updated_at` on the manual v10 card so the later `origin="learned"` v11 fact is strictly newer!
+        with self.store.transaction() as db:
+            v10_doc = self.store._get(db, "wb_business_memory_entry", f"{self.project_id}:{jl_v10_id}")
+            v10_doc["effective_on"] = "2026-11-01"
+            v10_doc["asserted_at"] = 1762000000.0
+            v10_doc["updated_at"] = 1762000000.0
+            self.store._put(db, "wb_business_memory_entry", f"{self.project_id}:{jl_v10_id}", v10_doc)
+            self.wb.business_memory._clear_v31_lookup_cache()
+
+        m_jl_auto = self._create_ended_meeting(
+            "金陵后续自动抽取会",
+            [("s1", "会上随口提到金陵网关改成 12 台。")],
+            occurred_at="2026-12-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_jl_auto,
+            [{
+                "id": "f-jl-learned-override",
+                "modality": "confirmed",
+                "kind": "rule",
+                "initiative": "金陵",
+                "subject": "金陵网关",
+                "aspect_key": "部署数量",
+                "scope": "生产环境",
+                "value": "12 台",
+                "numeric_value": 12,
+                "unit": "台",
+                "origin": "learned",
+                "changes": [{"relation": "replace", "target": jl_v10_id, "aspect_key": "equipment_quantity"}],
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-12-20T10:30:00+08:00",
+            origin="learned",
+        )
+
+        r_jl_evo = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "金陵之前是不是定过三台？"},
+        ).json
+        self.assertEqual(r_jl_evo["ask_kind"], "evolution")
+        self.assertEqual(r_jl_evo["status_badge"], "现行 · 我修改的")
+        self.assertEqual(r_jl_evo["resolved_issues"][0]["active_id"], jl_v10_id)
+        self.assertEqual(r_jl_evo["resolved_issues"][0]["active_generation"], "v10")
+        self.assertIn("5 台", r_jl_evo["answer"])
+        jl_turn_id = r_jl_evo["turn_id"]
+
+        # Setting `superseded_on` on the v10 card must fail `_verify_saved_v31_turn` on session reload!
+        with self.store.transaction() as db:
+            v10_doc = self.store._get(db, "wb_business_memory_entry", f"{self.project_id}:{jl_v10_id}")
+            v10_doc["superseded_on"] = "2026-12-25"
+            self.store._put(db, "wb_business_memory_entry", f"{self.project_id}:{jl_v10_id}", v10_doc)
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_jl = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_jl = next(t for t in reloaded_jl["turns"] if t["turn_id"] == jl_turn_id)
+        self.assertEqual(t_jl["status"], "forgotten")
+
+        # ------------------------------------------------------------------
+        # 3) Multi-source comparison: top-ranked target slot is `revoked` while a lower-ranked sibling slot is `active` ->
+        #    MUST NOT skip the top-ranked revoked target slot to return the sibling slot as `meeting_evidence`!
+        # ------------------------------------------------------------------
+        m_lt_srv = self._create_ended_meeting("澜沧服务器立项", [("s1", "澜沧应用服务器定为 8 台。")], occurred_at="2026-11-10T10:00:00+08:00")
+        m_lt_rev = self._create_ended_meeting("澜沧服务器作废", [("s1", "澜沧应用服务器采购方案作废。")], occurred_at="2026-11-15T10:00:00+08:00")
+        m_lt_sib = self._create_ended_meeting("澜沧机柜辅料定案", [("s1", "澜沧测试机房备用巡检终端保留 1 套。")], occurred_at="2026-11-18T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_lt_srv,
+            [{"id": "lt-srv-8", "modality": "confirmed", "kind": "decision", "initiative": "澜沧", "subject": "澜沧应用服务器",
+              "issue_id": "lancang-app-server", "aspect_key": "equipment_quantity", "scope": "production",
+              "value": "8 台", "numeric_value": 8, "unit": "台", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-10T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_lt_rev,
+            [{"id": "lt-srv-rev", "modality": "confirmed", "kind": "decision", "initiative": "澜沧", "subject": "澜沧应用服务器",
+              "issue_id": "lancang-app-server", "aspect_key": "equipment_quantity", "scope": "production",
+              "value": "已作废", "changes": [{"relation": "revoke", "target": "lt-srv-8", "aspect_key": "equipment_quantity"}],
+              "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-15T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_lt_sib,
+            [{"id": "lt-sib-1", "modality": "confirmed", "kind": "decision", "initiative": "澜沧", "subject": "澜沧巡检终端",
+              "issue_id": "lancang-inspect-term", "aspect_key": "terminal_set", "scope": "production",
+              "value": "1 套巡检终端", "numeric_value": 1, "unit": "套", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-18T10:30:00+08:00",
+        )
+        r_att_lt = self.client.post(
+            f"/live/v2/meetings/{m_lt_srv}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("澜沧生产环境应用服务器配置清单：8 台应用服务器。".encode("utf-8")), "澜沧应用服务器清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_lt.status_code, 201)
+
+        r_lt_ms = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "澜沧应用服务器清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_lt_ms["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_lt_ms["meeting_evidence"])
+        self.assertEqual(r_lt_ms["meeting_resolution_status"], "revoked")
+        self.assertNotIn("巡检终端", r_lt_ms["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

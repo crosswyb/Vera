@@ -178,6 +178,31 @@ public final class AudioCore {
         return true
     }
 
+    @discardableResult
+    public func updateCloudResumeGrant(epoch expected: String, lease: SpeechLease?, provider: String?) -> Bool {
+        guard expected == epoch, (state == "running" || state == "preparing") else { return false }
+        if let lease, lease.isValid, let provider,
+           !provider.isEmpty,
+           provider != "qwen_local",
+           provider != "apple_local",
+           provider != "local_asr_unavailable" {
+            if captureLease !== lease {
+                captureLease?.revoke()
+            }
+            captureLease = lease
+            activeSpeechProvider = provider
+            return true
+        }
+        captureLease?.revoke()
+        captureLease = nil
+        if let provider, !provider.isEmpty {
+            activeSpeechProvider = provider
+        } else if activeSpeechProvider != "qwen_local" && activeSpeechProvider != "apple_local" {
+            activeSpeechProvider = nil
+        }
+        return false
+    }
+
     /// Device release occurs synchronously before the first await. Repeated stop is safe.
     public func stop(graceful: Bool = true) async {
         generation = nil

@@ -229,6 +229,12 @@ public final class LiveCaptureRecognition {
             }
         }
         for id in dead { activeRecognizers.removeValue(forKey: id) }
+        matches.sort { lhs, rhs in
+            let lRank = (lhs.config.sources.first == .system) ? 0 : ((lhs.config.sources.first == .microphone) ? 1 : 2)
+            let rRank = (rhs.config.sources.first == .system) ? 0 : ((rhs.config.sources.first == .microphone) ? 1 : 2)
+            if lRank != rRank { return lRank < rRank }
+            return UInt(bitPattern: ObjectIdentifier(lhs)) < UInt(bitPattern: ObjectIdentifier(rhs))
+        }
         return matches
     }
 
@@ -352,15 +358,23 @@ public final class LiveCaptureRecognition {
             }
             return (matches.count, allCleared, false)
         }
-        guard let cloudConfig,
+        guard !matches.isEmpty,
+              let cloudConfig,
+              !cloudConfig.provider.isEmpty,
               cloudConfig.provider != "qwen_local",
               cloudConfig.provider != "apple_local",
+              cloudConfig.provider != "local_asr_unavailable",
               let lease,
               lease.isValid else {
-            var allCleared = true
+            lease?.revoke()
+            if !captureEpoch.isEmpty {
+                markEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
+            }
+            var allCleared = !matches.isEmpty
             for rec in matches {
                 let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: false)
-                allCleared = allCleared && cleared
+                let stopped = rec.blockCloudImmediately()
+                allCleared = allCleared && cleared && stopped.bufferCleared
             }
             return (matches.count, allCleared, false)
         }
@@ -370,9 +384,27 @@ public final class LiveCaptureRecognition {
         for rec in matches {
             let outcome = rec.resumeCloudAfterLocalOnly(cloudConfig, lease: lease)
             allCleared = allCleared && outcome.bufferCleared
-            allResumed = allResumed && outcome.cloudResumed
+            if !outcome.cloudResumed {
+                allResumed = false
+                break
+            }
         }
-        return (matches.count, allCleared, allResumed)
+        if !allResumed {
+            markEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
+            lease.revoke()
+            for rec in matches {
+                let stopped = rec.blockCloudImmediately()
+                rec.invalidate()
+                rec.provider = "local_asr_unavailable"
+                rec.speech = nil
+                if !rec.stopping, rec.pausedCode == nil {
+                    rec.pause(code: "local_asr_unavailable", detail: "云转写恢复失败，已回退并保持仅本机保护。")
+                }
+                allCleared = allCleared && stopped.bufferCleared
+            }
+            return (matches.count, allCleared, false)
+        }
+        return (matches.count, allCleared, true)
     }
 
     private static func resolveStandaloneFallbackProvider(locale: String, hooks: LocalHotTakeoverHooks) async -> String {
@@ -523,6 +555,8 @@ public final class LiveCaptureRecognition {
     var currentProviderForTesting: String { provider }
     var isCloudActiveForTesting: Bool { cloud != nil || cloudPCM != nil }
     var pausedCodeForTesting: String? { pausedCode }
+    var hasPendingConnectForTesting: Bool { connecting != nil }
+    var hasActiveLeaseForTesting: Bool { lease != nil }
 
     func start() {
         if localOnlyEnforced {
@@ -859,10 +893,13 @@ public final class LiveCaptureRecognition {
     ) -> (bufferCleared: Bool, cloudResumed: Bool) {
         guard !stopping,
               newLease.isValid,
+              !fresh.provider.isEmpty,
               fresh.provider != "qwen_local",
-              fresh.provider != "apple_local" else {
+              fresh.provider != "apple_local",
+              fresh.provider != "local_asr_unavailable" else {
             let cleared = purgePreResumeBuffers(liftLocalOnlyFence: false)
-            return (cleared, false)
+            let stopped = blockCloudImmediately()
+            return (cleared && stopped.bufferCleared, false)
         }
         // 1. Stop any running local Qwen/Apple session and release Qwen lease before switching back to cloud.
         invalidate()
@@ -879,8 +916,21 @@ public final class LiveCaptureRecognition {
         if !awaitingDevice {
             startCloud(fresh, deadline: clock.now.advanced(by: .seconds(5)))
         }
-        let resumed = !localOnlyEnforced && pausedCode == nil && (awaitingDevice || cloud != nil)
-        return (cleared, resumed)
+        let resumed = !localOnlyEnforced
+            && pausedCode == nil
+            && newLease.isValid
+            && (awaitingDevice || cloud != nil)
+        if !resumed {
+            let rollback = blockCloudImmediately()
+            invalidate()
+            provider = "local_asr_unavailable"
+            speech = nil
+            if !stopping, pausedCode == nil {
+                pause(code: "local_asr_unavailable", detail: "云转写恢复失败，继续保持仅本机保护。")
+            }
+            return (cleared && rollback.bufferCleared, false)
+        }
+        return (cleared, true)
     }
 
     /// Synchronously stop any active or connecting cloud stream and clear all unsent cloud PCM buffers.
@@ -890,10 +940,19 @@ public final class LiveCaptureRecognition {
         if let ep = config.captureEpoch {
             Self.markEpochLocalOnly(meetingID: config.meetingID, captureEpoch: ep)
         }
+        lease?.removeHandler(recoveryLeaseHandler)
+        recoveryLeaseHandler = nil
+        lease = nil
         let preservedHotwords = speech?.hotwords ?? []
         let preservedFallback = speech?.fallbackToApple ?? true
         let preservedRevision = speech?.revision ?? 0
-        if let sp = speech, sp.provider != "qwen_local" && sp.provider != "apple_local" {
+        let hadNonLocalSpeech: Bool = {
+            if let sp = speech {
+                return sp.provider != "qwen_local" && sp.provider != "apple_local"
+            }
+            return false
+        }()
+        if hadNonLocalSpeech {
             // Wipe cloud endpoint and API key from memory immediately.
             speech = SpeechSessionConfig(
                 provider: "apple_local",
@@ -902,13 +961,18 @@ public final class LiveCaptureRecognition {
                 hotwords: preservedHotwords
             )
         }
-        if cloud != nil || cloudPCM != nil || provider == "dashscope" {
+        let isCloudOrPendingRetry = cloud != nil
+            || cloudPCM != nil
+            || hadNonLocalSpeech
+            || (provider != "qwen_local" && provider != "apple_local" && provider != "local_asr_unavailable")
+            || (connecting != nil && !isQwenRequested && provider != "apple_local")
+        if isCloudOrPendingRetry {
             let cloudStop = cloud?.stopCloudImmediately() ?? (cloudStopped: true, bufferCleared: true)
             _ = try? cloudPCM?.drain()
             cloudPCM = nil
             invalidate(cancelSession: false)
             return (
-                cloudStopped: cloud == nil && cloudStop.cloudStopped,
+                cloudStopped: cloud == nil && connecting == nil && cloudStop.cloudStopped,
                 bufferCleared: cloudPCM == nil && cloudStop.bufferCleared
             )
         }
