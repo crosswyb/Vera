@@ -1052,7 +1052,9 @@ export interface SpeakerLocalSegmentInfo {
   legacy_review_name?: string | null
   legacy_review_profile_id?: string | null
   voiced_ms: number
-  voice_example?: { token: string; text: string; start_ms: number; end_ms: number }
+  voice_range?: [number, number] | null
+  voice_supported?: boolean
+  voice_example?: { token: string; text: string; start_ms: number; end_ms: number; name?: string | null; profile_id?: string | null }
   voice_scope?: { token: string; count: number; name: string; profile_id?: string | null }
   can_enroll: boolean
   segment_state_token?: string

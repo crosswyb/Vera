@@ -517,7 +517,7 @@ say -v "Tingting (中文（中国大陆）)" "好的，那下周三之前我们�
 afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/s1a.aiff" "$tmp/s1a.wav"
 afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/s2a.aiff" "$tmp/s2a.wav"
 afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/s1b.aiff" "$tmp/s1b.wav"
-afconvert -f m4af -d aac "$tmp/s1a.wav" "$tmp/s1a.m4a"
+afconvert -f m4af -d aac@44100 "$tmp/s1a.wav" "$tmp/s1a.m4a"
 
 python3 - "$tmp" <<'PY'
 import json, math, os, subprocess, sys, wave
@@ -563,8 +563,8 @@ with open(os.path.join(tmp, "embed_aac_req.json"), "w") as f:
         "model_dir": os.path.join(tmp, "models"),
         "audio_path": os.path.join(tmp, "s1a.m4a"),
         "bounded": True,
-        "start_ms": 0,
-        "end_ms": 4500,
+        "start_ms": 101,
+        "end_ms": 4609,
     }, f)
 PY
 

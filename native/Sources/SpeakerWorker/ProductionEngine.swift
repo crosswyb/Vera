@@ -3694,7 +3694,8 @@ private func readEnrollmentCut(_ url: URL, start: Int, end: Int) throws -> [Floa
         state.pointee = .haveData
         return input
     }
-    guard status != .error, output.frameLength == output.frameCapacity,
+    // Both source edges round inward. Never extend the source to fill a fractional frame.
+    guard status != .error, output.frameLength + 2 >= output.frameCapacity,
           let samples = output.floatChannelData?[0] else { throw WorkerEngineError.audioLoadFailed }
     return Array(UnsafeBufferPointer(start: samples, count: Int(output.frameLength)))
 }
@@ -4824,6 +4825,10 @@ private func handleLiveSession(_ firstLine: Data) throws {
     // Signal readiness to DesktopHost
     FileHandle.standardOutput.write(Data("{\"type\":\"ready\"}\n".utf8))
 
+    // Snapshot on the ring owner, run inference separately from live diarization.
+    let cuts = DispatchQueue(label: "speaker.enrollment")
+    let slot = DispatchSemaphore(value: 1)
+    let outputLock = NSLock()
     // Read JSONL commands from DesktopHost on stdin
     while !isStopped(), let line = readLine(strippingNewline: true) {
         if line.isEmpty { continue }
@@ -4864,11 +4869,21 @@ private func handleLiveSession(_ firstLine: Data) throws {
                 let req = EmbedCutRequest(mode: "embed_cut", request_id: id, model_dir: cfg.model_dir,
                                           audio_path: "", start_ms: start, end_ms: end,
                                           full_decode_reference: false, bounded: true)
-                let response = try executeEmbedCut(req, cache: nil, snapshot: samples)
-                let encoded = try JSONEncoder().encode(response)
-                FileHandle.standardOutput.write(encoded + Data([10]))
+                guard slot.wait(timeout: .now()) == .success else {
+                    throw WorkerEngineError.invalidRequest("window_missing")
+                }
+                cuts.async {
+                    defer { slot.signal() }
+                    do {
+                        let response = try executeEmbedCut(req, cache: nil, snapshot: samples)
+                        let encoded = try JSONEncoder().encode(response)
+                        outputLock.withLock { FileHandle.standardOutput.write(encoded + Data([10])) }
+                    } catch {
+                        outputLock.withLock { writeUtilityError(requestID: id, code: workerErrorCode(for: error)) }
+                    }
+                }
             } catch {
-                writeUtilityError(requestID: id, code: workerErrorCode(for: error))
+                outputLock.withLock { writeUtilityError(requestID: id, code: workerErrorCode(for: error)) }
             }
             continue
         }
@@ -5021,7 +5036,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
                 let result: SegmentResultOutput
             }
             if let encoded = try? JSONEncoder().encode(Envelope(type: "segment_result", result: out)) {
-                FileHandle.standardOutput.write(encoded + Data([10]))
+                outputLock.withLock { FileHandle.standardOutput.write(encoded + Data([10])) }
             }
         }
     }

@@ -1030,6 +1030,18 @@ class SpeakerLocalService:
             if dirty:
                 mstate["version"] = int(mstate.get("version", 0)) + 1
                 self.wb.store._put(db, MEETING_KIND, mid, mstate)
+        # A process restart destroys every ring. Recheck provisional samples
+        # against durable tracks before admitting them to any new session.
+        for sid, raw in db.execute("""SELECT id,data FROM records WHERE kind='wb_voice_local_sample'
+                AND json_extract(data,'$.state')='active'
+                AND json_extract(data,'$.live_capture.session_id') IS NOT NULL""").fetchall():
+            sample = json.loads(raw)
+            meeting = _get(db, "wb_meeting", sample["meeting_id"])
+            if meeting:
+                self.recording_closed(db, meeting, *sample["basis"][:2])
+            else:
+                self._freeze_sample(db, sid, sample)
+                self._bump_match_auth_generation(db)
         # Sweep orphan sidecar rows whose parent wb_voice_local_meeting record no longer exists.
         db.execute(
             """DELETE FROM records WHERE kind=?
@@ -2652,12 +2664,15 @@ class SpeakerLocalService:
             )
             return {"profiles": out, "vault_warning": vault_warning}
 
-    @staticmethod
-    def _voice_scopes(rows, state, groups, segments):
+    def _voice_scopes(self, rows, state, groups, segments, meeting, used):
         """Only manually confirmed members of one named group may share a selection."""
-        for row in rows.values():
+        overlap = self._build_cross_source_overlap_index(list(segments.values()))
+        for key, row in rows.items():
             row.pop("voice_scope", None)
             row.pop("voice_example", None)
+            basis = _segment_basis(segments[key])
+            row["voice_range"] = basis[2:] if basis else None
+            row["voice_supported"] = meeting.get("input_kind") == "live" and meeting.get("mode") != "demo"
         for members in groups.values():
             confirmed = {}
             for key in members:
@@ -2681,10 +2696,13 @@ class SpeakerLocalService:
             for key in members:
                 segment = segments[key]
                 basis = _segment_basis(segment)
-                if (basis and basis[3] - basis[2] >= 2500 and rows[key].get("quality") == "speech"
-                        and rows[key].get("state") == "anonymous" and not segment.get("transcript_disputed")
+                if (basis and key not in used and basis[3] - basis[2] >= 2500 and rows[key].get("quality") == "speech"
+                        and rows[key].get("state") in {"anonymous", "confirmed", "tentative_group"}
+                        and segment.get("type") == "transcript.final" and not segment.get("transcript_disputed")
+                        and not self._has_cross_source_overlap_indexed(segment, overlap)
+                        and not any(a < basis[3] and b > basis[2] for a, b in route_intervals(meeting, *basis[:2]))
                         and not segment.get("retracted") and segment.get("text")):
-                    options.append((rows[key].get("voiced_ms") or 0, basis[2], key))
+                    options.append((basis[2], rows[key].get("voiced_ms") or 0, key))
             if not options:
                 continue
             candidate = max(options)[2]
@@ -2693,6 +2711,8 @@ class SpeakerLocalService:
             example = {
                 "token": _sha256_json([candidate, rows[candidate]["segment_state_token"], text])[:24],
                 "segment_id": candidate, "text": text,
+                "name": rows[candidate].get("display_name"),
+                "profile_id": rows[candidate].get("profile_id"),
                 "start_ms": segment["audio_start_ms"], "end_ms": segment["audio_end_ms"],
             }
             for key in members:
@@ -2723,6 +2743,8 @@ class SpeakerLocalService:
         example = view["segments"].get(req.segment_id, {}).get("voice_example")
         use_example = bool(example and req.voice_scope_token == example["token"])
         if use_example:
+            if example["name"] and (example["name"], example["profile_id"]) != (req.display_name, req.profile_id):
+                return "称呼已保存，原话归属不同，未登记声纹。"
             members = [example["segment_id"]]
         elif req.voice_scope_token:
             scope = view["segments"].get(req.segment_id, {}).get("voice_scope")
@@ -2750,15 +2772,18 @@ class SpeakerLocalService:
                 continue
             if any(a < end and b > start for a, b in route_intervals(meeting, epoch, source)):
                 continue
-            candidates.append((row.get("can_enroll", False), row.get("voiced_ms") or 0,
+            candidates.append((row.get("can_enroll", False), start if meeting["state"] == "active" else 0,
+                               row.get("voiced_ms") or 0,
                                min(10000, end - start), start, key))
         if not candidates:
             return "称呼已保存，所选范围暂无合适的单人发言。"
         candidates.sort(reverse=True)
         keys = [item[-1] for item in candidates]
         prior = [s for _, s in _active_samples_by_project(db, project) if s.get("owner_id") == owner["id"]]
-        if any(s["meeting_id"] == meeting["id"] and s["segment_id"] in keys
-               for s in prior if s["state"] in {"waiting_vault", "active"}):
+        used = {s["segment_id"] for s in prior if s["meeting_id"] == meeting["id"]
+                and s["state"] in {"waiting_vault", "active"}}
+        keys = [key for key in keys if key not in used]
+        if not keys:
             return "称呼已保存，所选发言已登记或正在处理。"
         if req.profile_id and sum(s["profile_id"] == req.profile_id for s in prior) >= MAX_SAMPLES_PER_PROFILE:
             return "称呼已保存，该档案已达到样本上限。"
@@ -2783,7 +2808,8 @@ class SpeakerLocalService:
             offsets = list(range(start, min(start + 600_000, max(start + 1, end - 9999)), 5000))
             if end - start > 10000 and offsets[-1] != end - 10000:
                 offsets.append(end - 10000)
-            for offset in offsets:
+            # Recent audio is more likely to remain in the live ring.
+            for offset in (reversed(offsets) if meeting["state"] == "active" else offsets):
                 sample["choices"].append({"segment_id": key, "window_start": offset, **stamp})
         self._select_voice_window(sample, meeting, state, settings, segments)
         self.wb.store._put(db, SAMPLE_KIND, secrets.token_hex(16), sample)
@@ -2813,7 +2839,8 @@ class SpeakerLocalService:
 
     @staticmethod
     def _bind_saved_voice(sample, meeting, track):
-        epoch, source, start, end = sample["basis"]
+        epoch, source = sample["basis"][:2]
+        start, end = sample["start_ms"], sample["end_ms"]
         gaps = route_intervals(meeting, epoch, source)
         shift = sum(b - a for a, b in gaps if b <= start)
         if (any(a < end and b > start for a, b in gaps)
@@ -2844,6 +2871,34 @@ class SpeakerLocalService:
                 self.wb.store._put(db, SAMPLE_KIND, sid, sample)
                 self._wake_after_commit(db)
 
+    @staticmethod
+    def _voice_owner_matches(sample, state):
+        key = sample["segment_id"]
+        anchor = sample.get("example_anchor") or key
+        for sid in {key, anchor}:
+            entry = state["confirmed_segments"].get(sid)
+            if not entry:
+                if sid == anchor or sid in state["segment_overrides"]:
+                    return False
+                continue
+            if (entry.get("display_name") != sample["requested_name"]
+                    or entry.get("profile_id") not in ({sample["profile_id"]} if sample["profile_version"]
+                                                       else {None, sample["profile_id"]})):
+                return False
+        return True
+
+    def _invalidate_reassigned(self, db, meeting, state):
+        changed = False
+        for sid, sample in _active_samples_by_project(db, meeting["project_id"]):
+            if (sample.get("automatic") and sample["meeting_id"] == meeting["id"]
+                    and sample["state"] in {"active", "waiting_vault"}
+                    and not self._voice_owner_matches(sample, state)):
+                self._freeze_sample(db, sid, sample)
+                changed = True
+        if changed:
+            self._bump_match_auth_generation(db)
+        return changed
+
     def _voice_current(self, db, sample, settings, owner):
         mid = sample["meeting_id"]
         state = _get(db, MEETING_KIND, mid)
@@ -2855,15 +2910,10 @@ class SpeakerLocalService:
             return False
         key = sample["segment_id"]
         segment = _get(db, "wb_segment", f"{mid}:{key}")
-        anchor = sample.get("example_anchor") or key
-        entry = state["confirmed_segments"].get(anchor) or {}
-        if anchor != key and (key in state["confirmed_segments"] or key in state["segment_overrides"]):
-            return False
         if (not segment or segment.get("retracted") or segment.get("transcript_disputed")
                 or segment["type"] != "transcript.final"
                 or any(sample[k] != v for k, v in _audio_stamp(segment).items())
-                or entry.get("display_name") != sample["requested_name"]
-                or entry.get("profile_id") != (sample["profile_id"] if sample["profile_version"] else None)):
+                or not self._voice_owner_matches(sample, state)):
             return False
         profile = _get(db, PROFILE_KIND, sample["profile_id"])
         if sample["profile_version"]:
@@ -2886,7 +2936,7 @@ class SpeakerLocalService:
         if sample.get("await_file"):
             record = next((r for r in meeting.get("recordings", [])
                            if r["epoch"] == epoch and r["source"] == source), None)
-            if not record or record["state"] in {"failed", "missing"}:
+            if not record or record["state"] not in {"recording", "copying"}:
                 return False
             return meeting["state"] == "active" or self.now() < (meeting.get("ended_at") or sample["consent_recorded_at"]) + DAY_SECONDS
         root = Path(self.wb.writer_for(meeting).root)
@@ -3681,7 +3731,9 @@ class SpeakerLocalService:
                 "segments": seg_view,
             }
 
-        self._voice_scopes(seg_view, mstate, group_members, segs_by_id)
+        used = {s["segment_id"] for _, s in _active_samples_by_project(db, meeting["project_id"])
+                if s["state"] in {"active", "waiting_vault"} and s["meeting_id"] == mid}
+        self._voice_scopes(seg_view, mstate, group_members, segs_by_id, meeting, used)
         groups_out = []
         groups_by_id: dict[str, dict] = {}
         for gid in group_order:
@@ -3760,6 +3812,7 @@ class SpeakerLocalService:
                 "can_enroll_by_sid": can_enroll_by_sid,
                 "track_token_by_sid": track_token_by_sid,
                 "group_members": group_members,
+                "voice_used": used,
                 "group_order": group_order,
                 "group_index": group_index,
                 "groups_by_id": groups_by_id,
@@ -3776,7 +3829,7 @@ class SpeakerLocalService:
                  "message": "录音保存后自动核验" if pending.get("await_file") else "正在本机处理声纹"}
                 for sample_id, pending in cohort["waiting_vault_owner"]
                 if enabled and pending.get("automatic") and pending["meeting_id"] == meeting["id"]
-            ] if include_tokens else [],
+            ],
             "history_consent_required": history_required,
             "consent_token": consent_token,
             "tentative_state_token": tentative_state_token,
@@ -4026,7 +4079,7 @@ class SpeakerLocalService:
             if tentative_token_pairs
             else None
         )
-        self._voice_scopes(seg_view, mstate, group_members, segs_by_id)
+        self._voice_scopes(seg_view, mstate, group_members, segs_by_id, meeting, ctx["voice_used"])
         view["groups"] = groups_out
         view["tentative_state_token"] = tentative_state_token
         view["version"] = int(mstate.get("version", 0))
@@ -4475,6 +4528,7 @@ class SpeakerLocalService:
                 require(bool(entries), "没有可撤销的本轮发言人标注操作", 409)
                 previous = entries.pop()
                 _apply_undo_entry(mstate, previous)
+                self._invalidate_reassigned(db, meeting, mstate)
                 current_digest, _ = self._compute_match_snapshot_digest(
                     db, owner["project_id"], owner["id"], settings, mstate
                 )
@@ -4500,6 +4554,7 @@ class SpeakerLocalService:
                 db, owner, meeting, settings, mstate=mstate, all_segs=all_segs, out_ctx=view_ctx,
             )
             delta = self._apply_previewed_label(db, owner, settings, mstate, req, view, segs_by_id)
+            invalidated = self._invalidate_reassigned(db, meeting, mstate)
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self._save_meeting_state_in(db, mid, mstate, overlay_sids)
             if req.remember_days:
@@ -4507,6 +4562,8 @@ class SpeakerLocalService:
                 result = self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
                 result["voice_notice"] = notice
                 return result
+            if invalidated:
+                return self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
             return self._refresh_view_after_label(view, view_ctx, meeting, settings, mstate, delta)
 
     def _apply_previewed_label(
@@ -5053,7 +5110,6 @@ class SpeakerLocalService:
                                 "state": "active", "created_at": self.now(), "updated_at": self.now(),
                             })
                         sample.pop("choices", None)
-                        sample.pop("requested_name", None)
                     sample["state"] = "active"
                     sample["model_generation"] = req.model_generation.upper()
                     if req.voiced_ms is not None:
@@ -5066,7 +5122,11 @@ class SpeakerLocalService:
                     sample = _get(db, SAMPLE_KIND, sid)
             elif req.outcome in {"await_file", "unsuitable"}:
                 require(sample.get("automatic") and sample["state"] == "waiting_vault", "样本状态不符", 409)
-                if req.outcome == "await_file" and sample.get("live_capture"):
+                if req.outcome == "await_file" and not sample.get("live_capture"):
+                    # A close event already rebound this exact cut. Keep the vault
+                    # version stable for in-flight writes and ignore late misses.
+                    return {"sample_id": sid, "state": sample["state"]}
+                if req.outcome == "await_file":
                     sample.update(await_file=True, live_capture=None)
                 elif req.outcome == "unsuitable" and sample["choices"]:
                     meeting = _get(db, "wb_meeting", sample["meeting_id"])

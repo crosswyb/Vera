@@ -71,6 +71,7 @@ export interface SpeakerSegmentControlProps {
   segmentId: string
   segment?: TranscriptSegment
   info: SpeakerLocalSegmentInfo | undefined
+  voiceRows?: Record<string, SpeakerLocalSegmentInfo>
   groups: SpeakerLocalGroup[]
   profiles: SpeakerLocalProfile[]
   modelsInstalled: boolean
@@ -336,6 +337,7 @@ export function SpeakerSegmentPopover({
   profiles,
   modelsInstalled,
   anchored = false,
+  voiceRows,
   onClose,
   onApplyLabel,
   onEnrollVoiceprint,
@@ -473,10 +475,17 @@ export function SpeakerSegmentPopover({
     }
   }, [anchored, expired, recomputePosition, onClose])
 
-  const example = scope === 'segment' ? info?.voice_example : undefined
+  const suggested = info?.voice_example
+  const example = scope === 'segment' && (!suggested?.name || (suggested.name === nameInput.trim()
+    && (suggested.profile_id ?? '') === selectedProfileId)) ? suggested : undefined
   const shared = scope === 'segment' && info?.voice_scope?.name === nameInput.trim()
     && (info.voice_scope.profile_id ?? '') === selectedProfileId ? info.voice_scope : undefined
-  const consent = useVoiceConsent(modelsInstalled && panelTab === 'label'
+  const ranges = scope === 'segment' && !shared ? (info?.voice_range ? [info.voice_range] : [])
+    : Object.values(voiceRows ?? {}).flatMap(row => row.voice_range &&
+      (shared ? row.voice_scope?.token === shared.token : row.group === info?.group) ? [row.voice_range] : [])
+  const supported = modelsInstalled && info?.voice_supported !== false
+  const tooShort = !example && ranges.length > 0 && ranges.every(([a, b]) => b - a < 2500)
+  const consent = useVoiceConsent(supported && !tooShort && panelTab === 'label'
     ? JSON.stringify([meetingId, segmentId, nameInput, selectedProfileId, scope, shared?.token, example?.token,
         scope === 'group' ? currentGroup?.group_state_token : info?.segment_state_token])
     : '')
@@ -659,7 +668,8 @@ export function SpeakerSegmentPopover({
             </button>
           </div>
 
-          {modelsInstalled && <RememberVoice consent={consent} count={shared?.count ?? count ?? 1} confirmed={Boolean(shared)} example={example} disabled={!allowEdit} />}
+          {supported && (tooShort ? <p className="text-[var(--muted)]">暂时只有短句，可先保存称呼。</p>
+            : <RememberVoice consent={consent} ranges={ranges} count={shared?.count ?? count ?? 1} confirmed={Boolean(shared)} example={example} disabled={!allowEdit} />)}
 
           {/* Row 3: Compact Saved Voiceprint Pills */}
           {activeProfiles.length > 0 && (
@@ -799,7 +809,7 @@ export function SpeakerSegmentPopover({
             </p>
           ) : !info?.can_enroll ? (
             <p className="text-[12px] text-[var(--muted)] leading-relaxed">
-              单独选样需要已保存的清晰原话。返回命名，勾选「记住声纹」即可自动处理。
+              单独选样需要已保存的清晰原话。{supported && !tooShort && '返回命名，勾选「记住声纹」即可自动处理。'}
             </p>
           ) : (
             <SpeakerVoiceprintForm

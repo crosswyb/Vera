@@ -330,7 +330,12 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
     return hidden
   }, [tentativeGroups, visibleGroups])
 
-  const consent = useVoiceConsent(modelsInstalled && inlinePanel === 'rename'
+  const voiceRows = selectedGroup && inlinePanel === 'rename'
+    ? Object.values(view?.segments ?? {}).filter(row => row.group === selectedGroup.group_id) : []
+  const ranges = voiceRows.flatMap(row => row.voice_range ? [row.voice_range] : [])
+  const canRemember = modelsInstalled && voiceRows.every(row => row.voice_supported !== false)
+    && (!ranges.length || ranges.some(([a, b]) => b - a >= 2500))
+  const consent = useVoiceConsent(canRemember && inlinePanel === 'rename'
     ? JSON.stringify([meetingId, selectedGroup?.group_state_token, renameInput, renameProfileId])
     : '')
   if (!view || !view.feature_enabled) return null
@@ -1094,7 +1099,7 @@ export const SpeakerLocalBar = memo(function SpeakerLocalBar({
 
           {inlinePanel === 'rename' && panelActive && originalGroup && onApplyLabel ? (
             <div className="space-y-1.5">
-              {modelsInstalled && <RememberVoice consent={consent} count={selectedGroup.segment_count} disabled={busyAction !== null} />}
+              {canRemember && <RememberVoice consent={consent} ranges={ranges} count={selectedGroup.segment_count} disabled={busyAction !== null} />}
               {changed && <GroupChangeNotice original={originalGroup} current={selectedGroup} />}
               {changed && originalPreview?.segment_id !== preview?.segment_id && (
                 <SpeakerExcerpt label="原组发言" segment={originalPreview} />

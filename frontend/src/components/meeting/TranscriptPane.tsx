@@ -1008,6 +1008,7 @@ export const TranscriptPane = React.memo(function TranscriptPane({
               segmentId={activeSeg.segment_id}
               segment={activeSeg}
               info={speakerLocalView.segments[activeSeg.segment_id]}
+              voiceRows={speakerLocalView.segments}
               groups={speakerLocalView.groups}
               profiles={speakerProfiles}
               modelsInstalled={speakerModelsInstalled}

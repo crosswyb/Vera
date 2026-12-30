@@ -207,6 +207,38 @@ class SpeakerLocalTest(unittest.TestCase):
         )
         self.assertEqual(receipt.status_code, 200, receipt.get_json())
         self.assertEqual(self._record(item["profile_id"], "wb_voice_local_profile")["display_name"], "合成甲")
+        self._label(mid, "undo")
+        self.assertEqual(self._record(item["sample_id"], "wb_voice_local_sample")["state"], "cleanup_pending")
+
+    def test_close_beats_late_ring_miss_and_same_person_label(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        def recording(status):
+            with self.wb.store.transaction() as db:
+                meeting = self.wb.store._get(db, "wb_meeting", mid)
+                meeting["recordings"][0]["state"] = status
+                self.wb.store._put(db, "wb_meeting", mid, meeting)
+                if status == "saved":
+                    self.sl.recording_closed(db, meeting, "ep1", "microphone")
+        recording("recording")
+        session = self._live_session(mid)
+        for key in ("seg-1", "seg-4"):
+            self._classify(mid, session, key)
+        self._label(mid, "name_segment", segment="seg-1", display_name="合成乙")
+        example = self._speaker_view(mid)["segments"]["seg-4"]["voice_example"]
+        view = self._label(mid, "name_segment", segment="seg-4", display_name="合成乙",
+                           remember_days=30, voice_scope_token=example["token"])
+        sid = view["voice_pending"][0]["sample_id"]
+        named = self._label(mid, "name_segment", segment="seg-1", display_name="合成乙")
+        self.assertEqual(named["voice_pending"], view["voice_pending"])
+        recording("saved")
+        response = self.client.post(f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
+                                    headers=self._native_headers(), json={"outcome": "await_file", "sample_version": 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._record(sid, "wb_voice_local_sample")["state"], "waiting_vault")
+        self.assertTrue(self._record(sid, "wb_voice_local_sample")["audio_path"])
+        self._label(mid, "name_segment", segment="seg-1", display_name="合成丙")
+        self.assertEqual(self._record(sid, "wb_voice_local_sample")["state"], "cleanup_pending")
 
     def test_short_sentence_freezes_displayed_example_not_future_speech(self):
         self._enable_feature()
