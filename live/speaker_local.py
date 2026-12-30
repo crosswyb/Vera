@@ -2780,7 +2780,7 @@ class SpeakerLocalService:
         candidates.sort(reverse=True)
         keys = [item[-1] for item in candidates]
         prior = [s for _, s in _active_samples_by_project(db, project) if s.get("owner_id") == owner["id"]]
-        used = {s["segment_id"] for s in prior if s["meeting_id"] == meeting["id"]
+        used = {s.get("segment_id") for s in prior if s.get("meeting_id") == meeting["id"]
                 and s["state"] in {"waiting_vault", "active"}}
         keys = [key for key in keys if key not in used]
         if not keys:
@@ -3731,8 +3731,8 @@ class SpeakerLocalService:
                 "segments": seg_view,
             }
 
-        used = {s["segment_id"] for _, s in _active_samples_by_project(db, meeting["project_id"])
-                if s["state"] in {"active", "waiting_vault"} and s["meeting_id"] == mid}
+        used = {s.get("segment_id") for _, s in _active_samples_by_project(db, meeting["project_id"])
+                if s["state"] in {"active", "waiting_vault"} and s.get("meeting_id") == mid}
         self._voice_scopes(seg_view, mstate, group_members, segs_by_id, meeting, used)
         groups_out = []
         groups_by_id: dict[str, dict] = {}
