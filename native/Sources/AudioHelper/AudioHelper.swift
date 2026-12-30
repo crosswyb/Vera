@@ -445,17 +445,40 @@ private final class Host {
             case "resume_from_local_only", "resumeFromLocalOnly":
                 let targetMeeting = command.meetingID ?? ""
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
-                let allowCloudAudio = command.resumeCloudAudio ?? false
+                let wantCloudAudio = command.resumeCloudAudio ?? false
+                var freshLease: SpeechLease?
+                var validCloudSpeech: SpeechSessionConfig?
+                if wantCloudAudio,
+                   !requestedEpoch.isEmpty,
+                   requestedEpoch == currentEpoch,
+                   let sp = command.speech,
+                   sp.provider != "qwen_local",
+                   sp.provider != "apple_local" {
+                    let remaining = remainingLease(command)
+                    if remaining > 0 {
+                        let candidateLease = SpeechLease(seconds: remaining)
+                        if candidateLease.isValid {
+                            freshLease = candidateLease
+                            validCloudSpeech = sp
+                        }
+                    }
+                }
                 let res = LiveCaptureRecognition.resumeEpochFromLocalOnly(
                     meetingID: targetMeeting,
                     captureEpoch: requestedEpoch,
-                    resumeCloudAudio: allowCloudAudio
+                    resumeCloudAudio: wantCloudAudio && validCloudSpeech != nil && freshLease != nil,
+                    cloudConfig: validCloudSpeech,
+                    lease: freshLease
                 )
+                if res.cloudAudioResumed, let freshLease {
+                    lease?.revoke()
+                    lease = freshLease
+                }
                 writer.write([
                     "type": "speech.local_only_resumed",
                     "meeting_id": targetMeeting,
                     "capture_epoch": requestedEpoch,
-                    "cloud_audio_resumed": allowCloudAudio,
+                    "cloud_audio_resumed": res.cloudAudioResumed,
                     "buffer_cleared": res.bufferCleared,
                 ])
             case "speaker_arm":

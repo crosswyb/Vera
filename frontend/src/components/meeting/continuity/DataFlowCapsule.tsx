@@ -178,8 +178,15 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   const speechAuth = targetMeeting.speech_authorization
   const backendChannels = backendStatus?.channels_enabled
+  const nativeCloudBlocked = Boolean(
+    nativeSwitch &&
+      nativeSwitch.meetingId === targetId &&
+      nativeSwitch.state === 'normal' &&
+      nativeSwitch.cloudStopped === true,
+  )
   const isCloudAudioActive =
     effectiveState === 'normal' &&
+    !nativeCloudBlocked &&
     (backendChannels?.cloud_audio === true ||
       (backendChannels === undefined &&
         Boolean(speechAuth?.authorized && !speechAuth?.revoked && speechAuth?.provider && !['apple_local', 'qwen_local'].includes(speechAuth.provider))) ||

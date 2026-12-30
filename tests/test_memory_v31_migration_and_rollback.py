@@ -1648,6 +1648,250 @@ class RealBuild93CrossVersionTakeoverTest(unittest.TestCase):
                         )
                     )
 
+    def test_v31_cascade_delete_preserves_surviving_issues_and_tombstones_and_hot_upgrades_legacy_trigger(self):
+        """Carbon Blocker regression: deleting one meeting or source row must only purge orphan non-forgotten issues,
+        preserving surviving issues (with owner_note/pinned/edited subject) and forgotten=true tombstones,
+        and BusinessMemory init must automatically hot-upgrade an older buggy wb_v31_cascade_delete trigger.
+        """
+        from live.workbench_contracts import Utterance
+
+        # 1) Simulate an existing DB that still has the legacy buggy trigger (workspace-wide DELETE on wb_memory_issue)
+        legacy_buggy_sql = """CREATE TRIGGER wb_v31_cascade_delete
+            AFTER DELETE ON records WHEN OLD.kind IN ('wb_meeting', 'wb_business_memory_source') BEGIN
+              DELETE FROM records WHERE kind IN ('wb_memory_fact', 'wb_memory_lookup', 'wb_memory_fact_job')
+                AND json_extract(data,'$.meeting_id')=CASE
+                    WHEN OLD.kind='wb_meeting' THEN OLD.id
+                    ELSE substr(OLD.id, instr(OLD.id, ':') + 1)
+                END;
+              DELETE FROM records WHERE kind='wb_memory_issue'
+                AND json_extract(data,'$.project_id')=CASE
+                    WHEN OLD.kind='wb_meeting' THEN json_extract(OLD.data,'$.project_id')
+                    ELSE substr(OLD.id, 1, instr(OLD.id, ':') - 1)
+                END;
+            END"""
+        with tempfile.TemporaryDirectory(prefix="vera-v31-trig-upgrade-") as tmp:
+            root = Path(tmp)
+            db_path = root / "state.sqlite3"
+            app = create_app(
+                db_path,
+                {
+                    "TESTING": True,
+                    "WORKBENCH_ROOT": root / "meetings",
+                    "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": False},
+                },
+            )
+            wb = app.extensions["workbench"]
+            store = wb.store
+            seed = store.seed(fixture=True)
+            owner = store.authenticate(seed["members"][0]["token"])
+            project = owner["project_id"]
+            rid = wb.meeting_ask.current_recipient()["recipient_id"]
+
+            # Install the legacy buggy trigger, then close and re-open stack to verify automatic hot-upgrade!
+            with store.transaction() as db:
+                db.execute("DROP TRIGGER IF EXISTS wb_v31_cascade_delete")
+                db.execute(legacy_buggy_sql)
+                installed_old = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wb_v31_cascade_delete'",
+                ).fetchone()[0]
+                self.assertNotIn("forgotten", installed_old)
+
+            wb.meeting_ask.close()
+            store.close()
+
+            app2 = create_app(
+                db_path,
+                {
+                    "TESTING": True,
+                    "WORKBENCH_ROOT": root / "meetings",
+                    "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": False},
+                },
+            )
+            wb2 = app2.extensions["workbench"]
+            store2 = wb2.store
+            self.addCleanup(store2.close)
+            self.addCleanup(wb2.meeting_ask.close)
+            owner2 = store2.authenticate("fixture-owner-0")
+            bm2 = wb2.business_memory
+
+            with store2.read_transaction() as db:
+                upgraded_sql = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wb_v31_cascade_delete'",
+                ).fetchone()[0]
+                self.assertEqual(upgraded_sql, bm2._V31_CASCADE_DELETE_TRIGGER_SQL)
+                # Verify zero AFTER INSERT/UPDATE triggers were added for V3.1 cascade cleanup
+                v31_trigs = db.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE '%v31%'",
+                ).fetchall()
+                self.assertEqual(len(v31_trigs), 1)
+                self.assertIn("AFTER DELETE", v31_trigs[0][1])
+
+            bm2.configure(
+                owner2, rid, True,
+                realtime=True, history=True, artifact_contract=1, cross_meeting_assist=True,
+            )
+
+            def _make_ended(title: str, quote: str, occurred_at: str) -> str:
+                perms = MeetingPermissions(model=True, model_recipient=rid)
+                m = wb2.create(
+                    owner2,
+                    NewMeeting(
+                        title=title,
+                        data_scope="synthetic",
+                        permissions=perms,
+                        occurred_at=occurred_at,
+                        time_source="session_clock",
+                        time_trusted=True,
+                    ),
+                    require_recipient=True,
+                )
+                mid_new = m["id"]
+                wb2.utterance(owner2, mid_new, Utterance(segment_id="s1", text=quote))
+                wb2.control(owner2, mid_new, "end")
+                return mid_new
+
+            # Surviving M1: Issue A (annotated with owner_note, pinned=True, custom edited subject) + forgotten Tombstone B
+            m1 = _make_ended("星桥核心架构会", "星桥核心网关定为四台双活部署，沙箱日志保留三天。", "2026-11-10T10:00:00+08:00")
+            bm2.ingest_v11_facts(
+                owner2,
+                m1,
+                [
+                    {
+                        "id": "fact-a-m1",
+                        "issue_id": "issue-star-gateway",
+                        "kind": "decision",
+                        "modality": "confirmed",
+                        "initiative": "星桥",
+                        "subject": "星桥核心网关",
+                        "aspect_key": "equipment_quantity",
+                        "scope": "生产环境",
+                        "value": "四台双活部署",
+                        "numeric_value": 4,
+                        "unit": "台",
+                        "evidence_ids": [1],
+                    },
+                    {
+                        "id": "fact-b-m1",
+                        "issue_id": "issue-star-sandbox-log",
+                        "kind": "rule",
+                        "modality": "confirmed",
+                        "initiative": "星桥",
+                        "subject": "星桥沙箱日志",
+                        "aspect_key": "retention_days",
+                        "scope": "测试环境",
+                        "value": "保留三天",
+                        "numeric_value": 3,
+                        "unit": "天",
+                        "evidence_ids": [1],
+                    },
+                ],
+                recipient_id=rid,
+            )
+            bm2.apply_memory_correction(owner2, {
+                "action": "edit",
+                "issue_id": "issue-star-gateway",
+                "owner_note": "人工核准备注：机柜双路供电已签字",
+            })
+            bm2.apply_memory_correction(owner2, {
+                "action": "pin",
+                "issue_id": "issue-star-gateway",
+                "pinned": True,
+            })
+            with store2.transaction() as db:
+                iss_a = bm2._read(db, _ISSUE, f"{project}:issue-star-gateway")
+                iss_a["subject"] = "星桥核心网关（人工精修标题）"
+                store2._put(db, _ISSUE, f"{project}:issue-star-gateway", iss_a)
+
+            # Forget Issue B so it becomes a `forgotten=True` tombstone in wb_memory_issue
+            bm2.apply_memory_correction(owner2, {
+                "action": "forget",
+                "issue_id": "issue-star-sandbox-log",
+            })
+
+            # Unrelated M2 (Issue C) & Unrelated M3 (Issue D)
+            m2 = _make_ended("青杉临时周会", "青杉测试交换机采购两台。", "2026-11-12T10:00:00+08:00")
+            bm2.ingest_v11_facts(
+                owner2,
+                m2,
+                [{
+                    "id": "fact-c-m2",
+                    "issue_id": "issue-qingshan-switch",
+                    "kind": "decision",
+                    "modality": "confirmed",
+                    "initiative": "青杉",
+                    "subject": "青杉交换机",
+                    "aspect_key": "equipment_quantity",
+                    "scope": "测试环境",
+                    "value": "两台",
+                    "numeric_value": 2,
+                    "unit": "台",
+                    "evidence_ids": [1],
+                }],
+                recipient_id=rid,
+            )
+            m3 = _make_ended("蓝鲸单场讨论", "蓝鲸巡检周期暂定每周一次。", "2026-11-15T10:00:00+08:00")
+            bm2.ingest_v11_facts(
+                owner2,
+                m3,
+                [{
+                    "id": "fact-d-m3",
+                    "issue_id": "issue-bluewhale-patrol",
+                    "kind": "rule",
+                    "modality": "confirmed",
+                    "initiative": "蓝鲸",
+                    "subject": "蓝鲸巡检",
+                    "aspect_key": "patrol_cycle",
+                    "scope": "生产环境",
+                    "value": "每周一次",
+                    "evidence_ids": [1],
+                }],
+                recipient_id=rid,
+            )
+
+            # Case A: Physical DELETE of M2's `wb_business_memory_source` row ->
+            # Orphan Issue C is cleaned, while Issue A (owner_note/pinned/subject), Tombstone B, and Issue D stay 100% intact!
+            with store2.transaction() as db:
+                db.execute(
+                    "DELETE FROM records WHERE kind='wb_business_memory_source' AND id=?",
+                    (f"{project}:{m2}",),
+                )
+            with store2.read_transaction() as db:
+                self.assertIsNone(bm2._read(db, _FACT, f"{project}:fact-c-m2"))
+                self.assertIsNone(bm2._read(db, _ISSUE, f"{project}:issue-qingshan-switch"))
+                surviving_a = bm2._read(db, _ISSUE, f"{project}:issue-star-gateway")
+                self.assertIsNotNone(surviving_a)
+                self.assertEqual(surviving_a["owner_note"], "人工核准备注：机柜双路供电已签字")
+                self.assertTrue(surviving_a["pinned"])
+                self.assertEqual(surviving_a["subject"], "星桥核心网关（人工精修标题）")
+                tombstone_b = bm2._read(db, _ISSUE, f"{project}:issue-star-sandbox-log")
+                self.assertIsNotNone(tombstone_b)
+                self.assertTrue(tombstone_b["forgotten"])
+                self.assertIsNotNone(bm2._read(db, _ISSUE, f"{project}:issue-bluewhale-patrol"))
+
+            # Case B: Physical DELETE of M3's `wb_meeting` row ->
+            # Orphan Issue D is cleaned, while Issue A and Tombstone B stay 100% intact!
+            with store2.transaction() as db:
+                db.execute("DELETE FROM records WHERE kind='wb_meeting' AND id=?", (m3,))
+            with store2.read_transaction() as db:
+                self.assertIsNone(bm2._read(db, _FACT, f"{project}:fact-d-m3"))
+                self.assertIsNone(bm2._read(db, _ISSUE, f"{project}:issue-bluewhale-patrol"))
+                surviving_a2 = bm2._read(db, _ISSUE, f"{project}:issue-star-gateway")
+                self.assertIsNotNone(surviving_a2)
+                self.assertEqual(surviving_a2["owner_note"], "人工核准备注：机柜双路供电已签字")
+                self.assertTrue(surviving_a2["pinned"])
+                self.assertEqual(surviving_a2["subject"], "星桥核心网关（人工精修标题）")
+                tombstone_b2 = bm2._read(db, _ISSUE, f"{project}:issue-star-sandbox-log")
+                self.assertIsNotNone(tombstone_b2)
+                self.assertTrue(tombstone_b2["forgotten"])
+
+            # Case C: Once ALL remaining meetings (M2 & M1) in the workspace are deleted,
+            # both Issue A and Tombstone B are cleaned up cleanly with zero leaks!
+            with store2.transaction() as db:
+                db.execute("DELETE FROM records WHERE kind='wb_meeting' AND id IN (?, ?)", (m2, m1))
+            with store2.read_transaction() as db:
+                self.assertIsNone(bm2._read(db, _ISSUE, f"{project}:issue-star-gateway"))
+                self.assertIsNone(bm2._read(db, _ISSUE, f"{project}:issue-star-sandbox-log"))
+
 
 if __name__ == "__main__":
     unittest.main()

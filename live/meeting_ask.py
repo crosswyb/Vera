@@ -861,17 +861,24 @@ class MeetingAsk:
             if fid in cleaning_targets:
                 return False
             f = bm._read(db, "wb_memory_fact", f"{project}:{fid}")
-            if not f or f.get("status") != "active" or f.get("superseded_fact_at"):
-                return False
-            f_iid = f.get("issue_id") or ""
-            if f_iid and f_iid in cleaning_targets:
-                return False
-            if f_iid:
-                iss = bm._read(db, "wb_memory_issue", f"{project}:{f_iid}")
-                if iss and iss.get("forgotten"):
+            if f is not None:
+                if f.get("status") != "active" or f.get("superseded_fact_at"):
                     return False
-            if not bm._serialize_fact_source_refs_in(db, project, f, generation="v11"):
-                return False
+                f_iid = f.get("issue_id") or ""
+                if f_iid and f_iid in cleaning_targets:
+                    return False
+                if f_iid:
+                    iss = bm._read(db, "wb_memory_issue", f"{project}:{f_iid}")
+                    if iss and iss.get("forgotten"):
+                        return False
+                if not bm._serialize_fact_source_refs_in(db, project, f, generation="v11"):
+                    return False
+            else:
+                v10_entry = bm._read(db, "wb_business_memory_entry", f"{project}:{fid}")
+                if not v10_entry or v10_entry.get("status") != "active":
+                    return False
+                if not bm._serialize_fact_source_refs_in(db, project, {"id": fid}, generation="v10"):
+                    return False
         return True
 
     def _restore_turn(self, db, principal, saved, *, readable_titles=None, current_recipient=_UNSET,
@@ -2691,12 +2698,16 @@ class MeetingAsk:
                     requires_cross_meeting_assist=False,
                 )
 
-            has_v31 = bm._has_v31_records(db, project)
-            if not has_v31 and not is_cross_project:
-                return None
-
             config = bm._config(db, project)
             consent_mode = bm._consent_mode(config)
+            has_v31 = bm._has_v31_records(db, project)
+            if not has_v31 and consent_mode == "legacy" and not is_cross_project:
+                return None
+            eff_day = bm._date_prefix(None, time.strftime("%Y-%m-%d", time.localtime()))
+            v10_antecedents = bm.list_v10_antecedents(db, project, config=config, as_of=eff_day, artifact=False)
+            if not has_v31 and not v10_antecedents and not is_cross_project and consent_mode != "revoked":
+                return None
+
             eff_caps = bm._effective_v31_capabilities(config)
             rid_info = self._recipient(db)
             rid = rid_info["recipient_id"]
@@ -2724,7 +2735,7 @@ class MeetingAsk:
             # 1) Homophone / probable-only initiative check (§05.2 / M04 / M16 / B5b): neutral clarification, zero leakage!
             if (
                 evo is not None
-                and raw_facts
+                and (raw_facts or v10_antecedents)
                 and consent_mode == "enabled"
                 and eff_caps.get("ask_evolution")
                 and hasattr(evo, "select_candidates")
@@ -2745,13 +2756,44 @@ class MeetingAsk:
                     if not bm._serialize_fact_source_refs_in(db, project, f, generation="v11"):
                         continue
                     disambig_facts.append(f)
-                known_init_names = list(dict.fromkeys(
-                    (f.get("initiative") or f.get("subject") or "").strip()
-                    for f in disambig_facts
-                    if (f.get("initiative") or f.get("subject") or "").strip()
-                ))
+                disambig_ants = []
+                for a in v10_antecedents:
+                    if a["id"] in cleaning_issues or a["issue_slot"] in cleaning_issues:
+                        continue
+                    a_mids = a.get("source_meeting_ids") or []
+                    if a_mids and not any(
+                        self._v31_meeting_auth_state(db, principal, session, turn, m_id, rid, "disambiguate_ask")[0] == "allowed"
+                        for m_id in a_mids
+                    ):
+                        continue
+                    if not bm._serialize_fact_source_refs_in(db, project, a, generation="v10"):
+                        continue
+                    disambig_ants.append(a)
+                exact_surface_tokens = set()
+                for f in disambig_facts:
+                    for raw_nm in (f.get("initiative"), f.get("subject"), bm._normalize_entity_root(f.get("initiative") or f.get("subject")), *(f.get("aliases") or ())):
+                        nm = (raw_nm or "").strip()
+                        if nm and nm != "unassigned" and len(folded(nm)) >= 2:
+                            exact_surface_tokens.add(folded(nm))
+                for a in disambig_ants:
+                    for raw_nm in (a.get("subject"), bm._normalize_entity_root(a.get("subject")), *(a.get("aliases") or ())):
+                        nm = (raw_nm or "").strip()
+                        if nm and nm != "unassigned" and len(folded(nm)) >= 2:
+                            exact_surface_tokens.add(folded(nm))
+                known_init_names = list(dict.fromkeys([
+                    *(
+                        (f.get("initiative") or f.get("subject") or "").strip()
+                        for f in disambig_facts
+                        if (f.get("initiative") or f.get("subject") or "").strip()
+                    ),
+                    *(
+                        (bm._normalize_entity_root(a.get("subject")) if bm._normalize_entity_root(a.get("subject")) != "unassigned" else (a.get("subject") or "")).strip()
+                        for a in disambig_ants
+                        if (a.get("subject") or "").strip()
+                    ),
+                ]))
                 q_fold = folded(q)
-                if known_init_names and not any(folded(name) in q_fold for name in known_init_names):
+                if known_init_names and not any(tok in q_fold for tok in exact_surface_tokens):
                     common_non_entities = {"清单", "配置", "情况", "进展", "信息", "星期", "申请", "轻易", "清楚"}
                     cjk_grams = {
                         run[i:i + len(name)]
@@ -2780,12 +2822,22 @@ class MeetingAsk:
                             f for f in disambig_facts
                             if (f.get("initiative") or f.get("subject") or "").strip() in hit_set
                         ]
+                        hit_ants = [
+                            a for a in disambig_ants
+                            if (bm._normalize_entity_root(a.get("subject")) if bm._normalize_entity_root(a.get("subject")) != "unassigned" else (a.get("subject") or "")).strip() in hit_set
+                        ]
                         return self._finalize_v31_local_turn(
                             db, principal, session, turn,
                             answer=f"你指的是{cand_label}，还是另一个同名/同音项目？仅凭同音无法确认归属，在明确对象前不会直接引用{cand_label}会议记录。",
-                            fact_ids=[f["id"] for f in hit_facts],
-                            source_meeting_ids=[f["meeting_id"] for f in hit_facts if f.get("meeting_id")],
-                            issue_ids=[f.get("issue_id") for f in hit_facts if f.get("issue_id")],
+                            fact_ids=[*(f["id"] for f in hit_facts), *(a["id"] for a in hit_ants)],
+                            source_meeting_ids=[
+                                *(f["meeting_id"] for f in hit_facts if f.get("meeting_id")),
+                                *(m_id for a in hit_ants for m_id in (a.get("source_meeting_ids") or ()) if m_id),
+                            ],
+                            issue_ids=[
+                                *(f.get("issue_id") for f in hit_facts if f.get("issue_id")),
+                                *(a.get("issue_slot") for a in hit_ants if a.get("issue_slot")),
+                            ],
                             structured={
                                 "ask_kind": "disambiguate",
                                 "clarification_required": True,
@@ -2976,7 +3028,443 @@ class MeetingAsk:
                     },
                 )
 
-            # 3) Multi-Source Comparison (Local Attached Document/PDF vs Historical Meeting, §07.4 / M16 / B5c)
+            # Shared V3.1 unified v10 + v11 slot alignment, target matching & F2/F5 lifecycle settlement
+            def _build_unified_slots_and_helpers():
+                v10_slot_override = {}
+                ant_by_id = {a["id"]: a for a in v10_antecedents}
+                v11_slots_by_eas = {}
+                for f in raw_facts:
+                    n_asp = bm._normalize_aspect_slot(f.get("aspect_key"))
+                    n_scp = bm._normalize_scope_slot(f.get("scope", ""))
+                    f_slot = (bm._slot_issue_key_for_v11_fact(f), n_asp, n_scp)
+                    e_root = bm._normalize_entity_root(f.get("initiative") or f.get("subject"))
+                    if e_root != "unassigned":
+                        v11_slots_by_eas.setdefault((e_root, n_asp, n_scp), set()).add(f_slot)
+                    for ch in f.get("changes") or ():
+                        tid = ch.get("target")
+                        if tid and tid in ant_by_id:
+                            v10_slot_override[tid] = f_slot
+
+                raw_buckets = {}
+                for a in v10_antecedents:
+                    slot = v10_slot_override.get(a["id"])
+                    if slot is None:
+                        e_root = bm._normalize_entity_root(a["subject"])
+                        matching_v11_slots = v11_slots_by_eas.get((e_root, a["aspect_key"], a["scope_slot"]))
+                        if matching_v11_slots and len(matching_v11_slots) == 1:
+                            slot = next(iter(matching_v11_slots))
+                        else:
+                            slot = (a["issue_slot"], a["aspect_key"], a["scope_slot"])
+                    raw_buckets.setdefault(slot, {"antecedents": [], "facts": []})["antecedents"].append(a)
+                for f in raw_facts:
+                    slot = (
+                        bm._slot_issue_key_for_v11_fact(f),
+                        bm._normalize_aspect_slot(f.get("aspect_key")),
+                        bm._normalize_scope_slot(f.get("scope", "")),
+                    )
+                    raw_buckets.setdefault(slot, {"antecedents": [], "facts": []})["facts"].append(f)
+                for inv_slot in src_invalid_map:
+                    raw_buckets.setdefault(inv_slot, {"antecedents": [], "facts": []})
+
+                lookup_targets, target_meta = bm._build_project_lookup_targets_in(
+                    db, project, config, recipient_id=rid, include_non_active=True,
+                )
+
+                slot_meta = {}
+                for slot, bkt in raw_buckets.items():
+                    init_roots = set()
+                    primary_init_tokens = set()
+                    specific_tokens = set()
+                    units = set()
+
+                    if ":" in slot[0] and not slot[0].startswith(("issue:", "unassigned:")):
+                        slot_prefix = slot[0].split(":", 1)[0].strip()
+                        r_sp = bm._normalize_entity_root(slot_prefix)
+                        if r_sp and r_sp != "unassigned":
+                            init_roots.add(folded(r_sp))
+                            if len(folded(r_sp)) >= 2:
+                                primary_init_tokens.add(folded(r_sp))
+
+                    for f in bkt["facts"]:
+                        init_raw = (f.get("initiative") or "").strip()
+                        subj_raw = (f.get("subject") or "").strip()
+                        e_r = bm._normalize_entity_root(init_raw or subj_raw)
+                        if e_r and e_r != "unassigned":
+                            init_roots.add(folded(e_r))
+                            if len(folded(e_r)) >= 2:
+                                primary_init_tokens.add(folded(e_r))
+                        for tok_src in (init_raw, *(f.get("aliases") or ())):
+                            ft = folded(tok_src).strip()
+                            if len(ft) >= 2:
+                                primary_init_tokens.add(ft)
+                        if subj_raw:
+                            fs = folded(subj_raw).strip()
+                            for p_tok in list(primary_init_tokens):
+                                if fs.startswith(p_tok) and len(fs) > len(p_tok) + 1:
+                                    rem = fs[len(p_tok):].strip()
+                                    if len(rem) >= 2:
+                                        specific_tokens.add(rem)
+                                        for cjk_w in re.findall(r"[\u4e00-\u9fff]{2,8}", rem):
+                                            for idx_w in range(0, max(1, len(cjk_w) - 1)):
+                                                if len(cjk_w[idx_w:idx_w + 2]) == 2:
+                                                    specific_tokens.add(cjk_w[idx_w:idx_w + 2])
+                        for asp_lbl in (f.get("aspect_label"), f.get("aspect_key")):
+                            if asp_lbl and not str(asp_lbl).isascii() and len(folded(str(asp_lbl))) >= 2:
+                                specific_tokens.add(folded(str(asp_lbl)))
+                        u_norm = evo.normalize_unit(str(f.get("unit") or "")) if evo is not None and hasattr(evo, "normalize_unit") else ""
+                        if not u_norm and evo is not None and hasattr(evo, "_UNIT_SCAN_RE"):
+                            u_hits = evo._UNIT_SCAN_RE.findall(str(f.get("value") or ""))
+                            if u_hits:
+                                u_norm = evo.normalize_unit(u_hits[0])
+                        if u_norm:
+                            units.add(u_norm)
+
+                    for a in bkt["antecedents"]:
+                        subj_raw = (a.get("subject") or "").strip()
+                        e_r = bm._normalize_entity_root(subj_raw)
+                        if e_r and e_r != "unassigned":
+                            init_roots.add(folded(e_r))
+                            if len(folded(e_r)) >= 2:
+                                primary_init_tokens.add(folded(e_r))
+                        for tok_src in (subj_raw, *(a.get("aliases") or ())):
+                            ft = folded(tok_src).strip()
+                            if len(ft) >= 2:
+                                primary_init_tokens.add(ft)
+                        if subj_raw and e_r and e_r != "unassigned":
+                            fs = folded(subj_raw).strip()
+                            fr = folded(e_r).strip()
+                            if fs.startswith(fr) and len(fs) > len(fr) + 1:
+                                rem = fs[len(fr):].strip()
+                                if len(rem) >= 2:
+                                    specific_tokens.add(rem)
+                        key_raw = folded(str(a.get("key") or "")).strip()
+                        if len(key_raw) >= 2 and not key_raw.isascii():
+                            specific_tokens.add(key_raw)
+                        if evo is not None and hasattr(evo, "_UNIT_SCAN_RE"):
+                            for uh in evo._UNIT_SCAN_RE.findall(str(a.get("text") or "")):
+                                un = evo.normalize_unit(uh)
+                                if un:
+                                    units.add(un)
+
+                    specific_tokens -= primary_init_tokens
+                    slot_meta[slot] = {
+                        "init_roots": init_roots,
+                        "primary_init_tokens": primary_init_tokens,
+                        "specific_tokens": specific_tokens,
+                        "units": units,
+                        "has_progress": any(f.get("modality") == "progress" for f in bkt["facts"]),
+                        "has_decision": (
+                            bool(bkt["antecedents"])
+                            or (slot in src_invalid_map)
+                            or any(f.get("modality") in {"confirmed", "proposed", "qualified"} for f in bkt["facts"])
+                        ),
+                    }
+
+                lt_vid_by_tid = {lt.target_id: lt.target_version_id for lt in lookup_targets}
+
+                def _run_evo_candidate_scan(text_to_scan):
+                    exact_scores = {}
+                    hard_excl = set()
+                    if evo is None or not lookup_targets or not hasattr(evo, "select_candidates"):
+                        return exact_scores, hard_excl
+                    sel = evo.select_candidates(text_to_scan, lookup_targets, project_id=project, recipient_id=rid)
+                    for hit in sel.matched:
+                        meta = target_meta.get(hit.target.target_version_id)
+                        if meta and hit.level == "exact":
+                            s_k = meta["slot"]
+                            exact_scores[s_k] = max(exact_scores.get(s_k, 0.0), float(hit.score))
+                    for exc in sel.excluded:
+                        vid = lt_vid_by_tid.get(exc.target_id)
+                        meta = target_meta.get(vid) if vid else None
+                        if meta and exc.exclude_reason in {"initiative_conflict", "environment_conflict", "subscope_conflict", "action_conflict", "unit_incompatible"}:
+                            hard_excl.add(meta["slot"])
+                    return exact_scores, hard_excl
+
+                def _select_matching_slots(primary_query, *, fallback_doc_text="", allow_single_init_fallback=False, prefer_progress=False, require_decision=False):
+                    if not raw_buckets:
+                        return []
+                    pq_fold = folded(primary_query)
+                    pq_exact, pq_excl = _run_evo_candidate_scan(primary_query)
+                    combined_text = f"{primary_query} {fallback_doc_text}".strip() if fallback_doc_text else primary_query
+                    comb_exact, comb_excl = _run_evo_candidate_scan(combined_text) if fallback_doc_text else (pq_exact, pq_excl)
+
+                    # 1. Strict initiative isolation: match slots whose entity/alias appears in `primary_query` first!
+                    direct_init_slots = [
+                        s for s, sm in slot_meta.items()
+                        if s in pq_exact or any(tok in pq_fold for tok in sm["primary_init_tokens"])
+                    ]
+                    if direct_init_slots:
+                        matched_roots = {r for s in direct_init_slots for r in slot_meta[s]["init_roots"] if r}
+                        if matched_roots:
+                            init_slots = [
+                                s for s in raw_buckets
+                                if (slot_meta[s]["init_roots"] & matched_roots) or s in direct_init_slots
+                            ]
+                        else:
+                            init_slots = direct_init_slots
+                    elif fallback_doc_text:
+                        doc_fold = folded(fallback_doc_text)
+                        doc_init_slots = [
+                            s for s, sm in slot_meta.items()
+                            if s in comb_exact or any(tok in doc_fold for tok in sm["primary_init_tokens"])
+                        ]
+                        if doc_init_slots:
+                            matched_roots = {r for s in doc_init_slots for r in slot_meta[s]["init_roots"] if r}
+                            init_slots = [
+                                s for s in raw_buckets
+                                if (slot_meta[s]["init_roots"] & matched_roots) or s in doc_init_slots
+                            ] if matched_roots else doc_init_slots
+                        else:
+                            all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
+                            init_slots = list(raw_buckets.keys()) if (allow_single_init_fallback and len(all_roots) == 1) else []
+                    else:
+                        all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
+                        init_slots = list(raw_buckets.keys()) if (allow_single_init_fallback and len(all_roots) == 1) else []
+
+                    if not init_slots:
+                        return []
+
+                    # 2. Disambiguate issue/aspect/scope within the matched initiative
+                    cue_fold = folded(combined_text)
+                    known_slot_scopes = {s[2] for s in init_slots if s[2]}
+                    q_envs = (
+                        evo._detect_environments(primary_query)
+                        if evo is not None and hasattr(evo, "_detect_environments")
+                        else frozenset()
+                    )
+                    doc_envs = (
+                        evo._detect_environments(fallback_doc_text)
+                        if (not q_envs and fallback_doc_text and evo is not None and hasattr(evo, "_detect_environments"))
+                        else frozenset()
+                    )
+                    active_envs = q_envs or doc_envs
+                    q_scope = next(iter(active_envs)) if len(active_envs) == 1 else ""
+                    if not q_scope:
+                        hit_known_scopes = [ks for ks in known_slot_scopes if len(ks) >= 2 and folded(ks) in pq_fold]
+                        if len(hit_known_scopes) == 1:
+                            q_scope = hit_known_scopes[0]
+                    q_units = set()
+                    if evo is not None and hasattr(evo, "_UNIT_SCAN_RE") and hasattr(evo, "normalize_unit"):
+                        for uh in evo._UNIT_SCAN_RE.findall(combined_text):
+                            un = evo.normalize_unit(uh)
+                            if un:
+                                q_units.add(un)
+                    inferred_asp = ""
+                    if evo is not None and hasattr(evo, "normalize_aspect_key") and combined_text:
+                        try:
+                            raw_inf = evo.normalize_aspect_key(combined_text, value=combined_text)
+                        except ValueError:
+                            raw_inf = ""
+                        if raw_inf and raw_inf not in {"general", "unspecified", "value"}:
+                            inferred_asp = bm._normalize_aspect_slot(raw_inf)
+
+                    scored = []
+                    for s in init_slots:
+                        sm = slot_meta[s]
+                        sc = 0.0
+                        spec_hits = 0
+                        if s in comb_exact:
+                            sc += 12.0 + comb_exact[s]
+                            spec_hits += 1
+                        if s in comb_excl and s not in comb_exact:
+                            sc -= 40.0
+                        if any(tok in cue_fold for tok in sm["specific_tokens"]):
+                            sc += 8.0
+                            spec_hits += 1
+                        if inferred_asp and inferred_asp not in {"general", "unspecified", "value"} and s[1] == inferred_asp:
+                            sc += 6.0
+                            spec_hits += 1
+                        if q_units and sm["units"] and evo is not None and hasattr(evo, "units_comparable"):
+                            if any(evo.units_comparable(qu, su) for qu in q_units for su in sm["units"]):
+                                sc += 5.0
+                                spec_hits += 1
+                            else:
+                                sc -= 25.0
+                        if q_scope:
+                            if s[2] == q_scope:
+                                sc += 4.0
+                                spec_hits += 1
+                            elif s[2] != "" and s[2] != q_scope:
+                                sc -= 25.0
+                        if prefer_progress:
+                            if sm["has_progress"]:
+                                sc += 10.0
+                                spec_hits += 1
+                        elif require_decision:
+                            if sm["has_decision"]:
+                                sc += 3.0
+                            elif sm["has_progress"]:
+                                sc -= 10.0
+                        scored.append((sc, spec_hits, s))
+
+                    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                    pos = [item for item in scored if item[0] > 0]
+                    if pos:
+                        if any(item[1] > 0 for item in pos):
+                            spec_pos = [item for item in pos if item[1] > 0]
+                            top_sc = spec_pos[0][0]
+                            return [item[2] for item in spec_pos if item[0] >= top_sc - 5.0]
+                        return [item[2] for item in pos]
+                    # If only 1 slot exists for this initiative and it had no environment/sub-scope conflict, allow it for evolution queries
+                    if len(scored) == 1 and not fallback_doc_text and (not q_scope or scored[0][2][2] in {"", q_scope}):
+                        return [scored[0][2]]
+                    return []
+
+                def _fact_ts(fact_doc):
+                    raw_t = fact_doc.get("effective_from") or fact_doc.get("occurred_at") or fact_doc.get("known_at")
+                    if evo is not None and hasattr(evo, "parse_time_point") and raw_t:
+                        pt = evo.parse_time_point(str(raw_t))
+                        if pt is not None:
+                            return pt.instant.timestamp()
+                    return None
+
+                def _authorize_and_settle_slot(slot, purpose):
+                    bkt = raw_buckets.get(slot, {"antecedents": [], "facts": []})
+                    is_cleaning = (
+                        slot[0] in cleaning_issues
+                        or any((f.get("issue_id") or "") in cleaning_issues or f.get("id") in cleaning_issues for f in bkt["facts"])
+                        or any(a["id"] in cleaning_issues or a["issue_slot"] in cleaning_issues for a in bkt["antecedents"])
+                    )
+                    if is_cleaning:
+                        return {"slot": slot, "cleaning": True}
+
+                    pending_list = []
+                    seen_pend = set()
+                    excl_cnt = 0
+                    allowed_ants = []
+                    for a in bkt["antecedents"]:
+                        a_mids = a.get("source_meeting_ids") or []
+                        if not a_mids:
+                            a_refs = bm._serialize_fact_source_refs_in(db, project, a, generation="v10")
+                            if a_refs:
+                                allowed_ants.append((a, a_refs))
+                        else:
+                            ok_mids = set()
+                            for m_id in a_mids:
+                                a_st, m_obj = self._v31_meeting_auth_state(db, principal, session, turn, m_id, rid, purpose)
+                                if a_st == "allowed":
+                                    ok_mids.add(m_id)
+                                elif a_st == "excluded":
+                                    excl_cnt += 1
+                                elif a_st == "ask_pending" and m_id not in seen_pend:
+                                    seen_pend.add(m_id)
+                                    pending_list.append({
+                                        "meeting_id": m_id,
+                                        "title": (m_obj or {}).get("title") or m_id,
+                                        "purpose": purpose,
+                                        "turn_id": turn.id,
+                                    })
+                            if ok_mids:
+                                a_refs = [
+                                    r for r in bm._serialize_fact_source_refs_in(db, project, a, generation="v10")
+                                    if not r.get("meeting_id") or r["meeting_id"] in ok_mids
+                                ]
+                                if a_refs:
+                                    allowed_ants.append((a, a_refs))
+
+                    allowed_facts = []
+                    sorted_slot_facts = sorted(
+                        bkt["facts"],
+                        key=lambda x: (x.get("occurred_at") or x.get("effective_from") or "", x.get("known_at") or "", x["id"]),
+                    )
+                    for f in sorted_slot_facts:
+                        m_id = f.get("meeting_id") or ""
+                        a_st, m_obj = self._v31_meeting_auth_state(db, principal, session, turn, m_id, rid, purpose)
+                        if a_st == "allowed":
+                            f_refs = bm._serialize_fact_source_refs_in(db, project, f, generation="v11")
+                            allowed_facts.append((f, f_refs, m_obj))
+                        elif a_st == "excluded":
+                            excl_cnt += 1
+                        elif a_st == "ask_pending" and m_id not in seen_pend:
+                            seen_pend.add(m_id)
+                            pending_list.append({
+                                "meeting_id": m_id,
+                                "title": (m_obj or {}).get("title") or m_id,
+                                "purpose": purpose,
+                                "turn_id": turn.id,
+                            })
+
+                    slot_source_invalid = (
+                        (slot in src_invalid_map)
+                        or any(not f_refs and f.get("modality") == "confirmed" for f, f_refs, _ in allowed_facts)
+                    )
+                    valid_facts = [f for f, f_refs, _ in allowed_facts if f_refs]
+
+                    # F2 / M38 manual v10 protection vs strictly newer trusted v11 explicit replacement
+                    surviving_ants = []
+                    retired_ants = []
+                    for a, a_refs in allowed_ants:
+                        a_ts = float(a.get("asserted_at") or 0.0)
+                        if a_ts <= 0 and a.get("effective_on") and evo is not None and hasattr(evo, "parse_time_point"):
+                            pt_a = evo.parse_time_point(str(a["effective_on"]), end_of_day_if_date=True)
+                            if pt_a is not None:
+                                a_ts = pt_a.instant.timestamp()
+                        a_mids_set = set(a.get("source_meeting_ids") or ())
+                        ret_rel = None
+                        for vf in valid_facts:
+                            if (
+                                vf.get("modality") != "confirmed"
+                                or vf.get("conditions_complete") is False
+                                or vf.get("chapter_complete") is False
+                                or not bm._fact_has_trusted_effective_window(vf)
+                            ):
+                                continue
+                            vf_ts = _fact_ts(vf)
+                            vf_eff = bm._date_prefix(vf.get("effective_from") or vf.get("occurred_at"), "")
+                            for ch in vf.get("changes") or ():
+                                rel = ch.get("relation")
+                                tgt = ch.get("target")
+                                if rel not in {"replace", "revoke"}:
+                                    continue
+                                if a["curated"]:
+                                    if vf.get("origin") in {"manual", "corrected"} and (tgt == a["id"] or (vf_ts is not None and vf_ts > a_ts)):
+                                        ret_rel = rel
+                                        break
+                                    if (
+                                        tgt == a["id"]
+                                        and not (a_mids_set & {vf.get("meeting_id")})
+                                        and a_ts > 0
+                                        and vf_ts is not None
+                                        and vf_ts > a_ts
+                                    ):
+                                        ret_rel = rel
+                                        break
+                                else:
+                                    if tgt == a["id"] or (not a.get("effective_on") or (vf_eff and vf_eff >= a["effective_on"])):
+                                        ret_rel = rel
+                                        break
+                            if ret_rel:
+                                break
+                        if ret_rel:
+                            retired_ants.append((a, a_refs, ret_rel))
+                        else:
+                            surviving_ants.append((a, a_refs))
+
+                    resolved = bm._settle_slot_items(
+                        antecedents=[a for a, _ in surviving_ants],
+                        facts=valid_facts,
+                        retired_map=retired_map,
+                        eff_day=eff_day,
+                        slot_key=slot,
+                    )
+                    if slot_source_invalid:
+                        resolved = {**resolved, "status": "source_invalidated", "active": None}
+
+                    return {
+                        "slot": slot,
+                        "cleaning": False,
+                        "source_invalidated": slot_source_invalid,
+                        "resolved": resolved,
+                        "allowed_ants": surviving_ants,
+                        "retired_ants": retired_ants,
+                        "allowed_facts": allowed_facts,
+                        "pending_meetings": pending_list,
+                        "excluded_count": excl_cnt,
+                    }
+
+                return raw_buckets, _select_matching_slots, _authorize_and_settle_slot
+
+            # 3) Multi-Source Comparison (Local Attached Document/PDF vs Historical Meeting, §07.4 / M16 / B5c / F2 / F5)
             if is_multisource:
                 turn.purpose = "multisource_ask"
                 if consent_mode != "enabled" or not eff_caps.get("ask_evolution"):
@@ -3070,73 +3558,156 @@ class MeetingAsk:
                         },
                         requires_cross_meeting_assist=False,
                     )
-                if doc_matches and raw_facts:
-                    chosen_doc = doc_matches[0]
+                if doc_matches and (raw_facts or v10_antecedents):
+                    raw_buckets, _select_matching_slots, _authorize_and_settle_slot = _build_unified_slots_and_helpers()
+                    q_fold_ms = folded(q)
+                    known_entity_toks = {
+                        tok
+                        for bkt in raw_buckets.values()
+                        for f in bkt["facts"]
+                        for tok in (folded(f.get("initiative") or ""), folded(bm._normalize_entity_root(f.get("initiative") or f.get("subject"))))
+                        if len(tok) >= 2 and tok != "unassigned"
+                    } | {
+                        tok
+                        for bkt in raw_buckets.values()
+                        for a in bkt["antecedents"]
+                        for tok in (folded(a.get("subject") or ""), folded(bm._normalize_entity_root(a.get("subject"))), *(folded(al) for al in (a.get("aliases") or ())))
+                        if len(tok) >= 2 and tok != "unassigned"
+                    }
+                    q_entity_toks = {tok for tok in known_entity_toks if tok in q_fold_ms}
+
+                    def _doc_rank(idx_dm):
+                        idx, dm = idx_dm
+                        dm_fold = folded(f"{dm.get('file_name', '')} {dm.get('quote', '')}")
+                        ent_score = sum(10 for tok in q_entity_toks if tok in dm_fold)
+                        q_grams = {g for g in re.findall(r"[\u4e00-\u9fff]{2,6}", q_fold_ms)} - {"配置", "清单", "合同", "文档", "会议", "一样", "一致", "不同"}
+                        gram_score = sum(1 for g in q_grams if g in dm_fold)
+                        return (-ent_score, -gram_score, idx)
+
+                    chosen_doc = sorted(enumerate(doc_matches), key=_doc_rank)[0][1]
                     doc_mid = chosen_doc.get("meeting_id") or scope_mid
-                    # Find matching authorized confirmed meeting fact
-                    meeting_ev = None
+                    matched_slots = _select_matching_slots(
+                        q,
+                        fallback_doc_text=f"{chosen_doc.get('file_name', '')} {chosen_doc.get('quote', '')}",
+                        allow_single_init_fallback=True,
+                        require_decision=True,
+                    )
+
                     pending_mids = []
-                    for f in sorted(raw_facts, key=lambda x: (x.get("occurred_at") or "", x.get("known_at") or "", x["id"])):
-                        if f.get("modality") != "confirmed":
+                    seen_pend_ms = set()
+                    settled_candidates = []
+                    for s_k in matched_slots:
+                        s_info = _authorize_and_settle_slot(s_k, "multisource_ask")
+                        if s_info.get("cleaning"):
                             continue
-                        if (f.get("issue_id") or "") in cleaning_issues:
-                            continue
-                        auth_st, m_obj = self._v31_meeting_auth_state(
-                            db, principal, session, turn, f["meeting_id"], rid, "multisource_ask",
-                        )
-                        if auth_st == "allowed":
-                            refs = bm._serialize_fact_source_refs_in(db, project, f, generation="v11")
-                            if refs:
-                                meeting_ev = (f, refs[0], m_obj)
-                        elif auth_st == "ask_pending":
-                            pending_mids.append({
-                                "meeting_id": f["meeting_id"],
-                                "title": (m_obj or {}).get("title") or f["meeting_id"],
-                                "purpose": "multisource_ask",
-                                "turn_id": turn.id,
-                            })
+                        for pm in s_info.get("pending_meetings", ()):
+                            if pm["meeting_id"] not in seen_pend_ms:
+                                seen_pend_ms.add(pm["meeting_id"])
+                                pending_mids.append(pm)
+                        settled_candidates.append(s_info)
+
                     caveat = "是否已完成正式合同或采购单变更，请结合后续签署文件核实，Vera 不代作法律效力裁定。"
-                    if meeting_ev:
-                        f_win, ref_win, _ = meeting_ev
-                        is_rev = f_win["id"] in retired_map and retired_map[f_win["id"]].get("relation") == "revoke"
+                    active_slot_info = next(
+                        (si for si in settled_candidates if si["resolved"].get("status") == "active" and si["resolved"].get("active")),
+                        None,
+                    )
+                    if active_slot_info is not None:
+                        s_res = active_slot_info["resolved"]
+                        act = s_res["active"]
+                        s_k = active_slot_info["slot"]
+                        untrusted_hist = [
+                            f for f in s_res.get("history_only", ())
+                            if isinstance(f, dict) and not bm._fact_has_trusted_effective_window(f)
+                        ]
+                        if act["generation"] == "v11":
+                            f_win, refs_win, _ = next(
+                                (f, fr, mo) for f, fr, mo in active_slot_info["allowed_facts"] if f["id"] == act["id"]
+                            )
+                            ref_win = refs_win[0]
+                            win_id = f_win["id"]
+                            win_summary = act["text"]
+                            win_mid = f_win["meeting_id"]
+                            win_iid = f_win.get("issue_id") or s_k[0]
+                            rec_phrase = f"{ref_win['date']}会议记录为「{win_summary}」"
+                        else:
+                            a_win, refs_win = next(
+                                (a, ar) for a, ar in active_slot_info["allowed_ants"] if a["id"] == act["id"]
+                            )
+                            ref_win = refs_win[0]
+                            win_id = a_win["id"]
+                            win_summary = act["text"]
+                            win_mid = ref_win.get("meeting_id") or ""
+                            win_iid = s_k[0]
+                            rec_phrase = (
+                                f"{ref_win['date']}会议记录为「{win_summary}」"
+                                if win_mid
+                                else f"现行核定业务记忆记载「{win_summary}」"
+                            )
+                        untrusted_note = (
+                            "（另有原日期未确认的历史导入记录仅作历史可核实，未作为现行定案）"
+                            if untrusted_hist
+                            else ""
+                        )
                         ans = (
                             f"已并列核对文档与会议记录：文档《{chosen_doc['file_name']}》记载「{chosen_doc['quote']}」；"
-                            f"{ref_win['date']}会议记录为「{bm._render_v11_card_text(f_win)}」"
-                            + ("（注：该会议方案现已标为作废）" if is_rev else "")
-                            + f"。{caveat}"
+                            f"{rec_phrase}{untrusted_note}。{caveat}"
                         )
+                        cits = [{
+                            "meeting_id": ref_win["meeting_id"],
+                            "title": ref_win["meeting_title"],
+                            "date": ref_win["date"],
+                            "segment_id": ref_win["segment_id"],
+                            "revision": ref_win["revision"],
+                            "text": ref_win["quote"],
+                        }] if ref_win.get("meeting_id") else []
                         return self._finalize_v31_local_turn(
                             db, principal, session, turn,
                             answer=ans,
-                            citations=[{
-                                "meeting_id": ref_win["meeting_id"],
-                                "title": ref_win["meeting_title"],
-                                "date": ref_win["date"],
-                                "segment_id": ref_win["segment_id"],
-                                "revision": ref_win["revision"],
-                                "text": ref_win["quote"],
-                            }],
-                            fact_ids=[f_win["id"]],
-                            source_meeting_ids=[m for m in (doc_mid, f_win["meeting_id"]) if m],
-                            issue_ids=[f_win.get("issue_id")] if f_win.get("issue_id") else (),
+                            citations=cits,
+                            fact_ids=[win_id],
+                            source_meeting_ids=[m for m in (doc_mid, win_mid) if m],
+                            issue_ids=[win_iid] if win_iid else (),
                             doc_ref={"meeting_id": doc_mid, "doc_id": chosen_doc["doc_id"]} if doc_mid else None,
                             structured={
                                 "ask_kind": "multisource_comparison",
                                 "purpose": "multisource_ask",
                                 "document_evidence": chosen_doc,
                                 "meeting_evidence": {
-                                    "fact_id": f_win["id"],
-                                    "summary": bm._render_v11_card_text(f_win),
+                                    "fact_id": win_id,
+                                    "generation": act["generation"],
+                                    "curated": bool(act.get("curated")),
+                                    "summary": win_summary,
                                     "quote": ref_win,
-                                    "revoked": is_rev,
+                                    "revoked": False,
                                 },
+                                "meeting_resolution_status": "active",
+                                "untrusted_history_ids": [u["id"] for u in untrusted_hist],
                                 "legal_boundary_caveat": caveat,
                                 "pending_grant_meetings": pending_mids,
                             },
                         )
+
+                    non_active_status = (
+                        settled_candidates[0]["resolved"].get("status", "empty")
+                        if settled_candidates
+                        else "no_matching_issue"
+                    )
+                    if non_active_status == "suspended":
+                        reason_tail = "对应事项当前处于暂停/暂缓状态，暂无现行有效定案可与文档并列确认。"
+                    elif non_active_status == "revoked":
+                        reason_tail = "对应会议方案现已标为作废，当前无现行有效定案可与文档并列对照。"
+                    elif non_active_status == "history_only":
+                        reason_tail = "仅核对到原日期未确认的历史导入记录（仅历史可核实），不能作为现行有效定案与文档并列确认。"
+                    elif non_active_status == "conflict":
+                        reason_tail = "对应事项存在并发分歧记录待核定，暂不自动择一与文档对照。"
+                    elif non_active_status == "source_invalidated":
+                        reason_tail = "对应事项后续正式定案依据已失效，当前无法确认现行定案。"
+                    else:
+                        reason_tail = "跨会会议来源已被排除、待询问或无同事项现行定案，暂无法并列对照会议定案。"
+
                     return self._finalize_v31_local_turn(
                         db, principal, session, turn,
-                        answer=f"当前仅核对到文档《{chosen_doc['file_name']}》摘录「{chosen_doc['quote']}」；跨会会议来源已被排除、待询问或已失效，暂无法并列对照会议定案。",
+                        answer=f"当前仅核对到文档《{chosen_doc['file_name']}》摘录「{chosen_doc['quote']}」；{reason_tail}",
                         source_meeting_ids=[doc_mid] if doc_mid else (),
                         doc_ref={"meeting_id": doc_mid, "doc_id": chosen_doc["doc_id"]} if doc_mid else None,
                         structured={
@@ -3144,11 +3715,12 @@ class MeetingAsk:
                             "purpose": "multisource_ask",
                             "document_evidence": chosen_doc,
                             "meeting_evidence": None,
+                            "meeting_resolution_status": non_active_status,
                             "pending_grant_meetings": pending_mids,
                         },
                     )
 
-            # 4) Evolution & Progress Queries (§07.4 / M16 / R4-B1 / R4-B2 / R4-M2)
+            # 4) Evolution & Progress Queries (§07.4 / M16 / R4-B1 / R4-B2 / R4-M2 / F2 / F5)
             if is_evolution:
                 turn.purpose = "evolution_ask"
                 if consent_mode != "enabled" or not eff_caps.get("ask_evolution"):
@@ -3159,65 +3731,43 @@ class MeetingAsk:
                         requires_cross_meeting_assist=False,
                     )
 
-                # Identify target initiative/issue from question
-                q_fold = folded(q)
-                matched_facts = [
-                    f for f in raw_facts
-                    if any(
-                        len(tok) >= 2 and tok in q_fold
-                        for tok in (
-                            folded(f.get("initiative") or ""),
-                            folded(f.get("subject") or ""),
-                        )
-                    )
-                ]
-                if not matched_facts:
-                    inits_in_db = {f.get("initiative_id") for f in raw_facts if f.get("initiative_id")}
-                    if len(inits_in_db) == 1:
-                        matched_facts = list(raw_facts)
-
-                # Also check if a source_invalidated slot matches the question!
-                matched_invalid_slots = [
-                    (slot_k, inv) for slot_k, inv in src_invalid_map.items()
-                    if not matched_facts or any(f.get("issue_id") == slot_k[0] for f in matched_facts)
-                ]
-
-                if not matched_facts and not matched_invalid_slots:
+                is_progress_q = bool(re.search(r"部署完成了吗|部署进展|复测通过了吗", q))
+                raw_buckets, _select_matching_slots, _authorize_and_settle_slot = _build_unified_slots_and_helpers()
+                matched_slots = _select_matching_slots(
+                    q,
+                    allow_single_init_fallback=True,
+                    prefer_progress=is_progress_q,
+                    require_decision=(not is_progress_q),
+                )
+                if not matched_slots:
                     return None
 
-                for f in matched_facts:
-                    if f.get("issue_id") in cleaning_issues:
-                        return self._finalize_v31_local_turn(
-                            db, principal, session, turn,
-                            answer="该事项已停止使用，正在清理受影响记录与旧问答，当前不可用。",
-                            structured={"ask_kind": "cleaning_blocked", "status": "cleaning"},
-                            requires_cross_meeting_assist=False,
-                        )
+                settled_slots = [_authorize_and_settle_slot(s_k, "evolution_ask") for s_k in matched_slots]
+                if any(si.get("cleaning") for si in settled_slots):
+                    return self._finalize_v31_local_turn(
+                        db, principal, session, turn,
+                        answer="该事项已停止使用，正在清理受影响记录与旧问答，当前不可用。",
+                        structured={"ask_kind": "cleaning_blocked", "status": "cleaning"},
+                        requires_cross_meeting_assist=False,
+                    )
 
-                allowed_items = []
-                excluded_count = 0
                 pending_meetings = []
                 seen_pending = set()
-                for f in sorted(matched_facts, key=lambda x: (x.get("occurred_at") or "", x.get("known_at") or "", x["id"])):
-                    mid = f["meeting_id"]
-                    auth_st, m_obj = self._v31_meeting_auth_state(
-                        db, principal, session, turn, mid, rid, "evolution_ask",
-                    )
-                    if auth_st == "allowed":
-                        refs = bm._serialize_fact_source_refs_in(db, project, f, generation="v11")
-                        allowed_items.append((f, refs))
-                    elif auth_st == "excluded":
-                        excluded_count += 1
-                    elif auth_st == "ask_pending" and mid not in seen_pending:
-                        seen_pending.add(mid)
-                        pending_meetings.append({
-                            "meeting_id": mid,
-                            "title": (m_obj or {}).get("title") or mid,
-                            "purpose": "evolution_ask",
-                            "turn_id": turn.id,
-                        })
+                excluded_count = 0
+                has_any_allowed = False
+                has_source_invalid = False
+                for si in settled_slots:
+                    excluded_count += si.get("excluded_count", 0)
+                    if si.get("allowed_facts") or si.get("allowed_ants") or si.get("retired_ants"):
+                        has_any_allowed = True
+                    if si.get("source_invalidated"):
+                        has_source_invalid = True
+                    for pm in si.get("pending_meetings", ()):
+                        if pm["meeting_id"] not in seen_pending:
+                            seen_pending.add(pm["meeting_id"])
+                            pending_meetings.append(pm)
 
-                if pending_meetings and not allowed_items and not use_available:
+                if pending_meetings and not has_any_allowed and not use_available:
                     turn.pending_sources = {p["meeting_id"] for p in pending_meetings}
                     turn.approval_id = uuid4().hex
                     turn.expires = time.monotonic() + APPROVAL_TTL
@@ -3230,7 +3780,7 @@ class MeetingAsk:
                     }
                     return self._response(turn)
 
-                if not allowed_items and excluded_count > 0 and not matched_invalid_slots:
+                if not has_any_allowed and excluded_count > 0 and not has_source_invalid:
                     return self._finalize_v31_local_turn(
                         db, principal, session, turn,
                         answer="相关历史会议已被排除出跨会记忆，当前禁止引用其原话或推导结论。",
@@ -3238,74 +3788,238 @@ class MeetingAsk:
                         requires_cross_meeting_assist=False,
                     )
 
-                is_progress_q = bool(re.search(r"部署完成了吗|部署进展|复测通过了吗", q))
                 timeline_out = []
                 citations_out = []
                 used_fids = []
-                proposals = []
-                confirmed_list = []
+                source_mids = []
+                touched_iids = []
                 progress_list = []
-                has_source_invalid = bool(matched_invalid_slots)
+                resolved_issues_summary = []
+                slot_answer_parts = []
 
-                for f, refs in allowed_items:
-                    used_fids.append(f["id"])
-                    if not refs:
-                        has_source_invalid = True
+                for si in settled_slots:
+                    s_k = si["slot"]
+                    s_res = si["resolved"]
+                    s_status = s_res.get("status", "empty")
+                    s_act = s_res.get("active")
+                    s_invalid = si["source_invalidated"]
+                    touched_iids.append(s_k[0])
+
+                    slot_proposals = []
+                    slot_untrusted = []
+                    slot_trusted_confirmed = []
+
+                    for a, a_refs, ret_rel in si.get("retired_ants", ()):
+                        used_fids.append(a["id"])
+                        for r in a_refs:
+                            if r.get("meeting_id"):
+                                source_mids.append(r["meeting_id"])
+                        a_badge = "已作废" if ret_rel == "revoke" else "已替代"
+                        timeline_out.append({
+                            "fact_id": a["id"],
+                            "generation": "v10",
+                            "issue_id": s_k[0],
+                            "date": a.get("effective_on") or "",
+                            "modality": "confirmed",
+                            "status_badge": a_badge,
+                            "source_invalidated": False,
+                            "summary": a["text"],
+                            "quotes": a_refs,
+                        })
+                        for r in a_refs[:1]:
+                            if r.get("meeting_id"):
+                                citations_out.append({
+                                    "meeting_id": r["meeting_id"],
+                                    "title": r["meeting_title"],
+                                    "date": r["date"],
+                                    "segment_id": r["segment_id"],
+                                    "revision": r["revision"],
+                                    "text": r["quote"],
+                                })
+
+                    for a, a_refs in si.get("allowed_ants", ()):
+                        used_fids.append(a["id"])
+                        for r in a_refs:
+                            if r.get("meeting_id"):
+                                source_mids.append(r["meeting_id"])
+                        is_win_ant = (s_status == "active" and s_act and s_act.get("generation") == "v10" and s_act.get("id") == a["id"])
+                        if s_invalid:
+                            a_badge = "历史前件"
+                        elif is_win_ant:
+                            a_badge = "现行 · 我修改的" if a["curated"] else "现行有效"
+                        else:
+                            a_badge = "已替代"
+                        timeline_out.append({
+                            "fact_id": a["id"],
+                            "generation": "v10",
+                            "issue_id": s_k[0],
+                            "date": a.get("effective_on") or "",
+                            "modality": "confirmed",
+                            "status_badge": a_badge,
+                            "source_invalidated": False,
+                            "summary": a["text"],
+                            "quotes": a_refs,
+                        })
+                        for r in a_refs[:1]:
+                            if r.get("meeting_id"):
+                                citations_out.append({
+                                    "meeting_id": r["meeting_id"],
+                                    "title": r["meeting_title"],
+                                    "date": r["date"],
+                                    "segment_id": r["segment_id"],
+                                    "revision": r["revision"],
+                                    "text": r["quote"],
+                                })
+
+                    for f, refs, _ in si.get("allowed_facts", ()):
+                        used_fids.append(f["id"])
+                        if f.get("meeting_id"):
+                            source_mids.append(f["meeting_id"])
+                        if f.get("issue_id"):
+                            touched_iids.append(f["issue_id"])
+                        if not refs:
+                            timeline_out.append({
+                                "fact_id": f["id"],
+                                "issue_id": f.get("issue_id") or s_k[0],
+                                "date": bm._date_prefix(f.get("occurred_at"), ""),
+                                "modality": f.get("modality"),
+                                "status_badge": "依据失效 · 当前无法确认",
+                                "source_invalidated": True,
+                                "summary": "",
+                                "quotes": [],
+                            })
+                            continue
+                        f_mod = f.get("modality")
+                        f_marker = retired_map.get(f["id"])
+                        if f_mod == "proposed":
+                            badge = "仅提议"
+                            slot_proposals.append(f)
+                        elif f_mod == "progress":
+                            badge = "进度同步"
+                            progress_list.append(f)
+                        elif not bm._fact_has_trusted_effective_window(f):
+                            badge = "仅历史可核实"
+                            slot_untrusted.append(f)
+                        elif f.get("conditions_complete") is False or f.get("chapter_complete") is False:
+                            badge = "证据残缺 · 已挂起"
+                        elif not s_invalid and s_status == "active" and s_act and s_act.get("id") == f["id"]:
+                            badge = "现行 · 我修改的" if f.get("origin") in {"manual", "corrected"} else "现行有效"
+                            slot_trusted_confirmed.append(f)
+                        elif (
+                            not s_invalid
+                            and s_status == "active"
+                            and s_act
+                            and f_mod in {"confirmed", "qualified"}
+                            and any(ch.get("relation") == "supplement" and ch.get("target") == s_act.get("id") for ch in (f.get("changes") or ()))
+                        ):
+                            badge = "补充限定"
+                        elif (
+                            s_status == "revoked"
+                            or (f_marker and f_marker.get("relation") == "revoke")
+                            or any(ch.get("relation") == "revoke" for ch in (f.get("changes") or ()))
+                        ):
+                            badge = "已作废"
+                            slot_trusted_confirmed.append(f)
+                        elif (
+                            s_status == "suspended"
+                            or (f_marker and f_marker.get("relation") == "suspend")
+                            or any(ch.get("relation") == "suspend" for ch in (f.get("changes") or ()))
+                        ):
+                            badge = "已暂停"
+                            slot_trusted_confirmed.append(f)
+                        elif s_status == "conflict":
+                            badge = "分歧待核定"
+                            slot_trusted_confirmed.append(f)
+                        else:
+                            badge = "已替代"
+                            slot_trusted_confirmed.append(f)
+
                         timeline_out.append({
                             "fact_id": f["id"],
-                            "date": bm._date_prefix(f.get("occurred_at"), ""),
-                            "modality": f.get("modality"),
+                            "issue_id": f.get("issue_id") or s_k[0],
+                            "date": bm._date_prefix(f.get("occurred_at") or f.get("effective_from"), ""),
+                            "modality": f_mod,
+                            "time_trusted": bool(bm._fact_has_trusted_effective_window(f)),
+                            "status_badge": badge,
+                            "source_invalidated": False,
+                            "summary": bm._render_v11_card_text(f),
+                            "quotes": refs,
+                        })
+                        for r in refs[:1]:
+                            citations_out.append({
+                                "meeting_id": r["meeting_id"],
+                                "title": r["meeting_title"],
+                                "date": r["date"],
+                                "segment_id": r["segment_id"],
+                                "revision": r["revision"],
+                                "text": r["quote"],
+                            })
+
+                    if s_invalid and not any(t.get("source_invalidated") and t.get("issue_id") == s_k[0] for t in timeline_out):
+                        inv_doc = src_invalid_map.get(s_k) or {}
+                        timeline_out.append({
+                            "fact_id": inv_doc.get("invalidated_fact_id", "invalid"),
+                            "issue_id": s_k[0],
+                            "date": "",
+                            "modality": "confirmed",
                             "status_badge": "依据失效 · 当前无法确认",
                             "source_invalidated": True,
                             "summary": "",
                             "quotes": [],
                         })
-                        continue
-                    f_marker = retired_map.get(f["id"])
-                    if f.get("modality") == "proposed":
-                        badge = "仅提议"
-                        proposals.append(f)
-                    elif f.get("modality") == "progress":
-                        badge = "进度同步"
-                        progress_list.append(f)
-                    elif f_marker and f_marker.get("relation") == "revoke":
-                        badge = "已作废"
-                        confirmed_list.append(f)
-                    elif f_marker and f_marker.get("relation") == "replace":
-                        badge = "已替代"
-                        confirmed_list.append(f)
-                    else:
-                        badge = "现行 · 我修改的" if f.get("origin") in {"manual", "corrected"} else "现行有效"
-                        confirmed_list.append(f)
-                    timeline_out.append({
-                        "fact_id": f["id"],
-                        "date": bm._date_prefix(f.get("occurred_at") or f.get("effective_from"), ""),
-                        "modality": f.get("modality"),
-                        "status_badge": badge,
-                        "source_invalidated": False,
-                        "summary": bm._render_v11_card_text(f),
-                        "quotes": refs,
-                    })
-                    for r in refs[:1]:
-                        citations_out.append({
-                            "meeting_id": r["meeting_id"],
-                            "title": r["meeting_title"],
-                            "date": r["date"],
-                            "segment_id": r["segment_id"],
-                            "revision": r["revision"],
-                            "text": r["quote"],
-                        })
 
-                if has_source_invalid and not any(t.get("source_invalidated") for t in timeline_out):
-                    timeline_out.append({
-                        "fact_id": matched_invalid_slots[0][1].get("invalidated_fact_id", "invalid"),
-                        "date": "",
-                        "modality": "confirmed",
-                        "status_badge": "依据失效 · 当前无法确认",
-                        "source_invalidated": True,
-                        "summary": "",
-                        "quotes": [],
+                    resolved_issues_summary.append({
+                        "issue_id": s_k[0],
+                        "aspect_key": s_k[1],
+                        "scope": s_k[2],
+                        "status": s_status,
+                        "active_id": s_act["id"] if s_act else None,
+                        "active_generation": s_act["generation"] if s_act else None,
+                        "active_summary": s_act["text"] if s_act else None,
+                        "untrusted_history_ids": [u["id"] for u in slot_untrusted],
                     })
+
+                    if not is_progress_q:
+                        if slot_proposals:
+                            p0 = slot_proposals[-1]
+                            p_date = bm._date_prefix(p0.get("occurred_at"), "")
+                            slot_answer_parts.append(f"{p_date}曾有人提议「{p0.get('value')}」，能核对到的记录里未见该提议获批")
+                        if s_invalid:
+                            slot_answer_parts.append("后续正式定案依据失效 · 当前无法确认现行定案（不自动回退到更早旧方案）")
+                        elif s_status == "active" and s_act:
+                            c_date = s_act.get("effective_on") or ""
+                            c_text = str(s_act.get("text") or "").rstrip("。")
+                            slot_answer_parts.append(
+                                f"现行有效定案（{c_date}）：{c_text}" if c_date else f"现行有效定案：{c_text}"
+                            )
+                            if slot_untrusted:
+                                u_last = slot_untrusted[-1]
+                                slot_answer_parts.append(
+                                    f"另有原日期未确认的历史记录「{bm._render_v11_card_text(u_last).rstrip('。')}」仅归入历史可核实，未覆盖现行定案"
+                                )
+                        elif s_status == "revoked":
+                            last_c = slot_trusted_confirmed[-1] if slot_trusted_confirmed else None
+                            if last_c is not None:
+                                c_date = bm._date_prefix(last_c.get("occurred_at") or last_c.get("effective_from"), "")
+                                slot_answer_parts.append(f"{c_date}定案「{bm._render_v11_card_text(last_c).rstrip('。')}」现已标为作废，目前无现行有效方案")
+                            else:
+                                slot_answer_parts.append("该事项原定案已标为作废，目前无现行有效方案")
+                        elif s_status == "suspended":
+                            susp_f = s_res.get("suspended_fact") or (slot_trusted_confirmed[-1] if slot_trusted_confirmed else None)
+                            if susp_f is not None:
+                                c_date = bm._date_prefix(susp_f.get("occurred_at") or susp_f.get("effective_from"), "")
+                                slot_answer_parts.append(f"{c_date}定案「{bm._render_v11_card_text(susp_f).rstrip('。')}」当前处于暂停状态，暂不作为现行有效方案")
+                            else:
+                                slot_answer_parts.append("该事项当前处于暂停状态，暂无现行有效方案")
+                        elif s_status == "conflict":
+                            slot_answer_parts.append("该事项存在并发分歧记录待核定，当前不自动择一作为现行定案")
+                        elif s_status == "incomplete_evidence_suspended":
+                            slot_answer_parts.append("相关记录限定条件转写未完成，当前已挂起不作现行泛化结论")
+                        elif slot_untrusted:
+                            u_last = slot_untrusted[-1]
+                            slot_answer_parts.append(
+                                f"仅核实到原日期未确认的历史记录「{bm._render_v11_card_text(u_last).rstrip('。')}」（仅历史可核实，未确认为现行有效定案）"
+                            )
 
                 if is_progress_q:
                     if progress_list:
@@ -3318,45 +4032,45 @@ class MeetingAsk:
                     else:
                         ans = "当前已获准记录中未找到部署完成或复测通过记录。"
                 else:
-                    parts = []
-                    if proposals:
-                        p0 = proposals[-1]
-                        p_date = bm._date_prefix(p0.get("occurred_at"), "")
-                        parts.append(f"{p_date}曾有人提议「{p0.get('value')}」，能核对到的记录里未见该提议获批")
-                    if has_source_invalid:
-                        # R4-M2: Source invalidation takes strict precedence over active/superseded/revoked!
-                        parts.append("后续正式定案依据失效 · 当前无法确认现行定案（不自动回退到更早旧方案）")
-                    elif confirmed_list:
-                        latest_c = confirmed_list[-1]
-                        c_marker = retired_map.get(latest_c["id"])
-                        c_date = bm._date_prefix(latest_c.get("occurred_at") or latest_c.get("effective_from"), "")
-                        if c_marker and c_marker.get("relation") == "revoke":
-                            parts.append(f"{c_date}定案「{bm._render_v11_card_text(latest_c).rstrip('。')}」现已标为作废，目前无现行有效方案")
-                        else:
-                            parts.append(f"现行有效定案（{c_date}）：{bm._render_v11_card_text(latest_c).rstrip('。')}")
-                    ans = "；".join(parts) + "。" if parts else "当前已获准记录中未找到对应演进记录。"
+                    ans = "；".join(slot_answer_parts) + "。" if slot_answer_parts else "当前已获准记录中未找到对应演进记录。"
 
-                primary_badge = (
-                    "依据失效 · 当前无法确认"
-                    if has_source_invalid
-                    else (timeline_out[-1]["status_badge"] if timeline_out else "仅历史可核实")
-                )
+                active_summaries = [ri for ri in resolved_issues_summary if ri["status"] == "active"]
+                if has_source_invalid:
+                    primary_badge = "依据失效 · 当前无法确认"
+                elif is_progress_q and progress_list:
+                    primary_badge = "进度同步"
+                elif active_summaries:
+                    any_curated_win = any(
+                        si["resolved"].get("active", {}).get("curated")
+                        for si in settled_slots
+                        if si["resolved"].get("status") == "active" and si["resolved"].get("active")
+                    )
+                    primary_badge = "现行 · 我修改的" if any_curated_win else "现行有效"
+                elif any(ri["status"] == "revoked" for ri in resolved_issues_summary):
+                    primary_badge = "已作废"
+                elif any(ri["status"] == "suspended" for ri in resolved_issues_summary):
+                    primary_badge = "已暂停"
+                elif any(ri["status"] == "conflict" for ri in resolved_issues_summary):
+                    primary_badge = "分歧待核定"
+                elif any(ri["untrusted_history_ids"] for ri in resolved_issues_summary):
+                    primary_badge = "仅历史可核实"
+                else:
+                    primary_badge = timeline_out[-1]["status_badge"] if timeline_out else "仅历史可核实"
+
                 return self._finalize_v31_local_turn(
                     db, principal, session, turn,
                     answer=ans,
                     citations=citations_out,
                     fact_ids=used_fids,
-                    source_meeting_ids=[f["meeting_id"] for f, _ in allowed_items if f.get("meeting_id")],
-                    issue_ids=[
-                        *(f.get("issue_id") for f, _ in allowed_items if f.get("issue_id")),
-                        *(slot_k[0] for slot_k, _ in matched_invalid_slots),
-                    ],
+                    source_meeting_ids=source_mids,
+                    issue_ids=touched_iids,
                     structured={
                         "ask_kind": "evolution",
                         "purpose": "evolution_ask",
                         "status_badge": primary_badge,
                         "source_invalidated": has_source_invalid,
                         "timeline": timeline_out,
+                        "resolved_issues": resolved_issues_summary,
                         "pending_grant_meetings": pending_meetings,
                     },
                 )

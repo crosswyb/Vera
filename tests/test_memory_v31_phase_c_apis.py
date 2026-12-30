@@ -1727,6 +1727,386 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         finally:
             self.wb.capabilities.pop("defer_forget_cleanup_verification", None)
 
+    def test_carbon_audit_f5_f2_structured_ask_settlement_isolation_and_v10_protection(self):
+        """Carbon audit (#103) 4-group adversarial regressions for `_try_v31_structured_ask`:
+        1) `time_trusted=False` imported recording with later `file_mtime` NEVER preempts earlier `time_trusted=True` decision (F5);
+        2) Multi-source comparison isolates target initiative across multi-project workspaces and honors `replace` & `suspend`;
+        3) Same-initiative multi-issue evolution queries settle per `(issue_id, aspect_key, scope)` slot without `confirmed_list[-1]` mixing;
+        4) Active manual/corrected v10 cards (`wb_business_memory_entry`) participate in structured ask, stay protected, and re-verify on reload (F2).
+        """
+        import io
+
+        self._enable_cross_meeting_assist()
+        # Allow default history reading so cross-meeting ask evaluates settlement directly
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # ------------------------------------------------------------------
+        # Group 4 first (pure v10 before any v11 facts exist, then alongside older/untrusted v11!):
+        # Active manual v10 card in `wb_business_memory_entry` is NOT dropped!
+        # ------------------------------------------------------------------
+        r_v10_add = self.client.post(
+            "/live/v2/settings/business-memory/entries",
+            headers=self.owner_h,
+            json={
+                "kind": "rule",
+                "subject": "海川网关",
+                "key": "部署数量",
+                "scope": "生产环境",
+                "text": "海川网关生产环境人工核定 6 台。",
+                "aliases": ["海川"],
+            },
+        )
+        self.assertEqual(r_v10_add.status_code, 201)
+        hc_entry_id = next(e["id"] for e in r_v10_add.json["entries"] if "海川" in e["subject"])
+
+        # Pure-v10 evolution ask (zero `wb_memory_fact` rows in DB!)
+        r_hc_evo = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "海川之前是不是定过四台？"},
+        ).json
+        self.assertEqual(r_hc_evo["ask_kind"], "evolution")
+        self.assertEqual(r_hc_evo["status_badge"], "现行 · 我修改的")
+        self.assertIn("6 台", r_hc_evo["answer"])
+        hc_turn_id = r_hc_evo["turn_id"]
+
+        # Attach checklist PDF/MD for 海川 and test pure-v10 multi-source comparison + older auto v11 protection
+        m_hc_doc = self._create_ended_meeting(
+            "海川早期讨论",
+            [("s1", "海川网关早期曾按 2 台评估。")],
+            occurred_at="2026-11-05T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_hc_doc,
+            [{
+                "id": "f-hc-old-auto",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "海川",
+                "subject": "海川网关",
+                "aspect_key": "部署数量",
+                "scope": "生产环境",
+                "value": "2 台",
+                "numeric_value": 2,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-05T10:30:00+08:00",
+        )
+        r_att_hc = self.client.post(
+            f"/live/v2/meetings/{m_hc_doc}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("海川生产环境网关配置清单：4 台。".encode("utf-8")), "海川配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_hc.status_code, 201)
+
+        r_hc_ms = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "海川配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_hc_ms["ask_kind"], "multisource_comparison")
+        self.assertIsNotNone(r_hc_ms["meeting_evidence"])
+        self.assertEqual(r_hc_ms["meeting_evidence"]["generation"], "v10")
+        self.assertTrue(r_hc_ms["meeting_evidence"]["curated"])
+        self.assertIn("6 台", r_hc_ms["meeting_evidence"]["summary"])
+        self.assertNotIn("2 台", r_hc_ms["meeting_evidence"]["summary"])
+
+        # Session reload keeps valid v10-backed turn, and forgets it if the v10 card is forgotten!
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_hc = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_hc_ok = next(t for t in reloaded_hc["turns"] if t["turn_id"] == hc_turn_id)
+        self.assertEqual(t_hc_ok["status"], "local")
+        self.assertIn("6 台", t_hc_ok["answer"])
+
+        # ------------------------------------------------------------------
+        # Group 1 (F5): `time_trusted=False` imported recording with LATER `file_mtime`
+        # NEVER overrides earlier `time_trusted=True` decision in evolution or multi-source ask!
+        # ------------------------------------------------------------------
+        m_star_trusted = self._create_ended_meeting(
+            "星桥正式定案会",
+            [("s1", "星桥生产服务器正式拍板定为 3 台。")],
+            occurred_at="2026-11-20T14:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_trusted,
+            [{
+                "id": "f-star-trusted-3",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "star-server-qty",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "3 台服务器",
+                "numeric_value": 3,
+                "unit": "台",
+                "time_trusted": True,
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T14:30:00+08:00",
+        )
+        r_att_star = self.client.post(
+            f"/live/v2/meetings/{m_star_trusted}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("星桥生产服务器配置清单 PDF：2 台服务器。".encode("utf-8")), "星桥配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_star.status_code, 201)
+
+        # Later-imported historical recording with `time_trusted=False` and Dec 28 `file_mtime`!
+        m_star_untrusted = self.wb.create(
+            self.owner,
+            NewMeeting(
+                title="星桥历史补导录音",
+                occurred_at="2026-12-28T18:00:00+08:00",
+                time_source="file_mtime",
+                time_trusted=False,
+                permissions=MeetingPermissions(model=True, model_recipient=self.rid),
+            ),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_star_untrusted, Utterance(segment_id="s1", text="当时录音里提到星桥生产服务器按 8 台准备。"), interactive=True)
+        self.wb.control(self.owner, m_star_untrusted, "end")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_untrusted,
+            [{
+                "id": "f-star-untrusted-8",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "star-server-qty",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "8 台服务器",
+                "numeric_value": 8,
+                "unit": "台",
+                "time_trusted": False,
+                "time_source": "file_mtime",
+                "has_explicit_effective_window": False,
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-12-28T18:10:00+08:00",
+        )
+
+        r_f5_evo = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "星桥之前是不是定过两台？"},
+        ).json
+        self.assertEqual(r_f5_evo["ask_kind"], "evolution")
+        self.assertEqual(r_f5_evo["status_badge"], "现行有效")
+        self.assertIn("现行有效定案（2026-11-20）：星桥服务器：3 台服务器", r_f5_evo["answer"])
+        self.assertNotIn("现行有效定案（2026-12-28）", r_f5_evo["answer"])
+        untrusted_tl = next(t for t in r_f5_evo["timeline"] if t["fact_id"] == "f-star-untrusted-8")
+        self.assertEqual(untrusted_tl["status_badge"], "仅历史可核实")
+
+        r_f5_ms = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "星桥配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_f5_ms["ask_kind"], "multisource_comparison")
+        self.assertEqual(r_f5_ms["meeting_evidence"]["fact_id"], "f-star-trusted-3")
+        self.assertIn("3 台服务器", r_f5_ms["meeting_evidence"]["summary"])
+        self.assertNotIn("8 台服务器", r_f5_ms["meeting_evidence"]["summary"])
+
+        # ------------------------------------------------------------------
+        # Group 2: Multi-source dual-initiative isolation + `replace` & `suspend` respect!
+        # Seed 青杉 with a LATER Dec 29 confirmed decision ("99 台") AND give 星桥 a Nov 26 `replace` ("4 台") -> Nov 29 `suspend`!
+        # ------------------------------------------------------------------
+        m_qs_late = self._create_ended_meeting(
+            "青杉年末扩容定案",
+            [("s1", "青杉生产集群最终批准 99 台采集网关。")],
+            occurred_at="2026-12-29T15:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_late,
+            [{
+                "id": "f-qs-late-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉网关",
+                "issue_id": "qingshan-gw-qty",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台采集网关",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-12-29T15:30:00+08:00",
+        )
+
+        m_star_rep4 = self._create_ended_meeting(
+            "星桥扩容变更定案",
+            [("s1", "星桥生产服务器由 3 台正式变更为 4 台服务器。")],
+            occurred_at="2026-11-26T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_rep4,
+            [{
+                "id": "f-star-rep-4",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "star-server-qty",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "4 台服务器",
+                "numeric_value": 4,
+                "unit": "台",
+                "changes": [{"relation": "replace", "target": "f-star-trusted-3", "aspect_key": "equipment_quantity"}],
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-26T10:30:00+08:00",
+        )
+
+        # Asking about 星桥 PDF MUST compare against 星桥's replaced 4 台 (NOT 青杉's Dec 29 99 台, NOT superseded 3 台, NOT untrusted 8 台!)
+        r_ms_rep = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "星桥配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_ms_rep["ask_kind"], "multisource_comparison")
+        self.assertEqual(r_ms_rep["meeting_evidence"]["fact_id"], "f-star-rep-4")
+        self.assertIn("4 台服务器", r_ms_rep["meeting_evidence"]["summary"])
+        self.assertNotIn("99 台", r_ms_rep["answer"])
+        self.assertNotIn("青杉", r_ms_rep["answer"])
+
+        # Now suspend `f-star-rep-4` -> multi-source ask MUST respect `suspended` (no active `meeting_evidence`!)
+        m_star_susp = self._create_ended_meeting(
+            "星桥服务器暂缓会",
+            [("s1", "星桥 4 台生产服务器采购先暂停挂起。")],
+            occurred_at="2026-11-29T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_susp,
+            [{
+                "id": "f-star-susp",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "star-server-qty",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "暂停采购",
+                "changes": [{"relation": "suspend", "target": "f-star-rep-4", "aspect_key": "equipment_quantity"}],
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-29T10:30:00+08:00",
+        )
+        r_ms_susp = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "星桥配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_ms_susp["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_ms_susp["meeting_evidence"])
+        self.assertEqual(r_ms_susp["meeting_resolution_status"], "suspended")
+        self.assertIn("暂停", r_ms_susp["answer"])
+        self.assertNotIn("99 台", r_ms_susp["answer"])
+
+        # ------------------------------------------------------------------
+        # Group 3: Same-initiative multi-issue evolution slot separation!
+        # Under 梧桐, seed Issue A (`wutong-server`, 2 台 -> 4 台) AND Issue B (`wutong-bandwidth`, Dec 15 500M 专线).
+        # ------------------------------------------------------------------
+        m_wt1 = self._create_ended_meeting("梧桐一审", [("s1", "梧桐应用服务器初定 2 台。")], occurred_at="2026-11-10T10:00:00+08:00")
+        m_wt2 = self._create_ended_meeting("梧桐二审", [("s1", "梧桐应用服务器扩容定为 4 台。")], occurred_at="2026-11-18T10:00:00+08:00")
+        m_wt3 = self._create_ended_meeting("梧桐网络定案", [("s1", "梧桐专线带宽正式定为 500M。")], occurred_at="2026-12-15T10:00:00+08:00")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_wt1,
+            [{"id": "wt-srv-2", "modality": "confirmed", "kind": "decision", "initiative": "梧桐", "subject": "梧桐服务器",
+              "issue_id": "wutong-server", "aspect_key": "equipment_quantity", "scope": "production",
+              "value": "2 台", "numeric_value": 2, "unit": "台", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-10T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_wt2,
+            [{"id": "wt-srv-4", "modality": "confirmed", "kind": "decision", "initiative": "梧桐", "subject": "梧桐服务器",
+              "issue_id": "wutong-server", "aspect_key": "equipment_quantity", "scope": "production",
+              "value": "4 台", "numeric_value": 4, "unit": "台",
+              "changes": [{"relation": "replace", "target": "wt-srv-2", "aspect_key": "equipment_quantity"}],
+              "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-11-18T10:30:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner, m_wt3,
+            [{"id": "wt-bw-500", "modality": "confirmed", "kind": "decision", "initiative": "梧桐", "subject": "梧桐专线带宽",
+              "issue_id": "wutong-bandwidth", "aspect_key": "bandwidth_mbps", "scope": "production",
+              "value": "500M", "numeric_value": 500, "unit": "Mbps", "evidence_ids": [1]}],
+            recipient_id=self.rid, known_at="2026-12-15T10:30:00+08:00",
+        )
+
+        # (3a) Specific issue query ("梧桐服务器之前是不是定过两台？") -> ONLY `wutong-server` ("4 台"), zero "500M" overwrite!
+        r_wt_srv = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "梧桐服务器之前是不是定过两台？"},
+        ).json
+        self.assertEqual(r_wt_srv["ask_kind"], "evolution")
+        self.assertEqual([ri["issue_id"] for ri in r_wt_srv["resolved_issues"]], ["wutong-server"])
+        self.assertIn("4 台", r_wt_srv["answer"])
+        self.assertNotIn("500M", r_wt_srv["answer"])
+
+        # (3b) Broad initiative evolution query ("梧桐历次变更怎么演进？") -> settles BOTH issues separately, preserving BOTH 4 台 & 500M!
+        r_wt_all = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "梧桐历次变更怎么演进？"},
+        ).json
+        self.assertEqual(r_wt_all["ask_kind"], "evolution")
+        by_iid = {ri["issue_id"]: ri for ri in r_wt_all["resolved_issues"]}
+        self.assertEqual(set(by_iid.keys()), {"wutong-server", "wutong-bandwidth"})
+        self.assertEqual(by_iid["wutong-server"]["active_id"], "wt-srv-4")
+        self.assertEqual(by_iid["wutong-bandwidth"]["active_id"], "wt-bw-500")
+        self.assertIn("4 台", r_wt_all["answer"])
+        self.assertIn("500M", r_wt_all["answer"])
+
+        # Finally, forgetting the manual v10 card (`hc_entry_id`) degrades `hc_turn_id` to `forgotten` on session reload!
+        r_v10_forget = self.client.post(
+            f"/live/v2/settings/business-memory/entries/{hc_entry_id}/action",
+            headers=self.owner_h,
+            json={"action": "forget"},
+        )
+        self.assertEqual(r_v10_forget.status_code, 200)
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_hc_after = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_hc_forgotten = next(t for t in reloaded_hc_after["turns"] if t["turn_id"] == hc_turn_id)
+        self.assertEqual(t_hc_forgotten["status"], "forgotten")
+        self.assertNotIn("6 台", t_hc_forgotten["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

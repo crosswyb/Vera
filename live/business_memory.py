@@ -853,8 +853,19 @@ class BusinessMemory:
                 END""")
             # V3.1 downgrade-safe cleanup trigger: zero extra INSERT/UPDATE triggers on
             # `records` (preserving strict O(1) SQL trace bounds on hot write paths), while
-            # ensuring physical meeting/source deletion during build-93 downgrade cleans v11 rows.
-            db.execute("""CREATE TRIGGER IF NOT EXISTS wb_v31_cascade_delete
+            # ensuring physical meeting/source deletion cleans per-meeting v11 rows and
+            # ONLY true orphan non-forgotten issues (or forgotten tombstones once the
+            # entire workspace has zero surviving meetings).
+            self._ensure_v31_cascade_delete_trigger(db)
+            self._fence_legacy_auto_sources(db)
+            self._migrate_artifact_sources(db)
+            self._migrate_seg_refs(db)
+            self._sync_v31_seg_refs_on_init(db)
+            self._reconcile_v31_restrictions_on_init(db)
+            if not expected_indexes <= existing_indexes:
+                self.store._analyze_if_populated(db)
+
+    _V31_CASCADE_DELETE_TRIGGER_SQL = """CREATE TRIGGER wb_v31_cascade_delete
                 AFTER DELETE ON records WHEN OLD.kind IN ('wb_meeting', 'wb_business_memory_source') BEGIN
                   DELETE FROM records WHERE kind IN ('wb_memory_fact', 'wb_memory_lookup', 'wb_memory_fact_job')
                     AND json_extract(data,'$.meeting_id')=CASE
@@ -865,15 +876,43 @@ class BusinessMemory:
                     AND json_extract(data,'$.project_id')=CASE
                         WHEN OLD.kind='wb_meeting' THEN json_extract(OLD.data,'$.project_id')
                         ELSE substr(OLD.id, 1, instr(OLD.id, ':') - 1)
-                    END;
-                END""")
-            self._fence_legacy_auto_sources(db)
-            self._migrate_artifact_sources(db)
-            self._migrate_seg_refs(db)
-            self._sync_v31_seg_refs_on_init(db)
-            self._reconcile_v31_restrictions_on_init(db)
-            if not expected_indexes <= existing_indexes:
-                self.store._analyze_if_populated(db)
+                    END
+                    AND (
+                        (coalesce(json_extract(data,'$.forgotten'), 0)=0
+                         AND NOT EXISTS (
+                             SELECT 1 FROM records AS rf
+                             WHERE rf.kind='wb_memory_fact'
+                               AND substr(rf.id, 1, instr(rf.id, ':') - 1)=json_extract(records.data,'$.project_id')
+                               AND json_extract(rf.data,'$.issue_id')=json_extract(records.data,'$.issue_id')
+                               AND coalesce(json_extract(rf.data,'$.status'), 'active')!='forgotten'
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM records AS rf2
+                             WHERE rf2.kind='wb_memory_fact'
+                               AND instr(rf2.id, ':')=0
+                               AND json_extract(rf2.data,'$.project_id')=json_extract(records.data,'$.project_id')
+                               AND json_extract(rf2.data,'$.issue_id')=json_extract(records.data,'$.issue_id')
+                               AND coalesce(json_extract(rf2.data,'$.status'), 'active')!='forgotten'
+                         ))
+                        OR
+                        (coalesce(json_extract(data,'$.forgotten'), 0)=1
+                         AND NOT EXISTS (
+                             SELECT 1 FROM records AS rm
+                             WHERE rm.kind='wb_meeting'
+                               AND json_extract(rm.data,'$.project_id')=json_extract(records.data,'$.project_id')
+                               AND coalesce(json_extract(rm.data,'$.state'), '')!='deleted'
+                         ))
+                    );
+                END"""
+
+    @classmethod
+    def _ensure_v31_cascade_delete_trigger(cls, db):
+        row = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wb_v31_cascade_delete'",
+        ).fetchone()
+        if not row or row[0] != cls._V31_CASCADE_DELETE_TRIGGER_SQL:
+            db.execute("DROP TRIGGER IF EXISTS wb_v31_cascade_delete")
+            db.execute(cls._V31_CASCADE_DELETE_TRIGGER_SQL)
 
     _V10_REQUIRED_ENTRY_KEYS = (
         "id", "version", "kind", "subject", "key", "scope", "text", "aliases",

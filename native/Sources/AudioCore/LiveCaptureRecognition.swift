@@ -330,24 +330,49 @@ public final class LiveCaptureRecognition {
         await switchEpochToLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch, hooks: hooks)
     }
 
-    /// M33 zero-replay native resume helper: purges all pre-resume / restricted audio tail buffers
-    /// and lifts the native cloud-audio fence ONLY when `resumeCloudAudio == true`.
+    /// M33 + F4 zero-replay native resume helper: purges all pre-resume / restricted audio tail buffers FIRST,
+    /// and when `resumeCloudAudio == true` with a valid cloud `SpeechSessionConfig` & `SpeechLease`,
+    /// lifts the native cloud-audio fence and restarts live `DashScopeRecognition` from `minimumReplayFrameFloor`
+    /// onward (even from `local_asr_unavailable` paused state). Fails closed (`cloudAudioResumed: false`)
+    /// whenever `cloudConfig` or `lease` is missing/invalid.
     @discardableResult
     public static func resumeEpochFromLocalOnly(
         meetingID: String,
         captureEpoch: String,
-        resumeCloudAudio: Bool
-    ) -> (matchedCount: Int, bufferCleared: Bool) {
-        if resumeCloudAudio {
-            unmarkEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
-        }
+        resumeCloudAudio: Bool,
+        cloudConfig: SpeechSessionConfig? = nil,
+        lease: SpeechLease? = nil
+    ) -> (matchedCount: Int, bufferCleared: Bool, cloudAudioResumed: Bool) {
         let matches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
-        var allCleared = true
-        for rec in matches {
-            let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: resumeCloudAudio)
-            allCleared = allCleared && cleared
+        guard resumeCloudAudio else {
+            var allCleared = true
+            for rec in matches {
+                let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: false)
+                allCleared = allCleared && cleared
+            }
+            return (matches.count, allCleared, false)
         }
-        return (matches.count, allCleared)
+        guard let cloudConfig,
+              cloudConfig.provider != "qwen_local",
+              cloudConfig.provider != "apple_local",
+              let lease,
+              lease.isValid else {
+            var allCleared = true
+            for rec in matches {
+                let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: false)
+                allCleared = allCleared && cleared
+            }
+            return (matches.count, allCleared, false)
+        }
+        unmarkEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
+        var allCleared = true
+        var allResumed = true
+        for rec in matches {
+            let outcome = rec.resumeCloudAfterLocalOnly(cloudConfig, lease: lease)
+            allCleared = allCleared && outcome.bufferCleared
+            allResumed = allResumed && outcome.cloudResumed
+        }
+        return (matches.count, allCleared, allResumed)
     }
 
     private static func resolveStandaloneFallbackProvider(locale: String, hooks: LocalHotTakeoverHooks) async -> String {
@@ -809,6 +834,7 @@ public final class LiveCaptureRecognition {
         if liftLocalOnlyFence {
             clearTail()
             nextFrame = capturedFrames
+            generationOriginMS = nowMS
             confirmedThroughMS = max(confirmedThroughMS, nowMS)
             accountedThroughMS = max(accountedThroughMS, nowMS)
             localOnlyEnforced = false
@@ -821,6 +847,40 @@ public final class LiveCaptureRecognition {
             accountedThroughMS = max(accountedThroughMS, nowMS)
         }
         return cloudPCM == nil && minimumReplayFrameFloor == capturedFrames
+    }
+
+    /// Tear down any active local engine/lease, purge all pre-resume restricted audio frames (M33),
+    /// install a fresh cloud `SpeechLease` + `SpeechSessionConfig`, and restart `DashScopeRecognition`
+    /// (recovering cleanly even from `local_asr_unavailable` paused state).
+    @discardableResult
+    public func resumeCloudAfterLocalOnly(
+        _ fresh: SpeechSessionConfig,
+        lease newLease: SpeechLease
+    ) -> (bufferCleared: Bool, cloudResumed: Bool) {
+        guard !stopping,
+              newLease.isValid,
+              fresh.provider != "qwen_local",
+              fresh.provider != "apple_local" else {
+            let cleared = purgePreResumeBuffers(liftLocalOnlyFence: false)
+            return (cleared, false)
+        }
+        // 1. Stop any running local Qwen/Apple session and release Qwen lease before switching back to cloud.
+        invalidate()
+        // 2. Purge all pre-resume/restricted frames and advance replay floor to `capturedFrames` (0 historical leak).
+        let cleared = purgePreResumeBuffers(liftLocalOnlyFence: true)
+        // 3. Install fresh cloud configuration & lease and start live cloud recognition for post-resume frames only.
+        isQwenRequested = false
+        qwenDegraded = false
+        speech = fresh
+        lease = newLease
+        provider = fresh.provider
+        pausedCode = nil
+        retryAttempts = 0
+        if !awaitingDevice {
+            startCloud(fresh, deadline: clock.now.advanced(by: .seconds(5)))
+        }
+        let resumed = !localOnlyEnforced && pausedCode == nil && (awaitingDevice || cloud != nil)
+        return (cleared, resumed)
     }
 
     /// Synchronously stop any active or connecting cloud stream and clear all unsent cloud PCM buffers.

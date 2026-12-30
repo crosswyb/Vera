@@ -2567,6 +2567,8 @@ def register_minutes(app, wb):
         term = request.args.get("q", "").strip()
         require(1 <= len(term) <= 200, "请输入1到200字查询", 400)
         norm = lambda x: unicodedata.normalize("NFKC", x).casefold()
+        wb.store.sync_external_version()
+        ver_before = getattr(wb, "_home_version", wb.store.write_version)
         with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
             require(
@@ -2577,6 +2579,47 @@ def register_minutes(app, wb):
                 (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
                 or bool(m.get("display_shared"))
             )
+            check_current(wb.store, db)
+            cursor = request.args.get("cursor") or ""
+            speaker_state = _speaker_projection_state(wb, db)
+            probe = None if snapshot is not _DEFAULT_SNAPSHOT else _cache_probe(wb, db)
+            disk_sig = probe[-1] if probe is not None else None
+
+            def representation_is_current():
+                wb.store.sync_external_version()
+                if probe is None or getattr(wb, "_home_version", wb.store.write_version) != ver_before:
+                    return False
+                _, db_path, _, write_version, signature = probe
+                return (
+                    _cache_still_valid(wb, db, db_path, write_version, signature)
+                    and _speaker_projection_state(wb, db) == speaker_state
+                )
+
+            etag_before = (
+                '"minsrch:'
+                + stable(
+                    [
+                        wb.boot_id,
+                        ver_before,
+                        disk_sig,
+                        m["project_id"],
+                        mid,
+                        principal["id"],
+                        principal["role"],
+                        int(bool(wb.capabilities.get("minutes_v2"))),
+                        wb.capabilities.get("model_request_limit"),
+                        speaker_state,
+                        "search",
+                        norm(term),
+                        cursor,
+                        int(display_shared),
+                    ]
+                )[:32]
+                + '"'
+            )
+            matched = match_if_none_match(request.headers.get("If-None-Match"), etag_before)
+            if matched and representation_is_current():
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
                 wb,
                 db,
@@ -2589,13 +2632,23 @@ def register_minutes(app, wb):
                 obj = strip_private_continuity(obj)
                 obj["title"] = "当前会议（共享展示）"
                 obj["display_shared"] = True
+                if isinstance(obj.get("sections"), dict):
+                    obj["sections"]["personal"] = []
+                    obj["sections"]["materials"] = []
             results = []
             seen = set()
+            skip_sections = (
+                ("focus", "overview", "personal", "materials", "sources")
+                if display_shared
+                else ("focus", "overview", "personal", "sources")
+            )
             for section, rows in obj.pop("sections").items():
-                if section in ("focus", "overview", "personal", "sources"):
+                if section in skip_sections:
                     continue
                 for f in rows:
                     if f["id"] in seen:
+                        continue
+                    if display_shared and (f.get("kind") == "material" or f.get("local_material_only")):
                         continue
                     values = [
                         f["text"],
@@ -2615,10 +2668,11 @@ def register_minutes(app, wb):
                     cur_digest,
                     "search",
                     norm(term),
+                    int(display_shared),
                 ]
             )[:24]
             offset = 0
-            if cursor := request.args.get("cursor"):
+            if cursor:
                 parts = cursor.split(":")
                 require(
                     len(parts) == 2
@@ -2628,16 +2682,20 @@ def register_minutes(app, wb):
                     409,
                 )
                 offset = int(parts[1])
-            return jsonify(
+            response = jsonify(
                 **obj,
                 section="search",
-                read_only=not wb.capabilities.get("minutes_v2"),
+                read_only=not wb.capabilities.get("minutes_v2") or display_shared,
                 total=len(results),
                 items=results[offset : offset + 50],
                 next_cursor=f"{binding}:{offset + 50}"
                 if offset + 50 < len(results)
                 else None,
             )
+            if representation_is_current():
+                response.headers["ETag"] = etag_before
+            response.headers["Cache-Control"] = "no-store"
+            return response
 
     @app.get("/live/v2/meetings/<mid>/personal-brief")
     def minute_personal(mid):
