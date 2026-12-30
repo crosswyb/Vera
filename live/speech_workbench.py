@@ -1,13 +1,16 @@
-"""Meeting audio upload scope, short-lived permissions, and capture completion."""
+"""Meeting audio upload scope, short-lived permissions, local-only switch, and capture completion."""
 
+import functools
 import json
 import os
 import sqlite3
 import stat
 import threading
 import time
+from uuid import uuid4
 import weakref
 
+from live.artifact_writer import digest
 from live.recording_archive import identity, same_persisted_identity
 from live.speech_settings import (
     DASHSCOPE_VOCABULARY_PATH,
@@ -15,11 +18,18 @@ from live.speech_settings import (
     PROVIDER_KINDS,
     DashScopeVocabularySync,
 )
-from live.store import require
+from live.store import encode, require
 
 
 SPEECH_LEASE_SECONDS = 30
 CAPTURE_SAVED = {'complete', 'with_gaps', 'no_audio'}
+CLOUD_SPEECH_PROVIDERS = {'dashscope', 'deepseek'}
+LOCAL_ONLY_LABELS = {
+    'stopping_external': '正在停止外部处理',
+    'local_only': '仅本机',
+    'pending_verification': '停止状态待核实',
+    'restored_external': '已恢复外部处理',
+}
 _VOCAB_SYNC_LOCK = threading.Lock()
 
 
@@ -153,6 +163,8 @@ class SpeechWorkbench:
             if value.revoke:
                 scope = {'state': 'revoked', 'version': version}
             else:
+                require(not self._is_meeting_local_only_active(meeting),
+                        '本场已切换为仅本机模式，禁止开启云端音频上传', 409)
                 settings = self.provider_settings.current
                 require(value.revision == settings.revision, '设置已更新，请重新确认音频发送地址', 409)
                 kind = 'file' if meeting.get('input_kind') == 'audio_file' else 'live'
@@ -205,6 +217,8 @@ class SpeechWorkbench:
                     '设置已更新，请重新选择语音转写服务', 409)
         if provider in LOCAL_SPEECH_PROVIDERS:
             return {'provider': provider}
+        require(not self._is_meeting_local_only_active(meeting),
+                '本场已切换为仅本机模式，禁止开启云端语音转写服务', 409)
         require(type(revision) is int and changed <= revision <= settings.revision,
                 '设置已更新，请重新选择语音转写服务', 409)
         require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
@@ -252,6 +266,8 @@ class SpeechWorkbench:
         meeting = self._meeting(db, principal, mid, True)
         self.store._acl(db, principal, meeting['project_id'], {'agent'})
         require(meeting['state'] == 'active', '会议已结束', 409)
+        require(not self._is_meeting_local_only_active(meeting),
+                '本场已切换为仅本机模式，云端音频上传已停用', 409)
         if value.kind == 'live':
             task = meeting.get('capture_epochs', {}).get(value.task_id, {})
             require(task.get('state') == 'recording' and sorted(value.sources) == task.get('sources'),
@@ -449,3 +465,901 @@ class SpeechWorkbench:
             source['gaps'].append(gap)
         else:
             source.update(status=normalized, code=value.code, detail=value.detail)
+
+    # -------------------------------------------------------------------------
+    # V3.1 Stage B (F4 / §9.3 / M32 / M33): Mid-Meeting Local-Only Hard Fence
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _is_meeting_local_only_active(meeting) -> bool:
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get('local_only')
+        if isinstance(info, dict) and info.get('active') is True:
+            return True
+        perms = meeting.get('permissions')
+        return bool(isinstance(perms, dict) and perms.get('local_only') is True)
+
+    @staticmethod
+    def _has_unapproved_local_only_segments(meeting) -> bool:
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get('local_only')
+        if not isinstance(info, dict):
+            return False
+        if info.get('allow_post_meeting_restricted_segments') is True:
+            return False
+        return bool(info.get('restricted_segment_ids') or info.get('restricted_seq_ranges'))
+
+    @staticmethod
+    def _is_local_only_restricted_segment(meeting, segment) -> bool:
+        if not isinstance(segment, dict):
+            return False
+        if segment.get('local_only_restricted') is True:
+            if isinstance(meeting, dict) and (meeting.get('local_only') or {}).get('allow_post_meeting_restricted_segments') is True:
+                return False
+            return True
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get('local_only')
+        if not isinstance(info, dict) or info.get('allow_post_meeting_restricted_segments') is True:
+            return False
+        sid = segment.get('segment_id') or segment.get('id')
+        if sid and sid in set(info.get('restricted_segment_ids') or ()):
+            return True
+        seq = segment.get('event_seq')
+        if type(seq) is int:
+            for item in info.get('restricted_seq_ranges') or ():
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    lo, hi = item
+                    if type(lo) is int and seq >= lo and (hi is None or (type(hi) is int and seq <= hi)):
+                        return True
+        return False
+
+    @staticmethod
+    def _active_native_capture_epoch(meeting) -> str | None:
+        if not isinstance(meeting, dict):
+            return None
+        for ep_id, ep in (meeting.get('capture_epochs') or {}).items():
+            if isinstance(ep, dict) and ep.get('state') == 'recording':
+                return ep_id
+        imp = meeting.get('audio_import')
+        if isinstance(imp, dict) and imp.get('state') == 'processing' and imp.get('import_id'):
+            return imp['import_id']
+        return None
+
+    @staticmethod
+    def _public_local_only_status(meeting, role: str = 'owner') -> dict | None:
+        info = (meeting or {}).get('local_only')
+        if not isinstance(info, dict):
+            return None
+        state = info.get('state') or ('local_only' if info.get('verified') else 'stopping_external')
+        restricted_ids = info.get('restricted_segment_ids') or ()
+        public = {
+            'active': bool(info.get('active')),
+            'state': state,
+            'ui_label': LOCAL_ONLY_LABELS.get(state, '停止状态待核实'),
+            'verified': bool(info.get('verified')),
+            'authorization_generation': int(
+                info.get('authorization_generation', (meeting or {}).get('authorization_generation', 0))
+            ),
+            'expected_capture_epoch': info.get('expected_capture_epoch'),
+            'verification_reason': info.get('verification_reason'),
+            'receipt': info.get('receipt'),
+            'restricted_segment_count': len(restricted_ids),
+            'post_meeting_restricted_locked': bool(
+                (restricted_ids or info.get('restricted_seq_ranges'))
+                and not info.get('allow_post_meeting_restricted_segments')
+            ),
+            'switched_at': info.get('switched_at'),
+            'verified_at': info.get('verified_at'),
+            'restored_at': info.get('restored_at'),
+        }
+        if role != 'owner':
+            public.pop('receipt', None)
+        return public
+
+    def _fence_all_outbound_in_tx(self, db, meeting, *, actor_id: str, now: float, requested_epoch: str | None = None):
+        mid = meeting['id']
+        project_id = meeting['project_id']
+        prev_info = meeting.get('local_only') if isinstance(meeting.get('local_only'), dict) else {}
+        already_active = bool(prev_info.get('active'))
+
+        if not already_active:
+            auth_gen = int(meeting.get('authorization_generation', 0)) + 1
+            meeting['authorization_generation'] = auth_gen
+            meeting['generation'] = int(meeting.get('generation', 0)) + 1
+        else:
+            auth_gen = int(meeting.get('authorization_generation', max(1, prev_info.get('authorization_generation', 1))))
+            meeting['authorization_generation'] = auth_gen
+
+        # 1. Revoke cloud speech authorization & expire any active cloud speech leases immediately.
+        prev_speech = meeting.get('speech_authorization') or {}
+        if prev_speech.get('state') != 'revoked' or not already_active:
+            speech_ver = int(prev_speech.get('version', 0)) + 1
+            speech_scope = {
+                'state': 'revoked',
+                'version': speech_ver,
+                'reason': 'local_only',
+                'authorization_generation': auth_gen,
+                'updated_at': now,
+                'actor_id': actor_id,
+            }
+            meeting['speech_authorization'] = speech_scope
+            self._event(db, meeting, 'speech.authorization', speech_scope)
+
+        for _ep_id, ep in (meeting.get('capture_epochs') or {}).items():
+            if isinstance(ep, dict) and ep.get('provider') not in LOCAL_SPEECH_PROVIDERS:
+                ep['lease_until'] = 0
+                ep['revoked_by_local_only'] = True
+                ep['local_only_generation'] = auth_gen
+        for job_key in ('audio_import', 'audio_retranscription'):
+            job = meeting.get(job_key)
+            if isinstance(job, dict) and job.get('provider') not in LOCAL_SPEECH_PROVIDERS:
+                job['lease_until'] = 0
+                job['revoked_by_local_only'] = True
+                job['local_only_generation'] = auth_gen
+
+        # 2. Revoke external text model, search, auto_search, and auto_summary permissions.
+        previous_perms = meeting.get('permissions') or {}
+        had_model = bool(previous_perms.get('model'))
+        meeting['permissions'] = {
+            'model': False,
+            'search': False,
+            'auto_search': False,
+            'auto_summary': False,
+            'local_only': True,
+            'authorization_generation': auth_gen,
+            'updated_at': now,
+            'actor_id': actor_id,
+        }
+
+        # 3. Cancel / pause multi-page minutes drafts, summary, claim audit, detection tasks & questions.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
+            db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?", (project_id, mid))
+        if hasattr(self, '_stop_pending_summary'):
+            self._stop_pending_summary(db, meeting)
+        if hasattr(self, '_stop_pending_claim_audit'):
+            self._stop_pending_claim_audit(db, meeting)
+        if hasattr(self, '_detection_tasks'):
+            for task in self._detection_tasks(db, mid):
+                if task.get('state') in {'pending', 'running'}:
+                    task.update(state='needs_review', lease=None, updated_at=now)
+                    self.store._put(db, 'wb_detection_task', task['id'], task)
+        paused_qids = []
+        if hasattr(self, '_items'):
+            for q in self._items(db, 'wb_question', mid):
+                dirty = False
+                if q.get('public_query_origin') == 'model':
+                    q.update(public_query='', public_query_origin='')
+                    dirty = True
+                if q.get('state') in {'running', 'queued', 'backlog', 'candidate', 'waiting_dependency'}:
+                    if hasattr(self, '_apply_ephemeral_question'):
+                        self._apply_ephemeral_question(q)
+                    if hasattr(self, '_clear_ephemeral_question'):
+                        self._clear_ephemeral_question(q['id'], mid)
+                    q.update(
+                        state='paused',
+                        generation=int(q.get('generation', 0)) + 1,
+                        lease_id=None,
+                        stage='本场已切换为仅本机，外部查证已停止',
+                        updated_at=now,
+                    )
+                    paused_qids.append(q['id'])
+                    dirty = True
+                if dirty:
+                    self.store._put(db, 'wb_question', q['id'], q)
+
+        # Advance coordinator & refiner cursors past all pre-switch unread backlog so backlog is never auto-sent.
+        meeting['coordinator_cursor'] = int(meeting.get('semantic_seq', 0))
+        meeting['refiner_cursor'] = int(meeting.get('seq', 0))
+        meeting['coordinator_state'] = 'idle'
+        meeting['coordinator_error'] = None
+        meeting['coordinator_continuations'] = 0
+        meeting.pop('coordinator_retry', None)
+
+        # 4. Stop chaptered business-memory learning (v10 wb_business_memory_job & v11 wb_memory_fact_job)
+        #    and fence this meeting source against automatic post-meeting learning.
+        bm = getattr(self, 'business_memory', None)
+        if bm is not None:
+            src_key = f"{project_id}:{mid}"
+            if hasattr(bm, 'invalidate_source') and had_model:
+                bm.invalidate_source(db, meeting)
+            if hasattr(bm, '_revoke_artifact_sources'):
+                bm._revoke_artifact_sources(db, src_key)
+            if hasattr(bm, '_cancel'):
+                bm._cancel(db, project_id, mid)
+            self.store._put(db, 'wb_business_memory_source', src_key, {
+                'excluded': True,
+                'recipient_id': '',
+                'permission': None,
+                'reason': 'local_only',
+            })
+        # Also cancel any V3.1 wb_memory_fact_job rows for this meeting (direct SQL, zero coupling).
+        for row_id, raw_job in db.execute(
+            """SELECT id, data FROM records
+               WHERE kind='wb_memory_fact_job'
+                 AND json_extract(data,'$.project_id')=?
+                 AND json_extract(data,'$.meeting_id')=?""",
+            (project_id, mid),
+        ).fetchall():
+            fact_job = json.loads(raw_job)
+            if fact_job.get('status') in {'queued', 'running', 'paused'}:
+                fact_job.update(status='cancelled', lease='', dispatched=False, error='local_only')
+                self.store._put(db, 'wb_memory_fact_job', row_id, fact_job)
+
+        # 5. Cancel automatic & awaiting Feishu deliveries, revoke raw history grant, and fence Obsidian sync / retries.
+        db.execute(
+            """DELETE FROM records
+               WHERE kind='wb_history_grant'
+                 AND json_extract(data,'$.project_id')=?
+                 AND json_extract(data,'$.meeting_id')=?""",
+            (project_id, mid),
+        )
+        db.execute(
+            """UPDATE records
+               SET data=json_set(data,'$.state','cancelled','$.error',?,'$.updated_at',?)
+               WHERE kind='wb_feishu_job'
+                 AND json_extract(data,'$.project_id')=?
+                 AND json_extract(data,'$.meeting_id')=?
+                 AND json_extract(data,'$.state') IN ('queued','awaiting')""",
+            ('本场已切换为仅本机，已停止外发同步', now, project_id, mid),
+        )
+        db.execute(
+            """DELETE FROM records
+               WHERE kind IN ('wb_obsidian_preview','wb_obsidian_retry')
+                 AND json_extract(data,'$.project_id')=?
+                 AND json_extract(data,'$.meeting_id')=?""",
+            (project_id, mid),
+        )
+        affected_vault_ids = []
+        try:
+            from live.obsidian_render import opaque as obs_opaque
+            for vid, raw_grant in db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_obsidian_grant'
+                     AND json_extract(data,'$.project_id')=?""",
+                (project_id,),
+            ).fetchall():
+                grant = json.loads(raw_grant)
+                owner_id = grant.get('owner') or actor_id
+                excl_id = obs_opaque(vid, mid)
+                prev_excl = db.execute(
+                    "SELECT data FROM records WHERE kind='wb_obsidian_exclusion' AND id=?",
+                    (excl_id,),
+                ).fetchone()
+                was_excluded = bool(prev_excl and json.loads(prev_excl[0]).get('excluded'))
+                if not was_excluded:
+                    grant['epoch'] = int(grant.get('epoch', 0)) + 1
+                    self.store._put(db, 'wb_obsidian_grant', vid, grant)
+                self.store._put(db, 'wb_obsidian_exclusion', excl_id, {
+                    'owner': owner_id,
+                    'project_id': project_id,
+                    'vault_id': vid,
+                    'meeting_id': mid,
+                    'excluded': True,
+                })
+                affected_vault_ids.append(vid)
+        except ImportError:
+            pass
+
+        # 6. Maintain restricted sequence range & native stop receipt verification state.
+        active_epoch = self._active_native_capture_epoch(meeting)
+        expected_epoch = active_epoch or (requested_epoch if requested_epoch and requested_epoch != 'idle' else None)
+        ranges = [list(r) for r in (prev_info.get('restricted_seq_ranges') or ())
+                  if isinstance(r, (list, tuple)) and len(r) == 2]
+        if not ranges or ranges[-1][1] is not None:
+            ranges.append([int(meeting.get('seq', 0)) + 1, None])
+        restricted_sids = list(dict.fromkeys(prev_info.get('restricted_segment_ids') or ()))
+
+        existing_receipt = prev_info.get('receipt') if isinstance(prev_info.get('receipt'), dict) else None
+        already_verified = bool(
+            already_active
+            and prev_info.get('verified') is True
+            and existing_receipt
+            and (expected_epoch is None or existing_receipt.get('capture_epoch') == expected_epoch)
+        )
+        next_state = 'local_only' if already_verified else 'stopping_external'
+        info = {
+            'active': True,
+            'state': next_state,
+            'verified': already_verified,
+            'authorization_generation': auth_gen,
+            'expected_capture_epoch': expected_epoch,
+            'verification_reason': None if already_verified else prev_info.get('verification_reason'),
+            'receipt': existing_receipt if already_verified else None,
+            'restricted_seq_ranges': ranges,
+            'restricted_segment_ids': restricted_sids,
+            'allow_post_meeting_restricted_segments': False,
+            'switched_at': prev_info.get('switched_at') if already_active else now,
+            'verified_at': prev_info.get('verified_at') if already_verified else None,
+            'restored_at': None,
+            'actor_id': actor_id,
+        }
+        meeting['local_only'] = info
+        if not already_active:
+            self._event(db, meeting, 'meeting.local_only', {
+                'active': True,
+                'state': next_state,
+                'authorization_generation': auth_gen,
+                'expected_capture_epoch': expected_epoch,
+            })
+        self._save(db, meeting)
+        return info, paused_qids, affected_vault_ids
+
+    def _post_commit_obsidian_cache_drop(self, vault_ids):
+        obs = getattr(self, 'obsidian', None)
+        if obs is None or not vault_ids:
+            return
+        for vid in vault_ids:
+            for attr in ('indexes', 'entity_indexes', '_vera_id_cache'):
+                cache = getattr(obs, attr, None)
+                if cache is not None and hasattr(cache, 'drop'):
+                    cache.drop(vid)
+            if hasattr(obs, 'shares') and hasattr(obs.shares, 'forget'):
+                obs.shares.forget(vid)
+        for attr in ('_knowledge_active_cache', '_artifact_suppression_cache'):
+            cache = getattr(obs, attr, None)
+            if cache is not None and hasattr(cache, 'clear'):
+                cache.clear()
+
+    def switch_to_local_only(self, principal, mid: str, *, capture_epoch: str | None = None, reason: str | None = None):
+        now = time.time()
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'owner'})
+            require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除，无法切换模式', 409)
+            info, _paused, affected_vids = self._fence_all_outbound_in_tx(
+                db, meeting, actor_id=principal['id'], now=now, requested_epoch=capture_epoch,
+            )
+            if reason:
+                info['switch_reason'] = reason[:120]
+                self._save(db, meeting)
+            status = self._public_local_only_status(meeting, 'owner')
+        self._post_commit_obsidian_cache_drop(affected_vids)
+        if hasattr(self, '_notify_work'):
+            self._notify_work('learning')
+        return status
+
+    def record_local_only_receipt(self, principal, mid: str, receipt):
+        require(receipt.meeting_id == mid, '原生停发回执的会议标识不匹配', 409)
+        now = time.time()
+        affected_vids = []
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'owner', 'agent'})
+            require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除', 409)
+            info = meeting.get('local_only')
+            if not isinstance(info, dict) or not info.get('active'):
+                # Native receipt arrived ahead of the frontend HTTP /local-only request:
+                # enforce the full outbound fence atomically first so no race window exists.
+                info, _paused, affected_vids = self._fence_all_outbound_in_tx(
+                    db, meeting, actor_id=principal['id'], now=now, requested_epoch=receipt.capture_epoch,
+                )
+
+            active_epoch = self._active_native_capture_epoch(meeting)
+            expected_epoch = active_epoch or info.get('expected_capture_epoch')
+            epoch_ok = (expected_epoch is None) or (receipt.capture_epoch == expected_epoch)
+            verified = bool(epoch_ok and receipt.cloud_stopped is True and receipt.buffer_cleared is True)
+
+            receipt_record = {
+                'meeting_id': mid,
+                'capture_epoch': receipt.capture_epoch,
+                'cloud_stopped': bool(receipt.cloud_stopped),
+                'buffer_cleared': bool(receipt.buffer_cleared),
+                'fallback_provider': receipt.fallback_provider,
+                'received_at': now,
+            }
+            info['receipt'] = receipt_record
+            if verified:
+                info['state'] = 'local_only'
+                info['verified'] = True
+                info['verification_reason'] = None
+                info['verified_at'] = now
+            else:
+                info['state'] = 'pending_verification'
+                info['verified'] = False
+                info['verification_reason'] = (
+                    'capture_epoch_mismatch' if not epoch_ok
+                    else 'cloud_not_stopped' if not receipt.cloud_stopped
+                    else 'buffer_not_cleared'
+                )
+
+            # Update per-epoch / transcription metadata for clear UI & diagnostics.
+            ep_obj = (meeting.get('capture_epochs') or {}).get(receipt.capture_epoch)
+            if isinstance(ep_obj, dict):
+                ep_obj['local_only_receipt'] = receipt_record
+                if verified and receipt.fallback_provider in LOCAL_SPEECH_PROVIDERS:
+                    ep_obj['fallback_provider'] = receipt.fallback_provider
+            if verified and receipt.fallback_provider == 'local_asr_unavailable' and isinstance(ep_obj, dict):
+                tx = meeting.setdefault('transcription', {})
+                for src in ep_obj.get('sources') or ():
+                    src_state = tx.setdefault(src, {})
+                    src_state.update(
+                        capture_epoch=receipt.capture_epoch,
+                        provider='local_asr_unavailable',
+                        status='paused',
+                        code='local_asr_unavailable',
+                        detail='云转写已停，本机转写暂不可用，本机录音继续保存。',
+                        updated_at=now,
+                    )
+
+            self._event(db, meeting, 'meeting.local_only_receipt', {
+                **receipt_record,
+                'state': info['state'],
+                'verified': verified,
+                'authorization_generation': info.get('authorization_generation', meeting.get('authorization_generation', 1)),
+            })
+            self._save(db, meeting)
+            status = self._public_local_only_status(meeting, 'owner')
+        self._post_commit_obsidian_cache_drop(affected_vids)
+        return status
+
+    def mark_local_only_unverified(self, principal, mid: str, *, capture_epoch: str | None = None, reason: str = 'native_receipt_timeout'):
+        now = time.time()
+        affected_vids = []
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'owner', 'agent'})
+            require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除', 409)
+            info = meeting.get('local_only')
+            if not isinstance(info, dict) or not info.get('active'):
+                info, _paused, affected_vids = self._fence_all_outbound_in_tx(
+                    db, meeting, actor_id=principal['id'], now=now, requested_epoch=capture_epoch,
+                )
+            if not info.get('verified'):
+                info['state'] = 'pending_verification'
+                info['verified'] = False
+                info['verification_reason'] = (reason or 'native_receipt_timeout')[:120]
+                self._event(db, meeting, 'meeting.local_only_unverified', {
+                    'capture_epoch': capture_epoch or info.get('expected_capture_epoch'),
+                    'reason': info['verification_reason'],
+                    'authorization_generation': info.get('authorization_generation', meeting.get('authorization_generation', 1)),
+                })
+                self._save(db, meeting)
+            status = self._public_local_only_status(meeting, 'owner')
+        self._post_commit_obsidian_cache_drop(affected_vids)
+        return status
+
+    def local_only_status(self, principal, mid: str) -> dict:
+        with self.store.read_transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            actor = self.store._acl(db, principal, meeting['project_id'])
+            status = self._public_local_only_status(meeting, actor['role'])
+            if status is not None:
+                return status
+            return {
+                'active': False,
+                'state': 'inactive',
+                'ui_label': '常规模式',
+                'verified': False,
+                'authorization_generation': int(meeting.get('authorization_generation', 0)),
+                'expected_capture_epoch': None,
+                'verification_reason': None,
+                'receipt': None,
+                'restricted_segment_count': 0,
+                'post_meeting_restricted_locked': False,
+                'switched_at': None,
+                'verified_at': None,
+                'restored_at': None,
+            }
+
+    def authorize_local_only_post_meeting_scope(self, principal, mid: str, *, allow_restricted_segments: bool, model_recipient: str):
+        """Explicit post-meeting owner consent to process segments recorded during a local-only window (§9.3.4)."""
+        ask = getattr(self, 'meeting_ask', None)
+        lock = ask.settings.lock if ask is not None else threading.RLock()
+        with lock, self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'owner'})
+            require(meeting['state'] == 'ended', '请在会议结束后再明确选择仅本机受限片段的处理范围', 409)
+            require(not self._is_meeting_local_only_active(meeting), '请先恢复本场外部处理并核验接收方', 409)
+            recipient = ask._recipient(db, allow_write=False) if ask is not None else None
+            require(recipient and recipient.get('recipient_id') == model_recipient
+                    and (meeting.get('permissions') or {}).get('model')
+                    and (meeting.get('permissions') or {}).get('model_recipient') == model_recipient,
+                    '模型接收方未匹配或未获确认，请重新核对接收方', 409)
+            info = meeting.get('local_only')
+            require(isinstance(info, dict), '本场没有仅本机受限片段记录', 409)
+            info['allow_post_meeting_restricted_segments'] = bool(allow_restricted_segments)
+            info['post_meeting_scope_updated_at'] = time.time()
+            meeting['authorization_generation'] = int(meeting.get('authorization_generation', 0)) + 1
+            self._event(db, meeting, 'meeting.local_only_post_scope', {
+                'allow_restricted_segments': bool(allow_restricted_segments),
+                'authorization_generation': meeting['authorization_generation'],
+            })
+            self._save(db, meeting)
+            return self._public_local_only_status(meeting, 'owner')
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if getattr(cls, '_local_only_fences_installed', False):
+            return
+        cls._local_only_fences_installed = True
+
+        if 'meeting_model_allowed' in cls.__dict__:
+            orig_model_allowed = cls.__dict__['meeting_model_allowed']
+
+            @functools.wraps(orig_model_allowed)
+            def _guarded_model_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
+                if self._is_meeting_local_only_active(meeting):
+                    return False
+                if claimed is not None:
+                    if self._is_meeting_local_only_active(claimed):
+                        return False
+                    if int(meeting.get('authorization_generation', 0)) != int(claimed.get('authorization_generation', 0)):
+                        return False
+                return orig_model_allowed(self, db, meeting, claimed, _recipient_cache=_recipient_cache)
+
+            cls.meeting_model_allowed = _guarded_model_allowed
+
+        if 'meeting_search_allowed' in cls.__dict__:
+            orig_search_allowed = cls.__dict__['meeting_search_allowed']
+
+            @functools.wraps(orig_search_allowed)
+            def _guarded_search_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
+                if self._is_meeting_local_only_active(meeting):
+                    return False
+                if claimed is not None:
+                    if self._is_meeting_local_only_active(claimed):
+                        return False
+                    if int(meeting.get('authorization_generation', 0)) != int(claimed.get('authorization_generation', 0)):
+                        return False
+                return orig_search_allowed(self, db, meeting, claimed, _recipient_cache=_recipient_cache)
+
+            cls.meeting_search_allowed = _guarded_search_allowed
+
+        if 'blocked_reason' in cls.__dict__:
+            orig_blocked_reason = cls.__dict__['blocked_reason']
+
+            @functools.wraps(orig_blocked_reason)
+            def _guarded_blocked_reason(self, meeting, question=None, *, db=None, _recipient_cache=None):
+                if self._is_meeting_local_only_active(meeting):
+                    return '本场已切换为仅本机，外部模型与联网搜索已停用'
+                if question and self._has_unapproved_local_only_segments(meeting):
+                    restricted_ids = set((meeting.get('local_only') or {}).get('restricted_segment_ids') or ())
+                    if any(ref.get('segment_id') in restricted_ids for ref in (question.get('source_refs') or ())):
+                        return '该问题引用了仅本机期间的受限片段，须另行明确选择外发范围'
+                return orig_blocked_reason(self, meeting, question, db=db, _recipient_cache=_recipient_cache)
+
+            cls.blocked_reason = _guarded_blocked_reason
+
+        if 'permissions' in cls.__dict__:
+            orig_permissions = cls.__dict__['permissions']
+
+            @functools.wraps(orig_permissions)
+            def _guarded_permissions(self, principal, mid, value, *, require_recipient=False, audio_digest=None):
+                enabling_external = bool(value.model or value.search or value.auto_search or value.auto_summary)
+                with self.store.read_transaction() as rdb:
+                    current = self._meeting(rdb, principal, mid)
+                    was_local_only_active = self._is_meeting_local_only_active(current)
+                    has_local_only_record = isinstance(current.get('local_only'), dict)
+                if was_local_only_active and enabling_external:
+                    # §9.3(4): Restoring external processing after local_only requires explicit recipient verification.
+                    require(
+                        (not value.model or bool(value.model_recipient))
+                        and (not value.search or bool(value.search_recipient)),
+                        '从仅本机恢复外部处理时，必须重新核验并确认当前接收方',
+                        409,
+                    )
+                    require_recipient = True
+                updated = orig_permissions(
+                    self, principal, mid, value, require_recipient=require_recipient, audio_digest=audio_digest,
+                )
+                if not has_local_only_record:
+                    return updated
+                if was_local_only_active and enabling_external:
+                    now = time.time()
+                    with self.store.transaction() as db:
+                        m = self._meeting(db, principal, mid, True)
+                        info = m.get('local_only')
+                        if isinstance(info, dict):
+                            auth_gen = int(m.get('authorization_generation', 0)) + 1
+                            m['authorization_generation'] = auth_gen
+                            m['permissions']['authorization_generation'] = auth_gen
+                            m['permissions'].pop('local_only', None)
+                            ranges = info.get('restricted_seq_ranges') or []
+                            if ranges and ranges[-1][1] is None:
+                                ranges[-1][1] = int(m.get('seq', 0))
+                            info.update(
+                                active=False,
+                                state='restored_external',
+                                authorization_generation=auth_gen,
+                                restored_at=now,
+                            )
+                            # M33: Never auto-backfill speech or backlog from before/during local_only!
+                            m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                            m['refiner_cursor'] = int(m.get('seq', 0))
+                            m['coordinator_state'] = 'idle'
+                            m['coordinator_error'] = None
+                            m['coordinator_continuations'] = 0
+                            m.pop('coordinator_retry', None)
+                            # Keep post-meeting learning fenced until explicit scope confirmation (§9.3.4).
+                            src_key = f"{m['project_id']}:{mid}"
+                            self.store._put(db, 'wb_business_memory_source', src_key, {
+                                'excluded': False,
+                                'reopen_id': uuid4().hex,
+                                'reason': 'local_only_restricted_segments',
+                            })
+                            self._event(db, m, 'meeting.local_only_restored', {
+                                'authorization_generation': auth_gen,
+                                'restricted_segment_count': len(info.get('restricted_segment_ids') or ()),
+                            })
+                            self._save(db, m)
+                            return m
+                elif was_local_only_active and not enabling_external:
+                    with self.store.transaction() as db:
+                        m = self._meeting(db, principal, mid, True)
+                        if isinstance(m.get('local_only'), dict) and m['local_only'].get('active'):
+                            m['permissions']['local_only'] = True
+                            m['permissions']['authorization_generation'] = int(m.get('authorization_generation', 1))
+                            m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                            m['refiner_cursor'] = int(m.get('seq', 0))
+                            m['coordinator_state'] = 'idle'
+                            self._save(db, m)
+                            return m
+                return updated
+
+            cls.permissions = _guarded_permissions
+
+        if '_audio_item_in_tx' in cls.__dict__:
+            orig_audio_item = cls.__dict__['_audio_item_in_tx']
+
+            @functools.wraps(orig_audio_item)
+            def _guarded_audio_item_in_tx(self, db, principal, mid, value, *, m, pending_interims, manual=False, event_id=''):
+                if not self._is_meeting_local_only_active(m):
+                    return orig_audio_item(
+                        self, db, principal, mid, value, m=m, pending_interims=pending_interims,
+                        manual=manual, event_id=event_id,
+                    )
+                # M32 / §9.3(3): Drop late cloud ASR transcript results without writing to SQLite or triggering steps.
+                if not manual and value.type in {'transcript.final', 'transcript.interim'}:
+                    is_cloud_provider = value.provider in CLOUD_SPEECH_PROVIDERS
+                    if not is_cloud_provider and value.provider not in LOCAL_SPEECH_PROVIDERS:
+                        if value.source == 'file':
+                            is_cloud_provider = (m.get('audio_import') or {}).get('provider') in CLOUD_SPEECH_PROVIDERS
+                        else:
+                            ep = (m.get('capture_epochs') or {}).get(value.capture_epoch) or {}
+                            is_cloud_provider = ep.get('provider') in CLOUD_SPEECH_PROVIDERS
+                    if is_cloud_provider:
+                        return ({
+                            'type': value.type,
+                            'accepted': False,
+                            'dropped': 'local_only_late_cloud_result',
+                            'meeting_id': mid,
+                            'source_event_id': f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}",
+                        }, {
+                            'is_pure_interim': False,
+                            'refresh_index': False,
+                            'archive_meeting': False,
+                            'notify_work': None,
+                            'ephemeral_level': None,
+                            'meeting_dirty': False,
+                        })
+
+                event, effects = orig_audio_item(
+                    self, db, principal, mid, value, m=m, pending_interims=pending_interims,
+                    manual=manual, event_id=event_id,
+                )
+                # M33: Permanently mark segments produced/revised during local_only so they are never auto-backfilled.
+                if value.type.startswith('transcript.') and value.type != 'transcript.retracted':
+                    sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                    info = m.setdefault('local_only', {'active': True, 'state': 'stopping_external', 'verified': False})
+                    r_sids = info.setdefault('restricted_segment_ids', [])
+                    if sid not in r_sids:
+                        r_sids.append(sid)
+                    ranges = info.setdefault('restricted_seq_ranges', [])
+                    cur_seq = int(m.get('seq', 0))
+                    if not ranges or ranges[-1][1] is not None:
+                        ranges.append([cur_seq, None])
+                    if sid in pending_interims and isinstance(pending_interims[sid], dict):
+                        pending_interims[sid]['local_only_restricted'] = True
+                    seg_key = f"{mid}:{sid}"
+                    seg_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (seg_key,)).fetchone()
+                    if seg_row:
+                        seg_data = json.loads(seg_row[0])
+                        if not seg_data.get('local_only_restricted'):
+                            seg_data['local_only_restricted'] = True
+                            self.store._put(db, 'wb_segment', seg_key, seg_data)
+                    m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                    m['refiner_cursor'] = int(m.get('seq', 0))
+                    m['coordinator_state'] = 'idle'
+                    effects['meeting_dirty'] = True
+                return event, effects
+
+            cls._audio_item_in_tx = _guarded_audio_item_in_tx
+
+        if 'coordinator_work' in cls.__dict__:
+            orig_coord_work = cls.__dict__['coordinator_work']
+
+            @functools.wraps(orig_coord_work)
+            def _guarded_coordinator_work(self, principal, lane=None):
+                work = orig_coord_work(self, principal, lane=lane)
+                if not work or not self._has_unapproved_local_only_segments(work.get('meeting')):
+                    return work
+                m = work['meeting']
+                allowed_segs = [s for s in work.get('segments', ()) if not self._is_local_only_restricted_segment(m, s)]
+                cursor_seq = int(m.get('coordinator_cursor', 0))
+                has_allowed_unread = any(int(s.get('event_seq', 0)) > cursor_seq for s in allowed_segs)
+                if not has_allowed_unread:
+                    with self.store.transaction() as db:
+                        fresh = self._meeting(db, principal, m['id'], True)
+                        next_cur = max(int(fresh.get('coordinator_cursor', 0)), int(work.get('cursor', 0)))
+                        fresh['coordinator_cursor'] = next_cur
+                        fresh['coordinator_state'] = 'pending' if int(fresh.get('semantic_seq', 0)) > next_cur else 'idle'
+                        self._save(db, fresh)
+                    return None
+                return {**work, 'segments': allowed_segs}
+
+            cls.coordinator_work = _guarded_coordinator_work
+
+        if 'refiner_work' in cls.__dict__:
+            orig_refiner_work = cls.__dict__['refiner_work']
+
+            @functools.wraps(orig_refiner_work)
+            def _guarded_refiner_work(self, principal):
+                work = orig_refiner_work(self, principal)
+                if not work or not self._has_unapproved_local_only_segments(work.get('meeting')):
+                    return work
+                m = work['meeting']
+                allowed = [s for s in work.get('segments', ()) if not self._is_local_only_restricted_segment(m, s)]
+                if 'context' in work and isinstance(work['context'], list):
+                    work = {**work, 'context': [s for s in work['context'] if not self._is_local_only_restricted_segment(m, s)]}
+                if not allowed:
+                    with self.store.transaction() as db:
+                        fresh = self._meeting(db, principal, m['id'], True)
+                        fresh['refiner_cursor'] = max(int(fresh.get('refiner_cursor', 0)), int(work.get('cursor', 0)))
+                        self._save(db, fresh)
+                    return None
+                return {**work, 'segments': allowed}
+
+            cls.refiner_work = _guarded_refiner_work
+
+        if '_claim_window_segments' in cls.__dict__:
+            orig_claim_window = cls.__dict__['_claim_window_segments']
+
+            @functools.wraps(orig_claim_window)
+            def _guarded_claim_window(self, db, m, refs):
+                segs = orig_claim_window(self, db, m, refs)
+                if not self._has_unapproved_local_only_segments(m):
+                    return segs
+                return [s for s in segs if not self._is_local_only_restricted_segment(m, s)]
+
+            cls._claim_window_segments = _guarded_claim_window
+
+        if 'claim' in cls.__dict__:
+            orig_claim = cls.__dict__['claim']
+
+            @functools.wraps(orig_claim)
+            def _guarded_claim(self, principal):
+                work = orig_claim(self, principal)
+                if not work or not self._has_unapproved_local_only_segments(work.get('meeting')):
+                    return work
+                m = work['meeting']
+                q = dict(work['question'])
+                q['discussion_context'] = [
+                    ref for ref in q.get('discussion_context', ())
+                    if not self._is_local_only_restricted_segment(m, ref)
+                ]
+                q['related_context'] = [
+                    ref for ref in q.get('related_context', ())
+                    if not self._is_local_only_restricted_segment(m, ref)
+                ]
+                return {**work, 'question': q}
+
+            cls.claim = _guarded_claim
+
+        orig_retry_det = getattr(cls, 'retry_detection_task', None)
+        if callable(orig_retry_det):
+            @functools.wraps(orig_retry_det)
+            def _guarded_retry_detection_task(self, principal, mid, tid):
+                with self.store.read_transaction() as db:
+                    m = self._meeting(db, principal, mid)
+                    require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，无法发起外部补充识别', 409)
+                    if self._has_unapproved_local_only_segments(m):
+                        task = self.store._get(db, 'wb_detection_task', tid)
+                        restricted_ids = set((m.get('local_only') or {}).get('restricted_segment_ids') or ())
+                        require(
+                            not any(ref.get('segment_id') in restricted_ids for ref in (task.get('source_refs') or ())),
+                            '该识别项包含仅本机期间的受限片段，须另行明确选择外发范围',
+                            409,
+                        )
+                res = orig_retry_det(self, principal, mid, tid)
+                with self.store.transaction() as db:
+                    m = self._meeting(db, principal, mid)
+                    if self._has_unapproved_local_only_segments(m):
+                        task = self.store._get(db, 'wb_detection_task', tid)
+                        restricted_ids = set((m.get('local_only') or {}).get('restricted_segment_ids') or ())
+                        filtered = [r for r in (task.get('context_refs') or ()) if r.get('segment_id') not in restricted_ids]
+                        if len(filtered) != len(task.get('context_refs') or ()):
+                            task['context_refs'] = filtered
+                            self.store._put(db, 'wb_detection_task', tid, task)
+                return res
+
+            cls.retry_detection_task = _guarded_retry_detection_task
+
+        orig_control = cls.__dict__.get('control')
+        if callable(orig_control):
+            @functools.wraps(orig_control)
+            def _guarded_control(self, principal, mid, action):
+                res = orig_control(self, principal, mid, action)
+                if action == 'end':
+                    reprojected = None
+                    with self.store.transaction() as db:
+                        m = self._meeting(db, principal, mid, True)
+                        actor = self.store._acl(db, principal, m['project_id'], {'owner', 'member', 'agent'})
+                        if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
+                            dirty = False
+                            if (m.get('summary') or {}).get('state') in {'pending', 'running'}:
+                                self._stop_pending_summary(db, m)
+                                dirty = True
+                            if (m.get('claim_audit') or {}).get('state') in {'pending', 'running'}:
+                                self._stop_pending_claim_audit(db, m)
+                                dirty = True
+                            if hasattr(self, 'business_memory'):
+                                self.business_memory._cancel(db, m['project_id'], mid)
+                            if dirty:
+                                self._save(db, m)
+                                reprojected = self._prepare_meeting_for_snapshot(db, m, actor)
+                    if reprojected is not None and isinstance(res, dict) and 'id' in res:
+                        res = reprojected
+                return res
+
+            cls.control = _guarded_control
+
+        orig_summary_work = getattr(cls, 'summary_work', None)
+        if callable(orig_summary_work):
+            @functools.wraps(orig_summary_work)
+            def _guarded_summary_work(self, principal):
+                work = orig_summary_work(self, principal)
+                if not work:
+                    return None
+                m = work.get('meeting') or {}
+                if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
+                    with self.store.transaction() as db:
+                        fresh = self._meeting(db, principal, m['id'], True)
+                        self._stop_pending_summary(db, fresh)
+                        self._save(db, fresh)
+                    return None
+                return work
+
+            cls.summary_work = _guarded_summary_work
+
+        orig_retry_summary = getattr(cls, 'retry_summary', None)
+        if callable(orig_retry_summary):
+            @functools.wraps(orig_retry_summary)
+            def _guarded_retry_summary(self, principal, mid, *args, **kwargs):
+                with self.store.read_transaction() as db:
+                    m = self._meeting(db, principal, mid)
+                    require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，已停止向外部模型发送纪要请求', 409)
+                    require(not self._has_unapproved_local_only_segments(m),
+                            '本场包含仅本机期间的受限片段，会后外发生成纪要须另行明确选择范围', 409)
+                return orig_retry_summary(self, principal, mid, *args, **kwargs)
+
+            cls.retry_summary = _guarded_retry_summary
+
+        orig_claim_audit = cls.__dict__.get('run_claim_audit')
+        if callable(orig_claim_audit):
+            @functools.wraps(orig_claim_audit)
+            def _guarded_run_claim_audit(self, principal, mid, *args, **kwargs):
+                with self.store.read_transaction() as db:
+                    m = self._meeting(db, principal, mid)
+                    require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，无法发起外部核查', 409)
+                    require(not self._has_unapproved_local_only_segments(m),
+                            '本场包含仅本机期间的受限片段，外发核查须另行明确选择范围', 409)
+                return orig_claim_audit(self, principal, mid, *args, **kwargs)
+
+            cls.run_claim_audit = _guarded_run_claim_audit
+
+        if '_prepare_meeting_for_snapshot' in cls.__dict__:
+            orig_prepare = cls.__dict__['_prepare_meeting_for_snapshot']
+
+            @functools.wraps(orig_prepare)
+            def _guarded_prepare_snapshot(self, db, raw_meeting, actor):
+                projected = orig_prepare(self, db, raw_meeting, actor)
+                if isinstance(raw_meeting.get('local_only'), dict):
+                    projected['local_only'] = self._public_local_only_status(raw_meeting, actor['role'])
+                if 'authorization_generation' in raw_meeting:
+                    projected['authorization_generation'] = int(raw_meeting['authorization_generation'])
+                return projected
+
+            cls._prepare_meeting_for_snapshot = _guarded_prepare_snapshot

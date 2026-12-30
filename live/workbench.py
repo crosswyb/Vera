@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from datetime import datetime
 from urllib.parse import urlencode
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
@@ -70,7 +71,13 @@ from live.store import (
     uid,
 )
 from live.transcript_revision import compare_transcripts
-from live.workbench_contracts import AudioEvent, MeetingPermissions, has_consent_receipt
+from live.workbench_contracts import (
+    AudioEvent,
+    MeetingPermissions,
+    MeetingTimeUpdate,
+    has_consent_receipt,
+    resolve_meeting_time,
+)
 
 
 ACTIVE = {"queued", "running"}
@@ -1095,12 +1102,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             perm_dump = permissions.model_dump()
             if perm_dump.get("auto_summary") is None:
                 perm_dump["auto_summary"] = bool(permissions.model)
+            now = time.time()
+            time_fields = {"occurred_at", "time_source", "time_trusted", "time_precision"} & value.model_fields_set
+            time_meta = resolve_meeting_time(
+                occurred_at=value.occurred_at,
+                time_source=value.time_source,
+                time_trusted=value.time_trusted,
+                time_precision=value.time_precision,
+                input_kind=value.input_kind,
+                default_live_iso=datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+                explicit_fields=time_fields,
+            )
             m = {"id": uid("wb"), "project_id": project["id"], "title": value.title.strip(),
                  "data_scope": value.data_scope, "mode": "live", "input_kind": value.input_kind,
                  "state": "active", "research_paused": False,
-                 "created_at": time.time(), "seq": 0, "semantic_seq": 0, "coordinator_cursor": 0,
+                 "created_at": now, **time_meta,
+                 "seq": 0, "semantic_seq": 0, "coordinator_cursor": 0,
                  "coordinator_state": "idle", "capture": {"status": "disconnected"}, "generation": 1,
-                 "permissions": {**perm_dump, "updated_at": time.time(), "actor_id": principal["id"]}}
+                 "permissions": {**perm_dump, "updated_at": now, "actor_id": principal["id"]}}
             self._bind_model(db, m, permissions, require_recipient)
             self._bind_search(db, m, permissions, require_recipient)
             if value.save_as_default and ask is not None:
@@ -1158,6 +1177,49 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # Keep the directory stable: recordings and in-flight tasks own its path.
         self.publish_index(mid)
         self._notify_work("reading") if reading_invalidated else self._notify_work()
+        return self._redact_meeting_for_role(m, "owner")
+
+    def update_meeting_time(self, principal, mid, value):
+        """Revise optional original meeting time metadata without overwriting created_at (V3.1 §03.4)."""
+        try:
+            revision = value if isinstance(value, MeetingTimeUpdate) else MeetingTimeUpdate.model_validate(value)
+        except (ValidationError, ValueError):
+            raise LiveError("请填写有效的原始会议日期或时间，且未核实来源不可标记为可信", 400) from None
+        effective_source = revision.time_source
+        if effective_source is None and revision.occurred_at is not None and revision.time_trusted is not False:
+            effective_source = "user_confirmed"
+        try:
+            time_meta = resolve_meeting_time(
+                occurred_at=revision.occurred_at,
+                time_source=effective_source,
+                time_trusted=revision.time_trusted,
+                time_precision=revision.time_precision,
+                input_kind="audio_file",
+                explicit_fields=revision.model_fields_set or {"occurred_at"},
+            )
+        except ValueError:
+            raise LiveError("请填写有效的原始会议日期或时间，且未核实来源不可标记为可信", 400) from None
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(
+                m["state"] not in DELETION_FENCED_STATES | {"expired"},
+                "会议已不可用，无法修改原始会议日期",
+                409,
+            )
+            created_at = m["created_at"]
+            now = time.time()
+            m.update(**time_meta, created_at=created_at, time_updated_at=now)
+            self._event(db, m, "meeting.time_updated", dict(time_meta))
+            self._save(db, m)
+            if hasattr(self.business_memory, "on_meeting_time_updated"):
+                self.business_memory.on_meeting_time_updated(db, m, updated_at=now)
+        if ask := getattr(self, "meeting_ask", None):
+            if hasattr(ask, "refresh_artifact_turns"):
+                ask.refresh_artifact_turns(m["project_id"])
+            else:
+                ask.forget_meeting(mid)
+        self.publish_index(mid)
         return self._redact_meeting_for_role(m, "owner")
 
     def _deletion_directory(self, db, meeting):
@@ -2277,8 +2339,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if value.provider == "qwen_local":
                 from live.transcript_refiner import collect_speech_hotwords
                 speech = {**speech, "hotwords": collect_speech_hotwords(self, db, m, limit=40, max_bytes=400)}
-            m["audio_import"] = {**value.model_dump(exclude={"settings_revision"}), **speech,
-                                 "state": "processing", "processed_ms": 0, "started_at": time.time()}
+            time_fields = {"occurred_at", "time_source", "time_trusted", "time_precision"} & value.model_fields_set
+            if time_fields:
+                time_meta = resolve_meeting_time(
+                    occurred_at=value.occurred_at,
+                    time_source=value.time_source,
+                    time_trusted=value.time_trusted,
+                    time_precision=value.time_precision,
+                    input_kind="audio_file",
+                    explicit_fields=time_fields,
+                )
+                created_at = m["created_at"]
+                m.update(**time_meta, created_at=created_at)
+            m["audio_import"] = {
+                **value.model_dump(exclude={
+                    "settings_revision", "occurred_at", "time_source", "time_trusted", "time_precision",
+                }),
+                **speech,
+                "state": "processing", "processed_ms": 0, "started_at": time.time(),
+            }
             from pathlib import Path
             extension = Path(value.file_name).suffix.lower()
             require(extension in {".wav", ".m4a", ".mp3", ".aiff", ".aif", ".caf", ".flac"}, "音频格式不支持", 400)

@@ -981,10 +981,43 @@ class MeetingAsk:
         # self.sessions here (canonical lock order: self.lock -> store transaction).
         self._purge_source_turns_batch(db, mid, project, [(segment_id, revision)])
 
+    def _settled_artifact_selection(self, db, project, rid, question):
+        """Fetch and verify unified (issue, aspect, scope, effective_at) v10+v11 top-3 selection (V3.1 §07.4)."""
+        selection = self.wb.business_memory.artifact_selection(db, project, rid, question)
+        if not selection or not selection.get("cards"):
+            return None
+        settled_by_slot = {}
+        ordered_slots = []
+        for raw_card in selection["cards"]:
+            text = raw_card.get("text") or ""
+            scope = raw_card.get("scope") or ""
+            if not text or len(text) > 400 or len(scope) > 120:
+                continue
+            slot = raw_card.get("settlement_key") or f"card:{raw_card['id']}"
+            curated = bool(raw_card.get("curated"))
+            gen = raw_card.get("generation") or "v10"
+            clean_card = {
+                "id": raw_card["id"],
+                "version": raw_card["version"],
+                "text": text,
+                "scope": scope,
+                "effective_on": raw_card["effective_on"],
+            }
+            if slot not in settled_by_slot:
+                settled_by_slot[slot] = (curated, gen, clean_card)
+                ordered_slots.append(slot)
+                continue
+            prev_curated, prev_gen, _ = settled_by_slot[slot]
+            # Automatic v11 must never crush a user-curated (manual/corrected) v10 card.
+            if curated and not prev_curated and gen == "v10":
+                settled_by_slot[slot] = (curated, gen, clean_card)
+        cards = [settled_by_slot[slot][2] for slot in ordered_slots][:3]
+        return {"epoch": selection["epoch"], "cards": cards} if cards else None
+
     def _stored_artifact_selection(self, db, project, owner_id, question, rid, *, readable_titles=None):
         if not owner_id or not rid or not question:
             return None
-        selection = self.wb.business_memory.artifact_selection(db, project, rid, question)
+        selection = self._settled_artifact_selection(db, project, rid, question)
         if not selection:
             return None
         principal = {"id": owner_id, "project_id": project, "role": "owner"}
@@ -1222,6 +1255,40 @@ class MeetingAsk:
                     else:
                         session.origin = None
                         session.meeting_binding = None
+
+    def refresh_artifact_turns(self, project):
+        """Invalidate in-memory finished-artifact turns whose settled basis changed (e.g. meeting date confirmation)."""
+        with self.lock:
+            has_artifact_turns = any(
+                turn.artifact_selection is not None
+                for session in self.sessions.values()
+                for turn in session.turns.values()
+            )
+            if not has_artifact_turns:
+                return
+            stale = []
+            with self.store.read_transaction() as db:
+                readable_titles = self.evidence.readable_meeting_titles(db, project)
+                for sid, session in self.sessions.items():
+                    for turn_id, turn in session.turns.items():
+                        if turn.artifact_selection is None:
+                            continue
+                        row = db.execute(
+                            "SELECT data FROM records WHERE kind='member' AND id=?",
+                            (session.owner,),
+                        ).fetchone()
+                        owner_proj = json.loads(row[0]).get("project_id", "") if row else ""
+                        if owner_proj != project:
+                            continue
+                        current_sel = self._stored_artifact_selection(
+                            db, project, session.owner, turn.question, turn.recipient,
+                            readable_titles=readable_titles,
+                        )
+                        if current_sel != turn.artifact_selection:
+                            stale.append((sid, turn_id))
+            for sid, turn_id in stale:
+                if sid in self.sessions and turn_id in self.sessions[sid].turns:
+                    self.sessions[sid].turns[turn_id] = AskTurn("", id=turn_id, state="forgotten")
 
     def _check_session(self, session):
         require(self.sessions.get(session.id) is session, "本场问答已清空", 409, code="ask_session_closed")
@@ -1590,7 +1657,7 @@ class MeetingAsk:
         current = self._recipient(db, allow_write=False) if current_recipient is _UNSET else current_recipient
         if not current or current["recipient_id"] != rid:
             return None
-        selection = self.wb.business_memory.artifact_selection(db, principal["project_id"], rid, question)
+        selection = self._settled_artifact_selection(db, principal["project_id"], rid, question)
         if selection and not self.evidence.needs_meeting_evidence(
             db, principal, question, readable_titles=readable_titles
         ):

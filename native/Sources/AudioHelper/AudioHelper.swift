@@ -23,11 +23,16 @@ private struct Command: Decodable {
     var sampleVersion: String?
     var kind: String?
     var localProvider: String?
+    var preferredLocalProvider: String?
+    var fallbackToApple: Bool?
+    var hotwords: [String]?
     var speakerTracks: [SpeakerLiveTrackTarget]?
     var speakerPrebufferEnabled: Bool?
     var speakerSessionID: String?
     enum CodingKeys: String, CodingKey {
-        case command, source, sources, locale, seconds, outbox, speech, kind, localProvider
+        case command, source, sources, locale, seconds, outbox, speech, kind, localProvider, hotwords
+        case preferredLocalProvider = "preferred_local_provider"
+        case fallbackToApple = "fallback_to_apple"
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
         case sampleVersion = "sample_version"
         case meetingID = "meeting_id", allowDownload = "allow_download"
@@ -353,6 +358,45 @@ private final class Host {
                 }
             case "speech_revoke":
                 if command.captureEpoch == currentEpoch { lease?.revoke() }
+            case "switch_to_local_only", "switchToLocalOnly":
+                let targetMeeting = command.meetingID ?? ""
+                let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
+                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+                    // Phase 1: synchronous instant cloud cut-off before any async suspension.
+                    lease?.revoke()
+                    lease = nil
+                    _ = LiveCaptureRecognition.blockCloudImmediately(
+                        meetingID: targetMeeting,
+                        captureEpoch: requestedEpoch
+                    )
+                    let hooks = LocalHotTakeoverHooks(
+                        preferredLocalProvider: command.preferredLocalProvider,
+                        allowAppleFallback: command.fallbackToApple,
+                        hotwords: command.hotwords ?? []
+                    )
+                    let startup = startTask
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if self.core.state == "preparing" {
+                            await startup?.value
+                        }
+                        let receipt = await LiveCaptureRecognition.switchEpochToLocalOnly(
+                            meetingID: targetMeeting,
+                            captureEpoch: requestedEpoch,
+                            hooks: hooks
+                        )
+                        self.writer.write(receipt.eventDictionary())
+                    }
+                } else {
+                    let mismatch = LocalOnlySwitchReceipt(
+                        meetingID: targetMeeting,
+                        captureEpoch: requestedEpoch,
+                        cloudStopped: currentEpoch == nil,
+                        bufferCleared: currentEpoch == nil,
+                        fallbackProvider: "local_asr_unavailable"
+                    )
+                    writer.write(mismatch.eventDictionary())
+                }
             case "speaker_arm":
                 if let epoch = command.captureEpoch, epoch == currentEpoch,
                    let sid = command.speakerSessionID, !sid.isEmpty,

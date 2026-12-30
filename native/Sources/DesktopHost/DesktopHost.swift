@@ -224,6 +224,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var speechLeaseTask: Task<Void, Never>?
     private var recheckSpeechLease: (() -> Void)?
     private var fileLease: SpeechLease?
+    private var localOnlyMeetings: Set<String> = []
+    private var localOnlySwitchState: [String: Any]? { didSet { publishNativeState() } }
+    private var localOnlyReceiptWatchdog: Task<Void, Never>?
+    private var localOnlyBackendSwitchTask: Task<Bool, Never>?
+    private var localOnlyWatchdogTimeout: Duration = .seconds(3)
     private var captureInputsStopped = false
     private var activeRecordingDirectory: URL?
     private var activeRecordingFailed = false
@@ -2030,6 +2035,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 "reason": speakerQA != nil ? "qa_isolated" : (isSpeakerModelsInstalled ? "ready" : "models_not_installed"),
             ] as [String: Any],
             "speechLiveProvider": speechLiveProvider, "speechFileProvider": speechFileProvider,
+            "localOnlySwitch": localOnlySwitchState as Any? ?? NSNull(),
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),
             "speechTestError": speechTestError as Any? ?? NSNull(),
@@ -2300,6 +2306,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 // lease rather than trusting the page to grant credentials.
                 revokeSpeech()
             }
+        case "switchToLocalOnly":
+            guard let meeting = body["meetingId"] as? String, validMeetingID(meeting) else { return }
+            let requestedEpoch = body["captureEpoch"] as? String
+            let notifyBackend = (body["notifyBackend"] as? Bool) ?? true
+            switchToLocalOnly(meetingID: meeting, requestEpoch: requestedEpoch, notifyBackend: notifyBackend)
         case "setThemePreference":
             guard let preference = body["themePreference"] as? String, ["system", "light", "dark"].contains(preference) else { return }
             applyThemePreference(preference)
@@ -3577,6 +3588,358 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         fileLease?.revoke()
     }
 
+    private func resolvedLocalFallbackProvider(forFile: Bool) -> String {
+        if isQwenInstalled { return "qwen_local" }
+        if speechFallbackToApple {
+            let appleReady = forFile ? (fileModelState == "installed") : (modelState == "installed")
+            if appleReady { return "apple_local" }
+        }
+        return "local_asr_unavailable"
+    }
+
+    /// Synchronously cut off outbound native audio upload on the local host (without waiting
+    /// for backend HTTP round-trip), trigger backend local-only persistence, and transition
+    /// to `local_only` only after a verified `LocalOnlySwitchReceipt` arrives.
+    private func switchToLocalOnly(meetingID: String, requestEpoch: String? = nil, notifyBackend: Bool = true) {
+        localOnlyMeetings.insert(meetingID)
+        let ownsActiveCapture = (activeMeeting == meetingID)
+        let targetEpoch: String = {
+            if ownsActiveCapture, let ep = activeEpoch, !ep.isEmpty { return ep }
+            if let req = requestEpoch, !req.isEmpty { return req }
+            return "idle"
+        }()
+
+        localOnlyReceiptWatchdog?.cancel()
+        localOnlyReceiptWatchdog = nil
+        localOnlyBackendSwitchTask?.cancel()
+        localOnlyBackendSwitchTask = nil
+        localOnlySwitchState = [
+            "meeting_id": meetingID,
+            "capture_epoch": targetEpoch,
+            "state": "stopping_external",
+            "label": "正在停止外部处理",
+            "cloud_stopped": false,
+            "buffer_cleared": false,
+            "fallback_provider": NSNull(),
+        ]
+
+        // 1. Immediate synchronous native cloud block (zero HTTP wait).
+        var synthesizedReceipt: LocalOnlySwitchReceipt?
+        var helperUnavailableEpoch: String?
+        if ownsActiveCapture {
+            recheckSpeechLease = nil
+            speechLeaseTask?.cancel(); speechLeaseTask = nil
+            if activeInput == "live", let epoch = activeEpoch {
+                if helper?.isRunning == true, helperInput != nil {
+                    let preferred = isQwenInstalled ? "qwen_local" : (speechFallbackToApple ? "apple_local" : "none")
+                    sendHelper([
+                        "command": "switch_to_local_only",
+                        "meeting_id": meetingID,
+                        "capture_epoch": epoch,
+                        "preferred_local_provider": preferred,
+                        "fallback_to_apple": speechFallbackToApple,
+                    ])
+                    let timeout = localOnlyWatchdogTimeout
+                    localOnlyReceiptWatchdog = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: timeout) } catch { return }
+                        guard let self,
+                              let current = self.localOnlySwitchState,
+                              current["meeting_id"] as? String == meetingID,
+                              current["capture_epoch"] as? String == epoch,
+                              current["state"] as? String == "stopping_external" else { return }
+                        self.markLocalOnlyPendingVerification(
+                            meetingID: meetingID,
+                            captureEpoch: epoch,
+                            reason: "native_receipt_timeout",
+                            notifyBackend: notifyBackend
+                        )
+                    }
+                } else {
+                    // Fail-closed: helper process died or pipe closed -> cannot verify native buffer clear.
+                    helperUnavailableEpoch = epoch
+                    markLocalOnlyPendingVerification(
+                        meetingID: meetingID,
+                        captureEpoch: epoch,
+                        reason: "helper_unavailable",
+                        notifyBackend: false
+                    )
+                }
+            } else if activeInput == "audio_file", let epoch = activeEpoch {
+                fileLease?.revoke()
+                fileTask?.cancel()
+                let fallback = resolvedLocalFallbackProvider(forFile: true)
+                let transcriber = fileTranscriber
+                Task { @MainActor [weak self] in
+                    await transcriber?.cancel()
+                    guard let self else { return }
+                    self.handleLocalOnlyReceipt(
+                        LocalOnlySwitchReceipt(
+                            meetingID: meetingID,
+                            captureEpoch: epoch,
+                            cloudStopped: true,
+                            bufferCleared: true,
+                            fallbackProvider: fallback
+                        ),
+                        notifyBackend: notifyBackend
+                    )
+                }
+            } else {
+                synthesizedReceipt = LocalOnlySwitchReceipt(
+                    meetingID: meetingID,
+                    captureEpoch: targetEpoch,
+                    cloudStopped: true,
+                    bufferCleared: true,
+                    fallbackProvider: resolvedLocalFallbackProvider(forFile: false)
+                )
+            }
+        } else {
+            synthesizedReceipt = LocalOnlySwitchReceipt(
+                meetingID: meetingID,
+                captureEpoch: targetEpoch,
+                cloudStopped: true,
+                bufferCleared: true,
+                fallbackProvider: resolvedLocalFallbackProvider(forFile: false)
+            )
+        }
+
+        // 2. Concurrent backend transaction persistence + receipt/failure synchronization.
+        if notifyBackend && port > 0 && !ownerToken.isEmpty {
+            let immediateReceipt = synthesizedReceipt
+            let failedHelperEpoch = helperUnavailableEpoch
+            let switchTask = Task<Bool, Never> { @MainActor [weak self] in
+                guard let self else { return false }
+                var switchPayload: [String: Any] = [:]
+                if targetEpoch != "idle" { switchPayload["capture_epoch"] = targetEpoch }
+                do {
+                    let body = try JSONSerialization.data(withJSONObject: switchPayload)
+                    _ = try await self.request("/live/v2/meetings/\(meetingID)/local-only", body: body, owner: true)
+                } catch {
+                    self.markLocalOnlyPendingVerification(
+                        meetingID: meetingID,
+                        captureEpoch: targetEpoch,
+                        reason: "backend_switch_failed",
+                        notifyBackend: false
+                    )
+                    return false
+                }
+                if let failedHelperEpoch {
+                    let timeoutPayload: [String: Any] = [
+                        "capture_epoch": failedHelperEpoch,
+                        "reason": "helper_unavailable",
+                    ]
+                    if let timeoutBody = try? JSONSerialization.data(withJSONObject: timeoutPayload) {
+                        _ = try? await self.request(
+                            "/live/v2/meetings/\(meetingID)/local-only/verify-timeout",
+                            body: timeoutBody,
+                            owner: true
+                        )
+                    }
+                }
+                return true
+            }
+            localOnlyBackendSwitchTask = switchTask
+            if let immediateReceipt {
+                Task { @MainActor [weak self] in
+                    let ok = await switchTask.value
+                    guard let self, ok else { return }
+                    self.handleLocalOnlyReceipt(immediateReceipt, notifyBackend: true)
+                }
+            }
+        } else if let synthesizedReceipt {
+            handleLocalOnlyReceipt(synthesizedReceipt, notifyBackend: false)
+        }
+    }
+
+    private func markLocalOnlyPendingVerification(
+        meetingID: String,
+        captureEpoch: String,
+        reason: String,
+        notifyBackend: Bool
+    ) {
+        localOnlyReceiptWatchdog?.cancel()
+        localOnlyReceiptWatchdog = nil
+        var next = localOnlySwitchState ?? [:]
+        next["meeting_id"] = meetingID
+        next["capture_epoch"] = captureEpoch
+        next["state"] = "pending_verification"
+        next["label"] = "停止状态待核实"
+        next["reason"] = reason
+        localOnlySwitchState = next
+        if notifyBackend, port > 0, !ownerToken.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let payload: [String: Any] = ["capture_epoch": captureEpoch, "reason": reason]
+                if let body = try? JSONSerialization.data(withJSONObject: payload) {
+                    _ = try? await self.request(
+                        "/live/v2/meetings/\(meetingID)/local-only/verify-timeout",
+                        body: body,
+                        owner: true
+                    )
+                }
+            }
+        }
+    }
+
+    private func dispatchLocalOnlyReceiptDOMEvent(_ statePayload: [String: Any]) {
+        guard let webView, pageLoaded, isWorkbench(webView.url), !closing,
+              let data = try? JSONSerialization.data(withJSONObject: statePayload),
+              let encoded = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('zsjh-local-only-receipt',{detail:\(encoded)}));",
+            completionHandler: nil
+        )
+    }
+
+    private func handleLocalOnlyReceipt(_ receipt: LocalOnlySwitchReceipt, notifyBackend: Bool = true) {
+        if let current = localOnlySwitchState,
+           let expectedMeeting = current["meeting_id"] as? String,
+           expectedMeeting == receipt.meetingID {
+            localOnlyReceiptWatchdog?.cancel()
+            localOnlyReceiptWatchdog = nil
+        }
+        let verified = receipt.cloudStopped && receipt.bufferCleared
+        let needsBackendAck = notifyBackend && port > 0 && !agentToken.isEmpty && !speechToken.isEmpty
+
+        if !verified {
+            let unverifiedPayload: [String: Any] = [
+                "meeting_id": receipt.meetingID,
+                "capture_epoch": receipt.captureEpoch,
+                "state": "pending_verification",
+                "label": "停止状态待核实",
+                "cloud_stopped": receipt.cloudStopped,
+                "buffer_cleared": receipt.bufferCleared,
+                "fallback_provider": receipt.fallbackProvider,
+                "reason": !receipt.cloudStopped ? "cloud_not_stopped" : "buffer_not_cleared",
+            ]
+            localOnlySwitchState = unverifiedPayload
+            dispatchLocalOnlyReceiptDOMEvent(unverifiedPayload)
+            if needsBackendAck {
+                let pendingSwitch = localOnlyBackendSwitchTask
+                Task { @MainActor [weak self] in
+                    _ = await pendingSwitch?.value
+                    guard let self else { return }
+                    let bodyObj: [String: Any] = [
+                        "meeting_id": receipt.meetingID,
+                        "capture_epoch": receipt.captureEpoch,
+                        "cloud_stopped": receipt.cloudStopped,
+                        "buffer_cleared": receipt.bufferCleared,
+                        "fallback_provider": receipt.fallbackProvider,
+                    ]
+                    if let body = try? JSONSerialization.data(withJSONObject: bodyObj) {
+                        _ = try? await self.request(
+                            "/live/v2/meetings/\(receipt.meetingID)/local-only/receipt",
+                            body: body,
+                            speech: true
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        if !needsBackendAck {
+            let finalPayload: [String: Any] = [
+                "meeting_id": receipt.meetingID,
+                "capture_epoch": receipt.captureEpoch,
+                "state": "local_only",
+                "label": "仅本机",
+                "cloud_stopped": true,
+                "buffer_cleared": true,
+                "fallback_provider": receipt.fallbackProvider,
+            ]
+            localOnlySwitchState = finalPayload
+            dispatchLocalOnlyReceiptDOMEvent(finalPayload)
+            return
+        }
+
+        // V3.1 §9.3 / §10.3: Keep `stopping_external` until BOTH native receipt AND backend
+        // receipt confirmation succeed — never flash `local_only` prematurely before HTTP ACK.
+        localOnlySwitchState = [
+            "meeting_id": receipt.meetingID,
+            "capture_epoch": receipt.captureEpoch,
+            "state": "stopping_external",
+            "label": "正在停止外部处理",
+            "cloud_stopped": true,
+            "buffer_cleared": true,
+            "fallback_provider": receipt.fallbackProvider,
+        ]
+
+        let pendingSwitch = localOnlyBackendSwitchTask
+        Task { @MainActor [weak self] in
+            if let pendingSwitch {
+                let switchOK = await pendingSwitch.value
+                guard let self else { return }
+                if !switchOK {
+                    guard self.localOnlySwitchState?["meeting_id"] as? String == receipt.meetingID,
+                          self.localOnlySwitchState?["capture_epoch"] as? String == receipt.captureEpoch else { return }
+                    let failedPayload: [String: Any] = [
+                        "meeting_id": receipt.meetingID,
+                        "capture_epoch": receipt.captureEpoch,
+                        "state": "pending_verification",
+                        "label": "停止状态待核实",
+                        "cloud_stopped": true,
+                        "buffer_cleared": true,
+                        "fallback_provider": receipt.fallbackProvider,
+                        "reason": "backend_switch_failed",
+                    ]
+                    self.localOnlySwitchState = failedPayload
+                    self.dispatchLocalOnlyReceiptDOMEvent(failedPayload)
+                    return
+                }
+            }
+            guard let self else { return }
+            let bodyObj: [String: Any] = [
+                "meeting_id": receipt.meetingID,
+                "capture_epoch": receipt.captureEpoch,
+                "cloud_stopped": receipt.cloudStopped,
+                "buffer_cleared": receipt.bufferCleared,
+                "fallback_provider": receipt.fallbackProvider,
+            ]
+            do {
+                let body = try JSONSerialization.data(withJSONObject: bodyObj)
+                let resp = try await self.request(
+                    "/live/v2/meetings/\(receipt.meetingID)/local-only/receipt",
+                    body: body,
+                    speech: true
+                )
+                guard self.localOnlySwitchState?["meeting_id"] as? String == receipt.meetingID,
+                      self.localOnlySwitchState?["capture_epoch"] as? String == receipt.captureEpoch else { return }
+                let ack = (try? JSONSerialization.jsonObject(with: resp) as? [String: Any]) ?? [:]
+                let backendState = (ack["state"] as? String) ?? "pending_verification"
+                let confirmed = backendState == "local_only"
+                var settled: [String: Any] = [
+                    "meeting_id": receipt.meetingID,
+                    "capture_epoch": receipt.captureEpoch,
+                    "state": confirmed ? "local_only" : "pending_verification",
+                    "label": confirmed ? "仅本机" : "停止状态待核实",
+                    "cloud_stopped": true,
+                    "buffer_cleared": true,
+                    "fallback_provider": receipt.fallbackProvider,
+                ]
+                if !confirmed {
+                    settled["reason"] = (ack["verification_reason"] as? String) ?? "backend_unverified"
+                }
+                self.localOnlySwitchState = settled
+                self.dispatchLocalOnlyReceiptDOMEvent(settled)
+            } catch {
+                guard self.localOnlySwitchState?["meeting_id"] as? String == receipt.meetingID,
+                      self.localOnlySwitchState?["capture_epoch"] as? String == receipt.captureEpoch else { return }
+                let degraded: [String: Any] = [
+                    "meeting_id": receipt.meetingID,
+                    "capture_epoch": receipt.captureEpoch,
+                    "state": "pending_verification",
+                    "label": "停止状态待核实",
+                    "cloud_stopped": true,
+                    "buffer_cleared": true,
+                    "fallback_provider": receipt.fallbackProvider,
+                    "reason": "receipt_ack_failed",
+                ]
+                self.localOnlySwitchState = degraded
+                self.dispatchLocalOnlyReceiptDOMEvent(degraded)
+            }
+        }
+    }
+
     private func meetingSnapshot(_ id: String) async throws -> [String: Any] {
         guard validMeetingID(id) else { throw DesktopError(message: "会议标识无效。") }
         let data = try await request("/live/v2/meetings/\(id)/snapshot")
@@ -4229,6 +4592,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                     try await worker.run(url: destination, meetingID: meeting, epoch: epoch, speech: localConfig,
                                         startMS: startMS, revision: revision, initialSequence: initialSequence)
                 } else {
+                    guard !localOnlyMeetings.contains(meeting) else {
+                        throw DesktopError(message: "本场已切换为仅本机模式，禁止上传音频至云端。")
+                    }
                     let privateConfig = try await speechSession(meeting: meeting, epoch: epoch, kind: "file", sources: [.file])
                     let config = try JSONDecoder().decode(SpeechSessionConfig.self, from: JSONSerialization.data(withJSONObject: privateConfig))
                     let lease = SpeechLease(seconds: config.leaseSeconds ?? 0)
@@ -4390,6 +4756,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                         revision: speechRevision
                     ).dictionaryRepresentation()
                 } else if provider != "apple_local" {
+                    guard !localOnlyMeetings.contains(meeting) else {
+                        throw DesktopError(message: "本场已切换为仅本机模式，禁止向云端发送实时音频。")
+                    }
                     var speech = try await speechSession(meeting: meeting, epoch: epoch, kind: "live", sources: sources)
                     command["lease_expires_uptime"] = speech.removeValue(forKey: "lease_expires_uptime")
                     command["speech"] = speech
@@ -5155,6 +5524,27 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             return
         }
         if type == "speech.probe" { finishSpeechProbe(event); return }
+        if type == "speech.local_only_receipt" {
+            if let mid = event["meeting_id"] as? String,
+               let epoch = event["capture_epoch"] as? String,
+               let cloudStopped = event["cloud_stopped"] as? Bool,
+               let bufferCleared = event["buffer_cleared"] as? Bool,
+               let fallback = event["fallback_provider"] as? String {
+                let resolvedMid = mid.isEmpty ? (activeMeeting ?? "") : mid
+                if !resolvedMid.isEmpty {
+                    handleLocalOnlyReceipt(
+                        LocalOnlySwitchReceipt(
+                            meetingID: resolvedMid,
+                            captureEpoch: epoch,
+                            cloudStopped: cloudStopped,
+                            bufferCleared: bufferCleared,
+                            fallbackProvider: fallback
+                        )
+                    )
+                }
+            }
+            return
+        }
         if type == "speaker.armed" || type == "speaker.attached" {
             guard let sid = event["speaker_session_id"] as? String, sid == activeSpeakerSessionID,
                   let mid = event["meeting_id"] as? String, mid == activeMeeting,

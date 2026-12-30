@@ -149,9 +149,15 @@ final class DashScopeRecognition {
     private var started = false
     private var inputFinished = false
     private var finishSent = false
+    private var cloudBlocked = false
     private var completion: Result<Void, CloudSpeechError>?
     private var completionWaiter: CheckedContinuation<Result<Void, CloudSpeechError>, Never>?
     private(set) var retryAfterSeconds: Double?
+
+    var isCloudStopped: Bool { (cloudBlocked || completion != nil) && reader == nil && pump == nil }
+    var isBufferCleared: Bool { pending.isEmpty }
+    var pendingByteCountForTesting: Int { pending.count }
+    var isCloudBlockedForTesting: Bool { cloudBlocked }
 
     var onStarted: (() -> Void)?
     var onChange: ((TranscriptChange) -> Void)?
@@ -169,38 +175,62 @@ final class DashScopeRecognition {
     }
 
     func start(until deadline: ContinuousClock.Instant) {
-        guard reader == nil, completion == nil else { return }
+        guard !cloudBlocked, reader == nil, completion == nil else { return }
         leaseHandler = lease?.onRevoke { [weak self] in self?.fail(.authorizationEnded) }
-        guard completion == nil else { return }
+        guard !cloudBlocked, completion == nil else { return }
         setDeadline(deadline)
         reader = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.cloudBlocked else { return }
             do {
                 try self.lease?.check()
+                guard !self.cloudBlocked, self.completion == nil else { return }
                 try await self.socket.send(.string(self.command("run-task")))
-                while self.completion == nil {
+                while !self.cloudBlocked, self.completion == nil {
                     let message = try await self.socket.receive()
-                    guard self.completion == nil else { return }
+                    guard !self.cloudBlocked, self.completion == nil else { return }
                     try self.lease?.check()
                     try self.handle(message)
                 }
             } catch {
+                guard !self.cloudBlocked else { return }
                 self.fail(self.networkError(error))
             }
         }
     }
 
     func check() throws {
+        if cloudBlocked { throw CloudSpeechError.authorizationEnded }
         try completion?.get()
     }
 
     func append(_ pcm: Data) throws {
+        guard !cloudBlocked else { throw CloudSpeechError.authorizationEnded }
         try check()
         guard completion == nil, !finishSent, pcm.count.isMultiple(of: 2) else { throw CloudSpeechError.invalidAudio }
         try lease?.check()
         guard pending.count + pcm.count <= Self.sampleRate * 2 * 5 else { throw CloudSpeechError.inputOverflow }
         pending.append(pcm)
         sendPending()
+    }
+
+    /// Synchronously block any further outbound cloud packets, cancel active tasks,
+    /// close the WebSocket immediately without sending finish-task, and wipe unsent PCM bytes.
+    @discardableResult
+    func stopCloudImmediately() -> (cloudStopped: Bool, bufferCleared: Bool) {
+        cloudBlocked = true
+        if completion == nil {
+            for change in sentences.retractOpen() { onChange?(change) }
+            complete(.failure(.authorizationEnded))
+        } else {
+            timeout?.cancel(); timeout = nil
+            reader?.cancel(); reader = nil
+            pump?.cancel(); pump = nil
+            socket.close()
+            pending.removeAll(keepingCapacity: false)
+            lease?.removeHandler(leaseHandler)
+            leaseHandler = nil
+        }
+        return (cloudStopped: isCloudStopped, bufferCleared: isBufferCleared)
     }
 
     func finish(until deadline: ContinuousClock.Instant) async throws {
@@ -288,13 +318,14 @@ final class DashScopeRecognition {
     }
 
     private func sendPending() {
-        guard started, completion == nil, pump == nil else { return }
+        guard started, !cloudBlocked, completion == nil, pump == nil else { return }
         pump = Task { [weak self] in
             guard let self else { return }
             defer { self.pump = nil }
             do {
-                while self.completion == nil {
+                while !self.cloudBlocked, self.completion == nil {
                     try self.lease?.check()
+                    guard !self.cloudBlocked else { return }
                     if self.pending.count >= Self.packetBytes || (self.inputFinished && !self.pending.isEmpty) {
                         let packet = Data(self.pending.prefix(Self.packetBytes))
                         self.pending.removeFirst(packet.count)
@@ -307,6 +338,7 @@ final class DashScopeRecognition {
                     } else { return }
                 }
             } catch {
+                guard !self.cloudBlocked else { return }
                 self.fail(self.networkError(error))
             }
         }
@@ -340,12 +372,13 @@ final class DashScopeRecognition {
     private func complete(_ result: Result<Void, CloudSpeechError>) {
         guard completion == nil else { return }
         completion = result
-        timeout?.cancel()
-        reader?.cancel()
-        pump?.cancel()
+        timeout?.cancel(); timeout = nil
+        reader?.cancel(); reader = nil
+        pump?.cancel(); pump = nil
         socket.close()
-        pending.removeAll()
+        pending.removeAll(keepingCapacity: false)
         lease?.removeHandler(leaseHandler)
+        leaseHandler = nil
         completionWaiter?.resume(returning: result)
         completionWaiter = nil
     }

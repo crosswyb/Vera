@@ -1,0 +1,870 @@
+"""V3.1 Stage B (F4 / §9.3 / M32 / M33) mid-meeting local-only switch & native stop receipt tests.
+
+All fixtures are 100% synthetic. All loopback HTTP stubs use tests/loopback_http.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import requests
+
+from live.speech_settings import TEST_SAMPLE_VERSION
+from live.store import LiveError
+from live.workbench_contracts import (
+    AudioEvent,
+    AudioImport,
+    AudioImportFinish,
+    AudioImportResume,
+    NewMeeting,
+    NewQuestion,
+    SpeechAuthorization,
+    Utterance,
+)
+from live.workbench_runtime import WorkbenchRuntime
+from live_api import create_app
+from tests.loopback_http import LoopbackThreadingHTTPServer
+
+
+class _OutboundAuditHandler(BaseHTTPRequestHandler):
+    """Records every external model/search HTTP request hitting the loopback stub."""
+
+    def log_message(self, fmt, *args):  # noqa: D401
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b""
+        with self.server.audit_lock:
+            self.server.recorded_requests.append({
+                "path": self.path,
+                "body": raw.decode("utf-8", errors="replace"),
+            })
+        if "/search" in self.path:
+            payload = {"results": [{"url": "https://example.org/spec", "title": "合成规范", "content": "合成公开正文。" * 6}]}
+        else:
+            payload = {
+                "id": "chatcmpl-synthetic",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": json.dumps({"entries": [], "ok": True})},
+                }],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+            }
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+
+class LocalOnlyStopReceiptTest(unittest.TestCase):
+    speech_token = "fixture-speech-token-v31"
+    now = "2026-12-30T04:20:00Z"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+        self.stub = LoopbackThreadingHTTPServer(("127.0.0.1", 0), _OutboundAuditHandler)
+        self.stub.request_queue_size = 128
+        self.stub.audit_lock = threading.Lock()
+        self.stub.recorded_requests = []
+        self.stub_thread = threading.Thread(target=self.stub.serve_forever, daemon=True)
+        self.stub_thread.start()
+        self.addCleanup(self._stop_stub)
+
+        self.stub_base = f"http://127.0.0.1:{self.stub.server_port}"
+        self.settings_path = self.root / "providers.json"
+        verified = {
+            "text": "语音转写，完整识别",
+            "duration_ms": 1200,
+            "tested_at": 1.0,
+            "sample_version": TEST_SAMPLE_VERSION,
+        }
+        self.settings_path.write_text(json.dumps({
+            "revision": 1,
+            "model": {},
+            "search": {},
+            "speech": {
+                "live_provider": "dashscope",
+                "file_provider": "deepseek",
+                "fallback_to_apple": True,
+                "providers": {
+                    "dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "fixture-dash-key"},
+                    "deepseek": {"api_key": "fixture-ds-key"},
+                },
+                "verification": {
+                    "dashscope": {"live": verified, "file": verified},
+                    "deepseek": {"file": verified},
+                },
+            },
+        }), encoding="utf-8")
+
+        self.db_path = self.root / "state.sqlite3"
+        self.meetings_dir = self.root / "meetings"
+
+        orig_send = requests.Session.send
+        stub_base = self.stub_base
+
+        def _redirect_external_to_loopback(session, prepared, **kwargs):
+            url = prepared.url or ""
+            if url.startswith("https://api.tavily.com"):
+                prepared = prepared.copy()
+                prepared.url = f"{stub_base}/search"
+                return orig_send(session, prepared, **kwargs)
+            if url.startswith(stub_base):
+                return orig_send(session, prepared, **kwargs)
+            raise AssertionError(f"Blocked non-loopback external request in test: {url}")
+
+        send_patch = patch("requests.Session.send", _redirect_external_to_loopback)
+        send_patch.start()
+        self.addCleanup(send_patch.stop)
+
+        self.app, self.wb, self.client, self.owner, self.agent = self._boot_app(seed=True)
+        self.owner_headers = {"Authorization": f"Bearer {self.owner_token}"}
+        self.agent_headers = {"Authorization": f"Bearer {self.agent_token}"}
+        self.native_headers = {**self.agent_headers, "X-ZSJH-Speech-Token": self.speech_token}
+        draft = self.app.extensions["workbench_settings"].current.model_dump()
+        draft["model"].update(
+            enabled=True,
+            provider="openai_compatible",
+            base_url=f"{self.stub_base}/v1",
+            name="synthetic-chat-v1",
+            api_key="fixture-model-key",
+        )
+        draft["search"].update(
+            enabled=True,
+            provider="tavily",
+            base_url="https://api.tavily.com",
+            use_model_key=False,
+            api_key="fixture-search-key",
+        )
+        save_resp = self.client.put("/live/v2/settings", headers=self.owner_headers, json=draft)
+        self.assertEqual(save_resp.status_code, 200, save_resp.get_json())
+
+    def _stop_stub(self):
+        self.stub.shutdown()
+        self.stub.server_close()
+        self.stub_thread.join(timeout=2)
+
+    def _boot_app(self, *, seed: bool):
+        with patch.dict(os.environ, {}, clear=False):
+            app = create_app(self.db_path, {
+                "TESTING": True,
+                "WORKBENCH_SETTINGS_PATH": self.settings_path,
+                "WORKBENCH_ROOT": self.meetings_dir,
+                "WORKBENCH_SPEECH_TOKEN": self.speech_token,
+                "WORKBENCH_CAPABILITIES": {
+                    "audio_enabled": True,
+                    "live_asr_refinement": True,
+                    "debounce_seconds": 0,
+                    "memory_learning_quality_trial": True,
+                },
+            })
+        wb = app.extensions["workbench"]
+        store = wb.store
+        if seed:
+            members = store.seed(fixture=True)["members"]
+            self.owner_token = members[0]["token"]
+            self.agent_token = members[-1]["token"]
+        owner = store.authenticate(self.owner_token)
+        agent = store.authenticate(self.agent_token)
+        return app, wb, app.test_client(), owner, agent
+
+    def _recipients(self, client=None):
+        c = client or self.client
+        caps = c.get("/live/v2/home", headers=self.owner_headers).get_json()["capabilities"]
+        return caps["model_consent"]["recipient_id"], caps["search_consent"]["recipient_id"]
+
+    def _create_external_meeting(self, title="星桥合成评审会"):
+        model_rec, search_rec = self._recipients()
+        resp = self.client.post("/live/v2/meetings", headers=self.owner_headers, json={
+            "title": title,
+            "data_scope": "real",
+            "permissions": {
+                "model": True,
+                "model_recipient": model_rec,
+                "search": True,
+                "auto_search": True,
+                "search_recipient": search_rec,
+                "auto_summary": True,
+            },
+        })
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        return resp.get_json()["id"], model_rec, search_rec
+
+    def _start_cloud_live_capture(self, mid: str, epoch: str = "run-cloud-1"):
+        rev = self.wb.provider_settings.current.revision
+        auth = self.client.put(
+            f"/live/v2/meetings/{mid}/speech-authorization",
+            headers=self.owner_headers,
+            json={"provider": "dashscope", "kind": "live", "sources": ["system"], "revision": rev, "source_revision": 0},
+        )
+        self.assertEqual(auth.status_code, 200, auth.get_json())
+        rec = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/recordings",
+            headers=self.native_headers,
+            json={
+                "provider": "dashscope",
+                "recording_id": epoch,
+                "sources": ["system"],
+                "settings_revision": rev,
+                "source_revision": 0,
+            },
+        )
+        self.assertEqual(rec.status_code, 200, rec.get_json())
+        sess = self.client.post(
+            f"/live/v2/meetings/{mid}/speech-session",
+            headers=self.native_headers,
+            json={"kind": "live", "task_id": epoch, "sources": ["system"]},
+        )
+        self.assertEqual(sess.status_code, 200, sess.get_json())
+
+    def test_receipt_gate_state_machine_and_native_token_boundary(self):
+        mid, _, _ = self._create_external_meeting()
+        self._start_cloud_live_capture(mid, epoch="epoch-1")
+
+        # 1. Initial switch enters stopping_external ("正在停止外部处理") and bumps authorization_generation.
+        sw = self.client.post(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers, json={})
+        self.assertEqual(sw.status_code, 200, sw.get_json())
+        body = sw.get_json()
+        self.assertTrue(body["active"])
+        self.assertFalse(body["verified"])
+        self.assertEqual(body["state"], "stopping_external")
+        self.assertEqual(body["ui_label"], "正在停止外部处理")
+        self.assertEqual(body["authorization_generation"], 1)
+        self.assertEqual(body["expected_capture_epoch"], "epoch-1")
+
+        snap = self.wb.snapshot(self.owner, mid)["meeting"]
+        self.assertEqual(snap["local_only"]["state"], "stopping_external")
+        self.assertFalse(snap["permissions"]["model"])
+        self.assertFalse(snap["permissions"]["search"])
+        self.assertEqual(snap["speech_authorization"]["state"], "revoked")
+
+        # 2. Receipt endpoint requires native X-ZSJH-Speech-Token (browser/owner alone cannot forge native stop).
+        forged = self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.owner_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "epoch-1",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "qwen_local",
+            },
+        )
+        self.assertEqual(forged.status_code, 403)
+
+        # 3. Cross-meeting receipt is rejected with 409 without marking verified.
+        wrong_mid = self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": "other-meeting-id",
+                "capture_epoch": "epoch-1",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "qwen_local",
+            },
+        )
+        self.assertEqual(wrong_mid.status_code, 409)
+
+        # 4. Epoch mismatch or buffer_cleared=False transitions to pending_verification ("停止状态待核实"), NOT local_only.
+        bad_epoch = self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "stale-epoch",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "qwen_local",
+            },
+        )
+        self.assertEqual(bad_epoch.status_code, 200, bad_epoch.get_json())
+        self.assertEqual(bad_epoch.get_json()["state"], "pending_verification")
+        self.assertEqual(bad_epoch.get_json()["ui_label"], "停止状态待核实")
+        self.assertFalse(bad_epoch.get_json()["verified"])
+        self.assertEqual(bad_epoch.get_json()["verification_reason"], "capture_epoch_mismatch")
+
+        unflushed = self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "epoch-1",
+                "cloud_stopped": True,
+                "buffer_cleared": False,
+                "fallback_provider": "qwen_local",
+            },
+        )
+        self.assertEqual(unflushed.status_code, 200)
+        self.assertEqual(unflushed.get_json()["state"], "pending_verification")
+        self.assertEqual(unflushed.get_json()["verification_reason"], "buffer_not_cleared")
+
+        # 5. Verified native receipt transitions to local_only ("仅本机").
+        verified = self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "epoch-1",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "qwen_local",
+            },
+        )
+        self.assertEqual(verified.status_code, 200, verified.get_json())
+        vbody = verified.get_json()
+        self.assertEqual(vbody["state"], "local_only")
+        self.assertEqual(vbody["ui_label"], "仅本机")
+        self.assertTrue(vbody["verified"])
+        self.assertEqual(vbody["receipt"]["fallback_provider"], "qwen_local")
+
+        # Idempotent duplicate /local-only call must NOT downgrade local_only back to stopping_external.
+        dup = self.client.post(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers, json={})
+        self.assertEqual(dup.status_code, 200)
+        self.assertEqual(dup.get_json()["state"], "local_only")
+        self.assertEqual(dup.get_json()["authorization_generation"], 1)
+
+        # 6. Out-of-order race: native receipt arrives BEFORE frontend HTTP /local-only request.
+        mid2, _, _ = self._create_external_meeting("星桥乱序回执验证")
+        self._start_cloud_live_capture(mid2, epoch="epoch-race")
+        first_rec = self.client.post(
+            f"/live/v2/meetings/{mid2}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": mid2,
+                "capture_epoch": "epoch-race",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "local_asr_unavailable",
+            },
+        )
+        self.assertEqual(first_rec.status_code, 200)
+        self.assertEqual(first_rec.get_json()["state"], "local_only")
+        second_sw = self.client.post(f"/live/v2/meetings/{mid2}/local-only", headers=self.owner_headers, json={})
+        self.assertEqual(second_sw.status_code, 200)
+        self.assertEqual(second_sw.get_json()["state"], "local_only")
+        snap2 = self.wb.snapshot(self.owner, mid2)["meeting"]
+        self.assertEqual(snap2["transcription"]["system"]["code"], "local_asr_unavailable")
+
+    def test_m32_atomic_rejection_of_concurrent_outbound_handoffs_chunks_and_late_results(self):
+        mid, model_rec, _ = self._create_external_meeting("星桥并发队列阻断测试")
+        self._start_cloud_live_capture(mid, epoch="run-m32")
+
+        # Seed initial speech & claim in-flight text + search + coordinator jobs BEFORE switching to local_only.
+        self.wb.utterance(self.owner, mid, Utterance(text="请核对星桥生产服务器三台及公开验收标准。"))
+        coord_work = self.wb.coordinator_work(self.agent)
+        self.assertIsNotNone(coord_work)
+
+        q = self.wb.question(
+            self.owner,
+            mid,
+            NewQuestion(title="合成公开标准查证", public_query="ISO synthetic standard", web_search_requested=True),
+        )
+        research_work = self.wb.claim(self.agent)
+        self.assertEqual(research_work["question"]["id"], q["id"])
+        self.wb.validate_search_request(self.agent, research_work)
+
+        # Also prepare a resumable cloud file import meeting to test chunk-resume rejection.
+        file_meeting = self.wb.create(self.owner, NewMeeting(title="星桥录音导入续传测试", input_kind="audio_file"))
+        fmid = file_meeting["id"]
+        rev = self.wb.provider_settings.current.revision
+        audio_bytes = b"synthetic-archived-audio-payload"
+        adigest = hashlib.sha256(audio_bytes).hexdigest()
+        self.wb.speech_authorize(
+            self.owner, fmid,
+            SpeechAuthorization(provider="deepseek", kind="file", sources=["file"], revision=rev, audio_digest=adigest),
+        )
+        self.wb.begin_import(
+            self.agent, fmid,
+            AudioImport(
+                import_id="imp-m32", file_name="synthetic.m4a", duration_ms=120_000,
+                bytes=len(audio_bytes), provider="deepseek", settings_revision=rev, audio_digest=adigest,
+            ),
+        )
+        fcurrent = self.wb.snapshot(self.owner, fmid)["meeting"]
+        fpath = self.wb.writer_for(fcurrent).path(fcurrent["audio_import"]["original_path"])
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_bytes(audio_bytes)
+        self.wb.audio(self.agent, fmid, AudioEvent(
+            meeting_id=fmid, capture_epoch="imp-m32", stream_id="archive-imp-m32", seq=1,
+            type="audio.recording", source="file", occurred_at=self.now, state="saved",
+            audio_end_ms=120_000, frames_received=1_920_000,
+        ))
+        self.wb.audio(self.agent, fmid, AudioEvent(
+            meeting_id=fmid, capture_epoch="imp-m32", stream_id="file-imp-m32", seq=1,
+            type="import.progress", source="file", occurred_at=self.now, audio_end_ms=60_000,
+        ))
+        self.wb.finish_import(self.agent, fmid, AudioImportFinish(import_id="imp-m32", state="failed", error="模拟断流"))
+
+        # Stage queued Feishu delivery, Obsidian retry, v10 chaptered learning job, and v11 fact job in SQLite.
+        with self.wb.store.transaction() as db:
+            pid = self.owner["project_id"]
+            self.wb.store._put(db, "wb_feishu_job", "feishu-m32", {
+                "id": "feishu-m32",
+                "project_id": pid,
+                "meeting_id": mid,
+                "question_id": q["id"],
+                "state": "queued",
+                "mode": "auto",
+                "stage": "document",
+                "created_at": 1.0,
+                "updated_at": 1.0,
+            })
+            self.wb.store._put(db, "wb_obsidian_grant", "vault-m32", {
+                "id": "vault-m32",
+                "project_id": pid,
+                "owner": self.owner["id"],
+                "enabled": True,
+                "paused": False,
+                "epoch": 3,
+                "outputs": ["minutes", "transcript"],
+            })
+            self.wb.store._put(db, "wb_obsidian_retry", "obs-retry-m32", {
+                "id": "obs-retry-m32",
+                "project_id": pid,
+                "owner": self.owner["id"],
+                "meeting_id": mid,
+                "vault_id": "vault-m32",
+                "epoch": 3,
+                "kind": "minutes",
+                "item": "draft",
+                "attempts": 0,
+                "due": 0.0,
+                "state": "waiting",
+            })
+            self.wb.store._put(db, "wb_business_memory_job", f"{pid}:{mid}", {
+                "meeting_id": mid,
+                "recipient_id": model_rec,
+                "status": "running",
+                "leased_phase": "chapter_extract",
+                "chapter_index": 0,
+                "chapter_ranges": [[0, 1], [1, 2]],
+                "lease": "lease-ch0",
+                "dispatched": False,
+                "deadline": 9_999_999_999.0,
+                "created_at": 1,
+                "learning_revision": 10,
+                "review_pipeline": 10,
+            })
+            self.wb.store._put(db, "wb_memory_fact_job", f"{pid}:{mid}:v11", {
+                "id": f"{pid}:{mid}:v11",
+                "project_id": pid,
+                "meeting_id": mid,
+                "recipient_id": model_rec,
+                "status": "queued",
+                "chapter_index": 1,
+                "lease": "",
+                "dispatched": False,
+            })
+
+        with self.stub.audit_lock:
+            self.stub.recorded_requests.clear()
+
+        # Trigger local-only switch on BOTH live meeting and file-import meeting!
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers, json={}).status_code, 200)
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{fmid}/local-only", headers=self.owner_headers, json={}).status_code, 200)
+
+        # 1) Cloud speech lease renewal, new cloud session, and cloud chunk resume MUST all reject with 409.
+        renew = self.client.post(
+            f"/live/v2/meetings/{mid}/speech-session/lease",
+            headers=self.native_headers,
+            json={"kind": "live", "task_id": "run-m32", "sources": ["system"]},
+        )
+        self.assertEqual(renew.status_code, 409)
+        resume = self.client.post(
+            f"/internal/live/v2/meetings/{fmid}/audio-import/resume",
+            headers=self.native_headers,
+            json={"import_id": "imp-m32"},
+        )
+        self.assertEqual(resume.status_code, 409)
+
+        # 2) In-flight search & model dispatch checks MUST reject immediately (0 outbound loopback requests!).
+        with self.assertRaises(LiveError):
+            self.wb.validate_search_request(self.agent, research_work)
+        with self.assertRaises(LiveError):
+            self.wb.progress(self.agent, research_work, "model_dispatch_check", {})
+
+        runtime = WorkbenchRuntime.configured(self.wb)
+        self.addCleanup(runtime.close)
+        runtime._coordinate(self.agent, coord_work)
+        runtime._research(self.agent, research_work)
+        with self.assertRaises(LiveError):
+            self.wb.business_memory.check_work(
+                self.agent,
+                {
+                    "meeting_id": mid,
+                    "lease": "lease-ch0",
+                    "before": [],
+                    "segments": [],
+                    "after": [],
+                },
+                model_rec,
+                dispatch=True,
+            )
+        with self.stub.audit_lock:
+            self.assertEqual(len(self.stub.recorded_requests), 0, self.stub.recorded_requests)
+
+        # 3) Ask endpoints MUST reject external model handoff while local_only is active.
+        ask_sess = self.client.post(f"/live/v2/meetings/{mid}/ask/session", headers=self.owner_headers, json={}).get_json()
+        ask_resp = self.client.post(
+            f"/live/v2/meetings/{mid}/ask",
+            headers=self.owner_headers,
+            json={"session_id": ask_sess["session_id"], "question": "刚才说了几台？"},
+        )
+        self.assertEqual(ask_resp.status_code, 409)
+
+        # 4) Feishu job cancelled, Obsidian retry deleted & grant epoch bumped, v10 & v11 learning jobs cancelled.
+        with self.wb.store.read_transaction(fenced=True) as db:
+            pid = self.owner["project_id"]
+            feishu_job = self.wb.store._get(db, "wb_feishu_job", "feishu-m32")
+            self.assertEqual(feishu_job["state"], "cancelled")
+            obs_retry = db.execute("SELECT 1 FROM records WHERE kind='wb_obsidian_retry' AND id='obs-retry-m32'").fetchone()
+            self.assertIsNone(obs_retry)
+            obs_grant = self.wb.store._get(db, "wb_obsidian_grant", "vault-m32")
+            # Bumped once for mid (3 -> 4) and once for fmid (4 -> 5).
+            self.assertEqual(obs_grant["epoch"], 5)
+            bm_src = self.wb.store._get(db, "wb_business_memory_source", f"{pid}:{mid}")
+            self.assertTrue(bm_src["excluded"])
+            v11_job = self.wb.store._get(db, "wb_memory_fact_job", f"{pid}:{mid}:v11")
+            self.assertEqual(v11_job["status"], "cancelled")
+
+        # 5) Late cloud ASR transcript result MUST NOT be persisted to SQLite,
+        #    while hot-takeover qwen_local transcript in the same epoch IS persisted!
+        late_cloud = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-m32",
+                "source": "system",
+                "stream_id": "system-run-m32",
+                "seq": 10,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "ds-late-99",
+                "revision": 1,
+                "audio_start_ms": 1000,
+                "audio_end_ms": 2000,
+                "provider": "dashscope",
+                "text": "迟到的云端转写绝不能落库",
+            },
+        )
+        self.assertEqual(late_cloud.status_code, 200)
+        self.assertFalse(late_cloud.get_json().get("accepted", True))
+
+        hot_local = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-m32",
+                "source": "system",
+                "stream_id": "system-run-m32",
+                "seq": 11,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "asr1-qvad1",
+                "revision": 1,
+                "audio_start_ms": 1000,
+                "audio_end_ms": 2200,
+                "provider": "qwen_local",
+                "text": "本机热接管正常落库发言",
+            },
+        )
+        self.assertEqual(hot_local.status_code, 200)
+        live_texts = self.wb.transcript(self.owner, mid)["content"]
+        self.assertNotIn("迟到的云端转写绝不能落库", live_texts)
+        self.assertIn("本机热接管正常落库发言", live_texts)
+
+    def test_m33_persistence_across_restart_and_no_backfill_of_restricted_segments(self):
+        mid, model_rec, search_rec = self._create_external_meeting("星桥断网重启防回传测试")
+        self._start_cloud_live_capture(mid, epoch="run-m33")
+
+        # Pre-switch public segment S1 (consume its coordinator cursor first).
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="s1-public", text="第一阶段：公开排期暂定下周二。"))
+        pre_work = self.wb.coordinator_work(self.agent)
+        self.assertIsNotNone(pre_work)
+        with self.wb.store.transaction() as db:
+            m = self.wb._meeting(db, self.owner, mid, True)
+            m["coordinator_cursor"] = pre_work["cursor"]
+            m["coordinator_state"] = "idle"
+            self.wb._save(db, m)
+
+        # Switch to local_only and confirm native stop receipt.
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers, json={}).status_code, 200)
+        self.assertEqual(self.client.post(
+            f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-m33",
+                "cloud_stopped": True,
+                "buffer_cleared": True,
+                "fallback_provider": "qwen_local",
+            },
+        ).status_code, 200)
+
+        # Speak restricted confidential segments S2a & S2b during local_only!
+        secret_phrase = "仅本机内部底价七十二万零八百"
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-m33",
+                "source": "system",
+                "stream_id": "system-run-m33",
+                "seq": 1,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "s2-secret-audio",
+                "revision": 1,
+                "audio_start_ms": 2000,
+                "audio_end_ms": 4500,
+                "provider": "qwen_local",
+                "text": secret_phrase,
+            },
+        )
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="s2-secret-manual", text="补充机密：内部保留备用金十五万。"))
+
+        # Simulate network drop & full backend restart on the same SQLite database!
+        self.wb.store.close()
+        app2, wb2, client2, owner2, agent2 = self._boot_app(seed=False)
+        self.addCleanup(wb2.store.close)
+
+        # 1) After restart, local_only restriction remains persistently active.
+        status_after = client2.get(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers).get_json()
+        self.assertTrue(status_after["active"])
+        self.assertEqual(status_after["state"], "local_only")
+        self.assertEqual(status_after["authorization_generation"], 1)
+        self.assertEqual(status_after["restricted_segment_count"], 2)
+        self.assertIsNone(wb2.coordinator_work(agent2))
+        self.assertIsNone(wb2.refiner_work(agent2))
+
+        # 2) Restoring external permissions WITHOUT explicit recipient confirmation must fail with 409.
+        missing_rec = client2.post(
+            f"/live/v2/meetings/{mid}/permissions",
+            headers=self.owner_headers,
+            json={"model": True, "search": False},
+        )
+        self.assertEqual(missing_rec.status_code, 409)
+
+        # 3) Owner explicitly restores external processing with verified recipients.
+        model_rec2, search_rec2 = self._recipients(client=client2)
+        restored = client2.post(
+            f"/live/v2/meetings/{mid}/permissions",
+            headers=self.owner_headers,
+            json={
+                "model": True,
+                "model_recipient": model_rec2,
+                "search": True,
+                "auto_search": True,
+                "search_recipient": search_rec2,
+                "auto_summary": True,
+            },
+        )
+        self.assertEqual(restored.status_code, 200, restored.get_json())
+        st_restored = client2.get(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers).get_json()
+        self.assertFalse(st_restored["active"])
+        self.assertEqual(st_restored["state"], "restored_external")
+        self.assertEqual(st_restored["authorization_generation"], 2)
+        self.assertTrue(st_restored["post_meeting_restricted_locked"])
+
+        # Buffer / backlog check: S2a & S2b must NEVER be auto-queued when external processing resumes!
+        self.assertIsNone(wb2.coordinator_work(agent2))
+        self.assertIsNone(wb2.refiner_work(agent2))
+
+        # 4) Preceding context check ("前文"): new post-restore utterance S3 is processed,
+        #    and neither coordinator_work, refiner_work, nor question claim includes S2a / S2b!
+        wb2.utterance(owner2, mid, Utterance(segment_id="s3-post-restore", text="第三阶段：请查证公开交付验收模板。"))
+        ref_work = wb2.refiner_work(agent2)
+        if ref_work is not None:
+            self.assertNotIn("七十二万", json.dumps(ref_work, ensure_ascii=False))
+            self.assertNotIn("十五万", json.dumps(ref_work, ensure_ascii=False))
+
+        post_coord = wb2.coordinator_work(agent2)
+        self.assertIsNotNone(post_coord)
+        coord_texts = [s["text"] for s in post_coord["segments"]]
+        self.assertTrue(any("第三阶段" in t for t in coord_texts))
+        self.assertFalse(any("七十二万" in t or "十五万" in t for t in coord_texts), coord_texts)
+
+        q3 = wb2.question(
+            owner2, mid,
+            NewQuestion(
+                title="核对第三阶段交付模板",
+                public_query="delivery template spec",
+                web_search_requested=True,
+                source_refs=[{"segment_id": f"manual:{owner2['id']}:s3-post-restore", "revision": 1}],
+            ),
+        )
+        claim3 = wb2.claim(agent2)
+        self.assertEqual(claim3["question"]["id"], q3["id"])
+        claim_blob = json.dumps(claim3["question"], ensure_ascii=False)
+        self.assertNotIn("七十二万", claim_blob)
+        self.assertNotIn("十五万", claim_blob)
+
+        # Seal the capture epoch cleanly on disk before ending the meeting.
+        snap_before_end = wb2.snapshot(owner2, mid)["meeting"]
+        rec_entry = next(r for r in snap_before_end["recordings"] if r["epoch"] == "run-m33" and r["source"] == "system")
+        rec_file = wb2.writer_for(snap_before_end).path(rec_entry["path"])
+        rec_file.parent.mkdir(parents=True, exist_ok=True)
+        rec_file.write_bytes(b"synthetic-local-only-recording-frames")
+        rec_saved = client2.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-m33",
+                "source": "system",
+                "stream_id": "system-run-m33",
+                "seq": 2,
+                "occurred_at": self.now,
+                "type": "audio.recording",
+                "state": "saved",
+                "frames_received": 72_000,
+                "audio_end_ms": 4500,
+            },
+        )
+        self.assertEqual(rec_saved.status_code, 200, rec_saved.get_json())
+        fin_resp = client2.post(
+            f"/live/v2/meetings/{mid}/capture/finish",
+            headers=self.native_headers,
+            json={"capture_epoch": "run-m33", "saved": True, "no_audio": False},
+        )
+        self.assertEqual(fin_resp.status_code, 200, fin_resp.get_json())
+
+        # Retry check ("重试"): detection task targeting restricted segment S2 rejects with 409;
+        # detection task targeting S3 strips S2 from neighboring context_refs!
+        s2_sid = "run-m33:system-run-m33:s2-secret-audio"
+        s3_sid = f"manual:{owner2['id']}:s3-post-restore"
+        with wb2.store.transaction() as db:
+            wb2.store._put(db, "wb_detection_task", "det-secret", {
+                "id": "det-secret",
+                "kind": "proposal",
+                "project_id": owner2["project_id"],
+                "meeting_id": mid,
+                "state": "needs_review",
+                "attempts": 1,
+                "max_attempts": 1,
+                "issues": [],
+                "bounded_context": True,
+                "proposal": {"kind": "new_question", "title": "合成受限识别"},
+                "source_refs": [{"segment_id": s2_sid, "revision": 1}],
+                "context_refs": [],
+            })
+            wb2.store._put(db, "wb_detection_task", "det-public", {
+                "id": "det-public",
+                "kind": "proposal",
+                "project_id": owner2["project_id"],
+                "meeting_id": mid,
+                "state": "needs_review",
+                "attempts": 1,
+                "max_attempts": 1,
+                "issues": [],
+                "bounded_context": True,
+                "proposal": {"kind": "new_question", "title": "合成公开识别"},
+                "source_refs": [{"segment_id": s3_sid, "revision": 1}],
+                "context_refs": [],
+            })
+        self.assertEqual(
+            client2.post(f"/live/v2/meetings/{mid}/detection-tasks/det-secret/retry", headers=self.owner_headers, json={}).status_code,
+            409,
+        )
+        det_ok = client2.post(f"/live/v2/meetings/{mid}/detection-tasks/det-public/retry", headers=self.owner_headers, json={})
+        self.assertEqual(det_ok.status_code, 200, det_ok.get_json())
+        with wb2.store.read_transaction() as db:
+            saved_det = wb2.store._get(db, "wb_detection_task", "det-public")
+            ctx_sids = {r["segment_id"] for r in saved_det.get("context_refs", ())}
+            self.assertNotIn(s2_sid, ctx_sids)
+            self.assertNotIn(f"manual:{owner2['id']}:s2-secret-manual", ctx_sids)
+
+        # 5) Post-meeting tasks ("会后任务"): ending the meeting must NOT auto-upload restricted segments
+        #    via summary_work, retry_summary, claim_audit, ask, or automatic business_memory learning!
+        end_resp = client2.post(
+            f"/live/v2/meetings/{mid}/controls",
+            headers=self.owner_headers,
+            json={"action": "end"},
+        )
+        self.assertEqual(end_resp.status_code, 200, end_resp.get_json())
+        self.assertIsNone(wb2.summary_work(agent2))
+
+        retry_sum = client2.post(
+            f"/live/v2/meetings/{mid}/summary",
+            headers=self.owner_headers,
+            json={"regenerate": True},
+        )
+        self.assertEqual(retry_sum.status_code, 409)
+
+        # Both per-meeting /meetings/<mid>/ask AND global /live/v2/ask targeting mid (by meeting_id or session_id)
+        # MUST reject with 409 while unapproved local_only restricted segments exist!
+        m_ask_sess = client2.post(f"/live/v2/meetings/{mid}/ask/session", headers=self.owner_headers, json={}).get_json()
+        self.assertEqual(
+            client2.post(
+                f"/live/v2/meetings/{mid}/ask",
+                headers=self.owner_headers,
+                json={"session_id": m_ask_sess["session_id"], "question": "总结一下？"},
+            ).status_code,
+            409,
+        )
+        g_ask_sess = client2.post(
+            "/live/v2/ask/session",
+            headers=self.owner_headers,
+            json={"meeting_id": mid},
+        ).get_json()
+        self.assertEqual(
+            client2.post(
+                "/live/v2/ask",
+                headers=self.owner_headers,
+                json={"session_id": g_ask_sess["session_id"], "question": "总结一下？"},
+            ).status_code,
+            409,
+        )
+        g_free_sess = client2.post("/live/v2/ask/session", headers=self.owner_headers, json={}).get_json()
+        self.assertEqual(
+            client2.post(
+                "/live/v2/ask",
+                headers=self.owner_headers,
+                json={"session_id": g_free_sess["session_id"], "scope_meeting_id": mid, "question": "总结一下？"},
+            ).status_code,
+            409,
+        )
+
+        # Meanwhile, local on-device transcript preserves 100% of segments including S2a & S2b!
+        local_tx = wb2.meeting_file(owner2, mid, "transcript")["content"]
+        self.assertIn(secret_phrase, local_tx)
+        self.assertIn("第三阶段", local_tx)
+
+        # Explicit post-meeting scope unlock (§9.3.4) allows post-meeting summary retry when owner deliberately opts in.
+        unlock = client2.post(
+            f"/live/v2/meetings/{mid}/local-only/post-meeting-scope",
+            headers=self.owner_headers,
+            json={"allow_restricted_segments": True, "model_recipient": model_rec2},
+        )
+        self.assertEqual(unlock.status_code, 200, unlock.get_json())
+        self.assertFalse(unlock.get_json()["post_meeting_restricted_locked"])
+        retry_after_unlock = client2.post(
+            f"/live/v2/meetings/{mid}/summary",
+            headers=self.owner_headers,
+            json={"regenerate": True},
+        )
+        self.assertEqual(retry_after_unlock.status_code, 200, retry_after_unlock.get_json())
+
+
+if __name__ == "__main__":
+    unittest.main()

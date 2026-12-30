@@ -106,6 +106,29 @@ class TranscriptRelistenResult(Contract):
     provider: Literal["apple_local", "qwen_local"] | None = Field(default=None)
 
 
+class LocalOnlySwitchRequest(Contract):
+    capture_epoch: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    reason: str | None = Field(default=None, max_length=120)
+
+
+class LocalOnlyStopReceipt(Contract):
+    meeting_id: str = Field(min_length=1, max_length=120)
+    capture_epoch: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    cloud_stopped: bool
+    buffer_cleared: bool
+    fallback_provider: Literal["qwen_local", "apple_local", "local_asr_unavailable"]
+
+
+class LocalOnlyVerifyTimeout(Contract):
+    capture_epoch: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    reason: str = Field(default="native_receipt_timeout", min_length=1, max_length=120)
+
+
+class LocalOnlyPostMeetingScope(Contract):
+    allow_restricted_segments: bool
+    model_recipient: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 def resolve_minutes_v2_enabled(env=None, *, testing: bool = False) -> bool:
     source = os.environ if env is None else env
     raw = source.get("VERA_MINUTES_V2")
@@ -555,7 +578,33 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/ask")
     def workbench_global_ask():
-        return jsonify(ask.ask(g.member, None, body(AskRequest), any_scope=True,
+        req = body(AskRequest)
+        candidate_mids = [
+            m for m in (getattr(req, "meeting_id", None), getattr(req, "scope_meeting_id", None)) if m
+        ]
+        if getattr(req, "session_id", None):
+            try:
+                sess = ask.get_session(g.member, req.session_id)
+                for key in ("meeting_id", "scope_meeting_id"):
+                    if sess.get(key) and sess[key] not in candidate_mids:
+                        candidate_mids.append(sess[key])
+            except LiveError:
+                pass
+        if candidate_mids:
+            with store.read_transaction() as rdb:
+                for target_mid in candidate_mids:
+                    target_meeting = wb._meeting(rdb, g.member, target_mid)
+                    require(
+                        not wb._is_meeting_local_only_active(target_meeting),
+                        "本场处于仅本机模式，已停止向外部模型发送问答请求",
+                        409,
+                    )
+                    require(
+                        not wb._has_unapproved_local_only_segments(target_meeting),
+                        "本场包含仅本机期间的受限片段，外发问答须另行明确选择处理范围",
+                        409,
+                    )
+        return jsonify(ask.ask(g.member, None, req, any_scope=True,
                                speaker_read_allowed=request.remote_addr in LOCAL_CLIENTS))
 
     @app.post("/live/v2/meetings/<mid>/ask/session")
@@ -575,6 +624,18 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/ask")
     def workbench_ask(mid):
+        with store.read_transaction() as rdb:
+            target_meeting = wb._meeting(rdb, g.member, mid)
+            require(
+                not wb._is_meeting_local_only_active(target_meeting),
+                "本场处于仅本机模式，已停止向外部模型发送问答请求",
+                409,
+            )
+            require(
+                not wb._has_unapproved_local_only_segments(target_meeting),
+                "本场包含仅本机期间的受限片段，外发问答须另行明确选择处理范围",
+                409,
+            )
         return jsonify(ask.ask(g.member, mid, body(AskRequest),
                                speaker_read_allowed=request.remote_addr in LOCAL_CLIENTS))
 
@@ -941,6 +1002,41 @@ def register_workbench(app, store):
     @app.put("/live/v2/meetings/<mid>/speech-authorization")
     def workbench_speech_authorize(mid):
         return jsonify(wb.speech_authorize(g.member, mid, body(SpeechAuthorization)))
+
+    @app.get("/live/v2/meetings/<mid>/local-only")
+    def workbench_get_local_only(mid):
+        return jsonify(wb.local_only_status(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/local-only")
+    def workbench_switch_local_only(mid):
+        raw = request.get_json(silent=True)
+        value = LocalOnlySwitchRequest() if raw is None else body(LocalOnlySwitchRequest)
+        return jsonify(wb.switch_to_local_only(
+            g.member, mid, capture_epoch=value.capture_epoch, reason=value.reason,
+        ))
+
+    @app.post("/live/v2/meetings/<mid>/local-only/receipt")
+    def workbench_local_only_receipt(mid):
+        require_native_speech()
+        return jsonify(wb.record_local_only_receipt(g.member, mid, body(LocalOnlyStopReceipt)))
+
+    @app.post("/live/v2/meetings/<mid>/local-only/verify-timeout")
+    def workbench_local_only_verify_timeout(mid):
+        raw = request.get_json(silent=True)
+        value = LocalOnlyVerifyTimeout() if raw is None else body(LocalOnlyVerifyTimeout)
+        return jsonify(wb.mark_local_only_unverified(
+            g.member, mid, capture_epoch=value.capture_epoch, reason=value.reason,
+        ))
+
+    @app.post("/live/v2/meetings/<mid>/local-only/post-meeting-scope")
+    def workbench_local_only_post_meeting_scope(mid):
+        value = body(LocalOnlyPostMeetingScope)
+        return jsonify(wb.authorize_local_only_post_meeting_scope(
+            g.member,
+            mid,
+            allow_restricted_segments=value.allow_restricted_segments,
+            model_recipient=value.model_recipient,
+        ))
 
     @app.post("/live/v2/meetings/<mid>/speech-session")
     @app.post("/live/v2/meetings/<mid>/speech-session/lease", defaults={'renew': True})

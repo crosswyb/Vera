@@ -82,10 +82,218 @@ struct QwenRingBuffer16k: Sendable {
     }
 }
 
+/// Structured verifiable receipt emitted only after cloud streaming stops and
+/// unsent cloud PCM buffers have been cleared.
+public struct LocalOnlySwitchReceipt: Codable, Equatable, Sendable {
+    public let meetingID: String
+    public let captureEpoch: String
+    public let cloudStopped: Bool
+    public let bufferCleared: Bool
+    public let fallbackProvider: String
+
+    enum CodingKeys: String, CodingKey {
+        case meetingID = "meeting_id"
+        case captureEpoch = "capture_epoch"
+        case cloudStopped = "cloud_stopped"
+        case bufferCleared = "buffer_cleared"
+        case fallbackProvider = "fallback_provider"
+    }
+
+    public init(meetingID: String, captureEpoch: String, cloudStopped: Bool,
+                bufferCleared: Bool, fallbackProvider: String) {
+        self.meetingID = meetingID
+        self.captureEpoch = captureEpoch
+        self.cloudStopped = cloudStopped
+        self.bufferCleared = bufferCleared
+        self.fallbackProvider = fallbackProvider
+    }
+
+    public var isVerified: Bool { cloudStopped && bufferCleared }
+
+    public func eventDictionary(type: String = "speech.local_only_receipt") -> [String: Any] {
+        [
+            "type": type,
+            "meeting_id": meetingID,
+            "capture_epoch": captureEpoch,
+            "cloud_stopped": cloudStopped,
+            "buffer_cleared": bufferCleared,
+            "fallback_provider": fallbackProvider,
+        ]
+    }
+}
+
+/// Same-session local ASR hot-takeover hook contract.
+/// Prefers a ready `qwen_local` model, falls back to `apple_local` when allowed,
+/// or returns `local_asr_unavailable` while keeping local recording uninterrupted.
+public struct LocalHotTakeoverHooks: Sendable {
+    public var preferredLocalProvider: String?
+    public var allowAppleFallback: Bool?
+    public var hotwords: [String]
+    public var checkQwenReady: (@Sendable () async -> Bool)?
+    public var checkAppleStatus: (@Sendable (String) async -> String)?
+    public var warmupQwen: (@Sendable () async -> Void)?
+    public var acquireQwenLease: (@Sendable () async -> UUID)?
+    public var releaseQwenLease: (@Sendable (UUID) async -> Void)?
+
+    public init(
+        preferredLocalProvider: String? = nil,
+        allowAppleFallback: Bool? = nil,
+        hotwords: [String] = [],
+        checkQwenReady: (@Sendable () async -> Bool)? = nil,
+        checkAppleStatus: (@Sendable (String) async -> String)? = nil,
+        warmupQwen: (@Sendable () async -> Void)? = nil,
+        acquireQwenLease: (@Sendable () async -> UUID)? = nil,
+        releaseQwenLease: (@Sendable (UUID) async -> Void)? = nil
+    ) {
+        self.preferredLocalProvider = preferredLocalProvider
+        self.allowAppleFallback = allowAppleFallback
+        self.hotwords = hotwords
+        self.checkQwenReady = checkQwenReady
+        self.checkAppleStatus = checkAppleStatus
+        self.warmupQwen = warmupQwen
+        self.acquireQwenLease = acquireQwenLease
+        self.releaseQwenLease = releaseQwenLease
+    }
+
+    func resolveQwenReady() async -> Bool {
+        if let checkQwenReady { return await checkQwenReady() }
+        return await QwenModelManager.shared.isInstalled()
+    }
+
+    func resolveAppleStatus(locale: String) async -> String {
+        if let checkAppleStatus { return await checkAppleStatus(locale) }
+        return await LocalSpeechModels.status(locale: locale)
+    }
+
+    func resolveAcquireQwenLease() async -> UUID {
+        if let acquireQwenLease { return await acquireQwenLease() }
+        return await QwenASRClient.shared.acquireLiveSessionLease()
+    }
+}
+
 /// One recognizer per source. It receives only audio the capture stream has
 /// already processed for recording, and cannot fail or stop that stream.
 @MainActor
-final class LiveCaptureRecognition {
+public final class LiveCaptureRecognition {
+    private final class WeakRecognizer {
+        weak var value: LiveCaptureRecognition?
+        init(_ value: LiveCaptureRecognition) { self.value = value }
+    }
+
+    private static var activeRecognizers: [ObjectIdentifier: WeakRecognizer] = [:]
+    private static var enforcedEpochOrder: [String] = []
+    private static var enforcedEpochSet: Set<String> = []
+    private static let maxEnforcedEpochs = 64
+
+    private static func epochKey(meetingID: String, captureEpoch: String) -> String {
+        "\(meetingID)|\(captureEpoch)"
+    }
+
+    private static func markEpochLocalOnly(meetingID: String, captureEpoch: String) {
+        guard !captureEpoch.isEmpty else { return }
+        let key = epochKey(meetingID: meetingID, captureEpoch: captureEpoch)
+        if enforcedEpochSet.insert(key).inserted {
+            enforcedEpochOrder.append(key)
+            while enforcedEpochOrder.count > maxEnforcedEpochs {
+                let evicted = enforcedEpochOrder.removeFirst()
+                enforcedEpochSet.remove(evicted)
+            }
+        }
+    }
+
+    private static func matchingRecognizers(meetingID: String, captureEpoch: String) -> [LiveCaptureRecognition] {
+        var dead: [ObjectIdentifier] = []
+        var matches: [LiveCaptureRecognition] = []
+        for (id, box) in activeRecognizers {
+            guard let rec = box.value else { dead.append(id); continue }
+            let epochMatches = !captureEpoch.isEmpty && rec.config.captureEpoch == captureEpoch
+            let meetingMatches = meetingID.isEmpty || rec.config.meetingID == meetingID
+            if epochMatches && meetingMatches {
+                matches.append(rec)
+            }
+        }
+        for id in dead { activeRecognizers.removeValue(forKey: id) }
+        return matches
+    }
+
+    /// Phase 1 (100% synchronous, zero await): immediately block all new cloud audio frames,
+    /// cancel cloud transmission tasks, close sockets, and clear unsent cloud PCM buffers.
+    @discardableResult
+    public static func blockCloudImmediately(meetingID: String, captureEpoch: String)
+        -> (matchedCount: Int, cloudStopped: Bool, bufferCleared: Bool)
+    {
+        markEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
+        let matches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
+        var allStopped = true
+        var allCleared = true
+        for rec in matches {
+            let res = rec.blockCloudImmediately()
+            allStopped = allStopped && res.cloudStopped
+            allCleared = allCleared && res.bufferCleared
+        }
+        return (matches.count, allStopped, allCleared)
+    }
+
+    /// Phase 2: complete same-session local hot-takeover across all streams of an epoch
+    /// and return a structured verifiable stop receipt.
+    public static func switchEpochToLocalOnly(
+        meetingID: String,
+        captureEpoch: String,
+        hooks: LocalHotTakeoverHooks = .init()
+    ) async -> LocalOnlySwitchReceipt {
+        let syncResult = blockCloudImmediately(meetingID: meetingID, captureEpoch: captureEpoch)
+        let matches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
+        if matches.isEmpty {
+            let fallback = await resolveStandaloneFallbackProvider(locale: "zh-CN", hooks: hooks)
+            return LocalOnlySwitchReceipt(
+                meetingID: meetingID,
+                captureEpoch: captureEpoch,
+                cloudStopped: syncResult.cloudStopped,
+                bufferCleared: syncResult.bufferCleared,
+                fallbackProvider: fallback
+            )
+        }
+        var receipts: [LocalOnlySwitchReceipt] = []
+        receipts.reserveCapacity(matches.count)
+        for rec in matches {
+            receipts.append(await rec.switchToLocalOnly(hooks: hooks))
+        }
+        let allStopped = syncResult.cloudStopped && receipts.allSatisfy(\.cloudStopped)
+        let allCleared = syncResult.bufferCleared && receipts.allSatisfy(\.bufferCleared)
+        let chosenFallback: String
+        if receipts.contains(where: { $0.fallbackProvider == "local_asr_unavailable" }) {
+            chosenFallback = "local_asr_unavailable"
+        } else if receipts.allSatisfy({ $0.fallbackProvider == "qwen_local" }) {
+            chosenFallback = "qwen_local"
+        } else if receipts.contains(where: { $0.fallbackProvider == "apple_local" }) {
+            chosenFallback = "apple_local"
+        } else {
+            chosenFallback = receipts.first?.fallbackProvider ?? "local_asr_unavailable"
+        }
+        let resolvedMeeting = meetingID.isEmpty ? (receipts.first?.meetingID ?? "") : meetingID
+        return LocalOnlySwitchReceipt(
+            meetingID: resolvedMeeting,
+            captureEpoch: captureEpoch,
+            cloudStopped: allStopped,
+            bufferCleared: allCleared,
+            fallbackProvider: chosenFallback
+        )
+    }
+
+    private static func resolveStandaloneFallbackProvider(locale: String, hooks: LocalHotTakeoverHooks) async -> String {
+        let pref = hooks.preferredLocalProvider
+        if pref != "apple_local" && pref != "none" {
+            let qwenReady = await hooks.resolveQwenReady()
+            if qwenReady { return "qwen_local" }
+        }
+        let allowApple = (hooks.allowAppleFallback ?? true) && pref != "none"
+        if allowApple {
+            let status = await hooks.resolveAppleStatus(locale: locale)
+            if status == "installed" { return "apple_local" }
+        }
+        return "local_asr_unavailable"
+    }
+
     private struct Input {
         let buffer: AVAudioPCMBuffer
         let start: Int
@@ -94,7 +302,7 @@ final class LiveCaptureRecognition {
     }
 
     private let config: AudioConfig
-    private let speech: SpeechSessionConfig?
+    private var speech: SpeechSessionConfig?
     private let lease: SpeechLease?
     private let makeSocket: ((URLRequest) -> any DashScopeSocket)?
     private let retryDelay: @Sendable (Int) -> Duration
@@ -150,7 +358,9 @@ final class LiveCaptureRecognition {
     private var latestAppleText = ""
 
     // Qwen3-ASR on-device dual-pass & standalone VAD state
-    private let isQwenRequested: Bool
+    private var isQwenRequested: Bool
+    private(set) var localOnlyEnforced = false
+    private var customReleaseQwenLease: (@Sendable (UUID) async -> Void)?
     private var qwenDegraded = false
     private var qwenDualPassActive = false
     private var qwenStandaloneVAD = false
@@ -200,9 +410,30 @@ final class LiveCaptureRecognition {
         } else {
             provider = "apple_local"
         }
+        if let ep = config.captureEpoch,
+           Self.enforcedEpochSet.contains(Self.epochKey(meetingID: config.meetingID, captureEpoch: ep)) {
+            localOnlyEnforced = true
+            if let sp = self.speech, sp.provider != "qwen_local" && sp.provider != "apple_local" {
+                self.speech = SpeechSessionConfig(provider: "apple_local", fallbackToApple: sp.fallbackToApple,
+                                                  revision: sp.revision, hotwords: sp.hotwords)
+                provider = "apple_local"
+            }
+        }
+        Self.activeRecognizers[ObjectIdentifier(self)] = WeakRecognizer(self)
     }
 
+    var currentProviderForTesting: String { provider }
+    var isCloudActiveForTesting: Bool { cloud != nil || cloudPCM != nil }
+    var pausedCodeForTesting: String? { pausedCode }
+
     func start() {
+        if localOnlyEnforced {
+            Task { @MainActor [weak self] in
+                guard let self, !self.stopping else { return }
+                _ = await self.switchToLocalOnly()
+            }
+            return
+        }
         if isQwenRequested {
             startQwenLocal()
         } else if let speech, speech.provider != "apple_local" {
@@ -292,6 +523,10 @@ final class LiveCaptureRecognition {
     }
 
     private func startCloud(_ speech: SpeechSessionConfig, deadline: ContinuousClock.Instant) {
+        guard !localOnlyEnforced else {
+            pause(code: CloudSpeechError.authorizationEnded.code, detail: "本场已切换为仅本机，云端语音上传已阻断。")
+            return
+        }
         do {
             guard config.recordingDirectory != nil, let lease else { throw CloudSpeechError.invalidConfiguration }
             let session = try DashScopeRecognition(config: speech, lease: lease, makeSocket: makeSocket)
@@ -319,9 +554,13 @@ final class LiveCaptureRecognition {
     }
 
     private func cloudFailed(_ error: CloudSpeechError, retryAfter: Double?) {
+        guard !localOnlyEnforced else {
+            invalidate()
+            return
+        }
         report(error)
         invalidate()
-        guard !stopping, let speech else { pause(code: error.code); return }
+        guard !stopping, !localOnlyEnforced, let speech else { pause(code: error.code); return }
         let delay = max(retryAfter ?? 0, min(2, 0.5 * pow(2, Double(retryAttempts))))
         if retryAttempts < 3, error.retryable, delay <= 5, lease?.isValid == true {
             let sleepDuration = retryAfter.map { max(Duration.seconds($0), retryDelay(retryAttempts)) } ?? retryDelay(retryAttempts)
@@ -465,6 +704,251 @@ final class LiveCaptureRecognition {
         }
     }
 
+    /// Synchronously stop any active or connecting cloud stream and clear all unsent cloud PCM buffers.
+    @discardableResult
+    public func blockCloudImmediately() -> (cloudStopped: Bool, bufferCleared: Bool) {
+        localOnlyEnforced = true
+        if let ep = config.captureEpoch {
+            Self.markEpochLocalOnly(meetingID: config.meetingID, captureEpoch: ep)
+        }
+        let preservedHotwords = speech?.hotwords ?? []
+        let preservedFallback = speech?.fallbackToApple ?? true
+        let preservedRevision = speech?.revision ?? 0
+        if let sp = speech, sp.provider != "qwen_local" && sp.provider != "apple_local" {
+            // Wipe cloud endpoint and API key from memory immediately.
+            speech = SpeechSessionConfig(
+                provider: "apple_local",
+                fallbackToApple: preservedFallback,
+                revision: preservedRevision,
+                hotwords: preservedHotwords
+            )
+        }
+        if cloud != nil || cloudPCM != nil || provider == "dashscope" {
+            let cloudStop = cloud?.stopCloudImmediately() ?? (cloudStopped: true, bufferCleared: true)
+            _ = try? cloudPCM?.drain()
+            cloudPCM = nil
+            invalidate(cancelSession: false)
+            return (
+                cloudStopped: cloud == nil && cloudStop.cloudStopped,
+                bufferCleared: cloudPCM == nil && cloudStop.bufferCleared
+            )
+        }
+        return (cloudStopped: cloud == nil, bufferCleared: cloudPCM == nil)
+    }
+
+    /// Execute immediate cloud teardown + buffer clear, then perform same-session local ASR hot-takeover
+    /// (`qwen_local` preferred -> `apple_local` fallback -> `local_asr_unavailable` with recording preserved).
+    public func switchToLocalOnly(hooks: LocalHotTakeoverHooks = .init()) async -> LocalOnlySwitchReceipt {
+        let immediate = blockCloudImmediately()
+        let epoch = config.captureEpoch ?? ""
+        if stopping {
+            clearTail()
+            return LocalOnlySwitchReceipt(
+                meetingID: config.meetingID,
+                captureEpoch: epoch,
+                cloudStopped: immediate.cloudStopped && cloud == nil,
+                bufferCleared: immediate.bufferCleared && cloudPCM == nil && activeTailBufferCountForTesting == 0,
+                fallbackProvider: "local_asr_unavailable"
+            )
+        }
+
+        // If already running healthy on a local engine, keep it uninterrupted.
+        if (provider == "qwen_local" && !qwenDegraded || provider == "apple_local"),
+           (ready || connecting != nil), pausedCode == nil, cloud == nil {
+            return LocalOnlySwitchReceipt(
+                meetingID: config.meetingID,
+                captureEpoch: epoch,
+                cloudStopped: immediate.cloudStopped && cloud == nil,
+                bufferCleared: immediate.bufferCleared && cloudPCM == nil,
+                fallbackProvider: provider
+            )
+        }
+
+        pausedCode = nil
+        let mergedHotwords = hooks.hotwords.isEmpty ? (speech?.hotwords ?? []) : hooks.hotwords
+        let allowApple = (hooks.allowAppleFallback ?? speech?.fallbackToApple ?? true)
+            && hooks.preferredLocalProvider != "none"
+        let revision = speech?.revision ?? 0
+        let locale = config.locale
+
+        // 1. Prefer ready on-device Qwen3-ASR unless caller explicitly pinned apple_local / none.
+        if hooks.preferredLocalProvider != "apple_local" && hooks.preferredLocalProvider != "none" {
+            let qwenReady = await hooks.resolveQwenReady()
+            if stopping {
+                clearTail()
+                return LocalOnlySwitchReceipt(
+                    meetingID: config.meetingID, captureEpoch: epoch,
+                    cloudStopped: immediate.cloudStopped && cloud == nil,
+                    bufferCleared: immediate.bufferCleared && cloudPCM == nil,
+                    fallbackProvider: "local_asr_unavailable"
+                )
+            }
+            if qwenReady {
+                let activated = await activateQwenHotTakeover(
+                    locale: locale,
+                    hotwords: mergedHotwords,
+                    allowAppleFallback: allowApple,
+                    revision: revision,
+                    hooks: hooks
+                )
+                if activated {
+                    return LocalOnlySwitchReceipt(
+                        meetingID: config.meetingID,
+                        captureEpoch: epoch,
+                        cloudStopped: immediate.cloudStopped && cloud == nil && localOnlyEnforced,
+                        bufferCleared: immediate.bufferCleared && cloudPCM == nil,
+                        fallbackProvider: "qwen_local"
+                    )
+                }
+            }
+        }
+
+        // 2. Conditional fallback to Apple SpeechTranscriber on-device.
+        if allowApple, !stopping {
+            let appleStatus = await hooks.resolveAppleStatus(locale: locale)
+            if appleStatus != "installed" {
+                onModelStatus(appleStatus)
+            } else if !stopping {
+                let activated = await activateAppleHotTakeover(locale: locale, revision: revision)
+                if activated {
+                    return LocalOnlySwitchReceipt(
+                        meetingID: config.meetingID,
+                        captureEpoch: epoch,
+                        cloudStopped: immediate.cloudStopped && cloud == nil && localOnlyEnforced,
+                        bufferCleared: immediate.bufferCleared && cloudPCM == nil,
+                        fallbackProvider: "apple_local"
+                    )
+                }
+            }
+        }
+
+        // 3. No local ASR engine available: keep local recording running, pause ASR explicitly, never resume upload.
+        speech = nil
+        isQwenRequested = false
+        provider = "local_asr_unavailable"
+        pause(code: "local_asr_unavailable", detail: "云转写已停，本机转写暂不可用。")
+        return LocalOnlySwitchReceipt(
+            meetingID: config.meetingID,
+            captureEpoch: epoch,
+            cloudStopped: immediate.cloudStopped && cloud == nil && localOnlyEnforced,
+            bufferCleared: immediate.bufferCleared && cloudPCM == nil && activeTailBufferCountForTesting == 0,
+            fallbackProvider: "local_asr_unavailable"
+        )
+    }
+
+    private func activateQwenHotTakeover(
+        locale: String,
+        hotwords: [String],
+        allowAppleFallback: Bool,
+        revision: Int,
+        hooks: LocalHotTakeoverHooks
+    ) async -> Bool {
+        guard !stopping else { return false }
+        invalidate()
+        isQwenRequested = true
+        qwenDegraded = false
+        provider = "qwen_local"
+        speech = SpeechSessionConfig.localQwen(
+            hotwords: hotwords,
+            fallbackToApple: allowAppleFallback,
+            revision: revision
+        )
+        let token = generation
+        onEvent("asr.status", "qwen_local", "connecting", nil, "正在切换至本机高精度转写…", nil)
+        let leaseID = await hooks.resolveAcquireQwenLease()
+        guard !stopping, generation == token else {
+            if let release = hooks.releaseQwenLease {
+                await release(leaseID)
+            } else {
+                await QwenASRClient.shared.releaseLiveSessionLease(leaseID)
+            }
+            return false
+        }
+        qwenLiveLease = leaseID
+        customReleaseQwenLease = hooks.releaseQwenLease
+        installMemoryPressureMonitor()
+        if let warmup = hooks.warmupQwen {
+            Task.detached { await warmup() }
+        } else {
+            Task.detached { try? await QwenASRClient.shared.warmup() }
+        }
+
+        let appleStatus = await hooks.resolveAppleStatus(locale: locale)
+        guard !stopping, generation == token else { return false }
+        if appleStatus == "installed" {
+            do {
+                let recognition = try await LocalRecognition.start(locale: locale, fastResults: true)
+                guard !stopping, generation == token else {
+                    await recognition.cancel()
+                    return false
+                }
+                connecting = nil
+                apple = recognition
+                qwenDualPassActive = true
+                qwenStandaloneVAD = false
+                qwenPCM = SpeechPCM()
+                becomeReady(replaySeconds: 8.0, state: "running", detail: "已切换至仅本机（Qwen3-ASR 实时精修）。")
+                results = Task { [weak self] in
+                    do {
+                        for try await piece in recognition.results {
+                            guard let self, !Task.isCancelled, self.generation == token else { return }
+                            for change in try self.reducer.apply(piece) { self.emit(change) }
+                        }
+                        if let self, self.generation == token, !self.stopping {
+                            self.appleFailed(code: "speech_inactive", detail: "Apple 流式预览已停止。")
+                        }
+                    } catch {
+                        guard let self, self.generation == token else { return }
+                        self.appleFailed(code: "speech_recognition_failed", detail: "Apple 流式预览返回错误。")
+                    }
+                }
+                return true
+            } catch {
+                guard !stopping, generation == token else { return false }
+                // Fall through cleanly to standalone Qwen VAD mode.
+            }
+        }
+        beginStandaloneQwen()
+        return true
+    }
+
+    private func activateAppleHotTakeover(locale: String, revision: Int) async -> Bool {
+        guard !stopping else { return false }
+        invalidate()
+        isQwenRequested = false
+        provider = "apple_local"
+        speech = SpeechSessionConfig(provider: "apple_local", fallbackToApple: true, revision: revision)
+        let token = generation
+        onEvent("asr.status", "apple_local", "connecting", nil, "正在切换至 Apple 本机转写…", nil)
+        do {
+            let recognition = try await LocalRecognition.start(locale: locale)
+            guard !stopping, generation == token else {
+                await recognition.cancel()
+                return false
+            }
+            connecting = nil
+            apple = recognition
+            becomeReady(replaySeconds: 8.0, state: "degraded", detail: "已切换至仅本机（Apple 中文识别）。")
+            results = Task { [weak self] in
+                do {
+                    for try await piece in recognition.results {
+                        guard let self, !Task.isCancelled, self.generation == token else { return }
+                        for change in try self.reducer.apply(piece) { self.emit(change) }
+                    }
+                    if let self, self.generation == token, !self.stopping {
+                        self.appleFailed(code: "speech_inactive", detail: "Apple 中文识别已停止。")
+                    }
+                } catch {
+                    guard let self, self.generation == token else { return }
+                    self.appleFailed(code: "speech_recognition_failed", detail: "Apple 中文识别返回错误。")
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func beginStandaloneQwen() {
         connecting = nil
         qwenDualPassActive = false
@@ -493,10 +977,15 @@ final class LiveCaptureRecognition {
         memoryPressureSource = nil
         cancelRemainingQwenTasks(gapCode: "memory_pressure")
         let oldLease = qwenLiveLease
+        let customRelease = customReleaseQwenLease
         qwenLiveLease = nil
+        customReleaseQwenLease = nil
         Task {
             await QwenASRClient.shared.terminateImmediatelyForMemoryPressure()
-            if let oldLease { await QwenASRClient.shared.releaseLiveSessionLease(oldLease) }
+            if let oldLease {
+                if let customRelease { await customRelease(oldLease) }
+                else { await QwenASRClient.shared.releaseLiveSessionLease(oldLease) }
+            }
         }
         if qwenDualPassActive, apple != nil {
             qwenDualPassActive = false
@@ -594,6 +1083,7 @@ final class LiveCaptureRecognition {
         let offset = nextFrame - input.start
         let buffer = try suffix(input.buffer, after: offset)
         if let cloud, let cloudPCM {
+            guard !localOnlyEnforced else { throw CloudSpeechError.authorizationEnded }
             let samples = try cloudPCM.samples(buffer)
             if !samples.isEmpty { try cloud.append(SpeechPCM.bytes(samples)) }
         } else if let apple {
@@ -1107,8 +1597,13 @@ final class LiveCaptureRecognition {
         memoryPressureSource?.cancel(); memoryPressureSource = nil
         cancelRemainingQwenTasks(gapCode: "speech_finalization_interrupted")
         if let leaseID = qwenLiveLease {
+            let customRelease = customReleaseQwenLease
             qwenLiveLease = nil
-            Task { await QwenASRClient.shared.releaseLiveSessionLease(leaseID) }
+            customReleaseQwenLease = nil
+            Task {
+                if let customRelease { await customRelease(leaseID) }
+                else { await QwenASRClient.shared.releaseLiveSessionLease(leaseID) }
+            }
         }
         let retractProvider = qwenDualPassActive ? "apple_local" : provider
         for change in open.values.sorted(by: { $0.startMS < $1.startMS }) {
@@ -1209,6 +1704,7 @@ final class LiveCaptureRecognition {
         // parking an idle worker is not part of committing the local recording.
         invalidate(cancelSession: !completed)
         clearTail()
+        Self.activeRecognizers.removeValue(forKey: ObjectIdentifier(self))
     }
 
     private func finishApple(_ apple: LocalRecognition, deadline: ContinuousClock.Instant) async -> Bool {

@@ -1,9 +1,150 @@
 """Small v2 contracts. No table rows, tool execution, or permission actions."""
 
+from datetime import date, datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
+
+
+MeetingTimeSource = Literal[
+    "session_clock",
+    "verified_recording",
+    "user_confirmed",
+    "file_ctime",
+    "file_mtime",
+    "filename_hint",
+    "import_clock",
+    "media_metadata",
+    "unknown",
+]
+MeetingTimePrecision = Literal["second", "minute", "day", "unknown"]
+
+TRUSTED_MEETING_TIME_SOURCES = frozenset({
+    "session_clock",
+    "verified_recording",
+    "user_confirmed",
+})
+UNTRUSTED_MEETING_TIME_SOURCES = frozenset({
+    "file_ctime",
+    "file_mtime",
+    "filename_hint",
+    "import_clock",
+    "media_metadata",
+    "unknown",
+})
+
+
+def parse_meeting_occurred_at(raw: str | None) -> tuple[str | None, MeetingTimePrecision]:
+    """Validate an optional original meeting date/timestamp without coercing creation time."""
+    if raw is None:
+        return None, "unknown"
+    text = raw.strip()
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("invalid occurred_at timestamp")
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        date.fromisoformat(text)
+        return text, "day"
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    if "T" not in normalized and " " not in normalized:
+        raise ValueError("invalid occurred_at timestamp")
+    datetime.fromisoformat(normalized)
+    time_part = normalized.split("T", 1)[1] if "T" in normalized else normalized.split(" ", 1)[1]
+    for sep in ("+", "-"):
+        if sep in time_part[1:]:
+            time_part = time_part.split(sep, 1)[0]
+            break
+    precision: MeetingTimePrecision = "minute" if time_part.count(":") == 1 else "second"
+    return text, precision
+
+
+def resolve_meeting_time(
+    *,
+    occurred_at: str | None,
+    time_source: MeetingTimeSource | None,
+    time_trusted: bool | None,
+    time_precision: MeetingTimePrecision | None,
+    input_kind: Literal["live", "audio_file"] = "audio_file",
+    default_live_iso: str | None = None,
+    explicit_fields: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str | bool | None]:
+    """Normalize original meeting time metadata under V3.1 §03.4 / F5 fail-closed trust rules."""
+    if not explicit_fields:
+        if input_kind == "live":
+            iso_now = default_live_iso or datetime.now().astimezone().isoformat(timespec="seconds")
+            return {
+                "occurred_at": iso_now,
+                "time_source": "session_clock",
+                "time_trusted": True,
+                "time_precision": "second",
+            }
+        return {
+            "occurred_at": None,
+            "time_source": "import_clock",
+            "time_trusted": False,
+            "time_precision": "unknown",
+        }
+
+    parsed_at, inferred_precision = parse_meeting_occurred_at(occurred_at)
+    if parsed_at is None:
+        if time_trusted is True:
+            raise ValueError("missing occurred_at cannot be marked trusted")
+        if time_precision not in (None, "unknown"):
+            raise ValueError("missing occurred_at must use unknown precision")
+        resolved_source: MeetingTimeSource = (
+            time_source if time_source in UNTRUSTED_MEETING_TIME_SOURCES
+            else ("import_clock" if input_kind == "audio_file" and time_source is None else "unknown")
+        )
+        return {
+            "occurred_at": None,
+            "time_source": resolved_source,
+            "time_trusted": False,
+            "time_precision": "unknown",
+        }
+
+    resolved_precision: MeetingTimePrecision = time_precision or inferred_precision
+    if resolved_precision == "unknown":
+        resolved_precision = inferred_precision
+
+    if time_source in UNTRUSTED_MEETING_TIME_SOURCES:
+        if time_trusted is True:
+            raise ValueError("unverified time source cannot be marked trusted")
+        return {
+            "occurred_at": parsed_at,
+            "time_source": time_source,
+            "time_trusted": False,
+            "time_precision": resolved_precision,
+        }
+
+    if time_source in TRUSTED_MEETING_TIME_SOURCES:
+        return {
+            "occurred_at": parsed_at,
+            "time_source": time_source,
+            "time_trusted": True if time_trusted is None else bool(time_trusted),
+            "time_precision": resolved_precision,
+        }
+
+    # time_source was omitted while occurred_at was explicitly provided.
+    if time_trusted is True:
+        return {
+            "occurred_at": parsed_at,
+            "time_source": "session_clock" if input_kind == "live" else "user_confirmed",
+            "time_trusted": True,
+            "time_precision": resolved_precision,
+        }
+    if input_kind == "live" and time_trusted is None:
+        return {
+            "occurred_at": parsed_at,
+            "time_source": "session_clock",
+            "time_trusted": True,
+            "time_precision": resolved_precision,
+        }
+    return {
+        "occurred_at": parsed_at,
+        "time_source": "unknown",
+        "time_trusted": False,
+        "time_precision": resolved_precision,
+    }
 
 
 class Contract(BaseModel):
@@ -51,6 +192,46 @@ class NewMeeting(Contract):
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
     save_as_default: bool = Field(default=False, exclude=True)
     audio_source: Literal["system", "microphone", "both"] = Field(default="both", exclude=True)
+    occurred_at: str | None = Field(default=None, max_length=64, exclude=True)
+    time_source: MeetingTimeSource | None = Field(default=None, exclude=True)
+    time_trusted: bool | None = Field(default=None, exclude=True)
+    time_precision: MeetingTimePrecision | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_original_time(self):
+        time_fields = {"occurred_at", "time_source", "time_trusted", "time_precision"} & self.model_fields_set
+        if time_fields:
+            resolve_meeting_time(
+                occurred_at=self.occurred_at,
+                time_source=self.time_source,
+                time_trusted=self.time_trusted,
+                time_precision=self.time_precision,
+                input_kind=self.input_kind,
+                explicit_fields=time_fields,
+            )
+        return self
+
+
+class MeetingTimeUpdate(Contract):
+    occurred_at: str | None = Field(default=None, max_length=64)
+    time_source: MeetingTimeSource | None = None
+    time_trusted: bool | None = None
+    time_precision: MeetingTimePrecision | None = None
+
+    @model_validator(mode="after")
+    def validate_revision(self):
+        effective_source = self.time_source
+        if effective_source is None and self.occurred_at is not None and self.time_trusted is not False:
+            effective_source = "user_confirmed"
+        resolve_meeting_time(
+            occurred_at=self.occurred_at,
+            time_source=effective_source,
+            time_trusted=self.time_trusted,
+            time_precision=self.time_precision,
+            input_kind="audio_file",
+            explicit_fields=self.model_fields_set or {"occurred_at"},
+        )
+        return self
 
 
 class RenameMeeting(Contract):
@@ -110,6 +291,24 @@ class AudioImport(Contract):
     provider: Literal["apple_local", "qwen_local", "dashscope", "deepseek"] = "apple_local"
     settings_revision: int | None = Field(default=None, ge=0)
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    occurred_at: str | None = Field(default=None, max_length=64)
+    time_source: MeetingTimeSource | None = None
+    time_trusted: bool | None = None
+    time_precision: MeetingTimePrecision | None = None
+
+    @model_validator(mode="after")
+    def validate_import_time(self):
+        time_fields = {"occurred_at", "time_source", "time_trusted", "time_precision"} & self.model_fields_set
+        if time_fields:
+            resolve_meeting_time(
+                occurred_at=self.occurred_at,
+                time_source=self.time_source,
+                time_trusted=self.time_trusted,
+                time_precision=self.time_precision,
+                input_kind="audio_file",
+                explicit_fields=time_fields,
+            )
+        return self
 
 
 class AudioImportFinish(Contract):
