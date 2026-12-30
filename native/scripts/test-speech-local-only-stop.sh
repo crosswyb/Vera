@@ -123,7 +123,10 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var holdLocalOnlySwitch = false
     nonisolated(unsafe) static var holdLocalOnlyReceipt = false
     nonisolated(unsafe) static var failReceiptAck = false
-    nonisolated(unsafe) private static var recordedRequests: [(path: String, speechToken: String?, body: [String: Any])] = []
+    nonisolated(unsafe) static var mockBackendLocalOnlyActive = true
+    nonisolated(unsafe) static var mockBackendCloudAudioResumed = false
+    nonisolated(unsafe) static var mockBackendCloudAudioResumeGen = 0
+    nonisolated(unsafe) private static var recordedRequests: [(method: String, path: String, speechToken: String?, body: [String: Any])] = []
     nonisolated(unsafe) private static var parkedClients: [(URLProtocol, URLProtocolClient, URLResponse, Data)] = []
 
     static func reset() {
@@ -131,12 +134,15 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
         holdLocalOnlySwitch = false
         holdLocalOnlyReceipt = false
         failReceiptAck = false
+        mockBackendLocalOnlyActive = true
+        mockBackendCloudAudioResumed = false
+        mockBackendCloudAudioResumeGen = 0
         recordedRequests.removeAll()
         parkedClients.removeAll()
         lock.unlock()
     }
 
-    static var requests: [(path: String, speechToken: String?, body: [String: Any])] {
+    static var requests: [(method: String, path: String, speechToken: String?, body: [String: Any])] {
         lock.lock()
         defer { lock.unlock() }
         return recordedRequests
@@ -175,15 +181,22 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         let path = url.path
+        let method = request.httpMethod ?? "GET"
         let rawBody = Self.readBody(request)
         let parsed = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
         let token = request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token")
 
         Self.lock.lock()
-        Self.recordedRequests.append((path: path, speechToken: token, body: parsed))
-        let shouldHold = (Self.holdLocalOnlySwitch && path.hasSuffix("/local-only"))
+        Self.recordedRequests.append((method: method, path: path, speechToken: token, body: parsed))
+        let shouldHold = (Self.holdLocalOnlySwitch && method == "POST" && path.hasSuffix("/local-only"))
             || (Self.holdLocalOnlyReceipt && path.hasSuffix("/local-only/receipt"))
         let shouldFailReceipt = Self.failReceiptAck && path.hasSuffix("/local-only/receipt")
+        let backendActive = Self.mockBackendLocalOnlyActive
+        let backendCloudResumed = Self.mockBackendCloudAudioResumed
+        let backendCloudGen = Self.mockBackendCloudAudioResumeGen
+        if method == "POST" && path.hasSuffix("/local-only") {
+            Self.mockBackendLocalOnlyActive = true
+        }
         Self.lock.unlock()
 
         if shouldFailReceipt {
@@ -199,6 +212,9 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
             let ok = (parsed["cloud_stopped"] as? Bool == true) && (parsed["buffer_cleared"] as? Bool == true)
             let state = ok ? "local_only" : "pending_verification"
             payload = #"{"active":true,"state":"\#(state)","verified":\#(ok ? "true" : "false")}"#
+        } else if method == "GET" && path.hasSuffix("/local-only") {
+            let st = backendActive ? "local_only" : "restored_external"
+            payload = #"{"active":\#(backendActive ? "true" : "false"),"state":"\#(st)","verified":true,"cloud_audio_resumed":\#(backendCloudResumed ? "true" : "false"),"cloud_audio_resume_gen":\#(backendCloudGen)}"#
         } else if path.hasSuffix("/local-only") {
             payload = #"{"active":true,"state":"stopping_external","verified":false}"#
         } else {
@@ -309,7 +325,7 @@ enum LocalOnlyStopSmokeMain {
             blockedAppend = true
         }
         check(blockedAppend && socket.sentPCMBytes == 3200, "Subsequent append must throw authorizationEnded with 0 bytes sent")
-        print("PASS 1/5: DashScopeRecognition synchronous cloud stop & PCM buffer clear verified.")
+        print("PASS 1/8: DashScopeRecognition synchronous cloud stop & PCM buffer clear verified.")
     }
 
     // 2. LiveCaptureRecognition instant synchronous block + qwen_local same-session hot-takeover:
@@ -426,7 +442,7 @@ enum LocalOnlyStopSmokeMain {
         check(finals[1].provider == "qwen_local" && finals[1].change.startMS == 500 && finals[1].change.endMS == 1400,
               "Second final must start seamlessly at 500ms and end at 1400ms on qwen_local, got \(finals[1])")
         check(createdSockets.count == 1, "Must never create another cloud socket")
-        print("PASS 2/5: LiveCaptureRecognition synchronous block + qwen_local seamless boundary hot-takeover verified.")
+        print("PASS 2/8: LiveCaptureRecognition synchronous block + qwen_local seamless boundary hot-takeover verified.")
     }
 
     // 3. Fallback when no local ASR engine is ready -> local_asr_unavailable (recording continues, cloud never reopens),
@@ -488,7 +504,7 @@ enum LocalOnlyStopSmokeMain {
         try await Task.sleep(for: .milliseconds(25))
         check(prefencedSockets == 0, "Pre-fenced epoch must never open a cloud socket even if started with cloud config")
         await prefenced.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
-        print("PASS 3/5: local_asr_unavailable fallback & pre-fenced epoch zero-cloud guarantee verified.")
+        print("PASS 3/8: local_asr_unavailable fallback & pre-fenced epoch zero-cloud guarantee verified.")
     }
 
     // 4. AudioHelper Host.dispatch("switch_to_local_only") emits structured JSONL receipt.
@@ -553,7 +569,195 @@ enum LocalOnlyStopSmokeMain {
         check(matchedReceipt?["buffer_cleared"] as? Bool == true, "Receipt buffer_cleared must be true")
         check(matchedReceipt?["fallback_provider"] as? String == "local_asr_unavailable",
               "Expected fallback_provider == local_asr_unavailable when preferred=none")
-        print("PASS 4/5: AudioHelper JSONL switch_to_local_only command & structured receipt verified.")
+        print("PASS 4/8: AudioHelper JSONL switch_to_local_only command & structured receipt verified.")
+    }
+
+    // 6. Dual-track (system + microphone) simultaneous cloud DashScope -> switchEpochToLocalOnly qwen_local hot-takeover:
+    //    - Instant synchronous socket close on BOTH tracks (0 await), retracting open cloud interims on both tracks.
+    //    - Independent per-track confirmedThroughMS / replayFloor boundaries (500ms on system vs 800ms on microphone)
+    //      replayed seamlessly with zero duplicate and zero dropped speech.
+    //    - Deduplicated single Qwen warmup & zero Qwen lease leak on finish.
+    //    - Fail-closed multi-track receipt aggregation: if any track fails cloudStopped or bufferCleared, epoch receipt is unverified.
+    private static func testDualTrackSimultaneousQwenHotTakeoverAndReceiptAggregation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vera-lo-dual-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cfg = try cloudSpeechConfig(fallbackToApple: true)
+        var sysSockets: [LocalOnlyFixtureSocket] = []
+        var micSockets: [LocalOnlyFixtureSocket] = []
+        var sysQwenFrames: [AVAudioFramePosition] = []
+        var micQwenFrames: [AVAudioFramePosition] = []
+        var sysChanges: [(change: TranscriptChange, provider: String)] = []
+        var micChanges: [(change: TranscriptChange, provider: String)] = []
+
+        let sysRecog = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-dual-hot", sources: [.system], recordingDirectory: dir, captureEpoch: "ep-dual-1"),
+            speech: cfg,
+            lease: SpeechLease(seconds: 25),
+            makeSocket: { _ in let s = LocalOnlyFixtureSocket(); sysSockets.append(s); return s },
+            transcribeQwen: { req in
+                let wav = try AVAudioFile(forReading: req.audioURL)
+                sysQwenFrames.append(wav.length)
+                return "系统轨本机热接管定稿"
+            },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { change, provider in sysChanges.append((change, provider)) }
+        )
+        let micRecog = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-dual-hot", sources: [.microphone], recordingDirectory: dir, captureEpoch: "ep-dual-1"),
+            speech: cfg,
+            lease: SpeechLease(seconds: 25),
+            makeSocket: { _ in let s = LocalOnlyFixtureSocket(); micSockets.append(s); return s },
+            transcribeQwen: { req in
+                let wav = try AVAudioFile(forReading: req.audioURL)
+                micQwenFrames.append(wav.length)
+                return "麦克风本机热接管定稿"
+            },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { change, provider in micChanges.append((change, provider)) }
+        )
+
+        sysRecog.start()
+        micRecog.start()
+        check(sysSockets.count == 1 && micSockets.count == 1, "Expected 1 cloud socket per track")
+        let sysSocket = sysSockets[0]
+        let micSocket = micSockets[0]
+        await sysSocket.waitForRunTask()
+        await micSocket.waitForRunTask()
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Feed 14 chunks x 100ms = 1400ms to both tracks simultaneously.
+        for _ in 0..<14 {
+            sysRecog.receive(makeSinePCM(amplitude: 0.19), voiced: true)
+            micRecog.receive(makeSinePCM(amplitude: 0.21), voiced: true)
+        }
+        try await Task.sleep(for: .milliseconds(35))
+        let sysBytesBefore = sysSocket.sentPCMBytes
+        let micBytesBefore = micSocket.sentPCMBytes
+        check(sysBytesBefore >= 16_000 && micBytesBefore >= 16_000, "Both tracks must stream initial PCM to cloud")
+
+        // Asymmetric confirmed boundaries + open cloud interims on BOTH tracks:
+        // System: confirmed [0..500ms], open interim [500..900ms].
+        try sysSocket.emitServer(event: "result-generated", sentence: [
+            "sentence_id": 1, "begin_time": 0, "end_time": 500,
+            "text": "系统已确认五百毫秒", "sentence_end": true,
+        ])
+        try sysSocket.emitServer(event: "result-generated", sentence: [
+            "sentence_id": 2, "begin_time": 500, "end_time": 900,
+            "text": "系统未定稿草稿", "sentence_end": false,
+        ])
+        // Microphone: confirmed [0..800ms], open interim [800..1150ms].
+        try micSocket.emitServer(event: "result-generated", sentence: [
+            "sentence_id": 1, "begin_time": 0, "end_time": 800,
+            "text": "麦克风已确认八百毫秒", "sentence_end": true,
+        ])
+        try micSocket.emitServer(event: "result-generated", sentence: [
+            "sentence_id": 2, "begin_time": 800, "end_time": 1150,
+            "text": "麦克风未定稿草稿", "sentence_end": false,
+        ])
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Phase 1: Synchronous dual-track instant cutover (0 await).
+        let syncDual = LiveCaptureRecognition.blockCloudImmediately(meetingID: "mtg-dual-hot", captureEpoch: "ep-dual-1")
+        check(syncDual.matchedCount == 2 && syncDual.cloudStopped && syncDual.bufferCleared,
+              "Expected synchronous dual-track blockCloudImmediately to stop & clear 2 tracks: \(syncDual)")
+        check(sysSocket.closed && micSocket.closed && !sysRecog.isCloudActiveForTesting && !micRecog.isCloudActiveForTesting,
+              "Both cloud sockets must close synchronously")
+        check(!sysSocket.actions.contains("finish-task") && !micSocket.actions.contains("finish-task"),
+              "Neither track may send finish-task to cloud on cutover")
+        check(sysChanges.contains(where: { $0.change.type == "transcript.retracted" && $0.change.segmentID.hasSuffix("-ds2") }),
+              "System open cloud interim must be retracted immediately")
+        check(micChanges.contains(where: { $0.change.type == "transcript.retracted" && $0.change.segmentID.hasSuffix("-ds2") }),
+              "Microphone open cloud interim must be retracted immediately")
+
+        // Feed 2 more chunks (1400..1600ms) on both tracks before async takeover completes -> 0 bytes to cloud!
+        for _ in 0..<2 {
+            sysRecog.receive(makeSinePCM(amplitude: 0.19), voiced: true)
+            micRecog.receive(makeSinePCM(amplitude: 0.21), voiced: true)
+        }
+        check(sysSocket.sentPCMBytes == sysBytesBefore && micSocket.sentPCMBytes == micBytesBefore,
+              "Zero bytes allowed to cloud on either track after synchronous cutover")
+
+        // Phase 2: Concurrent dual-track hot-takeover to qwen_local.
+        let acquiredLeases = AtomicCounter()
+        let releasedLeases = AtomicCounter()
+        let warmupCalls = AtomicCounter()
+        let dualReceipt = await LiveCaptureRecognition.switchEpochToLocalOnly(
+            meetingID: "mtg-dual-hot",
+            captureEpoch: "ep-dual-1",
+            hooks: LocalHotTakeoverHooks(
+                preferredLocalProvider: "qwen_local",
+                allowAppleFallback: true,
+                hotwords: ["星桥"],
+                checkQwenReady: { true },
+                checkAppleStatus: { _ in "downloadable" },
+                warmupQwen: { warmupCalls.increment() },
+                acquireQwenLease: { acquiredLeases.increment(); return UUID() },
+                releaseQwenLease: { _ in releasedLeases.increment() }
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25))
+        check(dualReceipt == LocalOnlySwitchReceipt(
+            meetingID: "mtg-dual-hot",
+            captureEpoch: "ep-dual-1",
+            cloudStopped: true,
+            bufferCleared: true,
+            fallbackProvider: "qwen_local"
+        ), "Unexpected dual-track receipt: \(dualReceipt)")
+        check(acquiredLeases.value == 2 && warmupCalls.value == 1,
+              "Expected 2 track leases and 1 deduplicated warmup, got leases=\(acquiredLeases.value) warmups=\(warmupCalls.value)")
+
+        // Graceful stop drains independent per-track replay boundaries:
+        // System: [500..1600ms] = 1100ms = 17,600 samples at 16 kHz.
+        // Microphone: [800..1600ms] = 800ms = 12,800 samples at 16 kHz.
+        await sysRecog.finish(graceful: true, deadline: ContinuousClock.now.advanced(by: .seconds(2)))
+        await micRecog.finish(graceful: true, deadline: ContinuousClock.now.advanced(by: .seconds(2)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        check(sysQwenFrames == [17_600], "System track must replay exact [500..1600ms] (17,600 samples), got \(sysQwenFrames)")
+        check(micQwenFrames == [12_800], "Microphone track must replay exact [800..1600ms] (12,800 samples), got \(micQwenFrames)")
+        let sysFinals = sysChanges.filter { $0.change.type == "transcript.final" }
+        let micFinals = micChanges.filter { $0.change.type == "transcript.final" }
+        check(sysFinals.count == 2 && sysFinals[0].change.endMS == 500 && sysFinals[1].change.startMS == 500 && sysFinals[1].change.endMS == 1600,
+              "System track finals must stitch seamlessly at 500ms..1600ms, got \(sysFinals)")
+        check(micFinals.count == 2 && micFinals[0].change.endMS == 800 && micFinals[1].change.startMS == 800 && micFinals[1].change.endMS == 1600,
+              "Microphone track finals must stitch seamlessly at 800ms..1600ms, got \(micFinals)")
+        check(releasedLeases.value == 2 && !sysRecog.hasActiveQwenLeaseForTesting && !micRecog.hasActiveQwenLeaseForTesting,
+              "All Qwen live leases must be released with 0 leak, released=\(releasedLeases.value)")
+
+        // Subtest 6b: Fail-closed multi-track receipt aggregation if 1 of 2 tracks fails bufferCleared.
+        let partSys = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-dual-partial", sources: [.system], recordingDirectory: dir, captureEpoch: "ep-dual-partial"),
+            speech: cfg, lease: SpeechLease(seconds: 25),
+            makeSocket: { _ in LocalOnlyFixtureSocket() },
+            onEvent: { _, _, _, _, _, _ in }, onChange: { _, _ in }
+        )
+        let partMic = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-dual-partial", sources: [.microphone], recordingDirectory: dir, captureEpoch: "ep-dual-partial"),
+            speech: cfg, lease: SpeechLease(seconds: 25),
+            makeSocket: { _ in LocalOnlyFixtureSocket() },
+            onEvent: { _, _, _, _, _, _ in }, onChange: { _, _ in }
+        )
+        partSys.start()
+        partMic.start()
+        var partialHooks = LocalHotTakeoverHooks(
+            checkQwenReady: { false },
+            checkAppleStatus: { _ in "downloadable" }
+        )
+        partialHooks.simulatedTrackStopOverrideForTesting = { src in
+            src == .microphone ? (cloudStopped: true, bufferCleared: false) : nil
+        }
+        let partialReceipt = await LiveCaptureRecognition.switchEpochToLocalOnly(
+            meetingID: "mtg-dual-partial",
+            captureEpoch: "ep-dual-partial",
+            hooks: partialHooks
+        )
+        check(partialReceipt.cloudStopped == true && partialReceipt.bufferCleared == false && !partialReceipt.isVerified,
+              "Multi-track receipt must fail closed if any single track fails bufferCleared, got \(partialReceipt)")
+        await partSys.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
+        await partMic.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
+        print("PASS 6/8: Dual-track (system + microphone) simultaneous qwen_local hot-takeover, asymmetric replay continuity, zero lease leak, and fail-closed receipt aggregation verified.")
     }
 
     static func main() async throws {
@@ -562,7 +766,10 @@ enum LocalOnlyStopSmokeMain {
         try await testUnavailableLocalFallbackAndPrefencedEpoch()
         try await testAudioHelperSwitchCommandReceipt()
         try await DesktopController.runLocalOnlyDesktopHostSmoke()
-        print("LocalOnlyStopSmoke passed: all 5 native stop, buffer-clear, hot-takeover, and receipt-gate checks green.")
+        try await testDualTrackSimultaneousQwenHotTakeoverAndReceiptAggregation()
+        try await DesktopController.runReverifyLocalOnlyRecoverySmoke()
+        try await DesktopController.runResumeFromLocalOnlyZeroReplaySmoke()
+        print("LocalOnlyStopSmoke passed: all 8 native stop, dual-track hot-takeover, reverify, zero-replay resume, and receipt-gate checks green.")
     }
 }
 
@@ -621,7 +828,15 @@ extension DesktopController {
               && helperCmd?["capture_epoch"] as? String == "ep-desktop-1",
               "DesktopHost must write switch_to_local_only to AudioHelper pipe synchronously before HTTP completes: \(helperCmdText)")
 
-        check(controller.localOnlySwitchState?["state"] as? String == "stopping_external"
+        let expectedKeys: Set<String> = [
+            "meetingId", "captureEpoch", "state", "label",
+            "cloudStopped", "bufferCleared", "fallbackProvider", "reason",
+        ]
+        check(Set((controller.localOnlySwitchState ?? [:]).keys) == expectedKeys,
+              "localOnlySwitch must publish exact camelCase schema keys, got \(String(describing: controller.localOnlySwitchState?.keys))")
+        check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-desktop-1"
+              && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-desktop-1"
+              && controller.localOnlySwitchState?["state"] as? String == "stopping_external"
               && controller.localOnlySwitchState?["label"] as? String == "正在停止外部处理",
               "State before receipt must remain stopping_external, got \(String(describing: controller.localOnlySwitchState))")
 
@@ -648,7 +863,8 @@ extension DesktopController {
         ])
         controller.audioLine(unverifiedLine)
         check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
-              && controller.localOnlySwitchState?["label"] as? String == "停止状态待核实",
+              && controller.localOnlySwitchState?["label"] as? String == "停止状态待核实"
+              && controller.localOnlySwitchState?["reason"] as? String == "buffer_not_cleared",
               "Unverified receipt must mark pending_verification, got \(String(describing: controller.localOnlySwitchState))")
 
         // Verified native receipt arrives while backend /local-only/receipt is held:
@@ -664,8 +880,8 @@ extension DesktopController {
         ])
         controller.audioLine(verifiedLine)
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external"
-              && controller.localOnlySwitchState?["cloud_stopped"] as? Bool == true
-              && controller.localOnlySwitchState?["buffer_cleared"] as? Bool == true,
+              && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
+              && controller.localOnlySwitchState?["bufferCleared"] as? Bool == true,
               "Must remain stopping_external while awaiting backend receipt ACK, got \(String(describing: controller.localOnlySwitchState))")
         try await Task.sleep(for: .milliseconds(25))
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
@@ -674,13 +890,15 @@ extension DesktopController {
         SlowBackendURLProtocol.holdLocalOnlyReceipt = false
         SlowBackendURLProtocol.releaseParkedResponses()
         try await Task.sleep(for: .milliseconds(30))
-        check(controller.localOnlySwitchState?["state"] as? String == "local_only"
+        check(Set((controller.localOnlySwitchState ?? [:]).keys) == expectedKeys
+              && controller.localOnlySwitchState?["state"] as? String == "local_only"
               && controller.localOnlySwitchState?["label"] as? String == "仅本机"
-              && controller.localOnlySwitchState?["fallback_provider"] as? String == "qwen_local",
+              && controller.localOnlySwitchState?["fallbackProvider"] as? String == "qwen_local"
+              && controller.localOnlySwitchState?["reason"] is NSNull,
               "After backend receipt 200 ACK, state must transition to local_only, got \(String(describing: controller.localOnlySwitchState))")
 
         let recorded = SlowBackendURLProtocol.requests
-        check(recorded.contains(where: { $0.path == "/live/v2/meetings/mtg-desktop-1/local-only" }),
+        check(recorded.contains(where: { $0.method == "POST" && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only" }),
               "Expected POST /live/v2/meetings/mtg-desktop-1/local-only")
         check(recorded.contains(where: {
             $0.path == "/live/v2/meetings/mtg-desktop-1/local-only/receipt"
@@ -751,7 +969,247 @@ extension DesktopController {
               && deadReqs[1].body["reason"] as? String == "helper_unavailable"
               && deadReqs[1].body["capture_epoch"] as? String == "ep-dead-helper",
               "Dead AudioHelper must synchronize /local-only then /local-only/verify-timeout (helper_unavailable) to backend, got \(deadReqs)")
-        print("PASS 5/5: DesktopHost synchronous pipe cutover, zero-flash backend ACK gate, failReceiptAck, watchdog timeout, and dead-helper backend sync verified.")
+        print("PASS 5/8: DesktopHost synchronous pipe cutover, camelCase schema, zero-flash backend ACK gate, failReceiptAck, watchdog timeout, and dead-helper backend sync verified.")
+    }
+
+    // 7. DesktopController.reverifyLocalOnly ("重新核实"):
+    //    - Re-queries AudioHelper with reverify_local_only when in pending_verification.
+    //    - Remains stopping_external while awaiting receipt + backend 200 ACK, degrading back to pending_verification on HTTP failure,
+    //      and transitioning to local_only ONLY after verified native receipt + backend 200 ACK.
+    fileprivate static func runReverifyLocalOnlyRecoverySmoke() async throws {
+        let check: (@autoclosure () -> Bool, String) -> Void = { cond, msg in
+            LocalOnlyStopSmokeMain.check(cond(), msg)
+        }
+        SlowBackendURLProtocol.reset()
+
+        let controller = DesktopController()
+        let urlCfg = URLSessionConfiguration.ephemeral
+        urlCfg.protocolClasses = [SlowBackendURLProtocol.self]
+        controller.session = URLSession(configuration: urlCfg)
+        controller.port = 19877
+        controller.ownerToken = "YOUR_OWNER_TOKEN"
+        controller.agentToken = "YOUR_AGENT_TOKEN"
+        controller.speechToken = "YOUR_SPEECH_TOKEN"
+        controller.activeMeeting = "mtg-reverify-1"
+        controller.activeEpoch = "ep-reverify-1"
+        controller.activeInput = "live"
+
+        let dummyHelper = Process()
+        dummyHelper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummyHelper.arguments = ["5"]
+        try dummyHelper.run()
+        controller.helper = dummyHelper
+        defer {
+            controller.closing = true
+            if dummyHelper.isRunning { dummyHelper.terminate() }
+            controller.helper = nil
+        }
+
+        // Seed initial pending_verification state (e.g. previous native_receipt_timeout).
+        controller.markLocalOnlyPendingVerification(
+            meetingID: "mtg-reverify-1",
+            captureEpoch: "ep-reverify-1",
+            reason: "native_receipt_timeout",
+            notifyBackend: false
+        )
+        check(controller.localOnlySwitchState?["state"] as? String == "pending_verification",
+              "Expected initial pending_verification state")
+
+        // 7a: Reverify when backend /local-only/receipt fails with 500 -> must stay out of local_only!
+        SlowBackendURLProtocol.failReceiptAck = true
+        let pipe1 = Pipe()
+        controller.helperInput = pipe1.fileHandleForWriting
+        controller.reverifyLocalOnly(meetingID: "mtg-reverify-1")
+        try pipe1.fileHandleForWriting.close()
+        controller.helperInput = nil
+        let cmd1Raw = String(decoding: pipe1.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cmd1 = try JSONSerialization.jsonObject(with: Data(cmd1Raw.utf8)) as? [String: Any]
+        check(cmd1?["command"] as? String == "reverify_local_only"
+              && cmd1?["meeting_id"] as? String == "mtg-reverify-1"
+              && cmd1?["capture_epoch"] as? String == "ep-reverify-1"
+              && cmd1?["preferred_local_provider"] as? String == "qwen_local",
+              "reverifyLocalOnly must send reverify_local_only with preferred_local_provider=qwen_local: \(cmd1Raw)")
+        check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
+              "reverifyLocalOnly must enter stopping_external while re-checking")
+
+        let receiptData = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_receipt",
+            "meeting_id": "mtg-reverify-1",
+            "capture_epoch": "ep-reverify-1",
+            "cloud_stopped": true,
+            "buffer_cleared": true,
+            "fallback_provider": "qwen_local",
+        ])
+        controller.audioLine(receiptData)
+        try await Task.sleep(for: .milliseconds(35))
+        check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
+              && controller.localOnlySwitchState?["reason"] as? String == "receipt_ack_failed",
+              "Failed backend ACK during reverify must fall back to pending_verification, got \(String(describing: controller.localOnlySwitchState))")
+
+        // 7b: Reverify succeeds only after verified receipt + backend 200 ACK.
+        SlowBackendURLProtocol.failReceiptAck = false
+        SlowBackendURLProtocol.holdLocalOnlyReceipt = true
+        let pipe2 = Pipe()
+        controller.helperInput = pipe2.fileHandleForWriting
+        defer {
+            try? pipe2.fileHandleForWriting.close()
+            try? pipe2.fileHandleForReading.close()
+        }
+        controller.reverifyLocalOnly(meetingID: "mtg-reverify-1")
+        controller.audioLine(receiptData)
+        check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
+              "Must hold stopping_external before backend 200 ACK on reverify")
+        SlowBackendURLProtocol.holdLocalOnlyReceipt = false
+        SlowBackendURLProtocol.releaseParkedResponses()
+        try await Task.sleep(for: .milliseconds(35))
+        check(controller.localOnlySwitchState?["state"] as? String == "local_only"
+              && controller.localOnlySwitchState?["label"] as? String == "仅本机"
+              && controller.localOnlySwitchState?["fallbackProvider"] as? String == "qwen_local"
+              && controller.localOnlySwitchState?["reason"] is NSNull,
+              "After verified receipt + backend 200 ACK, reverifyLocalOnly must settle to local_only: \(String(describing: controller.localOnlySwitchState))")
+        print("PASS 7/8: DesktopHost reverifyLocalOnly recovery & backend 200 ACK gate verified.")
+    }
+
+    // 8. DesktopController.resumeFromLocalOnly & M33 zero-replay native buffer purge:
+    //    - Refuses to lift localOnlyMeetings if backend still reports active=true.
+    //    - Keeps localOnlyMeetings cloud-audio fence locked on text-only resume (resumeCloudAudio=false or unapproved cloud audio).
+    //    - Lifts localOnlyMeetings ONLY when backend approves cloud_audio_resumed=true AND purges all pre-resume audio tail buffers.
+    fileprivate static func runResumeFromLocalOnlyZeroReplaySmoke() async throws {
+        let check: (@autoclosure () -> Bool, String) -> Void = { cond, msg in
+            LocalOnlyStopSmokeMain.check(cond(), msg)
+        }
+        SlowBackendURLProtocol.reset()
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vera-lo-resume-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let controller = DesktopController()
+        let urlCfg = URLSessionConfiguration.ephemeral
+        urlCfg.protocolClasses = [SlowBackendURLProtocol.self]
+        controller.session = URLSession(configuration: urlCfg)
+        controller.port = 19878
+        controller.ownerToken = "YOUR_OWNER_TOKEN"
+        controller.agentToken = "YOUR_AGENT_TOKEN"
+        controller.speechToken = "YOUR_SPEECH_TOKEN"
+        controller.activeMeeting = "mtg-resume-1"
+        controller.activeEpoch = "ep-resume-1"
+        controller.activeInput = "live"
+
+        let dummyHelper = Process()
+        dummyHelper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummyHelper.arguments = ["5"]
+        try dummyHelper.run()
+        controller.helper = dummyHelper
+        defer {
+            controller.closing = true
+            if dummyHelper.isRunning { dummyHelper.terminate() }
+            controller.helper = nil
+        }
+
+        // Enter local_only first.
+        controller.localOnlyMeetings.insert("mtg-resume-1")
+        controller.localOnlySwitchState = DesktopController.makeLocalOnlySwitchState(
+            meetingID: "mtg-resume-1",
+            captureEpoch: "ep-resume-1",
+            state: "local_only",
+            label: "仅本机",
+            cloudStopped: true,
+            bufferCleared: true,
+            fallbackProvider: "qwen_local",
+            reason: nil
+        )
+
+        // 8a: Backend still has local_only active=true -> resumeFromLocalOnly MUST refuse to lift fence!
+        SlowBackendURLProtocol.mockBackendLocalOnlyActive = true
+        controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
+        try await Task.sleep(for: .milliseconds(35))
+        check(controller.localOnlyMeetings.contains("mtg-resume-1")
+              && controller.localOnlySwitchState?["state"] as? String == "local_only",
+              "Unapproved resumeFromLocalOnly must keep localOnlyMeetings fenced and state == local_only")
+
+        // 8b: Backend approves text-only resume (active=false, cloud_audio_resumed=false):
+        // Even if caller passes resumeCloudAudio=false (or true!), cloud-audio fence MUST stay locked!
+        SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
+        SlowBackendURLProtocol.mockBackendCloudAudioResumed = false
+        SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 0
+        let pipeTextOnly = Pipe()
+        controller.helperInput = pipeTextOnly.fileHandleForWriting
+        controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
+        try await Task.sleep(for: .milliseconds(35))
+        try pipeTextOnly.fileHandleForWriting.close()
+        controller.helperInput = nil
+        let textOnlyCmdRaw = String(decoding: pipeTextOnly.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let textOnlyCmd = try JSONSerialization.jsonObject(with: Data(textOnlyCmdRaw.utf8)) as? [String: Any]
+        check(controller.localOnlyMeetings.contains("mtg-resume-1"),
+              "Text-only backend resume must keep localOnlyMeetings cloud-audio fence locked")
+        check(controller.localOnlySwitchState?["state"] as? String == "normal"
+              && controller.localOnlySwitchState?["label"] as? String == "常规模式"
+              && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true,
+              "Text-only resume should update state to normal while cloudStopped stays true: \(String(describing: controller.localOnlySwitchState))")
+        check(textOnlyCmd?["command"] as? String == "resume_from_local_only"
+              && textOnlyCmd?["resume_cloud_audio"] as? Bool == false,
+              "Helper must receive resume_cloud_audio=false when backend did not approve cloud audio: \(textOnlyCmdRaw)")
+
+        // 8c: Active recognizer records 1000ms (16,000 frames) during local_only;
+        //     backend approves cloud_audio_resumed=true (cloud_audio_resume_gen=2);
+        //     resumeFromLocalOnly lifts fence AND purges all pre-resume tail buffers (0 pre-resume replay!).
+        let recog = LiveCaptureRecognition(
+            config: AudioConfig(meetingID: "mtg-resume-1", sources: [.system], recordingDirectory: dir, captureEpoch: "ep-resume-1"),
+            speech: SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1),
+            lease: nil,
+            makeSocket: nil,
+            transcribeQwen: { _ in "仅本机受限语音" },
+            onEvent: { _, _, _, _, _, _ in },
+            onChange: { _, _ in }
+        )
+        _ = await LiveCaptureRecognition.switchEpochToLocalOnly(
+            meetingID: "mtg-resume-1",
+            captureEpoch: "ep-resume-1",
+            hooks: LocalHotTakeoverHooks(
+                preferredLocalProvider: "qwen_local",
+                allowAppleFallback: false,
+                checkQwenReady: { true },
+                checkAppleStatus: { _ in "downloadable" },
+                warmupQwen: {},
+                acquireQwenLease: { UUID() },
+                releaseQwenLease: { _ in }
+            )
+        )
+        for _ in 0..<10 {
+            recog.receive(makeSinePCM(amplitude: 0.2), voiced: true)
+        }
+        check(recog.capturedFramesForTesting == 16_000 && recog.activeTailBufferCountForTesting > 0 && recog.localOnlyEnforced,
+              "Expected restricted frames in tail buffer prior to cloud-audio resume")
+
+        SlowBackendURLProtocol.mockBackendCloudAudioResumed = true
+        SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 2
+        let pipeCloudResume = Pipe()
+        controller.helperInput = pipeCloudResume.fileHandleForWriting
+        controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
+        try await Task.sleep(for: .milliseconds(35))
+        try pipeCloudResume.fileHandleForWriting.close()
+        controller.helperInput = nil
+        let cloudCmdLine = String(decoding: pipeCloudResume.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        check(!controller.localOnlyMeetings.contains("mtg-resume-1"),
+              "Approved cloud-audio resume must lift localOnlyMeetings fence")
+        check(controller.localOnlySwitchState?["state"] as? String == "normal"
+              && controller.localOnlySwitchState?["cloudStopped"] as? Bool == false,
+              "Approved cloud-audio resume must mark cloudStopped=false in normal state: \(String(describing: controller.localOnlySwitchState))")
+
+        // Feed the exact helper JSONL command into AudioHelper Host.dispatch and verify zero pre-resume frames remain!
+        let helperHost = Host()
+        helperHost.dispatch(cloudCmdLine)
+        check(!recog.localOnlyEnforced
+              && recog.activeTailBufferCountForTesting == 0
+              && recog.nextFrameForTesting == 16_000
+              && recog.minimumReplayFrameFloorForTesting == 16_000,
+              "Pre-resume audio buffers must be 100% purged with replay floor locked at 16,000 frames (M33 zero replay)")
+        await recog.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
+        print("PASS 8/8: DesktopHost resumeFromLocalOnly backend approval guard & M33 zero-replay buffer purge verified.")
     }
 }
 SWIFT

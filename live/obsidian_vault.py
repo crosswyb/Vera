@@ -1243,6 +1243,13 @@ class VaultService:
 
     def _scope(self, db, principal, mid, vid, kind, automatic, *, document=False):
         m, v = self._meeting_scope(db, principal, mid, vid, kind)
+        if not private_vault(v):
+            require(
+                not self.wb._is_meeting_local_only_active(m)
+                and not self.wb._has_unapproved_local_only_segments(m),
+                "本场处于仅本机或含受限片段，禁止同步至共享笔记库。",
+                409,
+            )
         if document:
             require(private_vault(v) and "minutes" in v["outputs"]
                     and (kind == "minutes" or (kind == "transcript" and v.get("document_transcript"))),
@@ -1313,12 +1320,14 @@ class VaultService:
         raise LiveError("不支持的内容类别", 400)
 
     def _project_minutes(self, principal, mid, v=None):
+        from live.minutes_service import strip_private_continuity
+
         if v and not private_vault(v):
             try:
-                return self.minutes(principal, mid, include_local_speakers=False)
+                return strip_private_continuity(self.minutes(principal, mid, include_local_speakers=False))
             except TypeError:
                 pass
-        return self.minutes(principal, mid)
+        return strip_private_continuity(self.minutes(principal, mid))
 
     @staticmethod
     def _exportable_projection(doc, *, kind, automatic):

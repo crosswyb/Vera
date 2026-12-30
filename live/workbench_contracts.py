@@ -683,3 +683,73 @@ class ClaimAuditPromoteRequest(Contract):
     title: str = Field(min_length=1, max_length=300)
     public_query: str = Field(default="", max_length=128)
     web_search_requested: bool = False
+
+
+class LocalOnlyResumeRequest(Contract):
+    resume_text_model: bool = True
+    resume_cloud_audio: bool = False
+    capture_epoch: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+    model_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class BusinessMemoryCapabilitiesUpdate(Contract):
+    in_meeting_local: bool | None = None
+    in_meeting_model: bool | None = None
+    live_reminder: bool | None = None
+    post_meeting_extract: bool | None = None
+    post_meeting_delta: bool | None = None
+    history_catalog: bool | None = None
+    local_timeline: bool | None = None
+    ask_evolution: bool | None = None
+    pause_new_learning: bool | None = None
+
+
+class MemoryCorrectionRequest(Contract):
+    action: Literal[
+        "ignore",
+        "wrong_link",
+        "undo_correction",
+        "edit",
+        "pin",
+        "revoke",
+        "forget",
+        "relink",
+    ]
+    target_id: str | None = Field(default=None, min_length=1, max_length=200)
+    issue_id: str | None = Field(default=None, min_length=1, max_length=200)
+    aspect_key: str | None = Field(default=None, max_length=120)
+    scope: str | None = Field(default=None, max_length=120)
+    meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
+    segment_id: str | None = Field(default=None, min_length=1, max_length=240)
+    reminder_id: str | None = Field(default=None, min_length=1, max_length=200)
+    alert_kind: str | None = Field(default=None, max_length=80)
+    feature_key: str | None = Field(default=None, max_length=160)
+    undo_token: str | None = Field(default=None, min_length=1, max_length=240)
+    expected_version: int | None = Field(default=None, ge=0)
+    value: str | None = Field(default=None, max_length=400)
+    owner_note: str | None = Field(default=None, max_length=400)
+    pinned: bool | None = None
+    reason: str | None = Field(default=None, max_length=240)
+
+
+class MemoryJobRecoverRequest(Contract):
+    action: Literal[
+        "check_outcome",
+        "mark_completed",
+        "confirm_resend",
+        "resume_unsent",
+        "cancel",
+    ]
+    recipient_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    confirm_resend: bool = False
+
+
+class MinutesSyncMemoryCorrectionRequest(Contract):
+    issue_id: str | None = Field(default=None, max_length=200)
+    subject: str | None = Field(default=None, max_length=120)
+    aspect_key: str | None = Field(default=None, max_length=120)
+    scope: str = Field(default="", max_length=120)
+    baseline_text: str | None = Field(default=None, max_length=200000)
+    edited_text: str = Field(min_length=1, max_length=200000)
+    anchor_segment_id: str | None = Field(default=None, max_length=240)
+    dry_run: bool = False

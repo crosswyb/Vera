@@ -1682,12 +1682,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return live_interims, ephem_new_count
 
     def _build_delta_cursor(self, mid, m, actor, *, max_durable_seq, db_visible_count, retracted_count,
-                            max_event_seq=None, extra_caps_sig=""):
+                            max_event_seq=None, extra_caps_sig="", db=None):
         caps_sig = digest(encode(self._public_capabilities(actor)))[:16]
+        bm_suffix = ""
+        if (
+            db is not None
+            and actor["role"] == "owner"
+            and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"])
+        ):
+            bm_ep = self.business_memory._hotwords_epoch(db) or ""
+            if bm_ep:
+                bm_suffix = f".{bm_ep[:12]}"
         with self._ephemeral_lock:
             q_ver = f"{self._q_version}:{self._ephemeral_q_seq.get(mid, 0)}"
             d_ver = str(self._d_version)
-            m_ver = f"{self._m_version}:{caps_sig}:{extra_caps_sig}"
+            m_ver = f"{self._m_version}{bm_suffix}:{caps_sig}:{extra_caps_sig}"
             interim_seq = self._interim_seq.get(mid, 0)
             seg_reset_ver = self._seg_reset_version
         ev_seq = int(m.get("seq", 0)) if max_event_seq is None else max(int(m.get("seq", 0)), int(max_event_seq))
@@ -1726,7 +1735,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ("basis", cursor.get("basis", "")),
         ])
 
-    def _project_snapshot_access(self, db, m, actor):
+    def _project_snapshot_access(self, db, m, actor, *, display_shared=False):
         # Ordinary snapshots only use the public revision hints. The document
         # itself is read on the fenced, owner-only minutes route.
         summary = m.get("summary") or {}
@@ -1742,6 +1751,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if permissions.get("model") and (not has_consent_receipt(m) or (
                 self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m))):
             m["permissions"] = {**permissions, "model": False, "auto_summary": False, "model_recipient_changed": True}
+        if display_shared:
+            m["title"] = "当前会议（共享展示）"
+            if actor["role"] == "owner":
+                m["continuity"] = self.business_memory.snapshot_continuity_in(
+                    db, m, actor, display_shared=True,
+                )
+        elif actor["role"] == "owner" and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"]):
+            m["continuity"] = self.business_memory.snapshot_continuity_in(
+                db, m, actor, display_shared=False,
+            )
 
     def _prepare_meeting_for_snapshot(self, db, raw_meeting, actor):
         m = self._hydrate_meeting_summary(db, raw_meeting)
@@ -1749,11 +1768,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             lvl = self._ephemeral_levels.get(m["id"])
         if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
-        self._project_snapshot_access(db, m, actor)
+        self._project_snapshot_access(db, m, actor, display_shared=False)
         return self._redact_meeting_for_role(m, actor["role"])
 
+    def _apply_snapshot_display_shared(self, db, prepared_m, raw_meeting, actor):
+        prepared_m["title"] = "当前会议（共享展示）"
+        if actor["role"] == "owner":
+            prepared_m["continuity"] = self.business_memory.snapshot_continuity_in(
+                db, raw_meeting, actor, display_shared=True,
+            )
+        return prepared_m
+
     def snapshot(self, principal, mid, *, include_document_content=True, flush_archive=True,
-                 cursor_out=None, extra_caps_sig=""):
+                 cursor_out=None, extra_caps_sig="", display_shared=False):
         # Never publish while holding the reader used to authorize the request.
         # Passive UI refreshes must not turn bursts of notes into N file writes.
         self.store.sync_external_version()
@@ -1769,11 +1796,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     return self._snapshot_in(
                         db, principal, mid, raw, actor, include_document_content,
                         cursor_out=cursor_out, extra_caps_sig=extra_caps_sig,
+                        display_shared=display_shared,
                     )
             self._flush_pending_transcript_archive(mid, force_reading=True)
 
     def snapshot_delta(self, principal, mid, *, include_document_content=False, flush_archive=True,
-                       cursor=None, extra_caps_sig=""):
+                       cursor=None, extra_caps_sig="", display_shared=False):
         self.store.sync_external_version()
         for attempt in range(2):
             with self.store.read_transaction() as db:
@@ -1787,16 +1815,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     return self._snapshot_delta_in(
                         db, principal, mid, raw, actor, include_document_content,
                         cursor=cursor, extra_caps_sig=extra_caps_sig,
+                        display_shared=display_shared,
                     )
             self._flush_pending_transcript_archive(mid, force_reading=True)
 
     def _snapshot_delta_in(self, db, principal, mid, raw_meeting, actor, include_document_content,
-                           *, cursor, extra_caps_sig):
+                           *, cursor, extra_caps_sig, display_shared=False):
         def _full_reset():
             cbox = {}
             full = self._snapshot_in(
                 db, principal, mid, raw_meeting, actor, include_document_content,
                 cursor_out=cbox, extra_caps_sig=extra_caps_sig,
+                display_shared=display_shared,
             )
             return {**full, "delta": False, "delta_cursor": cbox}
 
@@ -1826,6 +1856,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             db_visible_count=db_visible_count,
             retracted_count=retracted_count,
             extra_caps_sig=extra_caps_sig,
+            db=db,
         )
 
         # Fail-safe reset checks: any mismatch or non-monotonic history forces a full snapshot.
@@ -1923,6 +1954,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
         if m_changed:
             prepared_m = self._prepare_meeting_for_snapshot(db, dict(raw_meeting), actor)
+            if display_shared:
+                self._apply_snapshot_display_shared(db, prepared_m, raw_meeting, actor)
             delta["meeting"] = prepared_m
             delta["output_directory"] = (
                 str(Path(raw_meeting["output_root"]) / raw_meeting["directory"])
@@ -2084,7 +2117,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return delta
 
     def _snapshot_in(self, db, principal, mid, raw_meeting, actor, include_document_content,
-                     *, cursor_out=None, extra_caps_sig=""):
+                     *, cursor_out=None, extra_caps_sig="", display_shared=False):
         raw_meeting_for_feishu = dict(raw_meeting) if actor["role"] == "owner" else None
         m = self._hydrate_meeting_summary(db, raw_meeting)
         with self._ephemeral_lock:
@@ -2206,8 +2239,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 retracted_count=len(retracted_ids),
                 max_event_seq=max_ev_seq,
                 extra_caps_sig=extra_caps_sig,
+                db=db,
             ))
-        self._project_snapshot_access(db, m, actor)
+        self._project_snapshot_access(db, m, actor, display_shared=display_shared)
         m = self._redact_meeting_for_role(m, actor["role"])
         payload = {"server_time": time.time(), "meeting": m, "segments": segments,
                    "transcript_page": {"has_more": has_earlier,

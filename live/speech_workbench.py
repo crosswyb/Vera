@@ -29,11 +29,16 @@ LOCAL_ONLY_LABELS = {
     'local_only': '仅本机',
     'pending_verification': '停止状态待核实',
     'restored_external': '已恢复外部处理',
+    'normal': '常规模式',
+    'inactive': '常规模式',
 }
 _VOCAB_SYNC_LOCK = threading.Lock()
 
 
 class SpeechWorkbench:
+    @property
+    def speech(self):
+        return self
     def _get_vocab_sync(self):
         sync = getattr(self, '_vocab_sync', None)
         if sync is not None:
@@ -163,8 +168,8 @@ class SpeechWorkbench:
             if value.revoke:
                 scope = {'state': 'revoked', 'version': version}
             else:
-                require(not self._is_meeting_local_only_active(meeting),
-                        '本场已切换为仅本机模式，禁止开启云端音频上传', 409)
+                require(not self._is_cloud_audio_fenced_by_local_only(meeting),
+                        '本场处于仅本机或尚未恢复云端音频通道，禁止开启云端音频上传', 409)
                 settings = self.provider_settings.current
                 require(value.revision == settings.revision, '设置已更新，请重新确认音频发送地址', 409)
                 kind = 'file' if meeting.get('input_kind') == 'audio_file' else 'live'
@@ -217,8 +222,8 @@ class SpeechWorkbench:
                     '设置已更新，请重新选择语音转写服务', 409)
         if provider in LOCAL_SPEECH_PROVIDERS:
             return {'provider': provider}
-        require(not self._is_meeting_local_only_active(meeting),
-                '本场已切换为仅本机模式，禁止开启云端语音转写服务', 409)
+        require(not self._is_cloud_audio_fenced_by_local_only(meeting),
+                '本场处于仅本机或尚未恢复云端音频通道，禁止开启云端语音转写服务', 409)
         require(type(revision) is int and changed <= revision <= settings.revision,
                 '设置已更新，请重新选择语音转写服务', 409)
         require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
@@ -266,8 +271,8 @@ class SpeechWorkbench:
         meeting = self._meeting(db, principal, mid, True)
         self.store._acl(db, principal, meeting['project_id'], {'agent'})
         require(meeting['state'] == 'active', '会议已结束', 409)
-        require(not self._is_meeting_local_only_active(meeting),
-                '本场已切换为仅本机模式，云端音频上传已停用', 409)
+        require(not self._is_cloud_audio_fenced_by_local_only(meeting),
+                '本场处于仅本机或尚未恢复云端音频通道，云端音频上传已停用', 409)
         if value.kind == 'live':
             task = meeting.get('capture_epochs', {}).get(value.task_id, {})
             require(task.get('state') == 'recording' and sorted(value.sources) == task.get('sources'),
@@ -480,6 +485,21 @@ class SpeechWorkbench:
         perms = meeting.get('permissions')
         return bool(isinstance(perms, dict) and perms.get('local_only') is True)
 
+    @classmethod
+    def _is_cloud_audio_fenced_by_local_only(cls, meeting) -> bool:
+        if cls._is_meeting_local_only_active(meeting):
+            return True
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get('local_only')
+        if not isinstance(info, dict):
+            return False
+        if info.get('has_resumed_from_local_only') is True:
+            cur_gen = int(info.get('resume_gen') or 0)
+            cloud_gen = int(info.get('cloud_audio_resume_gen') or 0)
+            return not (cur_gen > 0 and cloud_gen == cur_gen and info.get('cloud_audio_resumed') is True)
+        return False
+
     @staticmethod
     def _has_unapproved_local_only_segments(meeting) -> bool:
         if not isinstance(meeting, dict):
@@ -489,7 +509,11 @@ class SpeechWorkbench:
             return False
         if info.get('allow_post_meeting_restricted_segments') is True:
             return False
-        return bool(info.get('restricted_segment_ids') or info.get('restricted_seq_ranges'))
+        return bool(
+            info.get('restricted_segment_ids')
+            or info.get('restricted_seq_ranges')
+            or info.get('has_resumed_from_local_only')
+        )
 
     @staticmethod
     def _is_local_only_restricted_segment(meeting, segment) -> bool:
@@ -514,6 +538,27 @@ class SpeechWorkbench:
                     lo, hi = item
                     if type(lo) is int and seq >= lo and (hi is None or (type(hi) is int and seq <= hi)):
                         return True
+        # Codex R4-M1 + M33: Once a meeting has resumed from local_only, strictly isolate
+        # both pre-resume/local_only segments and segments from earlier resume generations
+        # or non-text single-channel resumes. Only segments created in the currently active
+        # text_model_resume_gen with allowed_for_text_model=True are sendable.
+        if info.get('has_resumed_from_local_only') is True:
+            active_text_gen = int(info.get('text_model_resume_gen') or 0)
+            if active_text_gen <= 0:
+                return True
+            allowed_sids = set(info.get('text_model_sendable_segment_ids') or ())
+            if 'created_after_resume' in segment or 'resume_gen' in segment or 'allowed_for_text_model' in segment:
+                if not (
+                    segment.get('created_after_resume') is True
+                    and int(segment.get('resume_gen') or 0) == active_text_gen
+                    and segment.get('allowed_for_text_model') is True
+                ):
+                    return True
+            elif sid:
+                if sid not in allowed_sids:
+                    return True
+            else:
+                return True
         return False
 
     @staticmethod
@@ -534,7 +579,14 @@ class SpeechWorkbench:
         if not isinstance(info, dict):
             return None
         state = info.get('state') or ('local_only' if info.get('verified') else 'stopping_external')
-        restricted_ids = info.get('restricted_segment_ids') or ()
+        restricted_ids = list(info.get('restricted_segment_ids') or ())
+        resume_gen = int(info.get('resume_gen') or 0)
+        text_gen = int(info.get('text_model_resume_gen') or 0)
+        cloud_gen = int(info.get('cloud_audio_resume_gen') or 0)
+        text_resumed = bool(not info.get('active') and resume_gen > 0 and text_gen == resume_gen and info.get('text_model_resumed'))
+        cloud_resumed = bool(not info.get('active') and resume_gen > 0 and cloud_gen == resume_gen and info.get('cloud_audio_resumed'))
+        text_sendable = list(info.get('text_model_sendable_segment_ids') or ()) if text_resumed else []
+        cloud_sendable = list(info.get('cloud_audio_sendable_segment_ids') or ()) if cloud_resumed else []
         public = {
             'active': bool(info.get('active')),
             'state': state,
@@ -547,16 +599,37 @@ class SpeechWorkbench:
             'verification_reason': info.get('verification_reason'),
             'receipt': info.get('receipt'),
             'restricted_segment_count': len(restricted_ids),
+            'restricted_segment_ids': restricted_ids,
             'post_meeting_restricted_locked': bool(
-                (restricted_ids or info.get('restricted_seq_ranges'))
+                (restricted_ids or info.get('restricted_seq_ranges') or info.get('has_resumed_from_local_only'))
                 and not info.get('allow_post_meeting_restricted_segments')
             ),
+            'has_resumed_from_local_only': bool(info.get('has_resumed_from_local_only')),
+            'resume_gen': resume_gen,
+            'text_model_resume_gen': text_gen,
+            'cloud_audio_resume_gen': cloud_gen,
+            'text_model_resumed': text_resumed,
+            'cloud_audio_resumed': cloud_resumed,
+            'channels_enabled': dict(info.get('channels_enabled') or {
+                'text_model': text_resumed,
+                'cloud_audio': cloud_resumed,
+                'search': False,
+            }),
+            'text_model_sendable_segment_ids': text_sendable,
+            'cloud_audio_sendable_segment_ids': cloud_sendable,
+            'last_restored_outbound_summary': info.get('last_restored_outbound_summary'),
             'switched_at': info.get('switched_at'),
             'verified_at': info.get('verified_at'),
             'restored_at': info.get('restored_at'),
         }
         if role != 'owner':
-            public.pop('receipt', None)
+            for private_key in (
+                'receipt',
+                'restricted_segment_ids',
+                'text_model_sendable_segment_ids',
+                'cloud_audio_sendable_segment_ids',
+            ):
+                public.pop(private_key, None)
         return public
 
     def _fence_all_outbound_in_tx(self, db, meeting, *, actor_id: str, now: float, requested_epoch: str | None = None):
@@ -771,6 +844,21 @@ class SpeechWorkbench:
             'restricted_seq_ranges': ranges,
             'restricted_segment_ids': restricted_sids,
             'allow_post_meeting_restricted_segments': False,
+            # Preserve monotonic resume_gen across multi-cycle local_only switches; reset active per-channel gens to 0.
+            'has_resumed_from_local_only': bool(prev_info.get('has_resumed_from_local_only', False)),
+            'resume_gen': int(prev_info.get('resume_gen') or 0),
+            'text_model_resume_gen': 0,
+            'cloud_audio_resume_gen': 0,
+            'text_model_resumed': False,
+            'cloud_audio_resumed': False,
+            'channels_enabled': {
+                'text_model': False,
+                'cloud_audio': False,
+                'search': False,
+            },
+            'text_model_sendable_segment_ids': [],
+            'cloud_audio_sendable_segment_ids': [],
+            'last_restored_outbound_summary': None,
             'switched_at': prev_info.get('switched_at') if already_active else now,
             'verified_at': prev_info.get('verified_at') if already_verified else None,
             'restored_at': None,
@@ -938,11 +1026,249 @@ class SpeechWorkbench:
                 'verification_reason': None,
                 'receipt': None,
                 'restricted_segment_count': 0,
+                'restricted_segment_ids': [],
                 'post_meeting_restricted_locked': False,
+                'has_resumed_from_local_only': False,
+                'resume_gen': 0,
+                'text_model_resume_gen': 0,
+                'cloud_audio_resume_gen': 0,
+                'text_model_resumed': False,
+                'cloud_audio_resumed': False,
+                'channels_enabled': {
+                    'text_model': bool((meeting.get('permissions') or {}).get('model')),
+                    'cloud_audio': bool((meeting.get('speech_authorization') or {}).get('state') == 'authorized'),
+                    'search': bool((meeting.get('permissions') or {}).get('search')),
+                },
+                'text_model_sendable_segment_ids': [],
+                'cloud_audio_sendable_segment_ids': [],
+                'last_restored_outbound_summary': None,
                 'switched_at': None,
                 'verified_at': None,
                 'restored_at': None,
             }
+
+    def _resolve_local_only_actor_in_tx(self, db, mid: str, mid_or_principal, mid_positional: str | None, actor):
+        if isinstance(mid_or_principal, dict) and isinstance(mid_positional, str):
+            return mid_or_principal, mid_positional
+        require(isinstance(mid_or_principal, str) and bool(mid_or_principal), '缺少有效的会议标识', 400)
+        resolved_mid = mid_or_principal
+        if isinstance(actor, dict) and 'id' in actor and 'project_id' in actor:
+            return actor, resolved_mid
+        raw_meeting = self.store._get(db, 'wb_meeting', resolved_mid)
+        project_id = raw_meeting['project_id']
+        if isinstance(actor, str) and actor and actor != 'owner':
+            row = db.execute(
+                """SELECT data FROM records
+                   WHERE kind='wb_member'
+                     AND (id=? OR json_extract(data,'$.id')=?)
+                     AND json_extract(data,'$.project_id')=?
+                   LIMIT 1""",
+                (actor, actor, project_id),
+            ).fetchone()
+            require(row is not None, '找不到执行恢复操作的工作区成员', 403)
+            return json.loads(row[0]), resolved_mid
+        row = db.execute(
+            """SELECT data FROM records
+               WHERE kind='wb_member'
+                 AND json_extract(data,'$.project_id')=?
+                 AND json_extract(data,'$.role')='owner'
+                 AND json_extract(data,'$.enabled')=1
+               LIMIT 1""",
+            (project_id,),
+        ).fetchone()
+        require(row is not None, '找不到本工作区主持人身份', 403)
+        return json.loads(row[0]), resolved_mid
+
+    def resume_local_only(
+        self,
+        mid_or_principal,
+        mid_positional: str | None = None,
+        *,
+        resume_text_model: bool = False,
+        resume_cloud_audio: bool = False,
+        actor=None,
+        model_recipient: str | None = None,
+    ) -> dict:
+        """Per-channel resume from `local_only` with monotonic `resume_gen` isolation (M33 + Codex R4-M1).
+
+        Supports both `wb.speech.resume_local_only(mid, resume_text_model=..., resume_cloud_audio=..., actor=actor)`
+        and `wb.resume_local_only(principal, mid, resume_text_model=..., resume_cloud_audio=...)`.
+        """
+        require(
+            type(resume_text_model) is bool and type(resume_cloud_audio) is bool,
+            '恢复通道参数必须为布尔值',
+            400,
+        )
+        require(
+            resume_text_model or resume_cloud_audio,
+            '请至少选择一个要恢复的外部处理通道',
+            400,
+        )
+        ask = getattr(self, 'meeting_ask', None)
+        lock = ask.settings.lock if ask is not None else threading.RLock()
+        now = time.time()
+        with lock, self.store.transaction() as db:
+            principal, mid = self._resolve_local_only_actor_in_tx(
+                db, '', mid_or_principal, mid_positional, actor,
+            )
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting['project_id'], {'owner'})
+            require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除，无法恢复外部处理', 409)
+            require(meeting.get('mode') != 'demo', '内置演示不启用联网服务', 409)
+            info = meeting.get('local_only')
+            require(
+                isinstance(info, dict) and self._is_meeting_local_only_active(meeting),
+                '当前会议未处于仅本机模式',
+                409,
+            )
+
+            resolved_recipient_id = None
+            if resume_text_model:
+                require(self.capabilities.get('model_enabled'), '请先在设置中配置并启用文字模型', 409)
+                recipient = ask._recipient(db, allow_write=False) if ask is not None else None
+                require(recipient and recipient.get('recipient_id'), '请先在设置中配置并启用文字模型', 409)
+                if model_recipient is not None:
+                    require(
+                        model_recipient == recipient['recipient_id'],
+                        '模型接收方已变更，请重新核验并确认当前接收方',
+                        409,
+                    )
+                resolved_recipient_id = recipient['recipient_id']
+
+            if resume_cloud_audio:
+                require(meeting.get('data_scope') == 'real', '此会议不允许上传音频至云端', 409)
+
+            auth_gen = int(meeting.get('authorization_generation', 0)) + 1
+            meeting['authorization_generation'] = auth_gen
+            meeting['generation'] = int(meeting.get('generation', 0)) + 1
+
+            # Monotonic resume_gen: strictly increments on every resume, never resets on re-entering local_only.
+            next_resume_gen = int(info.get('resume_gen') or 0) + 1
+            text_gen = next_resume_gen if resume_text_model else 0
+            cloud_gen = next_resume_gen if resume_cloud_audio else 0
+
+            ranges = info.get('restricted_seq_ranges') or []
+            if ranges and ranges[-1][1] is None:
+                ranges[-1][1] = int(meeting.get('seq', 0))
+
+            perms = {
+                'model': bool(resume_text_model),
+                'search': False,
+                'auto_search': False,
+                'auto_summary': bool(resume_text_model),
+                'authorization_generation': auth_gen,
+                'updated_at': now,
+                'actor_id': principal['id'],
+            }
+            if resume_text_model and resolved_recipient_id:
+                perms['model_recipient'] = resolved_recipient_id
+                perms['model_granted_at'] = now
+                if meeting.get('data_scope') == 'synthetic':
+                    perms['example_consent_version'] = 1
+            meeting['permissions'] = perms
+
+            # M33 + R4-M1: Advance unread cursors and reset sendable sets to [] so zero
+            # restricted or prior-generation segments are ever auto-backfilled!
+            meeting['coordinator_cursor'] = int(meeting.get('semantic_seq', 0))
+            meeting['refiner_cursor'] = int(meeting.get('seq', 0))
+            meeting['coordinator_state'] = 'idle'
+            meeting['coordinator_error'] = None
+            meeting['coordinator_continuations'] = 0
+            meeting.pop('coordinator_retry', None)
+
+            src_key = f"{meeting['project_id']}:{mid}"
+            if resume_text_model:
+                self.store._put(db, 'wb_business_memory_source', src_key, {
+                    'excluded': False,
+                    'reopen_id': uuid4().hex,
+                    'reason': 'local_only_restricted_segments',
+                })
+            else:
+                self.store._put(db, 'wb_business_memory_source', src_key, {
+                    'excluded': True,
+                    'recipient_id': '',
+                    'permission': None,
+                    'reason': 'local_only_text_not_resumed',
+                })
+
+            if resume_text_model and resume_cloud_audio:
+                summary = '已按确认恢复文字模型与云端音频转写，仅本机及历史代次受限片段未补发。'
+            elif resume_cloud_audio:
+                summary = '已仅恢复云端音频转写，文字模型保持关闭，仅本机及历史代次受限片段未补发。'
+            else:
+                summary = '已仅恢复文字模型，音频继续保持本机处理，仅本机及历史代次受限片段未补发。'
+
+            info.update(
+                active=False,
+                state='restored_external',
+                authorization_generation=auth_gen,
+                restored_at=now,
+                has_resumed_from_local_only=True,
+                resume_gen=next_resume_gen,
+                text_model_resume_gen=text_gen,
+                cloud_audio_resume_gen=cloud_gen,
+                text_model_resumed=bool(resume_text_model),
+                cloud_audio_resumed=bool(resume_cloud_audio),
+                channels_enabled={
+                    'text_model': bool(resume_text_model),
+                    'cloud_audio': bool(resume_cloud_audio),
+                    'search': False,
+                },
+                text_model_sendable_segment_ids=[],
+                cloud_audio_sendable_segment_ids=[],
+                resume_floor_seq=int(meeting.get('seq', 0)),
+                last_restored_outbound_summary=summary,
+                actor_id=principal['id'],
+            )
+            self._event(db, meeting, 'meeting.local_only_resumed', {
+                'authorization_generation': auth_gen,
+                'resume_gen': next_resume_gen,
+                'text_model_resume_gen': text_gen,
+                'cloud_audio_resume_gen': cloud_gen,
+                'resume_text_model': bool(resume_text_model),
+                'resume_cloud_audio': bool(resume_cloud_audio),
+                'restricted_segment_count': len(info.get('restricted_segment_ids') or ()),
+            })
+            self._save(db, meeting)
+            return self._public_local_only_status(meeting, 'owner')
+
+    def get_channel_post_resume_segments(self, principal, mid: str, channel: str) -> list[dict]:
+        """Return durable final segments sendable under the current per-channel `resume_gen` (Codex R4-M1)."""
+        require(channel in {'text_model', 'cloud_audio'}, '不支持的通道类型', 400)
+        with self.store.read_transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, meeting['project_id'], {'owner', 'agent'})
+            info = meeting.get('local_only')
+            if not isinstance(info, dict) or info.get('active') or not info.get('has_resumed_from_local_only'):
+                return []
+            is_text = (channel == 'text_model')
+            active_gen = int(info.get('text_model_resume_gen' if is_text else 'cloud_audio_resume_gen') or 0)
+            enabled = bool(info.get('text_model_resumed' if is_text else 'cloud_audio_resumed'))
+            if not enabled or active_gen <= 0:
+                return []
+            allow_key = 'allowed_for_text_model' if is_text else 'allowed_for_cloud_audio'
+            restricted_ids = set(info.get('restricted_segment_ids') or ())
+            rows = db.execute(
+                """SELECT data FROM records
+                   WHERE kind='wb_segment' AND id>=? AND id<?
+                   ORDER BY json_extract(data,'$.event_seq') ASC""",
+                (mid + ':', mid + ';'),
+            ).fetchall()
+            matched = []
+            for (raw,) in rows:
+                seg = json.loads(raw)
+                if seg.get('type') != 'transcript.final':
+                    continue
+                sid = seg.get('segment_id') or seg.get('id')
+                if seg.get('local_only_restricted') or (sid and sid in restricted_ids):
+                    continue
+                if (
+                    seg.get('created_after_resume') is True
+                    and int(seg.get('resume_gen') or 0) == active_gen
+                    and seg.get(allow_key) is True
+                ):
+                    matched.append(seg)
+            return matched
 
     def authorize_local_only_post_meeting_scope(self, principal, mid: str, *, allow_restricted_segments: bool, model_recipient: str):
         """Explicit post-meeting owner consent to process segments recorded during a local-only window (§9.3.4)."""
@@ -1016,8 +1342,7 @@ class SpeechWorkbench:
                 if self._is_meeting_local_only_active(meeting):
                     return '本场已切换为仅本机，外部模型与联网搜索已停用'
                 if question and self._has_unapproved_local_only_segments(meeting):
-                    restricted_ids = set((meeting.get('local_only') or {}).get('restricted_segment_ids') or ())
-                    if any(ref.get('segment_id') in restricted_ids for ref in (question.get('source_refs') or ())):
+                    if any(self._is_local_only_restricted_segment(meeting, ref) for ref in (question.get('source_refs') or ())):
                         return '该问题引用了仅本机期间的受限片段，须另行明确选择外发范围'
                 return orig_blocked_reason(self, meeting, question, db=db, _recipient_cache=_recipient_cache)
 
@@ -1057,6 +1382,8 @@ class SpeechWorkbench:
                             m['authorization_generation'] = auth_gen
                             m['permissions']['authorization_generation'] = auth_gen
                             m['permissions'].pop('local_only', None)
+                            next_resume_gen = int(info.get('resume_gen') or 0) + 1
+                            text_gen = next_resume_gen if bool(value.model) else 0
                             ranges = info.get('restricted_seq_ranges') or []
                             if ranges and ranges[-1][1] is None:
                                 ranges[-1][1] = int(m.get('seq', 0))
@@ -1065,6 +1392,21 @@ class SpeechWorkbench:
                                 state='restored_external',
                                 authorization_generation=auth_gen,
                                 restored_at=now,
+                                has_resumed_from_local_only=True,
+                                resume_gen=next_resume_gen,
+                                text_model_resume_gen=text_gen,
+                                cloud_audio_resume_gen=0,
+                                text_model_resumed=bool(value.model),
+                                cloud_audio_resumed=False,
+                                channels_enabled={
+                                    'text_model': bool(value.model),
+                                    'cloud_audio': False,
+                                    'search': bool(value.search),
+                                },
+                                text_model_sendable_segment_ids=[],
+                                cloud_audio_sendable_segment_ids=[],
+                                resume_floor_seq=int(m.get('seq', 0)),
+                                last_restored_outbound_summary='已恢复文字处理通道，云端音频保持关闭，仅本机受限片段未补发。',
                             )
                             # M33: Never auto-backfill speech or backlog from before/during local_only!
                             m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
@@ -1107,10 +1449,112 @@ class SpeechWorkbench:
             @functools.wraps(orig_audio_item)
             def _guarded_audio_item_in_tx(self, db, principal, mid, value, *, m, pending_interims, manual=False, event_id=''):
                 if not self._is_meeting_local_only_active(m):
-                    return orig_audio_item(
+                    info = m.get('local_only')
+                    if not (isinstance(info, dict) and info.get('has_resumed_from_local_only') is True):
+                        return orig_audio_item(
+                            self, db, principal, mid, value, m=m, pending_interims=pending_interims,
+                            manual=manual, event_id=event_id,
+                        )
+                    # Post-resume segment generation stamping (Codex R4-M1 + M33):
+                    # Preserve older segments' generation metadata on revision so prior-gen or
+                    # local_only segments never upgrade into the current resume_gen.
+                    sid = (
+                        f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                        if value.type.startswith('transcript.') and value.segment_id
+                        else None
+                    )
+                    seg_key = f"{mid}:{sid}" if sid else None
+                    prior_seg = None
+                    if seg_key:
+                        prior_row = db.execute(
+                            "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                            (seg_key,),
+                        ).fetchone()
+                        if prior_row:
+                            prior_seg = json.loads(prior_row[0])
+                        elif sid in pending_interims and isinstance(pending_interims[sid], dict):
+                            prior_seg = dict(pending_interims[sid])
+
+                    event, effects = orig_audio_item(
                         self, db, principal, mid, value, m=m, pending_interims=pending_interims,
                         manual=manual, event_id=event_id,
                     )
+                    if sid and value.type.startswith('transcript.') and value.type != 'transcript.retracted':
+                        cur_gen = int(info.get('resume_gen') or 0)
+                        text_gen = int(info.get('text_model_resume_gen') or 0)
+                        cloud_gen = int(info.get('cloud_audio_resume_gen') or 0)
+                        if prior_seg is not None and (
+                            prior_seg.get('local_only_restricted') is True
+                            or 'resume_gen' in prior_seg
+                            or sid in set(info.get('restricted_segment_ids') or ())
+                        ):
+                            stamp = {
+                                'local_only_restricted': bool(
+                                    prior_seg.get('local_only_restricted')
+                                    or sid in set(info.get('restricted_segment_ids') or ())
+                                ),
+                                'created_after_resume': bool(prior_seg.get('created_after_resume', False)),
+                                'resume_gen': int(prior_seg.get('resume_gen') or 0),
+                                'allowed_for_text_model': bool(prior_seg.get('allowed_for_text_model', False)),
+                                'allowed_for_cloud_audio': bool(prior_seg.get('allowed_for_cloud_audio', False)),
+                            }
+                        else:
+                            allow_text = bool(
+                                cur_gen > 0
+                                and text_gen == cur_gen
+                                and info.get('text_model_resumed') is True
+                            )
+                            allow_cloud = bool(
+                                cur_gen > 0
+                                and cloud_gen == cur_gen
+                                and info.get('cloud_audio_resumed') is True
+                            )
+                            stamp = {
+                                'local_only_restricted': False,
+                                'created_after_resume': cur_gen > 0,
+                                'resume_gen': cur_gen,
+                                'allowed_for_text_model': allow_text,
+                                'allowed_for_cloud_audio': allow_cloud,
+                            }
+                        if sid in pending_interims and isinstance(pending_interims[sid], dict):
+                            pending_interims[sid].update(stamp)
+                        seg_row = db.execute(
+                            "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                            (seg_key,),
+                        ).fetchone()
+                        if seg_row:
+                            seg_data = json.loads(seg_row[0])
+                            seg_data.update(stamp)
+                            self.store._put(db, 'wb_segment', seg_key, seg_data)
+                        if (
+                            not stamp['local_only_restricted']
+                            and stamp['created_after_resume']
+                            and stamp['resume_gen'] == cur_gen
+                        ):
+                            if stamp['allowed_for_text_model']:
+                                t_list = info.setdefault('text_model_sendable_segment_ids', [])
+                                if sid not in t_list:
+                                    t_list.append(sid)
+                            if stamp['allowed_for_cloud_audio']:
+                                c_list = info.setdefault('cloud_audio_sendable_segment_ids', [])
+                                if sid not in c_list:
+                                    c_list.append(sid)
+                            effects['meeting_dirty'] = True
+                        if not (
+                            not stamp['local_only_restricted']
+                            and stamp['created_after_resume']
+                            and stamp['resume_gen'] == text_gen
+                            and text_gen > 0
+                            and stamp['allowed_for_text_model']
+                        ):
+                            # Text model was not enabled for this segment's generation; advance unread text cursors
+                            # if no current-gen text-model segments remain unread.
+                            if not info.get('text_model_resumed') or text_gen <= 0:
+                                m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                                m['refiner_cursor'] = int(m.get('seq', 0))
+                                m['coordinator_state'] = 'idle'
+                                effects['meeting_dirty'] = True
+                    return event, effects
                 # M32 / §9.3(3): Drop late cloud ASR transcript results without writing to SQLite or triggering steps.
                 if not manual and value.type in {'transcript.final', 'transcript.interim'}:
                     is_cloud_provider = value.provider in CLOUD_SPEECH_PROVIDERS
@@ -1152,14 +1596,25 @@ class SpeechWorkbench:
                     if not ranges or ranges[-1][1] is not None:
                         ranges.append([cur_seq, None])
                     if sid in pending_interims and isinstance(pending_interims[sid], dict):
-                        pending_interims[sid]['local_only_restricted'] = True
+                        pending_interims[sid].update(
+                            local_only_restricted=True,
+                            created_after_resume=False,
+                            resume_gen=0,
+                            allowed_for_text_model=False,
+                            allowed_for_cloud_audio=False,
+                        )
                     seg_key = f"{mid}:{sid}"
                     seg_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (seg_key,)).fetchone()
                     if seg_row:
                         seg_data = json.loads(seg_row[0])
-                        if not seg_data.get('local_only_restricted'):
-                            seg_data['local_only_restricted'] = True
-                            self.store._put(db, 'wb_segment', seg_key, seg_data)
+                        seg_data.update(
+                            local_only_restricted=True,
+                            created_after_resume=False,
+                            resume_gen=0,
+                            allowed_for_text_model=False,
+                            allowed_for_cloud_audio=False,
+                        )
+                        self.store._put(db, 'wb_segment', seg_key, seg_data)
                     m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
                     m['refiner_cursor'] = int(m.get('seq', 0))
                     m['coordinator_state'] = 'idle'
@@ -1257,10 +1712,9 @@ class SpeechWorkbench:
                     require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，无法发起外部补充识别', 409)
                     if self._has_unapproved_local_only_segments(m):
                         task = self.store._get(db, 'wb_detection_task', tid)
-                        restricted_ids = set((m.get('local_only') or {}).get('restricted_segment_ids') or ())
                         require(
-                            not any(ref.get('segment_id') in restricted_ids for ref in (task.get('source_refs') or ())),
-                            '该识别项包含仅本机期间的受限片段，须另行明确选择外发范围',
+                            not any(self._is_local_only_restricted_segment(m, ref) for ref in (task.get('source_refs') or ())),
+                            '该识别项包含仅本机或历史代次受限片段，须另行明确选择外发范围',
                             409,
                         )
                 res = orig_retry_det(self, principal, mid, tid)
@@ -1268,8 +1722,10 @@ class SpeechWorkbench:
                     m = self._meeting(db, principal, mid)
                     if self._has_unapproved_local_only_segments(m):
                         task = self.store._get(db, 'wb_detection_task', tid)
-                        restricted_ids = set((m.get('local_only') or {}).get('restricted_segment_ids') or ())
-                        filtered = [r for r in (task.get('context_refs') or ()) if r.get('segment_id') not in restricted_ids]
+                        filtered = [
+                            r for r in (task.get('context_refs') or ())
+                            if not self._is_local_only_restricted_segment(m, r)
+                        ]
                         if len(filtered) != len(task.get('context_refs') or ()):
                             task['context_refs'] = filtered
                             self.store._put(db, 'wb_detection_task', tid, task)

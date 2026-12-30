@@ -1,5 +1,6 @@
 """Register v2 routes under the existing authentication/Origin boundary."""
 
+import inspect
 import os
 import secrets
 import threading
@@ -23,9 +24,12 @@ from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, S
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
 from live.store import LiveError, encode, match_if_none_match, require
 from live.workbench import Workbench
-from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
+from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, BusinessMemoryCapabilitiesUpdate,
+    CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
-    EditQuestion, MeetingControl, MeetingDefaultsUpdate, MeetingPermissions, MeetingPermissionsUpdate, NewMeeting, NewQuestion,
+    EditQuestion, LocalOnlyResumeRequest, MeetingControl, MeetingDefaultsUpdate, MeetingPermissions,
+    MeetingPermissionsUpdate, MeetingTimeUpdate, MemoryCorrectionRequest, MemoryJobRecoverRequest,
+    MinutesSyncMemoryCorrectionRequest, NewMeeting, NewQuestion,
     QuestionAction, RecordingStart,
     RenameMeeting, SceneGateOverride, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
     SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
@@ -68,6 +72,10 @@ class BusinessMemoryConsent(Contract):
     learn_future: bool | None = None
     allow_history_questions: bool | None = None
     allow_archive_sources: bool | None = None
+    cross_meeting_assist: bool | None = None
+    keep_legacy_scope: bool | None = None
+    capabilities: BusinessMemoryCapabilitiesUpdate | None = None
+    assist_scopes: dict[str, bool] | None = None
 
 
 class BusinessMemoryBackfill(Contract):
@@ -441,6 +449,14 @@ def register_workbench(app, store):
         with settings.lock:
             return jsonify(wb.business_memory.retry_meeting_learning(g.member, mid, value.retry_token))
 
+    def recipient_identity_payload(recipient):
+        target = wb.business_memory._learning_target(recipient, settings.current.model) if recipient else None
+        return {
+            "recipient_id": (recipient or {}).get("recipient_id", ""),
+            "name": (target or {}).get("recipient_name") or (recipient or {}).get("name") or "当前模型",
+            "interface": (target or {}).get("recipient_interface") or "",
+        }
+
     @app.get("/live/v2/settings/business-memory")
     def workbench_business_memory():
         settings_owner()
@@ -458,26 +474,32 @@ def register_workbench(app, store):
 
                 ver_before = wb._home_version
                 ask_available = wb.business_memory._artifact_ask_available()
+                evo_enabled = wb.business_memory._memory_evolution_enabled()
                 rec_sig = digest(encode(recipient))[:12]
                 etag_before = (
                     f'"bm:{wb.boot_id}:{ver_before}:{g.member["project_id"]}:{g.member["id"]}:'
                     f'{settings.current.revision}:{rec_sig}:{int(bool(caps["model_enabled"]))}:'
                     f'{int(bool(wb.business_memory._quality_trial()))}:'
-                    f'{int(bool(ask_available))}:{_today()}"'
+                    f'{int(bool(ask_available))}:{int(bool(evo_enabled))}:{_today()}"'
                 )
                 if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
                     return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             raw_body, value_ask_available = wb.business_memory.settings_json(
                 g.member,
                 recipient["recipient_id"],
-                extra_fields={"recipient": recipient, "model_enabled": bool(caps["model_enabled"])},
+                extra_fields={
+                    "recipient": recipient,
+                    "recipient_identity": recipient_identity_payload(recipient),
+                    "model_enabled": bool(caps["model_enabled"]),
+                },
             )
             response = Response(raw_body, mimetype="application/json")
             if is_get and etag_before:
                 store.sync_external_version()
                 if (wb._home_version == ver_before
                         and value_ask_available == ask_available
-                        and wb.business_memory._artifact_ask_available() == ask_available):
+                        and wb.business_memory._artifact_ask_available() == ask_available
+                        and wb.business_memory._memory_evolution_enabled() == evo_enabled):
                     response.headers["ETag"] = etag_before
             return response
 
@@ -489,6 +511,7 @@ def register_workbench(app, store):
             recipient = memory_recipient(value.recipient_id, enabled=value.enabled)
             require(value.enabled or value.allow_history_questions is None,
                     "关闭记忆时不改变往期问答授权", 400)
+            cap_dict = value.capabilities.model_dump(exclude_none=True) if value.capabilities is not None else None
             with store.transaction() as db:
                 if value.allow_history_questions is not None:
                     ask.set_history_default(db, g.member, recipient["recipient_id"], value.allow_history_questions)
@@ -498,8 +521,66 @@ def register_workbench(app, store):
                                              learn_future=value.learn_future,
                                              allow_archive_sources=value.allow_archive_sources,
                                              connection=db, artifact_contract=value.artifact_contract,
+                                             cross_meeting_assist=value.cross_meeting_assist,
+                                             assist_scopes=value.assist_scopes,
+                                             capabilities=cap_dict,
+                                             keep_legacy_scope=value.keep_legacy_scope,
                                              include_view=False)
             return workbench_business_memory()
+
+    @app.get("/live/v2/settings/business-memory/issues")
+    def workbench_business_memory_issues():
+        settings_owner()
+        display_shared = (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+        query = request.args.get("q") if "q" in request.args else request.args.get("query", "")
+        initiative_id = request.args.get("initiative_id") or None
+        with settings.lock:
+            recipient = memory_recipient()
+            payload = wb.business_memory.issues_timeline(
+                g.member,
+                recipient["recipient_id"],
+                query=query or "",
+                initiative_id=initiative_id,
+                display_shared=display_shared,
+            )
+            if not display_shared:
+                payload["recipient_identity"] = recipient_identity_payload(recipient)
+        return jsonify(payload), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/business-memory/corrections")
+    @app.post("/live/v2/settings/business-memory/corrections")
+    def workbench_business_memory_corrections():
+        settings_owner()
+        req = body(MemoryCorrectionRequest)
+        return jsonify(wb.business_memory.apply_memory_correction(g.member, req))
+
+    @app.get("/live/v2/business-memory/cleanups")
+    @app.get("/live/v2/settings/business-memory/cleanups")
+    def workbench_business_memory_cleanups():
+        settings_owner()
+        verify_flag = (request.args.get("verify") or "").strip().lower() in {"1", "true", "yes"}
+        return jsonify(wb.business_memory.list_cleanups(g.member, verify=verify_flag)), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/business-memory/cleanups/verify")
+    def workbench_verify_business_memory_cleanups():
+        settings_owner()
+        raw = request.get_json(silent=True) or {}
+        require(isinstance(raw, dict) and set(raw) <= {"cleanup_id"}, "核实清理参数无效", 400)
+        return jsonify(wb.business_memory.verify_cleanups(g.member, cleanup_id=raw.get("cleanup_id")))
+
+    @app.post("/live/v2/settings/business-memory/jobs/<path:job_id>/recover")
+    def workbench_recover_business_memory_job(job_id):
+        settings_owner()
+        value = body(MemoryJobRecoverRequest)
+        with settings.lock:
+            recipient = memory_recipient(value.recipient_id)
+            return jsonify(wb.business_memory.recover_memory_job(
+                g.member,
+                job_id,
+                value.action,
+                recipient_id=recipient["recipient_id"],
+                confirm_resend=value.confirm_resend,
+            ))
 
     @app.post("/live/v2/settings/business-memory/backfill")
     def workbench_backfill_memory():
@@ -790,12 +871,37 @@ def register_workbench(app, store):
         fingerprint = digest(encode([mid, g.member["id"], cursor, tag_id]))[:24]
         return f"{tag_id}.{fingerprint}"
 
+    @app.get("/live/v2/meetings/<mid>/continuity")
+    def workbench_meeting_continuity(mid):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", "仅工作区主持人在本机可查看跨会连续性信息", 403)
+        display_shared = (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+        return jsonify(wb.business_memory.meeting_continuity(
+            g.member, mid, display_shared=display_shared,
+        )), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/meetings/<mid>/original-date")
+    def workbench_meeting_original_date(mid):
+        require(g.member["role"] == "owner", "仅工作区主持人可修订原始会议日期", 403)
+        req = body(MeetingTimeUpdate)
+        updated_meeting = wb.update_meeting_time(g.member, mid, req)
+        return jsonify(
+            meeting=updated_meeting,
+            continuity=wb.business_memory.meeting_continuity(g.member, mid),
+        )
+
+    @app.post("/live/v2/meetings/<mid>/minutes/sync-memory-correction")
+    def workbench_minutes_sync_memory_correction(mid):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", "仅工作区主持人在本机可同步纪要修订至记忆", 403)
+        req = body(MinutesSyncMemoryCorrectionRequest)
+        return jsonify(wb.business_memory.sync_minutes_correction(g.member, mid, req))
+
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
         # This QA-only capability has a different authority boundary from the
         # ordinary snapshot and must not be copied into a cacheable response.
         passive_poll = request.headers.get("X-Vera-Snapshot-Poll") == "1"
         delta_mode = request.args.get("delta") == "1"
+        display_shared = (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
         speaker_qa = app.extensions.get("speaker_attribution_synthetic")
         local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
         speaker_version = speaker_qa.review_version(g.member, mid) if local_owner and speaker_qa else None
@@ -805,7 +911,10 @@ def register_workbench(app, store):
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
         if speaker_version is not None:
-            payload = wb.snapshot(g.member, mid, include_document_content=False, flush_archive=not passive_poll)
+            payload = wb.snapshot(
+                g.member, mid, include_document_content=False, flush_archive=not passive_poll,
+                display_shared=display_shared,
+            )
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
             if speaker_local_available:
@@ -825,12 +934,16 @@ def register_workbench(app, store):
                     payload["capabilities"]["speaker_live_match_review"] = True
                 if live_match.can_enroll(g.member, mid):
                     payload["capabilities"]["speaker_live_match_enrollment"] = True
+            if isinstance(payload.get("meeting"), dict) and "continuity" in payload["meeting"]:
+                payload["continuity"] = payload["meeting"]["continuity"]
             if delta_mode:
                 payload = {**payload, "delta": False}
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         extra_tag = ""
         if local_owner:
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
+        if display_shared:
+            extra_tag += ":ds1"
         delta_cursor = None
         cursor_valid_for_304 = not delta_mode
         if delta_mode:
@@ -880,18 +993,22 @@ def register_workbench(app, store):
             if matched:
                 return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
         caps_tag = f"lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}" if local_owner else ""
+        if display_shared:
+            caps_tag = f"{caps_tag}:ds1" if caps_tag else "ds1"
         if delta_mode:
             payload = wb.snapshot_delta(
                 g.member, mid, include_document_content=False, flush_archive=not passive_poll,
-                cursor=delta_cursor, extra_caps_sig=caps_tag,
+                cursor=delta_cursor, extra_caps_sig=caps_tag, display_shared=display_shared,
             )
             cursor_out = payload.get("delta_cursor")
         else:
             cursor_out = {}
             payload = wb.snapshot(
                 g.member, mid, include_document_content=False, flush_archive=not passive_poll,
-                cursor_out=cursor_out, extra_caps_sig=caps_tag,
+                cursor_out=cursor_out, extra_caps_sig=caps_tag, display_shared=display_shared,
             )
+        if isinstance(payload.get("meeting"), dict) and "continuity" in payload["meeting"]:
+            payload["continuity"] = payload["meeting"]["continuity"]
         if isinstance(payload.get("capabilities"), dict):
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
@@ -1037,6 +1154,34 @@ def register_workbench(app, store):
             allow_restricted_segments=value.allow_restricted_segments,
             model_recipient=value.model_recipient,
         ))
+
+    @app.post("/live/v2/meetings/<mid>/local-only/resume")
+    def workbench_local_only_resume(mid):
+        raw = request.get_json(silent=True)
+        value = LocalOnlyResumeRequest() if raw is None else body(LocalOnlyResumeRequest)
+        speech_target = getattr(wb, "speech", wb)
+        fn = getattr(speech_target, "resume_local_only", None)
+        require(callable(fn), "当前构建尚未启用仅本机分通道恢复接口", 501)
+        params = list(inspect.signature(fn).parameters.values())
+        kwargs = {
+            "resume_text_model": value.resume_text_model,
+            "resume_cloud_audio": value.resume_cloud_audio,
+        }
+        param_names = {p.name for p in params}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        if value.capture_epoch is not None and ("capture_epoch" in param_names or has_varkw):
+            kwargs["capture_epoch"] = value.capture_epoch
+        if value.model_recipient is not None and ("model_recipient" in param_names or has_varkw):
+            kwargs["model_recipient"] = value.model_recipient
+        if params and params[0].name in {"principal", "actor", "member"}:
+            result = fn(g.member, mid, **kwargs)
+        else:
+            if "actor" in param_names or has_varkw:
+                kwargs["actor"] = g.member
+            elif "principal" in param_names:
+                kwargs["principal"] = g.member
+            result = fn(mid, **kwargs)
+        return jsonify(result)
 
     @app.post("/live/v2/meetings/<mid>/speech-session")
     @app.post("/live/v2/meetings/<mid>/speech-session/lease", defaults={'renew': True})

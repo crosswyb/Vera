@@ -2077,9 +2077,28 @@ def notify_vault(wb, principal, mid, event):
         )
 
 
+_PRIVATE_CONTINUITY_KEYS = frozenset({
+    "private_continuity_delta",
+    "private_delta",
+    "pre_meeting_summary",
+    "active_reminders",
+    "continuity",
+})
+
+
+def strip_private_continuity(payload):
+    """Ensure private cross-meeting continuity data never enters shareable minutes or outbound payloads."""
+    if not isinstance(payload, dict):
+        return payload
+    if not (_PRIVATE_CONTINUITY_KEYS & payload.keys()):
+        return payload
+    return {k: v for k, v in payload.items() if k not in _PRIVATE_CONTINUITY_KEYS}
+
+
 def render(projection):
     from live.obsidian_render import text as literal
 
+    projection = strip_private_continuity(projection)
     text = [
         f"# {literal(projection['title'])} · 会议纪要",
         "",

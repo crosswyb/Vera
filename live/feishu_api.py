@@ -64,6 +64,34 @@ def register_feishu(app, wb):
                 '飞书设置参数无效，请刷新后重试', 400)
         return value
 
+    def guard_job_outbound_fence(job_id):
+        import json as _json
+
+        with sync.store.read_transaction() as db:
+            row = db.execute("SELECT data FROM records WHERE kind='wb_feishu_job' AND id=?", (job_id,)).fetchone()
+            if not row:
+                return
+            job = _json.loads(row[0])
+            mid = job.get('meeting_id')
+            if not mid:
+                return
+            mrow = db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND id=?", (mid,)).fetchone()
+            if not mrow:
+                return
+            meeting = _json.loads(mrow[0])
+            if meeting.get('project_id') != g.member.get('project_id'):
+                return
+            require(
+                not wb._is_meeting_local_only_active(meeting),
+                '本场处于仅本机或停发状态，禁止飞书外发',
+                409,
+            )
+            require(
+                not wb._has_unapproved_local_only_segments(meeting),
+                '本场包含仅本机期间的受限片段，未另行明确授权前禁止飞书外发',
+                409,
+            )
+
     def snapshot():
         with sync.store.read_transaction() as db:
             settings = sync.public_settings(db, g.member)
@@ -140,8 +168,11 @@ def register_feishu(app, wb):
 
     @api.post('/jobs/<job_id>/preview')
     def preview(job_id):
+        from live.minutes_service import strip_private_continuity
+
         fields()
-        response = jsonify(sync.review(g.member, job_id))
+        guard_job_outbound_fence(job_id)
+        response = jsonify(strip_private_continuity(sync.review(g.member, job_id)))
         response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -149,6 +180,7 @@ def register_feishu(app, wb):
     def confirm(job_id):
         data = fields('fingerprint', required=('fingerprint',))
         require(isinstance(data['fingerprint'], str) and len(data['fingerprint']) == 64, '请先核对待发送内容', 400)
+        guard_job_outbound_fence(job_id)
         sync.review(g.member, job_id, confirmation=data['fingerprint'])
         return snapshot()
 
@@ -161,6 +193,7 @@ def register_feishu(app, wb):
     @api.post('/jobs/<job_id>/retry')
     def retry(job_id):
         value = fields('confirm_unknown')
+        guard_job_outbound_fence(job_id)
         sync.retry(g.member, job_id, confirm_unknown=value.get('confirm_unknown') is True)
         return snapshot()
 

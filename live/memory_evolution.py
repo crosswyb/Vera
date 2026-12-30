@@ -21,10 +21,12 @@ import json
 import os
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+import math
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, ValidationError
@@ -60,7 +62,7 @@ SOFT_CONTEXT_WINDOW_SECONDS = 300.0
 IMMEDIATE_TURN_CONTINUITY_SECONDS = 45.0
 UNDO_WINDOW_SECONDS = 5.0
 
-FACT_KINDS = ("decision", "work_item", "rule", "term", "verification")
+FACT_KINDS = ("decision", "work_item", "action_item", "rule", "term", "verification")
 MODALITIES = ("proposed", "confirmed", "qualified", "progress")
 RELATIONS = ("add", "supplement", "replace", "suspend", "revoke", "resume")
 MATCH_LEVELS = ("exact", "probable", "meeting_only")
@@ -82,7 +84,9 @@ QUALIFIER_ROLES = (
     "exception",
     "risk",
     "reconsideration",
+    "scope",
     "scope_note",
+    "deadline",
     "condition_met",
 )
 PROGRESS_STAGES = (
@@ -98,7 +102,7 @@ PROGRESS_STAGES = (
 )
 V10_ALLOWED_STORED_STATUSES = frozenset({"active", "disabled", "forgotten", "unavailable"})
 
-FactKind = Literal["decision", "work_item", "rule", "term", "verification"]
+FactKind = Literal["decision", "work_item", "action_item", "rule", "term", "verification"]
 Modality = Literal["proposed", "confirmed", "qualified", "progress"]
 Relation = Literal["add", "supplement", "replace", "suspend", "revoke", "resume"]
 MatchLevel = Literal["exact", "probable", "meeting_only"]
@@ -120,9 +124,25 @@ QualifierRole = Literal[
     "exception",
     "risk",
     "reconsideration",
+    "scope",
     "scope_note",
+    "deadline",
     "condition_met",
 ]
+
+# V3.1 §7.2 & §10.4 In-Meeting Realtime Reminder Budgets
+COARSE_SCREEN_BUDGET_MS = 15.0
+SELF_CORRECTION_MIN_SECONDS = 2.0
+MIN_STABILITY_WAIT_SECONDS = 2.5
+DEFAULT_STABILITY_WAIT_SECONDS = 3.0
+MAX_STABILITY_WAIT_SECONDS = 3.5
+INCOMPLETE_TURN_EXTENSION_SECONDS = 0.5
+BUDGET_T6_MINUS_T0_MAX_SECONDS = 6.0
+BUDGET_T6_MINUS_T1_MAX_SECONDS = 5.0
+BUDGET_T6_MINUS_T3_MAX_SECONDS = 6.0
+FLASH_OBSERVATION_WINDOW_SECONDS = 5.0
+ALERT_KINDS = ("decision_diff", "condition_or_risk", "commitment_followup")
+AlertKind = Literal["decision_diff", "condition_or_risk", "commitment_followup"]
 
 
 def is_evolution_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -1016,6 +1036,7 @@ class MemoryFact:
     work_item: WorkItemFields | None = None
     is_exception: bool = False
     status: str = "active"
+    issue_id_explicit: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1185,7 +1206,7 @@ class NegativeBinding:
 class V11QualifierDraft(Contract):
     role: Literal[
         "requirement", "condition", "prerequisite", "exception",
-        "risk", "reconsideration", "scope_note", "condition_met",
+        "risk", "reconsideration", "scope", "scope_note", "deadline", "condition_met",
     ] = "requirement"
     text: str = Field(min_length=2, max_length=240)
     evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=DIRECT_MAX_EVIDENCE)
@@ -1197,14 +1218,14 @@ class V11QualifierDraft(Contract):
 
 class V11ChangeDraft(Contract):
     relation: Literal["add", "supplement", "replace", "suspend", "revoke", "resume"] = "add"
-    target: str | None = Field(default=None, max_length=64)
+    target: str | None = Field(default=None, max_length=120)
     aspect_key: str = Field(default="", max_length=80)
 
 
 class V11PrecursorHintDraft(Contract):
     value: str = Field(default="", max_length=120)
     numeric_value: float | int | None = None
-    unit: str = Field(default="", max_length=24)
+    unit: str = Field(default="", max_length=32)
     scope: str = Field(default="", max_length=120)
     aspect_key: str = Field(default="", max_length=80)
 
@@ -1225,9 +1246,10 @@ class V11WorkItemDraft(Contract):
 
 
 class V11FactDraft(Contract):
-    kind: Literal["decision", "work_item", "rule", "term", "verification"] = "decision"
+    kind: Literal["decision", "work_item", "action_item", "rule", "term", "verification"] = "decision"
     modality: Literal["proposed", "confirmed", "qualified", "progress"]
     subject: str = Field(min_length=2, max_length=80)
+    initiative: str = Field(default="", max_length=80)
     initiative_id: str = Field(default="", max_length=80)
     issue_id: str = Field(default="", max_length=120)
     scope: str = Field(default="", max_length=120)
@@ -1294,7 +1316,7 @@ class ContextTargetBinding:
     numeric_value: float | int | None = None
     unit: str = ""
     qualifiers_text: tuple[str, ...] = ()
-    grant_epoch: int = 1
+    grant_epoch: int | str = 1
     recipient_id: str | None = None
     target_current: bool = True
 
@@ -1304,6 +1326,7 @@ def _normalize_segment_record(seg_key: int | str, raw_seg: Mapping[str, Any] | s
         return {
             "segment_id": f"s{seg_key}",
             "text": raw_seg,
+            "offset": 0,
             "revision": 1,
             "event_seq": int(seg_key) if str(seg_key).isdigit() else 0,
             "speaker": None,
@@ -1313,6 +1336,7 @@ def _normalize_segment_record(seg_key: int | str, raw_seg: Mapping[str, Any] | s
     return {
         "segment_id": str(raw_seg.get("segment_id") or f"s{seg_key}"),
         "text": text,
+        "offset": int(raw_seg.get("offset", 0)),
         "revision": int(raw_seg.get("revision", 1)),
         "event_seq": int(raw_seg.get("event_seq", int(seg_key) if str(seg_key).isdigit() else 0)),
         "speaker": raw_seg.get("speaker"),
@@ -1425,7 +1449,7 @@ def parse_v11_candidates(
     time_source: str = "session_clock",
     time_precision: TimePrecision = "second",
     time_trusted: bool = True,
-    current_grant_epoch: int | None = None,
+    current_grant_epoch: int | str | None = None,
     chapter_complete: bool = True,
     single_track_or_import: bool = False,
     recipient_id: str | None = None,
@@ -1506,7 +1530,10 @@ def parse_v11_candidates(
                     ))
                     continue
                 rel_val = str(raw_c.get("relation") or "add")
-                tgt_val = str(raw_c["target"]) if raw_c.get("target") is not None else None
+                if raw_c.get("target") == "":
+                    tgt_val = None
+                else:
+                    tgt_val = str(raw_c["target"]) if raw_c.get("target") is not None else None
                 asp_val = str(raw_c.get("aspect_key") or "")
                 if rel_val not in RELATIONS or set(raw_c.keys()) - {"relation", "target", "aspect_key"}:
                     stripped_relations.append(StrippedRelation(
@@ -1686,7 +1713,7 @@ def parse_v11_candidates(
             continue
 
         norm_scope = normalize_scope(draft.scope)
-        resolved_initiative = _clean_text(draft.initiative_id or initiative_id)
+        resolved_initiative = _clean_text(draft.initiative_id or draft.initiative or initiative_id)
 
         # 7. Relation-Level Isolation (F3, §3.3, §10.1, M42)
         resolved_changes: list[FactChange] = []
@@ -1895,17 +1922,19 @@ def parse_v11_candidates(
             )
 
         # 10. Issue ID & Evidence References
-        resolved_issue_id = _clean_text(draft.issue_id) or aligned_binding_issue_id
-        if not resolved_issue_id:
+        explicit_or_bound_issue_id = _clean_text(draft.issue_id) or aligned_binding_issue_id
+        if not explicit_or_bound_issue_id:
             # Reuse bound target's issue_id if a valid change resolved to one
             for rc in resolved_changes:
                 for b in cmap.values():
                     if b.target_version_id == rc.target and b.issue_id:
-                        resolved_issue_id = b.issue_id
+                        explicit_or_bound_issue_id = b.issue_id
                         break
-                if resolved_issue_id:
+                if explicit_or_bound_issue_id:
                     break
-        if not resolved_issue_id:
+        if explicit_or_bound_issue_id:
+            resolved_issue_id = explicit_or_bound_issue_id
+        else:
             prefix = issue_id_prefix or resolved_initiative or "unassigned"
             subj_slug = _snake_slug(draft.subject) or "item"
             resolved_issue_id = f"{_snake_slug(prefix)}-{subj_slug}-{canonical_aspect}"
@@ -1922,7 +1951,7 @@ def parse_v11_candidates(
                 event_seq=seg["event_seq"],
                 quote=q_text,
                 quote_hash=_sha256_hex(q_text),
-                offset=0,
+                offset=int(seg.get("offset", 0)),
                 length=len(q_text),
                 speaker=seg.get("speaker"),
                 summary_anchor=seg.get("summary_anchor"),
@@ -1986,6 +2015,7 @@ def parse_v11_candidates(
             proposed_intent=proposed_intent,
             work_item=work_item_obj,
             is_exception=draft.is_exception or any(q.role == "exception" for q in built_qualifiers),
+            issue_id_explicit=bool(explicit_or_bound_issue_id),
         )
         outcomes.append(FactParseOutcome(
             fact=fact,
@@ -4820,6 +4850,1357 @@ def select_resolved_ask_cards(
     return [card for _, card in resolved_cards[:max_cards]]
 
 
+def fact_to_storage_dict(fact: MemoryFact) -> dict[str, Any]:
+    """Serialize a parsed `MemoryFact` into the storage dictionary shape expected by `BusinessMemory`."""
+    doc = fact.to_dict()
+    doc["initiative"] = fact.initiative_id
+    if not fact.issue_id_explicit:
+        doc["issue_id"] = ""
+    if doc.get("kind") == "work_item":
+        doc["kind"] = "action_item"
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# V3.1 §7.2 & §10.4 In-Meeting Realtime Conflict Reminder & T0-T7 Engine
+# ---------------------------------------------------------------------------
+
+_INCOMPLETE_TURN_CUE_RE = re.compile(
+    r"(?:但|但是|不过|等一下|等等|稍等|我指的是|我是说|也就是说|或者说|准确说)[，,、….\s]*$|[，,、…—\-]+\s*$"
+)
+_SELF_CORRECTION_CUE_RE = re.compile(
+    r"我说错了|说错了|口误|刚说错|不对[，,\s]*(?:我指|是|应该)|我指的是|我是说|更正一下|撤回刚才|不是生产|不是线上"
+)
+_EXPLICIT_REDECISION_RE = re.compile(
+    r"今天(?:正式|最终|明确|拍板|决定)?(?:改回|改为|改成|调整为|定为|重新批准)|"
+    r"方案(?:正式)?作废|原方案作废|之前[^，。；\n]{0,12}作废|本次正式(?:拍板|批准|决定)"
+)
+_HISTORY_RECALL_ONLY_RE = re.compile(
+    r"(?:上次|之前|以前|上回|当时)(?:是不是|是|好像|记得)(?:定|说|提|改)|回顾一下上次"
+)
+_ACTION_PUSH_CUE_RE = re.compile(
+    r"排期|排计划|按[^，。；\n]{1,16}(?:排|走|执行|推进|采购|下单|部署|上线|报价|准备|安排)|"
+    r"准备(?:上线|部署|采购|下单|报价|发版)|安排(?:上线|部署|采购|生产)|推进(?:上线|采购|部署)"
+)
+_TOPIC_END_CUE_RE = re.compile(
+    r"换个话题|下一个议题|下一项议题|进入下一项|接下来(?:看|聊|讨论|过一下)(?:另一|其他|别的|[A-Za-z0-9\u4e00-\u9fff]{2,12}项目)"
+)
+
+
+def empirical_p95(samples: Sequence[float]) -> float | None:
+    """Compute true empirical 95th percentile without summing stage percentiles (§10.4)."""
+    if not samples:
+        return None
+    ordered = sorted(float(x) for x in samples)
+    idx = max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))
+    return round(ordered[idx], 6)
+
+
+@dataclass(frozen=True)
+class LiveSignalEvaluation:
+    action: Literal["trigger", "self_corrected", "explicit_redecision", "topic_switched", "silent"]
+    alert_kind: AlertKind = "decision_diff"
+    can_decide_locally: bool = False
+    needs_model_refinement: bool = False
+    has_incomplete_cue: bool = False
+    headline: str = ""
+    summary: str = ""
+    reason: str = ""
+    spoken_value: str = ""
+    spoken_numeric: float | int | None = None
+
+
+def _extract_candidate_state_fields(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    rs = candidate.get("resolved_state")
+    if isinstance(rs, IssueResolution):
+        return {
+            "status": rs.status,
+            "current_value": rs.current_value,
+            "current_numeric": rs.current_numeric_value,
+            "unit": rs.current_unit,
+            "allow_proactive_use": rs.allow_proactive_use,
+            "allow_condition_alert": rs.allow_condition_alert,
+            "unmet_prerequisites": rs.unmet_prerequisites,
+            "reconsideration_reasons": rs.reconsideration_reasons,
+            "active_risks": rs.active_risks,
+            "qualifiers": tuple(q.text for q in rs.qualifiers),
+        }
+    if isinstance(rs, Mapping):
+        status = str(rs.get("status") or "active")
+        unmet = tuple(str(x) for x in (rs.get("unmet_prerequisites") or ()))
+        recons = tuple(str(x) for x in (rs.get("reconsideration_reasons") or ()))
+        risks = tuple(str(x) for x in (rs.get("active_risks") or ()))
+        quals = tuple(
+            (q.get("text") if isinstance(q, Mapping) else str(q))
+            for q in (rs.get("qualifiers") or ())
+        )
+        return {
+            "status": status,
+            "current_value": rs.get("current_value", candidate.get("current_value")),
+            "current_numeric": rs.get("current_numeric_value", rs.get("numeric_value", candidate.get("numeric_value"))),
+            "unit": normalize_unit(str(rs.get("current_unit") or rs.get("unit") or candidate.get("unit") or "")),
+            "allow_proactive_use": bool(rs.get("allow_proactive_use", status == "active")),
+            "allow_condition_alert": bool(rs.get("allow_condition_alert", bool(unmet or recons))),
+            "unmet_prerequisites": unmet,
+            "reconsideration_reasons": recons,
+            "active_risks": risks,
+            "qualifiers": quals,
+        }
+    status_str = rs if isinstance(rs, str) and rs else "active"
+    mf0 = next((f for f in (candidate.get("minimal_facts") or ()) if isinstance(f, Mapping)), {})
+    cur_val = candidate.get("current_value", mf0.get("value"))
+    cur_num = candidate.get("numeric_value", mf0.get("numeric_value"))
+    if cur_num is None and cur_val is not None:
+        val_nums = sorted(_extract_numeric_tokens(str(cur_val)))
+        if len(val_nums) == 1:
+            cur_num = float(val_nums[0]) if "." in val_nums[0] else int(val_nums[0])
+    raw_quals = mf0.get("qualifiers") or ()
+    quals_text = tuple(
+        str(q.get("text") if isinstance(q, Mapping) else q)
+        for q in raw_quals
+        if (q.get("text") if isinstance(q, Mapping) else q)
+    )
+    unmet_from_mf = tuple(
+        str(q.get("text"))
+        for q in raw_quals
+        if isinstance(q, Mapping) and q.get("role") == "prerequisite" and q.get("text")
+    )
+    recons_from_mf = tuple(
+        str(q.get("text"))
+        for q in raw_quals
+        if isinstance(q, Mapping) and q.get("role") == "reconsideration" and q.get("text")
+    )
+    return {
+        "status": status_str,
+        "current_value": cur_val,
+        "current_numeric": cur_num,
+        "unit": normalize_unit(str(candidate.get("unit") or mf0.get("unit") or "")),
+        "allow_proactive_use": status_str == "active",
+        "allow_condition_alert": bool(unmet_from_mf or recons_from_mf or quals_text),
+        "unmet_prerequisites": unmet_from_mf,
+        "reconsideration_reasons": recons_from_mf,
+        "active_risks": (),
+        "qualifiers": quals_text,
+    }
+
+
+def evaluate_live_candidate_signal(
+    turn_segments: Sequence[Mapping[str, Any]],
+    candidate: Mapping[str, Any],
+) -> LiveSignalEvaluation:
+    """Deterministic local speech-act & conflict classifier for in-meeting utterances (§7.2 Steps 1-3).
+
+    Guarantees:
+    - M11: Trailing environment switch ('我说的是测试环境') or verbal self-correction returns `self_corrected`.
+    - M13: Explicit formal re-decision ('今天改回两台，三台作废') returns `explicit_redecision` (stays quiet!).
+    - Proposals/questions, historical recall, probable-only homophones, or consistent values return `silent`.
+    """
+    if not turn_segments:
+        return LiveSignalEvaluation(action="silent", reason="empty_segments")
+    if candidate.get("already_suppressed"):
+        return LiveSignalEvaluation(action="silent", reason="already_suppressed")
+    match_level = str(candidate.get("match_level") or "exact")
+    if match_level != "exact":
+        return LiveSignalEvaluation(action="silent", reason="non_exact_candidate")
+
+    texts = [_clean_text(str(s.get("text") or "")) for s in turn_segments if _clean_text(str(s.get("text") or ""))]
+    if not texts:
+        return LiveSignalEvaluation(action="silent", reason="blank_text")
+
+    latest_text = texts[-1]
+    merged_text = "。".join(texts)
+    has_incomplete = bool(_INCOMPLETE_TURN_CUE_RE.search(latest_text))
+
+    # Check topic switch / end in latest segment
+    if _TOPIC_END_CUE_RE.search(latest_text) or _TOPIC_CUTOFF_RE.search(latest_text):
+        cand_init_name = _clean_text(str(candidate.get("initiative_name") or candidate.get("initiative_id") or ""))
+        if not cand_init_name or cand_init_name not in latest_text or _TOPIC_CUTOFF_RE.search(latest_text):
+            return LiveSignalEvaluation(action="topic_switched", reason="topic_end_detected")
+
+    cand_scope = normalize_scope(str(candidate.get("scope") or ""))
+    latest_envs = _detect_environments(latest_text)
+
+    # Check M11: Environment switch or explicit verbal self-correction in trailing utterance!
+    if cand_scope in {"production", "testing", "staging", "development"} and latest_envs and cand_scope not in latest_envs:
+        return LiveSignalEvaluation(action="self_corrected", reason="environment_self_corrected")
+
+    state = _extract_candidate_state_fields(candidate)
+    active_num = state["current_numeric"]
+    active_val = str(state["current_value"] or "")
+    active_unit = state["unit"]
+
+    if _SELF_CORRECTION_CUE_RE.search(latest_text):
+        latest_nums = _extract_numeric_tokens(latest_text)
+        if not latest_nums or (active_num is not None and str(int(active_num) if isinstance(active_num, float) and active_num.is_integer() else active_num) in latest_nums):
+            return LiveSignalEvaluation(action="self_corrected", reason="verbal_self_correction")
+        if latest_envs and cand_scope and cand_scope not in latest_envs:
+            return LiveSignalEvaluation(action="self_corrected", reason="scope_self_correction")
+
+    # Check M13: Explicit new decision / voiding old plan -> never block or nag!
+    if _EXPLICIT_REDECISION_RE.search(merged_text) and not _PROPOSAL_CUE_RE.search(latest_text):
+        return LiveSignalEvaluation(action="explicit_redecision", reason="explicit_new_decision")
+
+    # Proposals, option comparisons, or pure historical recall stay silent (§7.2 table)
+    if _PROPOSAL_CUE_RE.search(latest_text) and not _FINAL_CONFIRM_CUE_RE.search(latest_text):
+        return LiveSignalEvaluation(action="silent", reason="proposal_or_question")
+    if _HISTORY_RECALL_ONLY_RE.search(latest_text):
+        return LiveSignalEvaluation(action="silent", reason="historical_recall_only")
+
+    raw_alert_kind = str(candidate.get("alert_kind") or "decision_diff")
+    mapped_alert_map: dict[str, AlertKind] = {
+        "numeric_diff": "decision_diff",
+        "decision_reversal": "decision_diff",
+        "qualifier_omitted": "condition_or_risk",
+        "candidate_check": "decision_diff",
+    }
+    alert_kind: AlertKind = (
+        raw_alert_kind  # type: ignore[assignment]
+        if raw_alert_kind in ALERT_KINDS
+        else mapped_alert_map.get(raw_alert_kind, "decision_diff")
+    )
+    pushing_action = bool(_ACTION_PUSH_CUE_RE.search(merged_text))
+    require_model = bool(candidate.get("require_model_refinement") or raw_alert_kind == "candidate_check")
+
+    # 1. Condition / Reconsideration / Unmet Prerequisite / Qualifier Omitted Reminder
+    if alert_kind == "condition_or_risk" or (
+        state["status"] == "conditional" and (state["reconsideration_reasons"] or state["unmet_prerequisites"])
+    ):
+        if not state["allow_condition_alert"]:
+            return LiveSignalEvaluation(action="silent", reason="condition_alert_disallowed")
+        if not pushing_action and raw_alert_kind != "qualifier_omitted":
+            return LiveSignalEvaluation(action="silent", reason="background_mention_only")
+        reasons_items = [*state["reconsideration_reasons"], *state["unmet_prerequisites"]] or list(state["qualifiers"])
+        reasons_str = "；".join(reasons_items)
+        return LiveSignalEvaluation(
+            action="trigger",
+            alert_kind="condition_or_risk",
+            can_decide_locally=not require_model,
+            needs_model_refinement=require_model,
+            has_incomplete_cue=has_incomplete,
+            headline="存在待满足前提或复议约定",
+            summary=f"当前动作受限于未闭合前提：{reasons_str}。" if reasons_str else f"上次定案含限定条件：{active_val}。",
+            reason="condition_or_reconsideration_triggered",
+        )
+
+    # 2. Commitment Follow-up Reminder
+    if alert_kind == "commitment_followup":
+        unconfirmed_deliv = _clean_text(str(candidate.get("unconfirmed_deliverable") or ""))
+        if not unconfirmed_deliv or not pushing_action:
+            return LiveSignalEvaluation(action="silent", reason="no_dependent_commitment_action")
+        local_certain = bool(candidate.get("local_direct_eligible", False))
+        return LiveSignalEvaluation(
+            action="trigger",
+            alert_kind="commitment_followup",
+            can_decide_locally=local_certain,
+            needs_model_refinement=not local_certain,
+            has_incomplete_cue=has_incomplete,
+            headline="依赖交付物尚缺完成确认",
+            summary=f"当前推进依赖「{unconfirmed_deliv}」，记录中尚未见到完成确认。",
+            reason="dependent_deliverable_unconfirmed",
+        )
+
+    # 3. Active Decision Difference Reminder (`decision_diff`)
+    if state["status"] != "active" or not state["allow_proactive_use"] or not active_val:
+        return LiveSignalEvaluation(action="silent", reason=f"state_not_actionable:{state['status']}")
+
+    # Extract spoken numbers from latest/merged turn
+    spoken_nums = sorted(_extract_numeric_tokens(latest_text)) or sorted(_extract_numeric_tokens(merged_text))
+    if active_num is not None and (spoken_nums or not require_model):
+        active_num_str = str(int(active_num) if isinstance(active_num, float) and active_num.is_integer() else active_num)
+        if not spoken_nums:
+            if raw_alert_kind != "decision_reversal" and not candidate.get("conflict_detected"):
+                return LiveSignalEvaluation(action="silent", reason="no_quantity_in_utterance")
+        else:
+            # Unit compatibility check when unit is stated
+            found_units = [normalize_unit(u) for u in _UNIT_SCAN_RE.findall(merged_text)]
+            if active_unit and found_units and not any(units_comparable(u, active_unit) for u in found_units):
+                return LiveSignalEvaluation(action="silent", reason="incompatible_unit")
+            diff_nums = [n for n in spoken_nums if n != active_num_str]
+            if not diff_nums:
+                return LiveSignalEvaluation(action="silent", reason="consistent_with_active_value")
+            # If speaker already acknowledged active value AND gave reason ("上次定三台，因为...这次...")
+            if active_num_str in spoken_nums and ("因为" in merged_text or "由于" in merged_text):
+                return LiveSignalEvaluation(action="silent", reason="already_explained_difference")
+
+            spoken_n_str = diff_nums[-1]
+            spoken_numeric: float | int = float(spoken_n_str) if "." in spoken_n_str else int(spoken_n_str)
+            spoken_display = f"{spoken_n_str}{active_unit}"
+            qual_tail = f"（要求：{'；'.join(state['qualifiers'])}）" if state["qualifiers"] else ""
+            # Direct local eligibility when action push cue + matching unit/object are unambiguous!
+            unit_explicit_or_clear = not active_unit or any(units_comparable(u, active_unit) for u in found_units) or bool(candidate.get("local_direct_eligible", True))
+            can_local = bool(pushing_action and unit_explicit_or_clear and not require_model)
+            if not pushing_action and not require_model:
+                return LiveSignalEvaluation(action="silent", reason="no_execution_or_scheduling_push")
+            return LiveSignalEvaluation(
+                action="trigger",
+                alert_kind="decision_diff",
+                can_decide_locally=can_local,
+                needs_model_refinement=not can_local,
+                has_incomplete_cue=has_incomplete,
+                headline="与上次定案不一致",
+                summary=f"现行定案为{active_val}{qual_tail}，当前发言按{spoken_display}推进。",
+                reason="numeric_decision_conflict",
+                spoken_value=spoken_display,
+                spoken_numeric=spoken_numeric,
+            )
+
+    # Non-numeric textual policy conflict requiring explicit push or model refinement
+    local_reversal_signal = bool(
+        candidate.get("conflict_detected")
+        or (candidate.get("has_local_diff_signal") and raw_alert_kind == "decision_reversal")
+    )
+    if local_reversal_signal or require_model:
+        can_local = bool(local_reversal_signal and not require_model)
+        return LiveSignalEvaluation(
+            action="trigger",
+            alert_kind="decision_diff",
+            can_decide_locally=can_local,
+            needs_model_refinement=not can_local,
+            has_incomplete_cue=has_incomplete,
+            headline="与现行口径不一致",
+            summary=f"现行有效口径：{active_val}。",
+            reason="textual_policy_conflict",
+        )
+
+    return LiveSignalEvaluation(action="silent", reason="no_conflict_signal")
+
+
+@dataclass
+class PendingReminderCandidate:
+    reminder_key: tuple[str, str, str, str, str]  # (meeting_id, issue_id, aspect_key, active_version, alert_kind)
+    meeting_id: str
+    initiative_id: str
+    issue_id: str
+    aspect_key: str
+    scope: str
+    active_version: str
+    alert_kind: AlertKind
+    auth_epoch: int | str
+    authorized_local: bool
+    authorized_model: bool
+    local_only: bool
+    display_shared: bool
+    can_decide_locally: bool
+    needs_model_refinement: bool
+    headline: str
+    summary: str
+    turn_segments: list[dict[str, Any]]
+    minimal_facts: list[dict[str, Any]]
+    source_refs: list[dict[str, Any]]
+    t0_monotonic: float
+    t1_monotonic: float
+    t2_monotonic: float
+    window_opened_at: float
+    t3_due_at: float
+    hard_cap_t3: float
+    t7_monotonic: float | None = None
+    refinement_attempts: int = 0
+    active_id: str = ""
+    raw_active_version: int | str = ""
+    wire_alert_kind: str = ""
+
+
+@dataclass(frozen=True)
+class ShownReminderRecord:
+    reminder_id: str
+    reminder_key: tuple[str, str, str, str, str]
+    meeting_id: str
+    issue_id: str
+    aspect_key: str
+    scope: str
+    active_version: str
+    alert_kind: AlertKind
+    auth_epoch: int | str
+    t0_monotonic: float
+    t1_monotonic: float
+    t2_monotonic: float
+    t3_monotonic: float
+    t4_monotonic: float | None
+    t5_monotonic: float | None
+    t6_monotonic: float
+    retracted_at: float | None = None
+    retract_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReminderEventRecord:
+    meeting_id: str
+    issue_id: str
+    aspect_key: str
+    active_version: str
+    alert_kind: AlertKind
+    outcome: Literal[
+        "published",
+        "self_corrected_before_display",
+        "dropped_topic_switched",
+        "dropped_late_budget",
+        "dropped_unauthorized",
+        "dropped_model_error_or_timeout",
+        "suppressed_by_model",
+        "suppressed_duplicate_or_screen_cap",
+        "publish_rejected_on_reverify",
+    ]
+    should_have_reminded: bool
+    t0_monotonic: float
+    t1_monotonic: float
+    t2_monotonic: float
+    t3_monotonic: float | None = None
+    t4_monotonic: float | None = None
+    t5_monotonic: float | None = None
+    t6_monotonic: float | None = None
+    t7_monotonic: float | None = None
+    reminder_id: str | None = None
+    model_used: bool = False
+    reason: str = ""
+
+
+class InMeetingReminderCoordinator:
+    """Monotonic-clock in-meeting reminder coordinator & T0-T7 budget enforcer (§7.2, §10.4).
+
+    Zero threads, zero `time.sleep`, zero idle SQLite queries: driven deterministically by `clock()`.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        base_stability_seconds: float = DEFAULT_STABILITY_WAIT_SECONDS,
+        min_stability_seconds: float = MIN_STABILITY_WAIT_SECONDS,
+        max_stability_seconds: float = MAX_STABILITY_WAIT_SECONDS,
+        self_correction_seconds: float = SELF_CORRECTION_MIN_SECONDS,
+        extension_seconds: float = INCOMPLETE_TURN_EXTENSION_SECONDS,
+    ) -> None:
+        self._clock = clock
+        self.base_stability_seconds = max(min_stability_seconds, min(base_stability_seconds, max_stability_seconds))
+        self.min_stability_seconds = min_stability_seconds
+        self.max_stability_seconds = max_stability_seconds
+        self.self_correction_seconds = self_correction_seconds
+        self.extension_seconds = extension_seconds
+
+        self._pending: dict[tuple[str, str, str, str, str], PendingReminderCandidate] = {}
+        self._shown_by_meeting: dict[str, dict[str, ShownReminderRecord]] = {}
+        self._ignored_keys: set[tuple[str, str, str, str, str]] = set()
+        self._published_keys: set[tuple[str, str, str, str, str]] = set()
+        self._events: list[ReminderEventRecord] = []
+        self._coarse_screen_ms: list[float] = []
+        self._all_shown_history: list[ShownReminderRecord] = []
+        self.model_refinement_calls: int = 0
+
+    def has_pending(self, meeting_id: str | None = None) -> bool:
+        if meeting_id is None:
+            return bool(self._pending)
+        return any(k[0] == meeting_id for k in self._pending)
+
+    def next_due_monotonic(self, meeting_id: str | None = None) -> float | None:
+        dues = [
+            (p.t7_monotonic if p.t7_monotonic is not None and p.t7_monotonic < p.t3_due_at else p.t3_due_at)
+            for p in self._pending.values()
+            if meeting_id is None or p.meeting_id == meeting_id
+        ]
+        return min(dues) if dues else None
+
+    def record_coarse_screen_duration_ms(self, elapsed_ms: float) -> None:
+        self._coarse_screen_ms.append(max(0.0, float(elapsed_ms)))
+
+    def ignore_change(
+        self,
+        meeting_id: str,
+        issue_id: str,
+        aspect_key: str,
+        active_version: str,
+        alert_kind: AlertKind = "decision_diff",
+        *,
+        retract_fn: Callable[[str, str], Any] | None = None,
+    ) -> list[str]:
+        """Ignore applies ONLY to `(meeting_id, issue_id, aspect_key, active_version, alert_kind)` (§7.2, M12)."""
+        dkey = (meeting_id, issue_id, aspect_key, active_version, alert_kind)
+        self._ignored_keys.add(dkey)
+        self._pending.pop(dkey, None)
+        return self.retract_active_for_meeting(
+            meeting_id,
+            reason="user_ignored",
+            issue_id=issue_id,
+            active_version=active_version,
+            retract_fn=retract_fn,
+        )
+
+    def mark_topic_ended(
+        self,
+        meeting_id: str,
+        *,
+        initiative_id: str | None = None,
+        issue_id: str | None = None,
+        t7_monotonic: float | None = None,
+    ) -> None:
+        t7 = self._clock() if t7_monotonic is None else float(t7_monotonic)
+        for p in self._pending.values():
+            if p.meeting_id != meeting_id:
+                continue
+            if initiative_id is not None and p.initiative_id and p.initiative_id != initiative_id:
+                continue
+            if issue_id is not None and p.issue_id != issue_id:
+                continue
+            if p.t7_monotonic is None or t7 < p.t7_monotonic:
+                p.t7_monotonic = t7
+
+    def retract_active_for_meeting(
+        self,
+        meeting_id: str,
+        *,
+        reason: str,
+        issue_id: str | None = None,
+        active_version: str | None = None,
+        reminder_id: str | None = None,
+        retract_fn: Callable[[str, str], Any] | None = None,
+    ) -> list[str]:
+        """Retract visible reminders and Drop affected pending candidates on revocation/switch/correction."""
+        now = self._clock()
+        for dkey, p in list(self._pending.items()):
+            if p.meeting_id != meeting_id:
+                continue
+            if issue_id is not None and p.issue_id != issue_id:
+                continue
+            if active_version is not None and p.active_version != active_version:
+                continue
+            self._pending.pop(dkey, None)
+            if reason in {"self_corrected", "environment_self_corrected", "verbal_self_correction"}:
+                self._events.append(ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="self_corrected_before_display",
+                    should_have_reminded=False,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    reason=reason,
+                ))
+
+        active_map = self._shown_by_meeting.get(meeting_id, {})
+        retracted_ids: list[str] = []
+        for rid, rec in list(active_map.items()):
+            if reminder_id is not None and rid != reminder_id:
+                continue
+            if issue_id is not None and rec.issue_id != issue_id:
+                continue
+            if active_version is not None and rec.active_version != active_version:
+                continue
+            active_map.pop(rid, None)
+            updated = ShownReminderRecord(
+                **{
+                    **rec.__dict__,
+                    "retracted_at": now,
+                    "retract_reason": reason,
+                }
+            )
+            for idx, hist in enumerate(self._all_shown_history):
+                if hist.reminder_id == rid and hist.retracted_at is None:
+                    self._all_shown_history[idx] = updated
+                    break
+            if retract_fn is not None:
+                retract_fn(rid, reason)
+            retracted_ids.append(rid)
+        return retracted_ids
+
+    def ingest_screened_turn(
+        self,
+        meeting_id: str,
+        recent_segments: Sequence[Mapping[str, Any]],
+        screen_result: Mapping[str, Any] | None,
+        *,
+        t0_monotonic: float | None = None,
+        t1_monotonic: float | None = None,
+        screen_elapsed_ms: float | None = None,
+        display_shared: bool = False,
+        local_only: bool = False,
+        retract_fn: Callable[[str, str], Any] | None = None,
+    ) -> list[str]:
+        """Ingest finalized utterance(s) and coarse screen output into the bounded stability window."""
+        now = self._clock()
+        if screen_elapsed_ms is not None:
+            self.record_coarse_screen_duration_ms(screen_elapsed_ms)
+        if not recent_segments:
+            return []
+
+        last_seg = recent_segments[-1]
+        seg_t1 = float(t1_monotonic if t1_monotonic is not None else last_seg.get("t1_monotonic", now))
+        seg_t0 = float(t0_monotonic if t0_monotonic is not None else last_seg.get("t0_monotonic", seg_t1))
+        t2 = now
+
+        latest_text = _clean_text(str(last_seg.get("text") or ""))
+        retracted: list[str] = []
+
+        # Check if latest utterance switches topic globally or self-corrects ANY pending/shown item in this meeting!
+        if _TOPIC_END_CUE_RE.search(latest_text) or _TOPIC_CUTOFF_RE.search(latest_text):
+            new_init = str((screen_result or {}).get("initiative_id") or "")
+            for p in list(self._pending.values()):
+                if p.meeting_id == meeting_id and (not new_init or p.initiative_id != new_init):
+                    if p.t7_monotonic is None:
+                        p.t7_monotonic = seg_t1
+
+        latest_envs = _detect_environments(latest_text)
+        has_self_corr = bool(_SELF_CORRECTION_CUE_RE.search(latest_text))
+        has_redecision = bool(_EXPLICIT_REDECISION_RE.search(latest_text) and not _PROPOSAL_CUE_RE.search(latest_text))
+
+        # Immediate cancellation of pending candidates on 2s self-correction or scope switch (M11: ZERO flash, ZERO model call!)
+        for dkey, p in list(self._pending.items()):
+            if p.meeting_id != meeting_id:
+                continue
+            scope_flipped = (
+                p.scope in {"production", "testing", "staging", "development"}
+                and bool(latest_envs)
+                and p.scope not in latest_envs
+            )
+            if scope_flipped or has_self_corr:
+                merged_for_check = [*p.turn_segments, dict(last_seg)]
+                # Re-check against simple self-correction / scope mismatch
+                if scope_flipped or _SELF_CORRECTION_CUE_RE.search(latest_text):
+                    self._pending.pop(dkey, None)
+                    self._events.append(ReminderEventRecord(
+                        meeting_id=p.meeting_id,
+                        issue_id=p.issue_id,
+                        aspect_key=p.aspect_key,
+                        active_version=p.active_version,
+                        alert_kind=p.alert_kind,
+                        outcome="self_corrected_before_display",
+                        should_have_reminded=False,
+                        t0_monotonic=p.t0_monotonic,
+                        t1_monotonic=p.t1_monotonic,
+                        t2_monotonic=p.t2_monotonic,
+                        reason="scope_or_verbal_self_correction_in_window",
+                    ))
+                    continue
+                _ = merged_for_check
+            if has_redecision:
+                self._pending.pop(dkey, None)
+
+        # Also retract any ALREADY-SHOWN reminder if a later utterance switches scope or makes an explicit new decision (§7.2, M13)
+        for rid, rec in list(self._shown_by_meeting.get(meeting_id, {}).items()):
+            shown_scope_flipped = (
+                rec.scope in {"production", "testing", "staging", "development"}
+                and bool(latest_envs)
+                and rec.scope not in latest_envs
+            )
+            if has_redecision:
+                retracted.extend(self.retract_active_for_meeting(
+                    meeting_id, reason="explicit_new_decision_made", reminder_id=rid, retract_fn=retract_fn
+                ))
+            elif has_self_corr or shown_scope_flipped:
+                retracted.extend(self.retract_active_for_meeting(
+                    meeting_id, reason="later_utterance_scope_or_self_correction", reminder_id=rid, retract_fn=retract_fn
+                ))
+
+        if not screen_result or display_shared:
+            return retracted
+
+        auth_local = bool(screen_result.get("authorized_local", False))
+        auth_model = bool(screen_result.get("authorized_model", False)) and not local_only
+        if not auth_local and not auth_model:
+            return retracted
+
+        raw_epoch = screen_result.get("auth_epoch")
+        auth_epoch: int | str = raw_epoch if raw_epoch not in (None, "") else 1
+        initiative_id = str(screen_result.get("initiative_id") or "")
+
+        for cand in screen_result.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            issue_id = str(cand.get("issue_id") or "")
+            aspect_key = str(cand.get("aspect_key") or "")
+            scope = normalize_scope(str(cand.get("scope") or ""))
+            raw_active_ver = cand.get("active_version")
+            active_ver = str(raw_active_ver) if raw_active_ver not in (None, "") else ""
+            active_id = str(cand.get("active_id") or "")
+            if not issue_id or not aspect_key or not active_ver:
+                continue
+
+            # Merge continuous same-topic segments if already pending
+            existing_pending = next(
+                (p for k, p in self._pending.items() if k[:4] == (meeting_id, issue_id, aspect_key, active_ver)),
+                None,
+            )
+            turn_segs = (
+                [*existing_pending.turn_segments, *(dict(s) for s in recent_segments if s not in existing_pending.turn_segments)]
+                if existing_pending is not None
+                else [dict(s) for s in recent_segments]
+            )
+
+            sig = evaluate_live_candidate_signal(turn_segs, cand)
+            if sig.action == "self_corrected":
+                if existing_pending is not None:
+                    self._pending.pop(existing_pending.reminder_key, None)
+                    self._events.append(ReminderEventRecord(
+                        meeting_id=meeting_id,
+                        issue_id=issue_id,
+                        aspect_key=aspect_key,
+                        active_version=active_ver,
+                        alert_kind=existing_pending.alert_kind,
+                        outcome="self_corrected_before_display",
+                        should_have_reminded=False,
+                        t0_monotonic=existing_pending.t0_monotonic,
+                        t1_monotonic=existing_pending.t1_monotonic,
+                        t2_monotonic=existing_pending.t2_monotonic,
+                        reason=sig.reason,
+                    ))
+                continue
+            if sig.action == "topic_switched":
+                self.mark_topic_ended(meeting_id, issue_id=issue_id, t7_monotonic=seg_t1)
+                continue
+            if sig.action == "explicit_redecision":
+                if existing_pending is not None:
+                    self._pending.pop(existing_pending.reminder_key, None)
+                retracted.extend(self.retract_active_for_meeting(
+                    meeting_id, reason="explicit_new_decision", issue_id=issue_id, retract_fn=retract_fn
+                ))
+                continue
+            if sig.action != "trigger":
+                continue
+
+            dkey = (meeting_id, issue_id, aspect_key, active_ver, sig.alert_kind)
+            if dkey in self._ignored_keys or dkey in self._published_keys or cand.get("already_suppressed"):
+                continue
+
+            if existing_pending is not None:
+                # M46 Iron Rule: Merging continuous same-topic segments NEVER resets `window_opened_at` or `hard_cap_t3`!
+                if sig.has_incomplete_cue:
+                    new_due = min(existing_pending.hard_cap_t3, max(existing_pending.t3_due_at, seg_t1 + self.extension_seconds))
+                else:
+                    new_due = existing_pending.t3_due_at
+                existing_pending.turn_segments = turn_segs
+                existing_pending.t3_due_at = new_due
+                existing_pending.can_decide_locally = sig.can_decide_locally
+                existing_pending.needs_model_refinement = sig.needs_model_refinement
+                existing_pending.headline = sig.headline
+                existing_pending.summary = sig.summary
+                existing_pending.auth_epoch = auth_epoch
+                existing_pending.authorized_local = auth_local
+                existing_pending.authorized_model = auth_model
+                existing_pending.local_only = local_only
+                if active_id:
+                    existing_pending.active_id = active_id
+                if raw_active_ver not in (None, ""):
+                    existing_pending.raw_active_version = raw_active_ver
+            else:
+                # Initial window open: cover >= 2.0s self-correction AND base 2.5-3.5s stability wait, hard-capped at +3.5s!
+                hard_cap = seg_t1 + self.max_stability_seconds
+                base_due = max(seg_t0 + self.base_stability_seconds, seg_t1 + max(self.self_correction_seconds, self.min_stability_seconds))
+                if sig.has_incomplete_cue:
+                    base_due = max(base_due, seg_t1 + self.max_stability_seconds)
+                due_at = min(hard_cap, base_due)
+                wire_alert = str(cand.get("alert_kind") or sig.alert_kind)
+                self._pending[dkey] = PendingReminderCandidate(
+                    reminder_key=dkey,
+                    meeting_id=meeting_id,
+                    initiative_id=initiative_id,
+                    issue_id=issue_id,
+                    aspect_key=aspect_key,
+                    scope=scope,
+                    active_version=active_ver,
+                    alert_kind=sig.alert_kind,
+                    auth_epoch=auth_epoch,
+                    authorized_local=auth_local,
+                    authorized_model=auth_model,
+                    local_only=local_only,
+                    display_shared=display_shared,
+                    can_decide_locally=sig.can_decide_locally,
+                    needs_model_refinement=sig.needs_model_refinement,
+                    headline=sig.headline,
+                    summary=sig.summary,
+                    turn_segments=turn_segs,
+                    minimal_facts=[dict(f) if isinstance(f, Mapping) else f.to_dict() for f in (cand.get("minimal_facts") or ())[:3]],
+                    source_refs=[dict(r) for r in (cand.get("source_refs") or ()) if isinstance(r, Mapping)],
+                    t0_monotonic=seg_t0,
+                    t1_monotonic=seg_t1,
+                    t2_monotonic=t2,
+                    window_opened_at=seg_t1,
+                    t3_due_at=due_at,
+                    hard_cap_t3=hard_cap,
+                    active_id=active_id,
+                    raw_active_version=raw_active_ver if raw_active_ver not in (None, "") else active_ver,
+                    wire_alert_kind=wire_alert,
+                )
+
+        return retracted
+
+    def drain_due(
+        self,
+        *,
+        publish_fn: Callable[[str, dict[str, Any]], dict[str, Any] | bool | None],
+        refine_fn: Callable[[PendingReminderCandidate], Mapping[str, Any] | None] | None = None,
+        retract_fn: Callable[[str, str], Any] | None = None,
+    ) -> list[ReminderEventRecord]:
+        """Process all pending stability candidates that have reached T3 (or early T7 topic end)."""
+        now = self._clock()
+        due_keys = [
+            k for k, p in self._pending.items()
+            if now >= p.t3_due_at or (p.t7_monotonic is not None and now >= p.t7_monotonic)
+        ]
+        produced: list[ReminderEventRecord] = []
+
+        for dkey in due_keys:
+            p = self._pending.pop(dkey, None)
+            if p is None:
+                continue
+            t3 = self._clock()
+
+            # 1. Early topic-end check (T7 <= T3) -> discard and count missed!
+            if p.t7_monotonic is not None and t3 >= p.t7_monotonic:
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="dropped_topic_switched",
+                    should_have_reminded=True,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    t7_monotonic=p.t7_monotonic,
+                    reason="topic_ended_before_stability_complete",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            # 2. Deduplication & max-1-active-card per meeting screen cap (§7.2)
+            if dkey in self._ignored_keys or dkey in self._published_keys:
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="suppressed_duplicate_or_screen_cap",
+                    should_have_reminded=False,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    reason="duplicate_or_ignored",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            if self._shown_by_meeting.get(p.meeting_id):
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="suppressed_duplicate_or_screen_cap",
+                    should_have_reminded=False,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    reason="single_active_reminder_screen_cap",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            # 3. Pre-refinement latency budget check (don't waste model tokens if already expired!)
+            if (t3 - p.t0_monotonic) > BUDGET_T6_MINUS_T0_MAX_SECONDS or (t3 - p.t1_monotonic) > BUDGET_T6_MINUS_T1_MAX_SECONDS:
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="dropped_late_budget",
+                    should_have_reminded=True,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    reason="expired_before_refinement",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            # 4. Step 3: Local direct judgment (M31 zero cloud calls!) vs single bounded model refinement (T4..T5)
+            t4: float | None = None
+            t5: float | None = None
+            model_used = False
+            headline = p.headline
+            summary = p.summary
+
+            if p.can_decide_locally and p.authorized_local:
+                pass
+            elif p.needs_model_refinement or not p.authorized_local:
+                if not p.authorized_model or p.local_only or refine_fn is None or p.refinement_attempts >= 1:
+                    rec = ReminderEventRecord(
+                        meeting_id=p.meeting_id,
+                        issue_id=p.issue_id,
+                        aspect_key=p.aspect_key,
+                        active_version=p.active_version,
+                        alert_kind=p.alert_kind,
+                        outcome="dropped_unauthorized",
+                        should_have_reminded=False,
+                        t0_monotonic=p.t0_monotonic,
+                        t1_monotonic=p.t1_monotonic,
+                        t2_monotonic=p.t2_monotonic,
+                        t3_monotonic=t3,
+                        reason="model_refinement_unauthorized_or_local_only",
+                    )
+                    self._events.append(rec)
+                    produced.append(rec)
+                    continue
+                p.refinement_attempts += 1
+                t4 = self._clock()
+                try:
+                    verdict = refine_fn(p)
+                except Exception as exc:
+                    t5 = self._clock()
+                    if getattr(exc, "status", None) == 409:
+                        rec = ReminderEventRecord(
+                            meeting_id=p.meeting_id,
+                            issue_id=p.issue_id,
+                            aspect_key=p.aspect_key,
+                            active_version=p.active_version,
+                            alert_kind=p.alert_kind,
+                            outcome="dropped_unauthorized",
+                            should_have_reminded=False,
+                            t0_monotonic=p.t0_monotonic,
+                            t1_monotonic=p.t1_monotonic,
+                            t2_monotonic=p.t2_monotonic,
+                            t3_monotonic=t3,
+                            model_used=False,
+                            reason=str(exc) or "handoff_reverify_409",
+                        )
+                        self._events.append(rec)
+                        produced.append(rec)
+                        continue
+                    self.model_refinement_calls += 1
+                    rec = ReminderEventRecord(
+                        meeting_id=p.meeting_id,
+                        issue_id=p.issue_id,
+                        aspect_key=p.aspect_key,
+                        active_version=p.active_version,
+                        alert_kind=p.alert_kind,
+                        outcome="dropped_model_error_or_timeout",
+                        should_have_reminded=True,
+                        t0_monotonic=p.t0_monotonic,
+                        t1_monotonic=p.t1_monotonic,
+                        t2_monotonic=p.t2_monotonic,
+                        t3_monotonic=t3,
+                        t4_monotonic=t4,
+                        t5_monotonic=t5,
+                        model_used=True,
+                        reason=type(exc).__name__,
+                    )
+                    self._events.append(rec)
+                    produced.append(rec)
+                    continue
+                self.model_refinement_calls += 1
+                model_used = True
+                t5 = self._clock()
+                if not verdict or not verdict.get("should_remind"):
+                    rec = ReminderEventRecord(
+                        meeting_id=p.meeting_id,
+                        issue_id=p.issue_id,
+                        aspect_key=p.aspect_key,
+                        active_version=p.active_version,
+                        alert_kind=p.alert_kind,
+                        outcome="suppressed_by_model",
+                        should_have_reminded=False,
+                        t0_monotonic=p.t0_monotonic,
+                        t1_monotonic=p.t1_monotonic,
+                        t2_monotonic=p.t2_monotonic,
+                        t3_monotonic=t3,
+                        t4_monotonic=t4,
+                        t5_monotonic=t5,
+                        model_used=True,
+                        reason=str((verdict or {}).get("disposition") or "model_quiet"),
+                    )
+                    self._events.append(rec)
+                    produced.append(rec)
+                    continue
+                headline = _clean_text(str(verdict.get("headline") or headline))
+                summary = _clean_text(str(verdict.get("summary") or summary))
+
+            # 5. Pre-display topic & T0-T7 latency budget verification (§10.4, M46)
+            pre_pub_now = self._clock()
+            if p.t7_monotonic is not None and pre_pub_now >= p.t7_monotonic:
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="dropped_topic_switched",
+                    should_have_reminded=True,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    t4_monotonic=t4,
+                    t5_monotonic=t5,
+                    t7_monotonic=p.t7_monotonic,
+                    model_used=model_used,
+                    reason="topic_ended_before_display",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            if (
+                (pre_pub_now - p.t0_monotonic) > BUDGET_T6_MINUS_T0_MAX_SECONDS
+                or (pre_pub_now - p.t1_monotonic) > BUDGET_T6_MINUS_T1_MAX_SECONDS
+                or (pre_pub_now - t3) > BUDGET_T6_MINUS_T3_MAX_SECONDS
+            ):
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="dropped_late_budget",
+                    should_have_reminded=True,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    t4_monotonic=t4,
+                    t5_monotonic=t5,
+                    model_used=model_used,
+                    reason="latency_budget_exceeded_before_publish",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            reminder_id = f"rem-{_sha256_hex(':'.join(dkey))[:16]}"
+            trig_seg = p.turn_segments[-1] if p.turn_segments else {}
+            trig_sid = str(trig_seg.get("segment_id") or trig_seg.get("id") or "")
+            trig_rev = int(trig_seg.get("revision", 1)) if trig_sid else None
+            payload = {
+                "id": reminder_id,
+                "reminder_id": reminder_id,
+                "meeting_id": p.meeting_id,
+                "initiative_id": p.initiative_id,
+                "issue_id": p.issue_id,
+                "aspect_key": p.aspect_key,
+                "scope": p.scope,
+                "active_id": p.active_id or None,
+                "active_version": p.raw_active_version if p.raw_active_version != "" else p.active_version,
+                "alert_kind": p.wire_alert_kind or p.alert_kind,
+                "auth_epoch": p.auth_epoch,
+                "title": headline,
+                "headline": headline,
+                "body": summary,
+                "summary": summary,
+                "trigger_segment_id": trig_sid or None,
+                "trigger_revision": trig_rev,
+                "segment_revisions": {
+                    str(s.get("segment_id") or s.get("id") or ""): int(s.get("revision", 1))
+                    for s in p.turn_segments
+                    if (s.get("segment_id") or s.get("id"))
+                },
+                "source_refs": p.source_refs,
+                "used_model": model_used,
+                "model_used": model_used,
+            }
+            pub_res = publish_fn(p.meeting_id, payload)
+            t6 = self._clock()
+
+            pub_accepted = bool(
+                pub_res is True
+                or (isinstance(pub_res, Mapping) and pub_res.get("published", True) is not False and pub_res.get("status") not in {"rejected", "suppressed", "cancelled"})
+            )
+            if not pub_accepted:
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="publish_rejected_on_reverify",
+                    should_have_reminded=False,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    t4_monotonic=t4,
+                    t5_monotonic=t5,
+                    model_used=model_used,
+                    reason=str(pub_res.get("reason") if isinstance(pub_res, Mapping) else "reverify_failed"),
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            final_rid = str(
+                (
+                    pub_res.get("reminder_id")
+                    or (pub_res.get("reminder") or {}).get("id")
+                )
+                if isinstance(pub_res, Mapping)
+                else ""
+            ) or reminder_id
+
+            # Check if render completion `t6` crossed budget or T7 during publish/render!
+            if (
+                (p.t7_monotonic is not None and t6 >= p.t7_monotonic)
+                or (t6 - p.t0_monotonic) > BUDGET_T6_MINUS_T0_MAX_SECONDS
+                or (t6 - p.t1_monotonic) > BUDGET_T6_MINUS_T1_MAX_SECONDS
+                or (t6 - t3) > BUDGET_T6_MINUS_T3_MAX_SECONDS
+            ):
+                if retract_fn is not None:
+                    retract_fn(final_rid, "render_exceeded_budget")
+                rec = ReminderEventRecord(
+                    meeting_id=p.meeting_id,
+                    issue_id=p.issue_id,
+                    aspect_key=p.aspect_key,
+                    active_version=p.active_version,
+                    alert_kind=p.alert_kind,
+                    outcome="dropped_late_budget" if (p.t7_monotonic is None or t6 < p.t7_monotonic) else "dropped_topic_switched",
+                    should_have_reminded=True,
+                    t0_monotonic=p.t0_monotonic,
+                    t1_monotonic=p.t1_monotonic,
+                    t2_monotonic=p.t2_monotonic,
+                    t3_monotonic=t3,
+                    t4_monotonic=t4,
+                    t5_monotonic=t5,
+                    t7_monotonic=p.t7_monotonic,
+                    model_used=model_used,
+                    reason="render_t6_exceeded_budget",
+                )
+                self._events.append(rec)
+                produced.append(rec)
+                continue
+
+            self._published_keys.add(dkey)
+            shown = ShownReminderRecord(
+                reminder_id=final_rid,
+                reminder_key=dkey,
+                meeting_id=p.meeting_id,
+                issue_id=p.issue_id,
+                aspect_key=p.aspect_key,
+                scope=p.scope,
+                active_version=p.active_version,
+                alert_kind=p.alert_kind,
+                auth_epoch=p.auth_epoch,
+                t0_monotonic=p.t0_monotonic,
+                t1_monotonic=p.t1_monotonic,
+                t2_monotonic=p.t2_monotonic,
+                t3_monotonic=t3,
+                t4_monotonic=t4,
+                t5_monotonic=t5,
+                t6_monotonic=t6,
+            )
+            self._shown_by_meeting.setdefault(p.meeting_id, {})[final_rid] = shown
+            self._all_shown_history.append(shown)
+
+            rec = ReminderEventRecord(
+                meeting_id=p.meeting_id,
+                issue_id=p.issue_id,
+                aspect_key=p.aspect_key,
+                active_version=p.active_version,
+                alert_kind=p.alert_kind,
+                outcome="published",
+                should_have_reminded=True,
+                t0_monotonic=p.t0_monotonic,
+                t1_monotonic=p.t1_monotonic,
+                t2_monotonic=p.t2_monotonic,
+                t3_monotonic=t3,
+                t4_monotonic=t4,
+                t5_monotonic=t5,
+                t6_monotonic=t6,
+                reminder_id=final_rid,
+                model_used=model_used,
+                reason="displayed_within_budget",
+            )
+            self._events.append(rec)
+            produced.append(rec)
+
+        return produced
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        """Report honest paired T0-T7 latencies & arrival ratios without summing stage percentiles (§10.4, §12.3)."""
+        t6_t0 = [s.t6_monotonic - s.t0_monotonic for s in self._all_shown_history]
+        t6_t1 = [s.t6_monotonic - s.t1_monotonic for s in self._all_shown_history]
+        t6_t3 = [s.t6_monotonic - s.t3_monotonic for s in self._all_shown_history]
+
+        should_events = [e for e in self._events if e.should_have_reminded]
+        denom = len(should_events)
+        valid_shown_events = [
+            s for s in self._all_shown_history
+            if s.retract_reason not in {"later_utterance_scope_or_self_correction", "wrong_link"}
+        ]
+
+        def _arrived_within(limit_s: float) -> float | None:
+            if denom == 0:
+                return None
+            hits = sum(1 for s in valid_shown_events if (s.t6_monotonic - s.t0_monotonic) <= limit_s)
+            return round(hits / denom, 6)
+
+        flash_retracts = [
+            s for s in self._all_shown_history
+            if s.retracted_at is not None
+            and (s.retracted_at - s.t6_monotonic) <= FLASH_OBSERVATION_WINDOW_SECONDS
+            and s.retract_reason in {"later_utterance_scope_or_self_correction", "wrong_link", "transcript_revised"}
+        ]
+        false_positives = [
+            s for s in self._all_shown_history
+            if s.retract_reason in {"later_utterance_scope_or_self_correction", "wrong_link", "transcript_revised"}
+        ]
+
+        return {
+            "coarse_screen_p95_ms": empirical_p95(self._coarse_screen_ms),
+            "t6_minus_t0_p95_s": empirical_p95(t6_t0),
+            "t6_minus_t1_p95_s": empirical_p95(t6_t1),
+            "t6_minus_t3_p95_s": empirical_p95(t6_t3),
+            "total_should_remind_events": denom,
+            "displayed_count": len(self._all_shown_history),
+            "arrived_within_3s_ratio": _arrived_within(3.0),
+            "arrived_within_5s_ratio": _arrived_within(5.0),
+            "arrived_within_6s_ratio": _arrived_within(6.0),
+            "self_corrected_zero_flash_count": sum(1 for e in self._events if e.outcome == "self_corrected_before_display"),
+            "dropped_late_count": sum(1 for e in self._events if e.outcome == "dropped_late_budget"),
+            "dropped_topic_switched_count": sum(1 for e in self._events if e.outcome == "dropped_topic_switched"),
+            "dropped_unauthorized_count": sum(1 for e in self._events if e.outcome == "dropped_unauthorized"),
+            "dropped_model_error_count": sum(1 for e in self._events if e.outcome == "dropped_model_error_or_timeout"),
+            "retracted_after_display_count": sum(1 for s in self._all_shown_history if s.retracted_at is not None),
+            "flash_retracted_within_5s_count": len(flash_retracts),
+            "flash_retraction_rate": round(len(flash_retracts) / len(self._all_shown_history), 6) if self._all_shown_history else 0.0,
+            "false_positive_count": len(false_positives),
+            "model_refinement_calls": self.model_refinement_calls,
+            "events": list(self._events),
+        }
+
+
+@dataclass(frozen=True)
+class ReminderStreamState:
+    """Client/session subscription state machine for M52 out-of-order, gap, pagination & switch safety."""
+
+    active_meeting_id: str
+    auth_epoch: int | str
+    last_contiguous_seq: int = 0
+    visible_cards: dict[str, dict[str, Any]] = field(default_factory=dict)
+    retracted_revisions: dict[str, int] = field(default_factory=dict)
+    gap_detected: bool = False
+    needs_backfill_from_seq: int | None = None
+    transcript_page_offset: int = 0
+
+
+def reconcile_reminder_stream_events(
+    state: ReminderStreamState,
+    events: Sequence[Mapping[str, Any]],
+    *,
+    switch_to_meeting_id: str | None = None,
+    new_auth_epoch: int | str | None = None,
+    manual_page_offset: int | None = None,
+    backfill_complete: bool = False,
+) -> ReminderStreamState:
+    """Pure reducer for M52: meeting switch, epoch fencing, event gap backfill, pagination & out-of-order retractions."""
+    cur_mid = state.active_meeting_id
+    cur_epoch = state.auth_epoch
+    last_seq = state.last_contiguous_seq
+    visible = dict(state.visible_cards)
+    retracted_revs = dict(state.retracted_revisions)
+    gap_detected = state.gap_detected
+    backfill_from = state.needs_backfill_from_seq
+    page_offset = state.transcript_page_offset if manual_page_offset is None else int(manual_page_offset)
+
+    # Meeting switch immediately clears old meeting's cards and resets stream cursor for the new meeting!
+    if switch_to_meeting_id is not None and switch_to_meeting_id != cur_mid:
+        cur_mid = switch_to_meeting_id
+        last_seq = 0
+        visible = {}
+        retracted_revs = {}
+        gap_detected = False
+        backfill_from = None
+        page_offset = 0
+
+    # Epoch bump (e.g. permission revoked or switched to local-only) clears unverified cached cards immediately!
+    if new_auth_epoch is not None and new_auth_epoch != cur_epoch:
+        if isinstance(cur_epoch, int) and isinstance(new_auth_epoch, int):
+            if new_auth_epoch > cur_epoch:
+                cur_epoch = new_auth_epoch
+                visible = {}
+            else:
+                return state
+        else:
+            cur_epoch = new_auth_epoch
+            visible = {}
+
+    if backfill_complete and gap_detected:
+        gap_detected = False
+        backfill_from = None
+
+    for ev in events:
+        ev_mid = str(ev.get("meeting_id") or "")
+        if ev_mid != cur_mid:
+            # M52: Old meeting events NEVER leak into new meeting!
+            continue
+        raw_ev_epoch = ev.get("auth_epoch", cur_epoch)
+        ev_kind = str(ev.get("kind") or "")
+        rid = str(ev.get("reminder_id") or "")
+        rev = int(ev.get("revision", 1))
+        seq = int(ev.get("event_seq", 0))
+
+        # Retraction events ALWAYS apply even across epochs or gaps so revocations are never missed!
+        if ev_kind == "reminder.retracted" and rid:
+            prev_ret = retracted_revs.get(rid, 0)
+            if rev >= prev_ret:
+                retracted_revs[rid] = rev
+            cur_card = visible.get(rid)
+            if cur_card is not None and int(cur_card.get("revision", 1)) <= rev:
+                visible.pop(rid, None)
+
+        epoch_stale = (
+            raw_ev_epoch < cur_epoch
+            if isinstance(raw_ev_epoch, int) and isinstance(cur_epoch, int)
+            else raw_ev_epoch != cur_epoch
+        )
+        if epoch_stale:
+            # Stale epoch publish/cache cannot display!
+            continue
+
+        if seq > 0:
+            if last_seq > 0 and seq > last_seq + 1 and not backfill_complete:
+                # Sequence gap detected! Freeze unverified cached display until gap is backfilled (§9.4, M52).
+                gap_detected = True
+                if backfill_from is None:
+                    backfill_from = last_seq
+                visible = {}
+            if not gap_detected and seq == last_seq + 1:
+                last_seq = seq
+            elif last_seq == 0 and not gap_detected:
+                last_seq = seq
+            elif backfill_complete and seq > last_seq:
+                last_seq = seq
+
+        if ev_kind == "reminder.published" and rid and not gap_detected:
+            # Out-of-order protection: if a retraction with `rev >= publish.rev` already arrived, drop stale card!
+            if retracted_revs.get(rid, 0) >= rev:
+                continue
+            existing = visible.get(rid)
+            if existing is not None and int(existing.get("revision", 1)) >= rev:
+                continue
+            # Enforce single highlighted active card per meeting
+            visible = {rid: {**dict(ev), "revision": rev}}
+
+    return ReminderStreamState(
+        active_meeting_id=cur_mid,
+        auth_epoch=cur_epoch,
+        last_contiguous_seq=last_seq,
+        visible_cards=visible,
+        retracted_revisions=retracted_revs,
+        gap_detected=gap_detected,
+        needs_backfill_from_seq=backfill_from,
+        transcript_page_offset=page_offset,
+    )
+
+
 __all__ = [
     "DEFAULT_CONTEXT_MAX_BYTES",
     "EVOLUTION_FLAG_ENV",
@@ -4896,10 +6277,32 @@ __all__ = [
     "plan_source_invalidation",
     "rebind_dependent_claims",
     "rebind_evidence",
+    "reconcile_reminder_stream_events",
     "resolve_issue",
     "resolve_source_root",
     "select_candidates",
     "select_resolved_ask_cards",
     "toneless_pinyin_variants",
     "units_comparable",
+    "ALERT_KINDS",
+    "AlertKind",
+    "BUDGET_T6_MINUS_T0_MAX_SECONDS",
+    "BUDGET_T6_MINUS_T1_MAX_SECONDS",
+    "BUDGET_T6_MINUS_T3_MAX_SECONDS",
+    "COARSE_SCREEN_BUDGET_MS",
+    "DEFAULT_STABILITY_WAIT_SECONDS",
+    "FLASH_OBSERVATION_WINDOW_SECONDS",
+    "INCOMPLETE_TURN_EXTENSION_SECONDS",
+    "InMeetingReminderCoordinator",
+    "LiveSignalEvaluation",
+    "MAX_STABILITY_WAIT_SECONDS",
+    "MIN_STABILITY_WAIT_SECONDS",
+    "PendingReminderCandidate",
+    "ReminderEventRecord",
+    "ReminderStreamState",
+    "SELF_CORRECTION_MIN_SECONDS",
+    "ShownReminderRecord",
+    "empirical_p95",
+    "evaluate_live_candidate_signal",
+    "fact_to_storage_dict",
 ]

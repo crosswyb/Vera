@@ -865,6 +865,261 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         )
         self.assertEqual(retry_after_unlock.status_code, 200, retry_after_unlock.get_json())
 
+    def test_r4_m1_per_channel_resume_monotonic_resume_gen_and_zero_historical_backfill(self):
+        mid, model_rec, _ = self._create_external_meeting("星桥分通道恢复与单调代次隔离测试")
+        self._start_cloud_live_capture(mid, epoch="run-r4-0")
+
+        # 0) Pre-switch public segment S0.
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="s0-pre", text="开场公开排期下周一。"))
+
+        # 1) Cycle 1: Switch to local_only and confirm native receipt.
+        sw1 = self.client.post(f"/live/v2/meetings/{mid}/local-only", headers=self.owner_headers, json={}).get_json()
+        self.assertTrue(sw1["active"])
+        self.assertEqual(sw1["resume_gen"], 0)
+        self.assertEqual(sw1["text_model_resume_gen"], 0)
+        self.assertEqual(sw1["cloud_audio_resume_gen"], 0)
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/local-only/receipt",
+                headers=self.native_headers,
+                json={
+                    "meeting_id": mid,
+                    "capture_epoch": "run-r4-0",
+                    "cloud_stopped": True,
+                    "buffer_cleared": True,
+                    "fallback_provider": "qwen_local",
+                },
+            ).status_code,
+            200,
+        )
+
+        # Speak Cycle 1 restricted local_only segment S1.
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-r4-0",
+                "source": "system",
+                "stream_id": "system-run-r4-0",
+                "seq": 1,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "s1-local-secret",
+                "revision": 1,
+                "audio_start_ms": 1000,
+                "audio_end_ms": 2500,
+                "provider": "qwen_local",
+                "text": "第一轮仅本机敏感底价八十八万",
+            },
+        )
+        # Close run-r4-0 cleanly so we can test new epoch authorization after cloud-audio resume.
+        snap0 = self.wb.snapshot(self.owner, mid)["meeting"]
+        rec0 = next(r for r in snap0["recordings"] if r["epoch"] == "run-r4-0" and r["source"] == "system")
+        rec0_file = self.wb.writer_for(snap0).path(rec0["path"])
+        rec0_file.parent.mkdir(parents=True, exist_ok=True)
+        rec0_file.write_bytes(b"synthetic-r4-0-audio")
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-r4-0",
+                "source": "system",
+                "stream_id": "system-run-r4-0",
+                "seq": 2,
+                "occurred_at": self.now,
+                "type": "audio.recording",
+                "state": "saved",
+                "frames_received": 40_000,
+                "audio_end_ms": 2500,
+            },
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/capture/finish",
+                headers=self.native_headers,
+                json={"capture_epoch": "run-r4-0", "saved": True, "no_audio": False},
+            ).status_code,
+            200,
+        )
+
+        # Reject empty resume (neither channel selected).
+        with self.assertRaises(LiveError) as ctx_empty:
+            self.wb.speech.resume_local_only(
+                mid, resume_text_model=False, resume_cloud_audio=False, actor=self.owner,
+            )
+        self.assertEqual(ctx_empty.exception.status, 400)
+
+        # 2) Cycle 1 Resume via wb.speech.resume_local_only: ONLY cloud_audio=True, text_model=False!
+        res1 = self.wb.speech.resume_local_only(
+            mid, resume_text_model=False, resume_cloud_audio=True, actor=self.owner,
+        )
+        self.assertFalse(res1["active"])
+        self.assertEqual(res1["resume_gen"], 1)
+        self.assertEqual(res1["text_model_resume_gen"], 0)
+        self.assertEqual(res1["cloud_audio_resume_gen"], 1)
+        self.assertFalse(res1["text_model_resumed"])
+        self.assertTrue(res1["cloud_audio_resumed"])
+        # Initial sendable sets immediately after resume MUST be empty!
+        self.assertEqual(res1["text_model_sendable_segment_ids"], [])
+        self.assertEqual(res1["cloud_audio_sendable_segment_ids"], [])
+        self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "text_model"), [])
+        self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "cloud_audio"), [])
+
+        # Because cloud_audio was resumed, starting a new cloud speech session succeeds!
+        self._start_cloud_live_capture(mid, epoch="run-r4-gen1")
+        # Speak S2 during gen=1 (cloud_audio ONLY; text_model is OFF!).
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-r4-gen1",
+                "source": "system",
+                "stream_id": "system-run-r4-gen1",
+                "seq": 1,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "s2-gen1-cloud-only",
+                "revision": 1,
+                "audio_start_ms": 500,
+                "audio_end_ms": 1800,
+                "provider": "dashscope",
+                "text": "第一轮仅恢复云音频期间的发言九十九万",
+            },
+        )
+        s2_sid = "run-r4-gen1:system-run-r4-gen1:s2-gen1-cloud-only"
+        st_gen1 = self.wb.local_only_status(self.owner, mid)
+        self.assertEqual(st_gen1["cloud_audio_sendable_segment_ids"], [s2_sid])
+        self.assertEqual(st_gen1["text_model_sendable_segment_ids"], [])
+        self.assertIsNone(self.wb.coordinator_work(self.agent))
+        self.assertIsNone(self.wb.refiner_work(self.agent))
+
+        # 3) Cycle 2: Switch BACK to local_only -> resume_gen MUST stay 1 (monotonic), active per-channel gens reset to 0!
+        sw2 = self.wb.switch_to_local_only(self.owner, mid, capture_epoch="run-r4-gen1")
+        self.assertTrue(sw2["active"])
+        self.assertEqual(sw2["resume_gen"], 1)
+        self.assertEqual(sw2["text_model_resume_gen"], 0)
+        self.assertEqual(sw2["cloud_audio_resume_gen"], 0)
+        self.assertEqual(sw2["text_model_sendable_segment_ids"], [])
+        self.assertEqual(sw2["cloud_audio_sendable_segment_ids"], [])
+
+        # Speak Cycle 2 restricted local_only segment S3.
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-r4-gen1",
+                "source": "system",
+                "stream_id": "system-run-r4-gen1",
+                "seq": 2,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "s3-local2-secret",
+                "revision": 1,
+                "audio_start_ms": 2000,
+                "audio_end_ms": 3500,
+                "provider": "qwen_local",
+                "text": "第二轮仅本机机密折扣六五折",
+            },
+        )
+
+        # 4) Cycle 2 Resume: ONLY text_model=True, cloud_audio=False!
+        res2 = self.wb.speech.resume_local_only(
+            mid, resume_text_model=True, resume_cloud_audio=False, actor=self.owner, model_recipient=model_rec,
+        )
+        self.assertFalse(res2["active"])
+        self.assertEqual(res2["resume_gen"], 2)
+        self.assertEqual(res2["text_model_resume_gen"], 2)
+        self.assertEqual(res2["cloud_audio_resume_gen"], 0)
+        self.assertTrue(res2["text_model_resumed"])
+        self.assertFalse(res2["cloud_audio_resumed"])
+        # CRITICAL R4-M1 invariant: initial sendable sets right after Cycle 2 resume MUST both be empty!
+        self.assertEqual(res2["text_model_sendable_segment_ids"], [])
+        self.assertEqual(res2["cloud_audio_sendable_segment_ids"], [])
+        self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "text_model"), [])
+        self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "cloud_audio"), [])
+        self.assertIsNone(self.wb.coordinator_work(self.agent))
+        self.assertIsNone(self.wb.refiner_work(self.agent))
+
+        # Cloud speech authorization MUST remain blocked with 409 because resume_cloud_audio=False!
+        rev = self.wb.provider_settings.current.revision
+        cloud_blocked = self.client.put(
+            f"/live/v2/meetings/{mid}/speech-authorization",
+            headers=self.owner_headers,
+            json={"provider": "dashscope", "kind": "live", "sources": ["system"], "revision": rev, "source_revision": 0},
+        )
+        self.assertEqual(cloud_blocked.status_code, 409)
+
+        # A late local ASR revision to S2 (from gen=1) MUST NOT upgrade S2 into gen=2!
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "run-r4-gen1",
+                "source": "system",
+                "stream_id": "system-run-r4-gen1",
+                "seq": 3,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "s2-gen1-cloud-only",
+                "revision": 2,
+                "audio_start_ms": 500,
+                "audio_end_ms": 1800,
+                "provider": "qwen_local",
+                "text": "第一轮仅恢复云音频期间的发言九十九万精修",
+            },
+        )
+        self.assertEqual(self.wb.local_only_status(self.owner, mid)["text_model_sendable_segment_ids"], [])
+        self.assertIsNone(self.wb.coordinator_work(self.agent))
+
+        # 5) Speak brand-new S4 during gen=2 (text_model=True): ONLY S4 is sendable to text_model;
+        #    S0, S1 (local 1), S2 (gen 1 cloud-only), and S3 (local 2) are all isolated!
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="s4-gen2-public", text="第二轮恢复文字模型后的新公开排期周五。"))
+        s4_sid = f"manual:{self.owner['id']}:s4-gen2-public"
+        st_gen2 = self.wb.local_only_status(self.owner, mid)
+        self.assertEqual(st_gen2["text_model_sendable_segment_ids"], [s4_sid])
+        self.assertEqual(st_gen2["cloud_audio_sendable_segment_ids"], [])
+        self.assertEqual(
+            [s["segment_id"] for s in self.wb.get_channel_post_resume_segments(self.owner, mid, "text_model")],
+            [s4_sid],
+        )
+
+        coord2 = self.wb.coordinator_work(self.agent)
+        self.assertIsNotNone(coord2)
+        coord2_blob = json.dumps(coord2["segments"], ensure_ascii=False)
+        self.assertIn("新公开排期周五", coord2_blob)
+        for forbidden in ("八十八万", "九十九万", "六五折", "开场公开排期"):
+            self.assertNotIn(forbidden, coord2_blob)
+
+        # Detection retry targeting gen=1 segment S2 must reject with 409!
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_detection_task", "det-gen1-isolated", {
+                "id": "det-gen1-isolated",
+                "kind": "proposal",
+                "project_id": self.owner["project_id"],
+                "meeting_id": mid,
+                "state": "needs_review",
+                "attempts": 1,
+                "max_attempts": 1,
+                "issues": [],
+                "bounded_context": True,
+                "proposal": {"kind": "new_question", "title": "跨代次隔离校验"},
+                "source_refs": [{"segment_id": s2_sid, "revision": 2}],
+                "context_refs": [],
+            })
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/detection-tasks/det-gen1-isolated/retry",
+                headers=self.owner_headers,
+                json={},
+            ).status_code,
+            409,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

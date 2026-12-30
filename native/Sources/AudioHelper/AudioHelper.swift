@@ -25,6 +25,7 @@ private struct Command: Decodable {
     var localProvider: String?
     var preferredLocalProvider: String?
     var fallbackToApple: Bool?
+    var resumeCloudAudio: Bool?
     var hotwords: [String]?
     var speakerTracks: [SpeakerLiveTrackTarget]?
     var speakerPrebufferEnabled: Bool?
@@ -33,6 +34,7 @@ private struct Command: Decodable {
         case command, source, sources, locale, seconds, outbox, speech, kind, localProvider, hotwords
         case preferredLocalProvider = "preferred_local_provider"
         case fallbackToApple = "fallback_to_apple"
+        case resumeCloudAudio = "resume_cloud_audio"
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
         case sampleVersion = "sample_version"
         case meetingID = "meeting_id", allowDownload = "allow_download"
@@ -358,17 +360,19 @@ private final class Host {
                 }
             case "speech_revoke":
                 if command.captureEpoch == currentEpoch { lease?.revoke() }
-            case "switch_to_local_only", "switchToLocalOnly":
+            case "switch_to_local_only", "switchToLocalOnly", "reverify_local_only", "reverifyLocalOnly":
+                let isReverify = (command.command == "reverify_local_only" || command.command == "reverifyLocalOnly")
                 let targetMeeting = command.meetingID ?? ""
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
                 if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
-                    // Phase 1: synchronous instant cloud cut-off before any async suspension.
-                    lease?.revoke()
-                    lease = nil
+                    // Phase 1: synchronous instant cloud cut-off BEFORE lease revocation or async suspension,
+                    // preventing DashScope lease-revoke failure handlers from hijacking fallback to apple_local.
                     _ = LiveCaptureRecognition.blockCloudImmediately(
                         meetingID: targetMeeting,
                         captureEpoch: requestedEpoch
                     )
+                    lease?.revoke()
+                    lease = nil
                     let hooks = LocalHotTakeoverHooks(
                         preferredLocalProvider: command.preferredLocalProvider,
                         allowAppleFallback: command.fallbackToApple,
@@ -380,11 +384,17 @@ private final class Host {
                         if self.core.state == "preparing" {
                             await startup?.value
                         }
-                        let receipt = await LiveCaptureRecognition.switchEpochToLocalOnly(
-                            meetingID: targetMeeting,
-                            captureEpoch: requestedEpoch,
-                            hooks: hooks
-                        )
+                        let receipt = isReverify
+                            ? await LiveCaptureRecognition.reverifyEpochLocalOnly(
+                                meetingID: targetMeeting,
+                                captureEpoch: requestedEpoch,
+                                hooks: hooks
+                            )
+                            : await LiveCaptureRecognition.switchEpochToLocalOnly(
+                                meetingID: targetMeeting,
+                                captureEpoch: requestedEpoch,
+                                hooks: hooks
+                            )
                         self.writer.write(receipt.eventDictionary())
                     }
                 } else {
@@ -397,6 +407,22 @@ private final class Host {
                     )
                     writer.write(mismatch.eventDictionary())
                 }
+            case "resume_from_local_only", "resumeFromLocalOnly":
+                let targetMeeting = command.meetingID ?? ""
+                let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
+                let allowCloudAudio = command.resumeCloudAudio ?? false
+                let res = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+                    meetingID: targetMeeting,
+                    captureEpoch: requestedEpoch,
+                    resumeCloudAudio: allowCloudAudio
+                )
+                writer.write([
+                    "type": "speech.local_only_resumed",
+                    "meeting_id": targetMeeting,
+                    "capture_epoch": requestedEpoch,
+                    "cloud_audio_resumed": allowCloudAudio,
+                    "buffer_cleared": res.bufferCleared,
+                ])
             case "speaker_arm":
                 if let epoch = command.captureEpoch, epoch == currentEpoch,
                    let sid = command.speakerSessionID, !sid.isEmpty,
