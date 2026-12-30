@@ -3154,10 +3154,24 @@ class MeetingAsk:
                                     units.add(un)
 
                     specific_tokens -= primary_init_tokens
+                    own_ascii_tokens = {
+                        folded(m_a)
+                        for f in bkt["facts"]
+                        for src_s in (f.get("initiative"), f.get("subject"), f.get("value"), f.get("issue_id"), *(f.get("aliases") or ()))
+                        if src_s
+                        for m_a in re.findall(r"[A-Za-z][A-Za-z0-9]{2,24}", str(src_s))
+                    } | {
+                        folded(m_a)
+                        for a in bkt["antecedents"]
+                        for src_s in (a.get("subject"), a.get("key"), a.get("text"), *(a.get("aliases") or ()))
+                        if src_s
+                        for m_a in re.findall(r"[A-Za-z][A-Za-z0-9]{2,24}", str(src_s))
+                    }
                     slot_meta[slot] = {
                         "init_roots": init_roots,
                         "primary_init_tokens": primary_init_tokens,
                         "specific_tokens": specific_tokens,
+                        "own_ascii_tokens": own_ascii_tokens,
                         "units": units,
                         "has_progress": any(f.get("modality") == "progress" for f in bkt["facts"]),
                         "has_decision": (
@@ -3169,6 +3183,51 @@ class MeetingAsk:
 
                 lt_vid_by_tid = {lt.target_id: lt.target_version_id for lt in lookup_targets}
 
+                _GENERIC_NON_ENTITY_WORDS = frozenset({
+                    "之前", "以前", "上次", "上回", "当时", "目前", "当前", "现在", "今天", "昨天", "最近",
+                    "本场", "本次", "这次", "那次", "会上", "会议", "我们", "咱们", "你们", "他们", "这个",
+                    "那个", "哪个", "什么", "多少", "是否", "关于", "请问", "核对", "对比", "查看", "检查",
+                    "确认", "这份", "那份", "本份", "该份", "某份", "最新", "新版", "旧版", "老版", "原版",
+                    "初版", "终版", "上述", "上面", "下面", "如下", "刚才", "刚刚", "纸质", "电子", "原始",
+                    "最终", "完整", "现有", "现行", "相关", "对应", "手头", "客户",
+                    "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "核心", "试点",
+                    "常规", "通用", "默认", "正式", "临时", "内部", "外部", "全量", "生产环境", "测试环境",
+                    "预发环境", "开发环境", "服务器", "应用", "数据库", "存储", "网络", "专线", "带宽",
+                    "网关", "集群", "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口", "模块",
+                    "组件", "版本", "配置", "清单", "合同", "文档", "文件", "附件", "材料", "单据", "报告",
+                    "方案", "项目", "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量", "窗口",
+                    "周期", "策略", "规则", "权限", "标准", "流程", "样机", "采集箱", "主机", "备机", "机柜",
+                    "交换机", "防火墙", "存储库", "核心网", "灾备站", "交付", "部署", "压测", "复测", "超时",
+                })
+                _GENERIC_ASCII_NON_ENTITY_WORDS = frozenset({
+                    "pdf", "md", "doc", "docx", "txt", "csv", "xlsx", "xls", "ppt", "pptx", "json", "yaml",
+                    "yml", "xml", "html", "htm", "png", "jpg", "jpeg", "api", "rpc", "rest", "grpc", "sdk",
+                    "cli", "gui", "app", "web", "url", "uri", "http", "https", "tcp", "udp", "ssl", "tls",
+                    "ssh", "dns", "sql", "db", "oltp", "olap", "cpu", "gpu", "ram", "ssd", "hdd", "nas",
+                    "san", "vip", "vpc", "vpn", "idc", "cdn", "sla", "slo", "qps", "tps", "rps", "p50",
+                    "p90", "p95", "p99", "mbps", "gbps", "kbps", "mib", "gib", "kib", "vera", "zsjh",
+                    "spec", "specs", "config", "configs", "cfg", "plan", "plans", "checklist", "list",
+                    "draft", "final", "prod", "production", "test", "testing", "qa", "uat", "dev", "stage",
+                    "staging", "preprod", "pilot", "general", "default", "core", "dr", "site", "batch",
+                    "phase", "group", "readme", "notes", "note", "summary", "minutes", "server", "servers",
+                    "gateway", "cluster", "network", "bandwidth", "timeout",
+                })
+
+                def _extract_valid_ascii_entities(raw_str):
+                    out = set()
+                    if not raw_str:
+                        return out
+                    for m_a in re.findall(r"[A-Za-z][A-Za-z0-9]{2,24}", str(raw_str)):
+                        fa = folded(m_a).strip()
+                        if (
+                            len(fa) < 3
+                            or fa in _GENERIC_ASCII_NON_ENTITY_WORDS
+                            or re.fullmatch(r"v\d+", fa)
+                        ):
+                            continue
+                        out.add(fa)
+                    return out
+
                 # Collect known non-bucket workspace entities (other meetings, forgotten/cleaning issues, doc filenames)
                 # and linguistic proper-name detector so single-project fallback NEVER hijacks queries naming another entity!
                 workspace_other_entities = set()
@@ -3179,6 +3238,7 @@ class MeetingAsk:
                     if m_title:
                         for m_cand in re.findall(r"^([\u4e00-\u9fff]{2,4})(?:项目|配置|清单|定案|评审|周会|同步|架构|讨论|复盘|方案|上线|验收|采购|二期|一期|历史|早期|扩容|部署|服务器|网关|样机)", m_title):
                             workspace_other_entities.add(folded(m_cand))
+                        workspace_other_entities.update(_extract_valid_ascii_entities(m_title))
                 for iss_row in bm._project_rows(db, "wb_memory_issue", project):
                     if not isinstance(iss_row, dict):
                         continue
@@ -3186,6 +3246,7 @@ class MeetingAsk:
                         ie = bm._normalize_entity_root(raw_ie)
                         if ie and ie != "unassigned" and len(folded(ie)) >= 2:
                             workspace_other_entities.add(folded(ie))
+                        workspace_other_entities.update(_extract_valid_ascii_entities(raw_ie))
                 for (mat_fn,) in db.execute(
                     """SELECT m.file_name FROM wb_local_material AS m
                        JOIN records AS rm ON rm.kind='wb_meeting' AND rm.id=m.meeting_id
@@ -3195,20 +3256,8 @@ class MeetingAsk:
                     if mat_fn:
                         for fn_cand in re.findall(r"^([\u4e00-\u9fff]{2,4})(?:项目|配置|清单|合同|方案|文档|_|-|\.)", str(mat_fn).strip()):
                             workspace_other_entities.add(folded(fn_cand))
+                        workspace_other_entities.update(_extract_valid_ascii_entities(mat_fn))
 
-                _GENERIC_NON_ENTITY_WORDS = frozenset({
-                    "之前", "以前", "上次", "上回", "当时", "目前", "当前", "现在", "今天", "昨天", "最近",
-                    "本场", "本次", "这次", "那次", "会上", "会议", "我们", "咱们", "你们", "他们", "这个",
-                    "那个", "哪个", "什么", "多少", "是否", "关于", "请问", "核对", "对比", "查看", "检查",
-                    "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "核心", "试点",
-                    "常规", "通用", "默认", "正式", "临时", "内部", "外部", "全量", "生产环境", "测试环境",
-                    "预发环境", "开发环境", "服务器", "应用", "数据库", "存储", "网络", "专线", "带宽",
-                    "网关", "集群", "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口", "模块",
-                    "组件", "版本", "配置", "清单", "合同", "文档", "文件", "附件", "材料", "单据", "报告",
-                    "方案", "项目", "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量", "窗口",
-                    "周期", "策略", "规则", "权限", "标准", "流程", "样机", "采集箱", "主机", "备机", "机柜",
-                    "交换机", "防火墙", "存储库", "核心网", "灾备站", "交付", "部署", "压测", "复测",
-                })
                 _EXPLICIT_ENTITY_CUE_RE = re.compile(
                     r"(?:^|[《「『\s，。；：、问看查对与和跟])([\u4e00-\u9fff]{2,4}?)"
                     r"(?:项目|配置清单|配置|清单|方案|部署|样机|系统|网关|集群|专线|服务器|存储|采集箱|"
@@ -3216,19 +3265,26 @@ class MeetingAsk:
                     re.IGNORECASE,
                 )
 
-                def _has_conflicting_explicit_entity(sole_roots, sole_tokens, own_specific_tokens, *texts):
-                    allowed_self = {t for t in (*sole_roots, *sole_tokens, *own_specific_tokens) if t}
+                def _has_conflicting_explicit_entity(sole_roots, sole_tokens, own_specific_tokens, *texts, own_ascii_tokens=()):
+                    allowed_self = {t for t in (*sole_roots, *sole_tokens, *own_specific_tokens, *own_ascii_tokens) if t}
                     other_known = {
                         e for e in workspace_other_entities
-                        if e not in allowed_self and e not in _GENERIC_NON_ENTITY_WORDS
+                        if e not in allowed_self and e not in _GENERIC_NON_ENTITY_WORDS and e not in _GENERIC_ASCII_NON_ENTITY_WORDS
                         and not any(e in s_tok or s_tok in e for s_tok in (*sole_roots, *sole_tokens) if len(s_tok) >= 2)
                     }
                     for raw_txt in texts:
                         if not raw_txt:
                             continue
                         f_txt = folded(raw_txt)
-                        if any(oe in f_txt for oe in other_known):
-                            return True
+                        for oe in other_known:
+                            if oe.isascii():
+                                if re.search(rf"(?<![a-z0-9]){re.escape(oe)}(?![a-z0-9])", f_txt):
+                                    return True
+                            elif oe in f_txt:
+                                return True
+                        for ac in _extract_valid_ascii_entities(raw_txt):
+                            if ac not in allowed_self and not any(ac in s_tok or s_tok in ac for s_tok in allowed_self if len(s_tok) >= 3):
+                                return True
                         for m_ent in _EXPLICIT_ENTITY_CUE_RE.finditer(raw_txt):
                             cand = folded(m_ent.group(1)).strip()
                             if len(cand) < 2 or cand in _GENERIC_NON_ENTITY_WORDS or cand in allowed_self:
@@ -3265,14 +3321,32 @@ class MeetingAsk:
                             hard_excl.add(meta["slot"])
                     return exact_scores, hard_excl
 
+                def _query_names_unmatched_entity(*texts):
+                    all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
+                    all_prim = {t for sm in slot_meta.values() for t in sm["primary_init_tokens"] if t}
+                    all_spec = {t for sm in slot_meta.values() for t in sm["specific_tokens"] if t}
+                    all_ascii = {t for sm in slot_meta.values() for t in sm["own_ascii_tokens"] if t}
+                    return _has_conflicting_explicit_entity(
+                        all_roots, all_prim, all_spec, *texts, own_ascii_tokens=all_ascii,
+                    )
+
                 def _can_fallback_to_sole_initiative(primary_query, doc_header_and_text=""):
                     all_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
                     if len(all_roots) != 1:
                         return False
+                    # In-meeting immediate deictic questions ("刚才为什么改...") without cross-meeting cues belong to current transcript Q&A!
+                    if (
+                        not doc_header_and_text
+                        and (turn.scope or session.origin)
+                        and re.search(r"刚才|刚刚|这会儿|刚说", primary_query)
+                        and not re.search(r"之前|以前|上次|上回|历次|过去", primary_query)
+                    ):
+                        return False
                     sole_tokens = {t for sm in slot_meta.values() for t in sm["primary_init_tokens"] if t}
                     own_spec = {t for sm in slot_meta.values() for t in sm["specific_tokens"] if t}
+                    own_ascii = {t for sm in slot_meta.values() for t in sm["own_ascii_tokens"] if t}
                     return not _has_conflicting_explicit_entity(
-                        all_roots, sole_tokens, own_spec, primary_query, doc_header_and_text,
+                        all_roots, sole_tokens, own_spec, primary_query, doc_header_and_text, own_ascii_tokens=own_ascii,
                     )
 
                 def _select_matching_slots(primary_query, *, fallback_doc_text="", allow_single_init_fallback=False, prefer_progress=False, require_decision=False):
@@ -3284,6 +3358,7 @@ class MeetingAsk:
                     comb_exact, comb_excl = _run_evo_candidate_scan(combined_text) if fallback_doc_text else (pq_exact, pq_excl)
 
                     # 1. Strict initiative isolation: match slots whose entity/alias appears in `primary_query` first!
+                    used_single_fallback = False
                     direct_init_slots = [
                         s for s, sm in slot_meta.items()
                         if s in pq_exact or any(tok in pq_fold for tok in sm["primary_init_tokens"])
@@ -3298,12 +3373,6 @@ class MeetingAsk:
                         else:
                             init_slots = direct_init_slots
                     elif fallback_doc_text:
-                        # Before matching via fallback doc, ensure `primary_query` itself did NOT explicitly name a different unknown project!
-                        all_known_prim = {t for sm in slot_meta.values() for t in sm["primary_init_tokens"] if t}
-                        all_known_roots = {r for sm in slot_meta.values() for r in sm["init_roots"] if r}
-                        all_known_spec = {t for sm in slot_meta.values() for t in sm["specific_tokens"] if t}
-                        if _has_conflicting_explicit_entity(all_known_roots, all_known_prim, all_known_spec, primary_query):
-                            return []
                         doc_fold = folded(fallback_doc_text)
                         doc_init_slots = [
                             s for s, sm in slot_meta.items()
@@ -3311,22 +3380,31 @@ class MeetingAsk:
                         ]
                         if doc_init_slots:
                             matched_roots = {r for s in doc_init_slots for r in slot_meta[s]["init_roots"] if r}
-                            init_slots = [
+                            doc_cand_slots = [
                                 s for s in raw_buckets
                                 if (slot_meta[s]["init_roots"] & matched_roots) or s in doc_init_slots
                             ] if matched_roots else doc_init_slots
+                            doc_prim = {t for s in doc_cand_slots for t in slot_meta[s]["primary_init_tokens"] if t}
+                            doc_spec = {t for s in doc_cand_slots for t in slot_meta[s]["specific_tokens"] if t}
+                            doc_ascii = {t for s in doc_cand_slots for t in slot_meta[s]["own_ascii_tokens"] if t}
+                            # Only block if `primary_query` explicitly named a conflicting entity outside `doc_init_slots`!
+                            if _has_conflicting_explicit_entity(
+                                matched_roots, doc_prim, doc_spec, primary_query, own_ascii_tokens=doc_ascii,
+                            ):
+                                return []
+                            init_slots = doc_cand_slots
                         else:
-                            init_slots = (
-                                list(raw_buckets.keys())
-                                if (allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query, fallback_doc_text))
-                                else []
-                            )
+                            if allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query, fallback_doc_text):
+                                init_slots = list(raw_buckets.keys())
+                                used_single_fallback = True
+                            else:
+                                init_slots = []
                     else:
-                        init_slots = (
-                            list(raw_buckets.keys())
-                            if (allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query))
-                            else []
-                        )
+                        if allow_single_init_fallback and _can_fallback_to_sole_initiative(primary_query):
+                            init_slots = list(raw_buckets.keys())
+                            used_single_fallback = True
+                        else:
+                            init_slots = []
 
                     if not init_slots:
                         return []
@@ -3405,6 +3483,11 @@ class MeetingAsk:
                         scored.append((sc, spec_hits, s))
 
                     scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                    # When inside a meeting scope and relying purely on single-initiative fallback (no entity named),
+                    # require at least 1 issue/aspect/unit cue match so unrelated in-meeting questions fall back to transcript Q&A!
+                    if used_single_fallback and not fallback_doc_text and (turn.scope or session.origin):
+                        if not any(item[1] > 0 for item in scored):
+                            return []
                     pos = [item for item in scored if item[0] > 0]
                     if pos:
                         if any(item[1] > 0 for item in pos):
@@ -3562,7 +3645,7 @@ class MeetingAsk:
                         "excluded_count": excl_cnt,
                     }
 
-                return raw_buckets, _select_matching_slots, _authorize_and_settle_slot
+                return raw_buckets, _select_matching_slots, _authorize_and_settle_slot, _query_names_unmatched_entity
 
             # 3) Multi-Source Comparison (Local Attached Document/PDF vs Historical Meeting, §07.4 / M16 / B5c / F2 / F5)
             if is_multisource:
@@ -3659,7 +3742,7 @@ class MeetingAsk:
                         requires_cross_meeting_assist=False,
                     )
                 if doc_matches and (raw_facts or v10_antecedents):
-                    raw_buckets, _select_matching_slots, _authorize_and_settle_slot = _build_unified_slots_and_helpers()
+                    raw_buckets, _select_matching_slots, _authorize_and_settle_slot, _ = _build_unified_slots_and_helpers()
                     q_fold_ms = folded(q)
                     known_entity_toks = {
                         tok
@@ -3849,7 +3932,7 @@ class MeetingAsk:
                     )
 
                 is_progress_q = bool(re.search(r"部署完成了吗|部署进展|复测通过了吗", q))
-                raw_buckets, _select_matching_slots, _authorize_and_settle_slot = _build_unified_slots_and_helpers()
+                raw_buckets, _select_matching_slots, _authorize_and_settle_slot, _query_names_unmatched_entity = _build_unified_slots_and_helpers()
                 matched_slots = _select_matching_slots(
                     q,
                     allow_single_init_fallback=True,
@@ -3857,6 +3940,9 @@ class MeetingAsk:
                     require_decision=(not is_progress_q),
                 )
                 if not matched_slots:
+                    has_meeting_scope = bool(turn.scope or session.origin)
+                    if not _query_names_unmatched_entity(q) and has_meeting_scope:
+                        return None
                     return self._finalize_v31_local_turn(
                         db, principal, session, turn,
                         answer="当前已获准业务记忆中未找到与所问项目或事项匹配的演进定案记录。",

@@ -2183,6 +2183,67 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertEqual(r_evo_generic["ask_kind"], "evolution")
         self.assertIn("99 台", r_evo_generic["answer"])
 
+        # (1b-ascii) Single-project (`青杉`) DB with ASCII entity `Starbridge` + `Starbridge_spec.pdf.md` MUST NOT hijack `青杉`!
+        m_doc_ascii = self._create_ended_meeting(
+            "英文外部材料核对",
+            [("s1", "核对新收到的外部英文规格书。")],
+            occurred_at="2026-11-21T10:00:00+08:00",
+        )
+        r_att_ascii = self.client.post(
+            f"/live/v2/meetings/{m_doc_ascii}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("Starbridge production cluster: 2 servers.".encode("utf-8")), "Starbridge_spec.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_ascii.status_code, 201)
+        r_ms_ascii = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "Starbridge 配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_ms_ascii["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_ms_ascii["meeting_evidence"])
+        self.assertNotIn("青杉", r_ms_ascii["answer"])
+        self.assertNotIn("99", r_ms_ascii["answer"])
+
+        # (1b-inmeeting) In-meeting regular question ("刚才为什么改这个接口超时？") inside an active/scoped meeting
+        # even in a single-project (`青杉`) workspace MUST return `None` from `_try_v31_structured_ask` (NOT hijacked by "暂无记录" or `青杉`!)
+        m_in_live = self.wb.create(
+            self.owner,
+            NewMeeting(title="日常研发讨论", permissions=MeetingPermissions(model=True, model_recipient=self.rid)),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_in_live, Utterance(segment_id="u-to-1", text="刚才因为下游网关慢查询，把接口超时从 3 秒改到了 8 秒。"), interactive=True)
+        in_live_sid = self.client.post(f"/live/v2/meetings/{m_in_live}/ask/session", headers=self.owner_h, json={}).json["session_id"]
+        with self.wb.meeting_ask.lock:
+            in_sess = self.wb.meeting_ask.sessions[in_live_sid]
+        from live.meeting_ask import AskTurn
+        probe_turn = AskTurn("刚才为什么改这个接口超时？", scope=m_in_live, scope_explicit=True)
+        self.assertIsNone(
+            self.wb.meeting_ask._try_v31_structured_ask(self.owner, in_sess, probe_turn, ()),
+            "in-meeting regular transcript question must not be hijacked by V3.1 structured evolution turn",
+        )
+
+        # (1b-demonstrative) Demonstrative modifier ("这份配置清单 PDF 和会议定的一样吗？") with matching《青杉配置清单.pdf.md》
+        # MUST NOT be blocked by `"这份"`!
+        r_att_qs_self = self.client.post(
+            f"/live/v2/meetings/{m_qs_only}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("青杉生产服务器配置清单：50 台。".encode("utf-8")), "青杉配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_qs_self.status_code, 201)
+        m_qs_scoped_sid = self.client.post(f"/live/v2/meetings/{m_qs_only}/ask/session", headers=self.owner_h, json={}).json["session_id"]
+        r_ms_zhefen = self.client.post(
+            f"/live/v2/meetings/{m_qs_only}/ask",
+            headers=self.owner_h,
+            json={"session_id": m_qs_scoped_sid, "question": "这份配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_ms_zhefen["ask_kind"], "multisource_comparison")
+        self.assertIsNotNone(r_ms_zhefen["meeting_evidence"])
+        self.assertEqual(r_ms_zhefen["meeting_evidence"]["fact_id"], "f-sole-qs-99")
+        self.assertIn("99 台", r_ms_zhefen["meeting_evidence"]["summary"])
+
         # (1c) Multi-source comparison with attached《星桥配置清单.pdf》in a single-project (`青杉`) DB -> `meeting_evidence` MUST be None!
         m_doc_star = self._create_ended_meeting(
             "外部材料导入会",
@@ -2331,6 +2392,10 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertIsNone(r_lt_ms["meeting_evidence"])
         self.assertEqual(r_lt_ms["meeting_resolution_status"], "revoked")
         self.assertNotIn("巡检终端", r_lt_ms["answer"])
+
+        # Re-verify in-meeting regular transcript question also returns `None` in multi-project workspace
+        probe_turn_multi = AskTurn("刚才为什么改这个接口超时？", scope=m_in_live, scope_explicit=True)
+        self.assertIsNone(self.wb.meeting_ask._try_v31_structured_ask(self.owner, in_sess, probe_turn_multi, ()))
 
 
 if __name__ == "__main__":
