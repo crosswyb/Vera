@@ -1274,11 +1274,12 @@ describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_share
         body: { display_shared: false },
       })
 
-      // M2 visual QA: GlassToaster mounts at top-end (below TopBar), never bottom-end over meeting bottom bar
+      // M2 visual QA: GlassToaster mounts at bottom-end elevated above the bottom composer bar (!bottom-[92px])
+      // so it never overlaps TopBar, the red end-meeting button, or meeting bottom composer actions.
       const toasterRegion = document.querySelector('[data-glass-skip]') as HTMLElement | null
       expect(toasterRegion).not.toBeNull()
-      expect(toasterRegion?.style.top).toContain('16px')
-      expect(toasterRegion?.style.bottom).toBe('')
+      expect(toasterRegion?.style.bottom).toContain('16px')
+      expect(toasterRegion?.className).toContain('!bottom-[92px]')
     } finally {
       globalThis.fetch = origFetch
       window.location.hash = origHash

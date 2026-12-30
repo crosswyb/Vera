@@ -5351,13 +5351,15 @@ export function App() {
         />
       )}
 
-      {/* Positioned top-right below the 56px TopBar (+10px shell padding) with gather={false} so it never overlaps TopBar controls or meeting bottom-bar actions */}
+      {/* Positioned bottom-right above the 76px meeting/chat composer bar (!bottom-[92px]) with higher frosted tint so toasts never overlap TopBar, the red end-meeting button, or bottom composer actions */}
       <GlassToaster
-        side="top"
+        side="bottom"
         align="end"
+        offset={16}
+        tint={effectiveTheme === 'dark' ? 0.78 : 0.84}
         gather={false}
         optics={TOASTER_GLASS_OPTICS}
-        className="!top-[76px]"
+        className="!bottom-[92px]"
       />
     </div>
   )
