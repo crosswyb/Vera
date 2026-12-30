@@ -175,6 +175,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private let installItem = NSMenuItem(title: "安装中文模型…", action: nil, keyEquivalent: "")
     private var backend: Process?
     private var helper: Process?
+    private weak var retiringHelper: Process?
     private var helperInput: FileHandle?
     private var backendExecutableOverride: URL?
     private var helperExecutableOverride: URL?
@@ -231,11 +232,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var activeRecordingDirectory: URL?
     private var activeRecordingFailed = false
     private var activeCaptureFinishRejected = false
+    private var activeLiveProvider: String?
+    private var pendingReviewEpoch: String?
     private var activeEpoch: String? {
         didSet {
             captureInputsStopped = false; captureStoppedAt = nil
             routeStates.removeAll(); routeRequiresConsent = false
             cloudRouteToken = nil
+            activeLiveProvider = nil
             activeRecordingDirectory = nil; activeRecordingFailed = false; activeCaptureFinishRejected = false
         }
     }
@@ -2041,6 +2045,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 "reason": speakerQA != nil ? "qa_isolated" : (isSpeakerModelsInstalled ? "ready" : "models_not_installed"),
             ] as [String: Any],
             "speechLiveProvider": speechLiveProvider, "speechFileProvider": speechFileProvider,
+            "captureProvider": activeLiveProvider as Any? ?? NSNull(),
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureEpoch": activeEpoch as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),
@@ -2383,7 +2388,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             stopWithStatus("正在结束会议…")
             // Preserve intent across a lost backend response. The registration
             // UUID also fences a delayed request against a newer live round.
-            try? Data(epoch.utf8).write(to: directory.appendingPathComponent("end.request"), options: .atomic)
+            do { try Data(epoch.utf8).write(to: directory.appendingPathComponent("end.request"), options: .atomic) }
+            catch {
+                status = "无法保存结束请求，正在停止收听。请检查磁盘空间，保持应用打开。"
+            }
         case "resumeCloudRoute":
             guard let mid = body["meetingId"] as? String, mid == activeMeeting,
                   let epoch = activeEpoch, captureState == "listening",
@@ -3148,6 +3156,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
         process.terminationHandler = { [weak self] process in Task { @MainActor in
             guard let self, !self.closing, self.helper === process else { return }
+            let expectedExit = self.retiringHelper === process
+            self.retiringHelper = nil
+            if expectedExit, self.activeOutbox == nil, !self.privateStateRejected, !self.recoveryInProgress {
+                self.helper = nil; self.helperInput = nil
+                if !self.quitting {
+                    do { try self.launchHelper(); self.publishNativeState() }
+                    catch { self.failBridge("音频组件未能重新启动，请重连本机服务。") }
+                }
+                return
+            }
             if !self.initialStartupInProgress, !self.recoveryInProgress, !self.privateStateRejected,
                self.activeInput == "live", let directory = self.activeOutbox,
                let manifest = self.boundManifest(in: directory), manifest.helperPID == process.processIdentifier {
@@ -3973,7 +3991,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var canRelisten: Bool {
-        hostReady && readinessToken == nil && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
+        hostReady && retiringHelper == nil && readinessToken == nil && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
             fileTask == nil && speechTestID == nil && !qwenVerifyRunning && !qwenMutatingModel &&
             (fileModelState == "installed" || isQwenInstalled)
     }
@@ -4492,6 +4510,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 captureProblem = nil; captureProblemCode = nil; captureState = "starting"
                 captureFinish = nil; captureFinishMeetingId = meeting
                 activeInput = "live"; activeEpoch = epoch; activeOutbox = outbox
+                activeLiveProvider = provider
                 activeRecordingDirectory = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
                 activeMeeting = meeting; lastMeeting = meeting
                 activeSpeakerSources = sources
@@ -4690,6 +4709,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 guard let self, let process, self.helper === process, process.isRunning,
                       self.activeEpoch == manifest.epoch, !self.captureInputsStopped,
                       !self.closing, self.captureState == "stopping" else { return }
+                self.retiringHelper = process
                 try? self.helperInput?.close(); self.helperInput = nil
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 guard self.helper === process, process.isRunning, self.activeEpoch == manifest.epoch,
@@ -4705,7 +4725,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             guard let self, self.activeMeeting != nil else { return }
             if self.captureInputsStopped, let directory = self.activeOutbox,
                let manifest = self.boundManifest(in: directory) {
-                self.markRelease(directory, manifest, evidence: "inputs_stopped")
+                guard self.markRelease(directory, manifest, evidence: "inputs_stopped") else { return }
                 self.status = "收听已停止，正在同步会议状态。"
                 self.wakeOutbox()
                 return
@@ -5273,7 +5293,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                   captureState == "listening" || captureState == "starting",
                   let source = event["source"] as? String,
                   let state = event["state"] as? String else { return }
-            if state == "running" {
+            if state == "running" || state == "standby" {
                 routeStates.removeValue(forKey: source)
             } else if state == "waiting" || state == "reconnecting" {
                 routeStates[source] = state
@@ -5570,14 +5590,20 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         return manifest
     }
 
-    private func markRelease(_ directory: URL, _ manifest: CaptureEventOutbox.Manifest, evidence: String) {
+    @discardableResult
+    private func markRelease(_ directory: URL, _ manifest: CaptureEventOutbox.Manifest, evidence: String) -> Bool {
         // A durable marker is separate from the seal. It can never certify a
         // recording, nor does a timeout by itself produce one.
         do {
             try Data("\(manifest.epoch) \(evidence)".utf8).write(
                 to: directory.appendingPathComponent("released"), options: .atomic)
+            return true
         } catch {
-            status = "收听已停止，无法保存恢复记录。请检查磁盘后重试。"
+            if activeEpoch == manifest.epoch {
+                captureFinish = "failed"; captureState = "error"
+                status = "收听已停止，无法保存恢复记录。请检查磁盘后重试。"
+            }
+            return false
         }
     }
 
@@ -5619,8 +5645,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private func releaseCapture(_ manifest: CaptureEventOutbox.Manifest, evidence: String) async throws -> String {
         let body = try JSONSerialization.data(withJSONObject: ["capture_epoch": manifest.epoch,
             "sources": manifest.sources.map(\.rawValue), "evidence": evidence])
-        let data = try await request("/internal/live/v2/meetings/\(manifest.meetingID)/capture/release",
+        let data: Data
+        do {
+            data = try await request("/internal/live/v2/meetings/\(manifest.meetingID)/capture/release",
                                      body: body, speech: true)
+        } catch let refusal as HTTPFailure where (400..<500).contains(refusal.status) {
+            try Task.checkCancellation()
+            if activeEpoch == manifest.epoch { activeCaptureFinishRejected = true }
+            throw refusal
+        }
         try Task.checkCancellation()
         guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let state = reply["state"] as? String,
@@ -5922,6 +5955,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                         captureState = result == "failed" ? "error" : "stopped"
                         switch result {
                         case "pending_review":
+                            pendingReviewEpoch = manifest.epoch
                             captureProblem = nil; captureProblemCode = nil
                             status = "收听已停止，部分录音待核验。"
                             if !quitting, !privateStateRejected, helper?.isRunning == true {
@@ -5937,6 +5971,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                     if delayed, captureState == "listening" { status = "正在收听" }
                     delayed = false
                 } catch {
+                    if !Task.isCancelled, activeEpoch == manifest.epoch, activeCaptureFinishRejected {
+                        captureFinish = "failed"; captureState = "error"
+                        status = "本机服务未接受录音交接，请保留应用并重试保存。"
+                        return
+                    }
                     if !delayed, captureState == "listening" { status = "录音继续，转写等待保存…" }
                     if captureState == "stopping" || captureState == "error" {
                         status = "录音已停止，收尾保存尚未确认。请检查磁盘空间、目录权限和本机服务；正在重试。"
@@ -5970,18 +6009,34 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                     markRelease(directory, manifest, evidence: "helper_exited")
                 }
                 do {
-                    if let result = try await drainOutbox(manifest, directory: directory) {
-                        notifyWorkbenchMeetingDirty(manifest.meetingID)
-                        if result == "pending_review", releaseEvidence(manifest, in: directory) != nil,
-                           (try? CaptureEventOutbox.pendingCount(in: directory)) == 0 {
+                    if var result = try await drainOutbox(manifest, directory: directory) {
+                        // Once released, the backend refuses all further events
+                        // for this epoch. Review the original even if a rejected
+                        // suffix is still in the journal.
+                        if result == "pending_review" {
                             let body = try JSONSerialization.data(withJSONObject: ["capture_epoch": manifest.epoch,
                                 "saved": false, "no_audio": false])
                             let data = try await request("/live/v2/meetings/\(manifest.meetingID)/capture/finish",
                                                          body: body, speech: true)
                             try Task.checkCancellation()
-                            if let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                               ["with_gaps", "no_audio"].contains(reply["state"] as? String ?? "") {
-                                notifyWorkbenchMeetingDirty(manifest.meetingID)
+                            let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                            result = reply?["state"] as? String ?? result
+                        }
+                        notifyWorkbenchMeetingDirty(manifest.meetingID)
+                        guard ["complete", "with_gaps", "no_audio"].contains(result) else { continue }
+                        if activeMeeting == nil, !beginningCapture, pendingReviewEpoch == manifest.epoch,
+                           captureFinishMeetingId == manifest.meetingID, captureFinish == "pending_review" {
+                            pendingReviewEpoch = nil
+                            captureFinish = result
+                            status = result == "no_audio" ? "本轮未录到有效音频" : "已核验可用录音。"
+                        }
+                        if FileManager.default.fileExists(atPath: directory.path) {
+                            if try CaptureEventOutbox.pendingCount(in: directory) == 0 {
+                                try FileManager.default.removeItem(at: directory)
+                            } else {
+                                // Keep refused records locally, outside UUID replay.
+                                let archive = outboxRoot.appendingPathComponent("reviewed-" + manifest.epoch)
+                                try FileManager.default.moveItem(at: directory, to: archive)
                             }
                         }
                     }
@@ -6066,7 +6121,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var hasDurableEndHandoff: Bool {
-        guard captureInputsStopped, let directory = activeOutbox, let manifest = boundManifest(in: directory),
+        guard !activeCaptureHasConfirmedFailure, captureInputsStopped,
+              let directory = activeOutbox, let manifest = boundManifest(in: directory),
               (try? Data(contentsOf: directory.appendingPathComponent("end.request"))) == Data(manifest.epoch.utf8)
               else { return false }
         return releaseEvidence(manifest, in: directory) != nil || activeCaptureJournal != nil

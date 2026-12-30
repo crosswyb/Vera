@@ -1300,6 +1300,7 @@ export function App() {
       if (
         !current ||
         current.meetingId !== targetMeetingId ||
+        (current.captureState === 'error' && !endEpoch) ||
         !['listening', 'starting', 'importing', 'stopping', 'error'].includes(current.captureState || '')
       ) {
         return
@@ -1317,6 +1318,11 @@ export function App() {
         const onNativeUpdate = (ev: Event) => {
           const detail = (ev as CustomEvent<NativeState | undefined>).detail
           if (!detail) return
+          if (endEpoch && detail.meetingId === targetMeetingId && detail.captureEpoch === endEpoch &&
+              detail.captureState === 'error') {
+            finish(new Error(detail.status || '录音交接失败，请重试保存。'))
+            return
+          }
           if (
             detail.meetingId !== targetMeetingId ||
             detail.captureState === 'stopped' ||
@@ -2917,6 +2923,15 @@ export function App() {
 
   const handleStartListening = () => {
     if (!activeMeetingId) return
+    const resumeRoute = nativeState?.meetingId === activeMeetingId && nativeState.routeRequiresConsent
+    const audioSource = nativeState?.audioSource || 'system'
+    const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
+    const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    if (resumeRoute && (!scope.requiresConsent ||
+        (nativeState.captureProvider && nativeState.captureProvider !== scope.provider))) {
+      notify('转写方式已更改。请暂停后继续收听，新设置会在下一轮生效。')
+      return
+    }
     if (nativeAvailable) {
       if (liveSpeechProvider === 'apple_local' && nativeState?.modelState === 'downloadable') {
         navigateTo('settings', 'audio')
@@ -2943,10 +2958,6 @@ export function App() {
         return
       }
     }
-    const audioSource = nativeState?.audioSource || 'system'
-    const resumeRoute = nativeState?.meetingId === activeMeetingId && nativeState.routeRequiresConsent
-    const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
-    const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
     if (cloudSettingsMissing(serviceSettings, scope)) {
       notify('无法确认云端转写设置，请检查语音转写设置后重试。')
       return

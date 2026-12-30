@@ -366,6 +366,7 @@ private final class CaptureStream {
     private let makeSource: () -> any CapturedAudioSource
     private let onRoute: (String) -> Void
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectDeadline: ContinuousClock.Instant?
     private var interruptedAtMS: Int?
     private var routeFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
@@ -516,7 +517,10 @@ private final class CaptureStream {
                 let vadResult = self.vad.process(buffer)
                 self.observe(buffer, precomputedRMS: vadResult.rms)
                 var suspectedBleed = false
-                let mayRecognize = self.cloudNotBefore.map { (packet.bufferStartNs ?? 0) >= $0 } ?? true
+                // A queued packet's callback time cannot prove capture after consent.
+                let mayRecognize = self.cloudNotBefore.map { fence in
+                    packet.bufferStartNs.map { $0 >= fence } ?? false
+                } ?? true
                 if !mayRecognize {
                     self.recognition?.advanceTimelineWithoutSending(frames: Int(buffer.frameLength))
                 } else if self.kind == .system {
@@ -561,8 +565,9 @@ private final class CaptureStream {
         }
         reconnectTask?.cancel()
         detachRoute()
+        let deadline = reconnectDeadline ?? ContinuousClock.now.advanced(by: .seconds(8))
+        reconnectDeadline = deadline
         reconnectTask = Task { @MainActor [weak self] in
-            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
             for delay in [300, 500, 1000, 2000] {
                 guard ContinuousClock.now.advanced(by: .milliseconds(delay)) < deadline else { break }
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
@@ -570,16 +575,46 @@ private final class CaptureStream {
                 self.source = self.makeSource()
                 do {
                     try self.start()
+                    let started = DispatchTime.now().uptimeNanoseconds
                     try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .seconds(2))), clock: .continuous)
                     guard self.isReconnecting, !Task.isCancelled else { return }
-                    // A silent output may legitimately have no callbacks.
-                    if self.kind == .system { self.onRoute("waiting"); return }
+                    // A connected tap may have no callbacks until playback.
+                    // Keep the tap, without inventing a first hardware frame.
+                    if self.kind == .system, self.failureGate.failure == nil {
+                        self.resumeSilentTap(started: started)
+                        return
+                    }
                 } catch is CancellationError { return }
                 catch { if Task.isCancelled { return } }
                 self.detachRoute()
             }
+            guard !Task.isCancelled else { return }
+            self?.reconnectDeadline = nil
             self?.onRoute("waiting")
         }
+    }
+
+    private func resumeSilentTap(started: UInt64) {
+        if let format = recordingFormat {
+            let rate = format.sampleRate
+            let elapsed = started > epochStartNs ? Double(started - epochStartNs) / 1e9 : 0
+            let target = max(frames, UInt64((elapsed * rate).rounded()))
+            recognition?.resumeAfterDeviceChange(skipping: Int(target - frames), rate: rate)
+            frames = target
+            seconds = Double(frames) / rate
+            finishRouteGap(endMS: Int((seconds * 1000).rounded()))
+            lastRealAudioNs = started
+            if source.alignsToWallClock { startSilenceWatchdog() }
+        } else {
+            // A track silent since launch still uses normal first-buffer
+            // alignment. There is no previous recording clock to advance.
+            recognition?.resumeAfterDeviceChange(skipping: 0, rate: 0)
+            interruptedAtMS = nil
+            reconnectDeadline = nil
+            reconnectTask = nil
+            hadRouteGap = false
+        }
+        onRoute("standby")
     }
 
     func replaceCloudGrant(_ speech: SpeechSessionConfig, lease: SpeechLease, notBefore: UInt64) {
@@ -599,6 +634,7 @@ private final class CaptureStream {
     private func finishRouteGap(endMS: Int) {
         guard let start = interruptedAtMS else { return }
         reconnectTask?.cancel(); reconnectTask = nil
+        reconnectDeadline = nil
         interruptedAtMS = nil
         var gap = makeEvent(type: "audio.gap")
         gap.code = "route_interrupted"

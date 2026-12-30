@@ -30,7 +30,7 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
         let isFinish = path.hasSuffix("/capture/finish")
         if path.hasSuffix("/capture/release") {
             precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech")
-            if path.contains("/synthetic-route/") {
+            if path.contains("/synthetic-route/") || path.contains("/synthetic-refusal/") {
                 let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: Data(#"{"state":"pending_review"}"#.utf8))
@@ -44,10 +44,18 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
             return
         }
         precondition(isFinish || path.hasSuffix("/audio-events") || path.hasSuffix("/synthetic-route/controls"))
+        if path.hasSuffix("/synthetic-refusal/audio-events") {
+            let response = HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         if isFinish { precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech") }
         Self.lock.lock()
         let fixtureReply: String
-        if path == "/live/v2/meetings/synthetic-route/capture/finish" {
+        if path.hasSuffix("/synthetic-refusal/capture/finish") {
+            fixtureReply = #"{"state":"with_gaps"}"#
+        } else if path == "/live/v2/meetings/synthetic-route/capture/finish" {
             fixtureReply = #"{"state":"failed"}"#
         } else if path == "/live/v2/meetings/synthetic-quit/capture/finish" {
             Self.quitFinishAttempts += 1
@@ -831,11 +839,15 @@ extension DesktopController {
         host.processActiveOutbox(complete, directory: directory)
         await host.outboxTask?.value
         precondition(host.activeCaptureFinishRejected && host.replayableActiveRecordings == .allSourcesRecorded)
+        host.captureInputsStopped = true
+        try Data(complete.epoch.utf8).write(to: directory.appendingPathComponent("end.request"))
+        precondition(!host.hasDurableEndHandoff)
         let knownRejection = await quitIsAllowed()
         precondition(!knownRejection && !host.quitting)
         precondition(host.applicationShouldTerminate(NSApp) == .terminateCancel &&
                      !host.quitting && host.captureFinish == "failed" && host.captureState == "error")
         // The same normal retry path may later receive a positive ACK.
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("end.request"))
         host.processActiveOutbox(complete, directory: directory)
         await host.outboxTask?.value
         precondition(host.activeMeeting == nil && host.captureFinish == "complete" &&
@@ -944,7 +956,24 @@ extension DesktopController {
             precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("end.request").path))
             precondition(FixtureCaptureAck.paths.last?.hasSuffix("/synthetic-route/controls") == true)
         }
-        print("Config-recovery receipt passed: refused transport=0 with useful reason; ready->sealed replay 1 event + 1 ACK; unsealed replay only 1 known event, never complete.")
+        let rejected = UUID().uuidString, mid = "synthetic-refusal"
+        let folder = host.outboxRoot.appendingPathComponent(rejected)
+        let refusedManifest = CaptureEventOutbox.Manifest(meetingID: mid, epoch: rejected, sources: [.microphone])
+        try refusedManifest.write(to: folder)
+        let journal = CaptureEventOutbox.Writer(directory: folder, manifest: refusedManifest)
+        var receipt = AudioEvent(meetingID: mid, captureEpoch: rejected, streamID: "mic", seq: 1,
+                                 type: "audio.recording", source: .microphone)
+        receipt.state = "failed"
+        journal.submit(receipt); journal.seal(); try await journal.flush()
+        host.captureFinishMeetingId = mid; host.pendingReviewEpoch = rejected
+        host.captureFinish = "pending_review"
+        host.replaySavedCaptures(only: mid)
+        await host.replayTask?.value
+        precondition(host.captureFinish == "with_gaps" && !FileManager.default.fileExists(atPath: folder.path))
+        let archived = host.outboxRoot.appendingPathComponent("reviewed-" + rejected)
+        let preservedCount = try CaptureEventOutbox.pendingCount(in: archived)
+        precondition(preservedCount == 1)
+        print("Config-recovery receipt passed, including review with a refused event retained outside replay.")
     }
 
     @MainActor static func verifyCaptureFinishWatchdog() async throws {
@@ -1024,6 +1053,26 @@ extension DesktopController {
             }.count
         }
 
+        // EOF can arrive after the backend has already cleared the epoch.
+        // A replacement should then receive the next start, not a dead pipe.
+        let retiring = DesktopController()
+        retiring.helperExecutableOverride = URL(fileURLWithPath: "/bin/cat")
+        try retiring.launchHelper()
+        let originalChild = retiring.helper
+        defer {
+            retiring.closing = true
+            try? retiring.helperInput?.close()
+            retiring.helper?.waitUntilExit()
+        }
+        retiring.retiringHelper = originalChild
+        try retiring.helperInput?.close()
+        retiring.helperInput = nil
+        let retireDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while retiring.helper === originalChild, .now < retireDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(retiring.helper !== originalChild && retiring.helper?.isRunning == true &&
+                    retiring.helperInput != nil && !retiring.bridgeFailed, "expected stop EOF disabled the next capture")
         let completed = try fixture()
         let unfinished = try fixture()
         let nextEpoch = try fixture()

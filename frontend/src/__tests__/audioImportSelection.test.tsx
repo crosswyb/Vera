@@ -36,13 +36,14 @@ async function boot(options: {
   missingSpeechSettings?: boolean
   permissionsGate?: Promise<void>
   failedCloudImport?: boolean
+  live?: boolean
   speech?: { revision: number; provider: string }
 } = {}) {
   const calls: Record<string, unknown>[] = []
   const posts: Record<string, unknown>[] = []
   const edits: Array<{ method: string; path: string; body: Record<string, unknown> }> = []
   const meeting = {
-    id: 'target', title: '待导入会议', state: 'active', data_scope: 'real', input_kind: 'audio_file',
+    id: 'target', title: '待导入会议', state: 'active', data_scope: 'real', input_kind: options.live ? 'live' : 'audio_file',
     speech_authorization: options.bound ? {
       state: 'authorized', provider: 'deepseek', kind: 'file', sources: ['file'],
       audio_digest: file.digest, destination: 'https://api.deepseek.com/v1/tools/asr',
@@ -51,7 +52,7 @@ async function boot(options: {
   }
   let created = false
   let fail = options.failHomeOnce
-  location.hash = options.archived ? '#meeting/target?view=files' : options.bound ? '#meeting/target' : '#meetings'
+  location.hash = options.archived ? '#meeting/target?view=files' : options.bound || options.live ? '#meeting/target' : '#meetings'
   window.__ZSJH_WORKBENCH_ACCESS__ = 'synthetic-import'
   window.__ZSJH_NATIVE__ = {
     ...idle, audioSelectionRequestId: 'previous', audioFile: file,
@@ -132,6 +133,33 @@ async function boot(options: {
 }
 
 describe('audio selection lifetime', () => {
+  it('shows an explicit handoff refusal immediately and never treats it as a successful end', async () => {
+    const { messages } = await boot({ live: true })
+    const end = await screen.findByRole('button', {name: '结束会议'})
+    const live = {meetingId: 'target', inputKind: 'live' as const, captureEpoch: 'round', canStop: true}
+    publish({...live, captureState: 'listening'})
+    fireEvent.click(end)
+    const dialog = within(await screen.findByRole('dialog'))
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(dialog.getByRole('button', {name: '确认结束会议'}))
+      expect(messages('endCapture')).toEqual([{action: 'endCapture', meetingId: 'target', requestId: 'round'}])
+      await act(async () => { publish({...live, captureState: 'error', status: '本机服务未接受录音交接'}) })
+      expect(dialog.getByText('本机服务未接受录音交接')).toBeInTheDocument()
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/controls'))).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('explains a changed local provider instead of silently ignoring route confirmation', async () => {
+    const { messages } = await boot({ live: true })
+    await screen.findByRole('button', {name: '结束会议'})
+    publish({meetingId: 'target', inputKind: 'live', captureEpoch: 'round', captureState: 'listening',
+      canStop: true, routeRequiresConsent: true, captureProvider: 'dashscope', audioSource: 'both'})
+    fireEvent.click(screen.getByRole('button', {name: '确认云端转写'}))
+    expect(await screen.findByText(/转写方式已更改/)).toBeInTheDocument()
+    expect(messages('resumeCloudRoute')).toHaveLength(0)
+  })
+
   it.each(['取消', '关闭'])('drops the draft and ignores late native selection after %s', async close => {
     const { messages, posts, open, pick } = await boot()
     const dialog = await open()

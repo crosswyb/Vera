@@ -1076,6 +1076,7 @@ export interface NativeState {
   speakerModels?: NativeSpeakerModelsInfo | null
   speakerMemory?: NativeSpeakerMemoryInfo | null
   speechLiveProvider?: string
+  captureProvider?: string | null
   speechFileProvider?: string
   captureFinish?: string | null
   captureFinishMeetingId?: string | null

@@ -195,6 +195,36 @@ final class TimelineAlignmentTests: XCTestCase {
     }
 
     @MainActor
+    func testSilentOutputIsArmedWithoutHoldingTheMicrophoneOrRetrying() async throws {
+        let old = MockSource(), tap = MockSource(), mic = MockSource()
+        let core = AudioCore(makeSource: { kind, _ in
+            kind == .microphone ? mic : (old.starts == 0 ? old : tap)
+        }, requestMicrophoneAccess: { true })
+        var states: [String] = []
+        var gaps: [AudioEvent] = []
+        core.onRouteState = { _, status, _ in states.append(status) }
+        core.onEvent = { if $0.code == "route_interrupted" { gaps.append($0) } }
+        try await core.start(.init(meetingID: "fixture", sources: [.system, .microphone],
+                                   transcribe: false, captureEpoch: "silent"))
+        old.push(try chunk(48000))
+        try await Task.sleep(for: .milliseconds(40))
+        core.routeChanged(.system)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while states.last != "standby", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(states, ["reconnecting", "standby"])
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertLessThan(try XCTUnwrap(gaps.first?.audioEndMS), 2000)
+        core.retryRoutes()
+        XCTAssertEqual(tap.stops, 0)
+        XCTAssertEqual(mic.stops, 0)
+        tap.push(try chunk(48000))
+        await core.stop()
+        XCTAssertEqual(gaps.count, 1)
+    }
+
+    @MainActor
     func testDeviceSwitchReplacesOnlyChangedTrackAndRejectsOldCallbacks() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
