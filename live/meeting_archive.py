@@ -1566,7 +1566,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         from live.minutes_pipeline import batches, catalog, draft_estimate_stats
                         v2_segments = final_segments(self, db, m, include_disputed=True)
                         if summary.get("minutes_mode") == "draft":
-                            min_calls, _ = draft_estimate_stats(v2_segments)
+                            min_calls, _ = draft_estimate_stats(v2_segments, model=self.provider_settings.current.model)
                         else:
                             min_calls = 2 * len(list(batches(catalog(v2_segments)))) + 1
                         if v2_segments and min_calls > limit:

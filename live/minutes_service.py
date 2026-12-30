@@ -25,6 +25,7 @@ from live.minutes_pipeline import (
     SECTION_KIND,
     ROLE_KEYS,
     active_status,
+    draft_input_limit,
     priority,
     stable,
     width,
@@ -393,6 +394,8 @@ def _speaker_projection_state(wb, db):
 
 
 def _budget_estimate_stats(wb, db, m):
+    draft = m.get("summary", {}).get("minutes_mode") == "draft"
+    model = wb.provider_settings.current.model if draft else None
     probe = _cache_probe(wb, db)
     if probe is not None:
         cache, db_path, data_version, write_version, disk_sig = probe
@@ -405,6 +408,7 @@ def _budget_estimate_stats(wb, db, m):
             disk_sig,
             _recordings_sig(m),
             m.get("summary", {}).get("minutes_mode"),
+            draft_input_limit(model),
         )
         hit = cache.get("budget_stats", key)
         if hit is not None:
@@ -426,9 +430,7 @@ def _budget_estimate_stats(wb, db, m):
         stats = (0, 0)
     else:
         segments = final_segments(wb, db, m, include_disputed=True)
-        stats = (fees.segment_estimate_stats(segments, draft=True)
-                 if m.get("summary", {}).get("minutes_mode") == "draft"
-                 else fees.segment_estimate_stats(segments))
+        stats = fees.segment_estimate_stats(segments, draft=draft, model=model)
     if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
         cache.put("budget_stats", key, stats)
     return stats

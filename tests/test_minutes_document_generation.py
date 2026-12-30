@@ -9,6 +9,7 @@ from live import minutes_budget, minutes_service
 from live.failure_diagnostics import RequestOutcomeUnknown
 from live.minutes_pipeline import READING_PASS, _StageCancelled, draft_estimate_stats, draft_pages
 from live.output_validation import OutputValidationError
+from live.provider_settings import ModelService
 from live.store import LiveError
 from live.workbench_contracts import MeetingPermissions, NewMeeting, Utterance
 from live.workbench_runtime import TextModel
@@ -18,6 +19,11 @@ from tests import test_minutes_transport_recovery as transport
 def synthetic_minutes(minutes):
     # Six 40-character utterances per minute, including punctuation.
     return [{"text": ("合成讨论" + "甲" * 35 + "。")} for _ in range(minutes * 6)]
+
+
+def long_context_model():
+    return ModelService(provider="openai_compatible", name="deepseek-v4.1-flash",
+                        base_url="https://opencode.ai/zen/go/v1", thinking="disabled")
 
 
 class DocumentWritingTests(TestCase):
@@ -221,6 +227,70 @@ class DocumentWritingTests(TestCase):
         self.assertEqual("minutes_context_limit", raised.exception.details["code"])
         self.assertFalse(self.saved)
 
+    def test_long_context_keeps_dense_changes_in_one_complete_document(self):
+        segments = synthetic_minutes(280)
+        for i in range(0, len(segments), 6):
+            segments[i]["text"] = f"第{i}项安排先不执行，等确认后再议。".ljust(40, "乙")
+        segments[0]["text"] = "下周一提交样件。"
+        segments[-1]["text"] = "撤回首项安排，样件不用交了。"
+        segments[777]["transcript_disputed"] = True
+        self.work["segments"] = segments
+        self.model.config = long_context_model()
+        self.saved[READING_PASS, 1] = {"evidence_ids": [999999]}
+        expected = "\n".join(("【有争议】" if s.get("transcript_disputed") else "") + s["text"]
+                             for s in segments)
+        calls = []
+
+        def answer(stage, system, data):
+            calls.append(stage)
+            self.assertEqual({"transcript": expected}, data)
+            return {"markdown": "样件提交安排已撤回。"}
+
+        self.assertEqual({"parts": 1, "draft": "样件提交安排已撤回。"}, self.write(answer))
+        self.assertEqual(["summary_overview"], calls)
+        self.assertEqual((1, len(json.dumps(expected, ensure_ascii=False).encode()) - 2),
+                         minutes_budget.segment_estimate_stats(segments, draft=True, model=self.model.config))
+
+    def test_long_context_is_scoped_to_route_and_model(self):
+        profile = long_context_model()
+        self.work["segments"] = [{"text": "刚才的安排全部撤回。" * 2400}]
+        for changes in ({"name": "synthetic"}, {"base_url": "https://example.invalid/zen/go/v1"}):
+            self.model.config = profile.model_copy(update=changes)
+            with self.assertRaises(LiveError) as raised:
+                self.write(lambda *_: self.fail("未知容量不能直接发送长文"))
+            self.assertEqual("minutes_context_limit", raised.exception.details["code"])
+
+    def test_long_context_falls_back_to_stable_pages_and_bounded_merge(self):
+        self.model.config = long_context_model()
+        segments = synthetic_minutes(400)
+        for i in range(0, len(segments), 8):
+            segments[i]["text"] = f"第{i}项安排撤回。".ljust(40, "甲")
+        self.work["segments"] = segments
+        original_pages = list(draft_pages(segments))
+        calls = []
+
+        def answer(stage, system, data):
+            body = data["transcript"]
+            calls.append(len(json.dumps(body, ensure_ascii=False).encode()) - 2)
+            if stage == "summary_extract":
+                unnumbered = "\n".join(line.split(" ", 1)[1] for line in body.splitlines())
+                self.assertEqual(original_pages[len(calls) - 1], unnumbered)
+                return {"evidence_ids": [1]}
+            self.assertGreater(calls[-1], 64_000)
+            self.assertLessEqual(calls[-1], 240_000)
+            self.assertEqual(300, body.count("安排撤回"))
+            return {"markdown": "原安排已撤回。"}
+
+        self.write(answer)
+        count, size = draft_estimate_stats(segments, model=self.model.config)
+        self.assertEqual(len(original_pages) + 1, count)
+        self.assertEqual(count, len(calls))
+        self.assertGreaterEqual(size, sum(calls))
+        self.work["segments"] = [{"text": "全部撤回。" * 17000}]
+        with self.assertRaises(LiveError) as raised:
+            self.write(lambda *_: self.fail("不可截断撤回或超限派发"))
+        self.assertEqual("minutes_context_limit", raised.exception.details["code"])
+
     def test_overfull_selection_can_be_retried_without_replaying_accepted_pages(self):
         self.work["segments"] = synthetic_minutes(90)
         calls = []
@@ -313,9 +383,14 @@ class DocumentTransportTests(TestCase):
     launch = transport.MinutesTransportTests.launch
     exercise = transport.MinutesTransportTests.exercise
 
-    def queue_long_meeting(self):
+    def queue_long_meeting(self, profile=None):
         self.launch()
         self.wb.cancel_minutes(self.owner, self.mid, self.work["meeting"]["summary"]["generation"])
+        if profile is not None:
+            settings = self.wb.provider_settings
+            settings.current = settings.current.model_copy(update={"model": profile})
+            self.wb.meeting_ask.sync_recipient()
+            self.model.config = profile
         self.mid = self.wb.create(self.owner, NewMeeting(title="合成长会", data_scope="synthetic"))["id"]
         for i in range(6):
             self.wb.utterance(self.owner, self.mid, Utterance(text="甲" * 4000, segment_id=f"s{i}"))
@@ -358,6 +433,25 @@ class DocumentTransportTests(TestCase):
         self.assertEqual([1, 2, 3], [item["requests"] for item in progress])
         self.assertEqual({"overview"}, {item["phase"] for item in progress})
         self.assertEqual({self.attempt["started_at"]}, {item["started_at"] for item in progress})
+        self.assertEqual(0, self.pages)
+
+    def test_long_context_preflight_and_meter_agree_on_one_request(self):
+        self.queue_long_meeting(long_context_model().model_copy(update={"api_key": "fixture"}))
+        self.wb.capabilities["model_request_limit"] = 1
+        self.work = self.wb.summary_work(self.agent)
+        self.assertTrue(self.work["draft_only"])
+        with self.wb.store.read_transaction(fenced=True) as db:
+            stats = minutes_service._budget_estimate_stats(self.wb, db, self.work["meeting"])
+        self.assertEqual((1, 72_010), stats)
+
+        def send(index, data):
+            self.assertEqual("\n".join(["甲" * 4000] * 6), data["transcript"])
+            return self.send_document(3, data)
+
+        self.exercise(send)
+        self.assertEqual("completed", self.summary["state"])
+        self.assertEqual({"metered": 1}, self.charges)
+        self.assertEqual(1, self.attempt["request_no"])
         self.assertEqual(0, self.pages)
 
     def test_refusal_after_one_correction_keeps_last_good_document_and_revision(self):

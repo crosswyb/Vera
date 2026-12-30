@@ -116,11 +116,11 @@ def output_cap(model):
     return payload[model.output_token_parameter]
 
 
-def segment_estimate_stats(segments, *, draft=False):
+def segment_estimate_stats(segments, *, draft=False, model=None):
     from live.minutes_pipeline import batches, catalog, draft_estimate_stats
 
     if draft:
-        return draft_estimate_stats(segments)
+        return draft_estimate_stats(segments, model=model)
 
     spans = catalog(segments)
     pages = len(list(batches(spans)))
@@ -159,7 +159,7 @@ def status(db, m, model, segments=(), *, estimate_stats=None):
         est = estimate_from_stats(pages, raw, model, rate, draft=draft)
     else:
         segs = segments() if callable(segments) else segments
-        est = estimate_from_stats(*segment_estimate_stats(segs, draft=draft), model, rate, draft=draft)
+        est = estimate_from_stats(*segment_estimate_stats(segs, draft=draft, model=model), model, rate, draft=draft)
     # Retain the response shape for older readers. Historical caps are inert.
     return {
         "revision": rev,

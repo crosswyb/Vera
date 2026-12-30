@@ -1815,7 +1815,7 @@ class TextModel:
             from live.minutes_budget import use as use_minutes_meter
             with use_minutes_meter(work.get("minutes_cost_guard")):
                 if work.get("draft_only"):
-                    return generate_draft(structured, work)
+                    return generate_draft(structured, work, model=self.config)
                 return generate(structured, work, per_request=True)
         cancel_event = threading.Event()
         external_cancel = work.get("cancel_event")
