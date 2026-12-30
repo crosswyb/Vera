@@ -407,8 +407,51 @@ def _confirmation(db, principal, settings, corrupted):
     return dict(status='none', self_needs_confirmation=False, system_cannot_send=False)
 
 
+def _is_meeting_local_only_fenced(db, meeting, *, _cache=None):
+    """Hard outbound fence for local_only active meetings and unapproved local_only restricted segments (V3.1 B1)."""
+    if not isinstance(meeting, dict):
+        return False
+    if _cache is not None and getattr(_cache, "_local_only_fenced", None) is not None:
+        return _cache._local_only_fenced
+    lo = meeting.get("local_only")
+    perms = meeting.get("permissions")
+    fenced = False
+    if lo is True or meeting.get("local_only_mode") is True:
+        fenced = True
+    elif isinstance(perms, dict) and perms.get("local_only") is True:
+        fenced = True
+    elif isinstance(lo, dict):
+        if lo.get("active") is True or lo.get("state") in {"local_only", "stopping", "pending_verification"}:
+            fenced = True
+        elif lo.get("allow_post_meeting_restricted_segments") is not True and (
+            lo.get("restricted_segment_ids")
+            or lo.get("restricted_seq_ranges")
+            or lo.get("has_resumed_from_local_only")
+        ):
+            fenced = True
+    if not fenced:
+        allow_restricted = isinstance(lo, dict) and lo.get("allow_post_meeting_restricted_segments") is True
+        mid = meeting.get("id")
+        if not allow_restricted and isinstance(mid, str) and mid and db is not None:
+            fenced = (
+                db.execute(
+                    """SELECT 1 FROM records
+                       WHERE kind='wb_segment' AND id>=? AND id<?
+                         AND json_extract(data,'$.local_only_restricted')=1
+                       LIMIT 1""",
+                    (mid + ":", mid + ";"),
+                ).fetchone()
+                is not None
+            )
+    if _cache is not None:
+        _cache._local_only_fenced = fenced
+    return fenced
+
+
 def _shareable_question(db, meeting, question, *, _cache=None):
     if meeting.get("mode") == "demo":
+        return False
+    if _is_meeting_local_only_fenced(db, meeting, _cache=_cache):
         return False
     cache_key = (question.get('id'), question.get('version'), question.get('generation'))
     if _cache is not None and cache_key in _cache.shareable_results:

@@ -212,6 +212,12 @@ class AskTurn:
     scope_initiatives: list | None = None
     v31_structured: dict | None = None
     v31_fact_ids: list = field(default_factory=list)
+    v31_turn: bool = False
+    v31_purpose: str = ""
+    v31_requires_cross_meeting_assist: bool = False
+    v31_source_meeting_ids: list = field(default_factory=list)
+    v31_issue_ids: list = field(default_factory=list)
+    v31_doc_ref: dict | None = None
 
 
 @dataclass
@@ -793,6 +799,81 @@ class MeetingAsk:
                 response["pending_answer"] = pending
             return response
 
+    def _verify_saved_v31_turn(self, db, principal, saved, *, current_recipient=_UNSET) -> bool:
+        """Dynamically re-verify V3.1 structured ask turns on session reload (B5a)."""
+        project = saved.get("project") or principal["project_id"]
+        bm = self.wb.business_memory
+        if not bm._memory_evolution_enabled():
+            return False
+        cfg = bm._config(db, project)
+        if saved.get("v31_requires_cross_meeting_assist"):
+            if bm._consent_mode(cfg) != "enabled":
+                return False
+            if not bm._effective_v31_capabilities(cfg).get("ask_evolution"):
+                return False
+        saved_rid = saved.get("recipient") or ""
+        if saved_rid:
+            if current_recipient is _UNSET:
+                cur_rec = self._recipient(db, allow_write=False) or {}
+            else:
+                cur_rec = current_recipient or {}
+            if cur_rec.get("recipient_id") != saved_rid:
+                return False
+        cleanups = bm._list_cleanups_in(db, project)
+        cleaning_targets = {
+            c.get("target_id")
+            for c in cleanups
+            if c.get("target_id") and (c.get("status") == "cleaning" or c.get("target_kind") == "forget")
+        }
+        for iid in saved.get("v31_issue_ids") or ():
+            if iid in cleaning_targets:
+                return False
+            iss = bm._read(db, "wb_memory_issue", f"{project}:{iid}")
+            if iss and iss.get("forgotten"):
+                return False
+        origin_mid = saved.get("meeting_id")
+        for mid in saved.get("v31_source_meeting_ids") or ():
+            m = bm._meeting(db, project, mid)
+            if not m or m.get("state") not in {"active", "ended"} or m.get("mode") == "demo":
+                return False
+            if self.wb._is_meeting_local_only_active(m) or self.wb._has_unapproved_local_only_segments(m):
+                return False
+            src = bm._read(db, "wb_business_memory_source", f"{project}:{mid}")
+            if src and (src.get("excluded") or src.get("reopen_id")):
+                return False
+            if mid != origin_mid:
+                if m.get("state") != "ended":
+                    return False
+                _, granted, excluded = self._history_policy(db, principal, mid, saved_rid, meeting=m)
+                if excluded or not granted:
+                    return False
+        doc_ref = saved.get("v31_doc_ref")
+        if isinstance(doc_ref, dict) and doc_ref.get("meeting_id") and doc_ref.get("doc_id"):
+            d_mid = doc_ref["meeting_id"]
+            d_id = doc_ref["doc_id"]
+            with self.store.read_transaction(fenced=True) as fdb:
+                if fdb.execute(
+                    "SELECT 1 FROM wb_local_material WHERE meeting_id=? AND doc_id=? LIMIT 1",
+                    (d_mid, d_id),
+                ).fetchone() is None:
+                    return False
+        for fid in saved.get("v31_fact_ids") or ():
+            if fid in cleaning_targets:
+                return False
+            f = bm._read(db, "wb_memory_fact", f"{project}:{fid}")
+            if not f or f.get("status") != "active" or f.get("superseded_fact_at"):
+                return False
+            f_iid = f.get("issue_id") or ""
+            if f_iid and f_iid in cleaning_targets:
+                return False
+            if f_iid:
+                iss = bm._read(db, "wb_memory_issue", f"{project}:{f_iid}")
+                if iss and iss.get("forgotten"):
+                    return False
+            if not bm._serialize_fact_source_refs_in(db, project, f, generation="v11"):
+                return False
+        return True
+
     def _restore_turn(self, db, principal, saved, *, readable_titles=None, current_recipient=_UNSET,
                       checked=None, segments=None, owned_meetings=None, history_policies=None):
         turn = AskTurn(saved["question"], id=saved["turn_id"], state=saved["status"], scope=saved["meeting_id"],
@@ -805,6 +886,30 @@ class MeetingAsk:
         if turn.state == "forgotten":
             turn.answer = "这条回答的会议依据已删除或修订。"
             return turn
+        if (
+            saved.get("v31_turn")
+            or saved.get("v31_fact_ids")
+            or saved.get("v31_source_meeting_ids")
+            or saved.get("v31_requires_cross_meeting_assist")
+        ):
+            if not self._verify_saved_v31_turn(
+                db, principal, saved, current_recipient=current_recipient,
+            ):
+                turn.state = "forgotten"
+                turn.answer = "这条回答引用的业务记忆或会议依据已变更、撤回或删除。"
+                turn.citations = []
+                turn.coverage = []
+                turn.uncertainty = []
+                turn.v31_structured = None
+                turn.v31_fact_ids = []
+                return turn
+            turn.v31_turn = True
+            turn.v31_fact_ids = list(saved.get("v31_fact_ids") or ())
+            turn.v31_source_meeting_ids = list(saved.get("v31_source_meeting_ids") or ())
+            turn.v31_issue_ids = list(saved.get("v31_issue_ids") or ())
+            turn.v31_requires_cross_meeting_assist = bool(saved.get("v31_requires_cross_meeting_assist"))
+            if isinstance(saved.get("v31_structured"), dict):
+                turn.v31_structured = saved["v31_structured"]
         if receipt := saved.get("artifact_receipt"):
             selection = self._current_artifacts(
                 db,
@@ -888,7 +993,19 @@ class MeetingAsk:
             "answer": "" if turn.artifact_selection or turn.private_speaker_read or turn.turn_one_time_grants else turn.answer,
             **({"artifact_receipt": self._artifact_receipt(turn.artifact_selection),
                 "artifact_ids": turn.artifact_ids} if turn.artifact_selection else {}),
-            **({"v31_fact_ids": list(turn.v31_fact_ids)} if turn.v31_fact_ids else {}),
+            **({"v31_turn": True,
+                "v31_purpose": turn.v31_purpose or turn.purpose,
+                "v31_requires_cross_meeting_assist": bool(turn.v31_requires_cross_meeting_assist),
+                "v31_source_meeting_ids": [] if turn.turn_one_time_grants else list(turn.v31_source_meeting_ids),
+                "v31_issue_ids": [] if turn.turn_one_time_grants else list(turn.v31_issue_ids),
+                **({"v31_doc_ref": dict(turn.v31_doc_ref)} if turn.v31_doc_ref and not turn.turn_one_time_grants else {}),
+                **({"v31_structured": turn.v31_structured}
+                   if isinstance(turn.v31_structured, dict)
+                   and not turn.v31_structured.get("ephemeral_review_only")
+                   and not turn.turn_one_time_grants
+                   else {}),
+                } if turn.v31_turn else {}),
+            **({"v31_fact_ids": [] if turn.turn_one_time_grants else list(turn.v31_fact_ids)} if turn.v31_fact_ids else {}),
             **({"answer_literals": turn.answer_literals} if turn.answer_literals and not turn.private_speaker_read else {}),
             "citations": [] if turn.turn_one_time_grants else turn.citations,
             "coverage": turn.coverage, "uncertainty": turn.uncertainty,
@@ -1340,8 +1457,13 @@ class MeetingAsk:
         allowed = (value.get("recipient_id") == recipient_id if value.get("allowed") else
                    bool(default_applies and not value))
         version = str(value.get("version", "")) + ":" + str(default.get("version", ""))
-        # A grant can predate the switch from an empty example to built-in playback.
-        excluded = meeting.get("mode") == "demo" or bool(value.get("excluded"))
+        # A grant can predate the switch from an empty example to built-in playback or local-only fence.
+        excluded = (
+            meeting.get("mode") == "demo"
+            or bool(value.get("excluded"))
+            or self.wb._is_meeting_local_only_active(meeting)
+            or self.wb._has_unapproved_local_only_segments(meeting)
+        )
         return version, bool(allowed and not excluded), excluded
 
     def _grant(self, db, principal, mid, recipient_id):
@@ -1384,7 +1506,10 @@ class MeetingAsk:
                                   json_extract(data,'$.title'),
                                   json_extract(data,'$.created_at'),
                                   json_extract(data,'$.state'),
-                                  json_extract(data,'$.mode')
+                                  json_extract(data,'$.mode'),
+                                  json_extract(data,'$.local_only'),
+                                  json_extract(data,'$.local_only_mode'),
+                                  json_extract(data,'$.permissions')
                            FROM records
                            WHERE kind='wb_meeting'
                              AND json_extract(data,'$.project_id')=?
@@ -1392,10 +1517,19 @@ class MeetingAsk:
                              AND COALESCE(json_extract(data,'$.mode'),'')!='demo'""",
                         (project,),
                     )
-                    for mid, title, created_at, state, mode in rows:
+                    for mid, title, created_at, state, mode, raw_lo, raw_lom, raw_perms in rows:
+                        lo_val = json.loads(raw_lo) if isinstance(raw_lo, str) and raw_lo[:1] in {"{", "["} else bool(raw_lo) if raw_lo is not None else None
+                        perms_val = json.loads(raw_perms) if isinstance(raw_perms, str) and raw_perms[:1] == "{" else None
                         _, allowed, excluded = self._history_policy(
                             db, principal, mid, recipient["recipient_id"],
-                            meeting={"state": state, "mode": mode},
+                            meeting={
+                                "id": mid,
+                                "state": state,
+                                "mode": mode,
+                                "local_only": lo_val,
+                                "local_only_mode": bool(raw_lom),
+                                "permissions": perms_val,
+                            },
                             default=default,
                             grant=grants.get(mid),
                         )
@@ -1539,6 +1673,43 @@ class MeetingAsk:
             if not any_scope:
                 require("scope_meeting_id" not in value.model_fields_set and not value.use_available,
                         "请从全局问答调整查找范围", 400)
+            eff_display_shared = bool(value.display_shared)
+            if not eff_display_shared:
+                check_mid = mid or (value.scope_meeting_id if "scope_meeting_id" in value.model_fields_set else session.origin)
+                if check_mid:
+                    with self.store.read_transaction() as db:
+                        row = db.execute(
+                            "SELECT json_extract(data,'$.display_shared') FROM records WHERE kind='wb_meeting' AND id=?",
+                            (check_mid,),
+                        ).fetchone()
+                        eff_display_shared = bool(row and row[0])
+            if eff_display_shared:
+                if value.question is not None:
+                    require(
+                        any_scope or not any((value.model_profile_id, value.model_profile_version, value.reasoning_effort)),
+                        "请从 Vera 会话选择模型",
+                        400,
+                    )
+                    turn, _ = self._start(session, value)
+                else:
+                    turn = session.turns.get(value.turn_id)
+                    require(turn, "这条问答已过期，请重新提问", 409)
+                    if value.cancel:
+                        require(turn.state in {"choose", "approve"}, "本轮已处理", 409)
+                        session.turns[turn.id] = AskTurn("", id=turn.id, state="cancelled")
+                        return {"turn_id": turn.id, "status": "cancelled"}
+                with self.store.transaction() as db:
+                    self._check_active(db, principal, session, turn)
+                    turn.state = "local"
+                    turn.answer = "共享展示中，私人跨会对话已隐藏。"
+                    turn.citations = []
+                    turn.coverage = []
+                    turn.uncertainty = []
+                    turn.provenance = {}
+                    turn.artifact_selection = None
+                    turn.artifact_ids = []
+                    turn.v31_structured = {"ask_kind": "display_shared_redacted", "display_shared": True}
+                    return self._response(turn)
             if value.question is not None:
                 require(any_scope or not any((value.model_profile_id, value.model_profile_version, value.reasoning_effort)),
                         "请从 Vera 会话选择模型", 400)
@@ -1559,6 +1730,7 @@ class MeetingAsk:
             else:
                 turn = session.turns.get(value.turn_id)
                 require(turn, "这条问答已过期，请重新提问", 409)
+                require(turn.state not in {"cancelled", "forgotten"}, "这条问答已失效，请重新提问", 409)
                 if value.cancel:
                     require(turn.state in {"choose", "approve"}, "本轮已处理", 409)
                     session.turns[turn.id] = AskTurn("", id=turn.id, state="cancelled")
@@ -1634,11 +1806,17 @@ class MeetingAsk:
                 return self._private_speaker_response(principal,session,turn,speaker_intent,
                                                       read_allowed=speaker_read_allowed)
             if not turn.replay:
-                v31_resp = self._try_v31_structured_ask(
-                    principal, session, turn, anchors,
-                    display_shared=bool(value.display_shared),
-                    use_available=bool(value.use_available),
-                )
+                had_one_time_grants = bool(turn.turn_one_time_grants)
+                try:
+                    v31_resp = self._try_v31_structured_ask(
+                        principal, session, turn, anchors,
+                        display_shared=bool(value.display_shared),
+                        use_available=bool(value.use_available),
+                    )
+                finally:
+                    if had_one_time_grants:
+                        with self.lock:
+                            turn.turn_one_time_grants.clear()
                 if v31_resp is not None:
                     return v31_resp
             if value.approval_id or value.use_available:
@@ -2455,13 +2633,38 @@ class MeetingAsk:
             return "allowed", meeting
         return "ask_pending", meeting
 
-    def _finalize_v31_local_turn(self, db, principal, session, turn, *, answer, structured, citations=(), fact_ids=()):
+    def _finalize_v31_local_turn(
+        self,
+        db,
+        principal,
+        session,
+        turn,
+        *,
+        answer,
+        structured,
+        citations=(),
+        fact_ids=(),
+        source_meeting_ids=(),
+        issue_ids=(),
+        doc_ref=None,
+        requires_cross_meeting_assist=True,
+    ):
         self._check_active(db, principal, session, turn)
         turn.state = "local"
         turn.answer = answer
         turn.citations = list(citations)
         turn.v31_structured = structured
         turn.v31_fact_ids = list(dict.fromkeys(fact_ids))
+        cited_mids = [c.get("meeting_id") for c in turn.citations if isinstance(c, dict) and c.get("meeting_id")]
+        turn.v31_source_meeting_ids = list(dict.fromkeys([*source_meeting_ids, *cited_mids]))
+        turn.v31_issue_ids = list(dict.fromkeys(i for i in issue_ids if i))
+        turn.v31_doc_ref = dict(doc_ref) if isinstance(doc_ref, dict) else None
+        turn.v31_turn = True
+        turn.v31_purpose = turn.purpose
+        turn.v31_requires_cross_meeting_assist = bool(requires_cross_meeting_assist)
+        for mid in turn.v31_source_meeting_ids:
+            if mid not in turn.touched_meeting_ids:
+                turn.touched_meeting_ids.append(mid)
         self._save_turn(db, principal, session, turn)
         return self._response(turn)
 
@@ -2485,6 +2688,7 @@ class MeetingAsk:
                     db, principal, session, turn,
                     answer="共享展示中，私人跨会对话已隐藏。",
                     structured={"ask_kind": "display_shared_redacted", "display_shared": True},
+                    requires_cross_meeting_assist=False,
                 )
 
             has_v31 = bm._has_v31_records(db, project)
@@ -2498,11 +2702,12 @@ class MeetingAsk:
             rid = rid_info["recipient_id"]
             turn.recipient = rid
 
-            if consent_mode == "revoked" and (is_cross_project or is_evolution or has_v31):
+            if consent_mode == "revoked" and (is_cross_project or is_evolution or is_multisource or has_v31):
                 return self._finalize_v31_local_turn(
                     db, principal, session, turn,
                     answer="跨会辅助权限已撤回，跨会问答与历史关联已停止读取；请先前往设置核对或恢复授权。",
                     structured={"ask_kind": "consent_revoked", "consent_mode": "revoked", "consent_required": True},
+                    requires_cross_meeting_assist=False,
                 )
 
             evo = bm._load_evolution_module()
@@ -2516,22 +2721,37 @@ class MeetingAsk:
             src_invalid_map = bm._source_invalidated_map_in(db, project)
             retired_map = bm._retired_controls(db, project)
 
-            # 1) Homophone / probable-only initiative check (§05.2 / M04 / M16): neutral clarification, zero leakage!
+            # 1) Homophone / probable-only initiative check (§05.2 / M04 / M16 / B5b): neutral clarification, zero leakage!
             if (
                 evo is not None
                 and raw_facts
+                and consent_mode == "enabled"
+                and eff_caps.get("ask_evolution")
                 and hasattr(evo, "select_candidates")
                 and hasattr(evo, "toneless_pinyin_variants")
                 and not is_cross_project
                 and not is_multisource
             ):
+                disambig_facts = []
+                for f in raw_facts:
+                    iid = f.get("issue_id") or ""
+                    if iid and iid in cleaning_issues:
+                        continue
+                    auth_st, _ = self._v31_meeting_auth_state(
+                        db, principal, session, turn, f.get("meeting_id") or "", rid, "disambiguate_ask",
+                    )
+                    if auth_st != "allowed":
+                        continue
+                    if not bm._serialize_fact_source_refs_in(db, project, f, generation="v11"):
+                        continue
+                    disambig_facts.append(f)
                 known_init_names = list(dict.fromkeys(
                     (f.get("initiative") or f.get("subject") or "").strip()
-                    for f in raw_facts
+                    for f in disambig_facts
                     if (f.get("initiative") or f.get("subject") or "").strip()
                 ))
                 q_fold = folded(q)
-                if not any(folded(name) in q_fold for name in known_init_names):
+                if known_init_names and not any(folded(name) in q_fold for name in known_init_names):
                     common_non_entities = {"清单", "配置", "情况", "进展", "信息", "星期", "申请", "轻易", "清楚"}
                     cjk_grams = {
                         run[i:i + len(name)]
@@ -2555,9 +2775,17 @@ class MeetingAsk:
                     if homophone_hits:
                         cand_label = homophone_hits[0]
                         turn.purpose = "disambiguate_ask"
+                        hit_set = set(homophone_hits)
+                        hit_facts = [
+                            f for f in disambig_facts
+                            if (f.get("initiative") or f.get("subject") or "").strip() in hit_set
+                        ]
                         return self._finalize_v31_local_turn(
                             db, principal, session, turn,
                             answer=f"你指的是{cand_label}，还是另一个同名/同音项目？仅凭同音无法确认归属，在明确对象前不会直接引用{cand_label}会议记录。",
+                            fact_ids=[f["id"] for f in hit_facts],
+                            source_meeting_ids=[f["meeting_id"] for f in hit_facts if f.get("meeting_id")],
+                            issue_ids=[f.get("issue_id") for f in hit_facts if f.get("issue_id")],
                             structured={
                                 "ask_kind": "disambiguate",
                                 "clarification_required": True,
@@ -2577,6 +2805,7 @@ class MeetingAsk:
                             "consent_required": True,
                             "consent_mode": consent_mode,
                         },
+                        requires_cross_meeting_assist=False,
                     )
 
                 allowed_facts = []
@@ -2730,6 +2959,8 @@ class MeetingAsk:
                     answer=answer_text,
                     citations=citations_out,
                     fact_ids=used_fids,
+                    source_meeting_ids=[f["meeting_id"] for f, _ in allowed_facts if f.get("meeting_id")],
+                    issue_ids=[f.get("issue_id") for f, _ in allowed_facts if f.get("issue_id")],
                     structured={
                         "ask_kind": "cross_project_review",
                         "purpose": "cross_project_ask",
@@ -2745,35 +2976,79 @@ class MeetingAsk:
                     },
                 )
 
-            # 3) Multi-Source Comparison (Local Attached Document/PDF vs Historical Meeting, §07.4 / M16)
+            # 3) Multi-Source Comparison (Local Attached Document/PDF vs Historical Meeting, §07.4 / M16 / B5c)
             if is_multisource:
                 turn.purpose = "multisource_ask"
+                if consent_mode != "enabled" or not eff_caps.get("ask_evolution"):
+                    return self._finalize_v31_local_turn(
+                        db, principal, session, turn,
+                        answer="当前沿用原有范围，尚未开启跨会辅助；无法将文档与跨会历史定案并列核对。",
+                        structured={
+                            "ask_kind": "multisource_blocked_consent",
+                            "consent_required": True,
+                            "consent_mode": consent_mode,
+                        },
+                        requires_cross_meeting_assist=False,
+                    )
                 scope_mid = turn.scope or session.origin
+
+                def _doc_meeting_allowed(d_mid: str) -> bool:
+                    d_m = bm._meeting(db, project, d_mid)
+                    if not d_m or d_m.get("state") not in {"active", "ended"} or d_m.get("mode") == "demo":
+                        return False
+                    if self.wb._is_meeting_local_only_active(d_m) or self.wb._has_unapproved_local_only_segments(d_m):
+                        return False
+                    d_src = bm._read(db, "wb_business_memory_source", f"{project}:{d_mid}")
+                    if d_src and (d_src.get("excluded") or d_src.get("reopen_id")):
+                        return False
+                    if d_mid == scope_mid and self._meeting_binding_matches(session, turn, d_m):
+                        return True
+                    if d_m.get("state") != "ended":
+                        return d_mid == scope_mid
+                    _, d_granted, d_excluded = self._history_policy(db, principal, d_mid, rid, meeting=d_m)
+                    if d_excluded:
+                        return False
+                    if d_mid == scope_mid or d_granted or self._has_turn_one_time_grant(turn, d_mid, "multisource_ask"):
+                        return True
+                    return False
+
                 doc_matches = []
+                had_raw_docs = False
                 if scope_mid:
-                    for doc_id, file_name, chunk_id, passage_text in db.execute(
+                    raw_doc_rows = db.execute(
                         """SELECT m.doc_id, m.file_name, p.chunk_id, p.text
                            FROM wb_local_material AS m
                            JOIN wb_local_passage AS p ON p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
                            WHERE m.meeting_id=? ORDER BY m.created_at ASC, p.ordinal ASC LIMIT 12""",
                         (scope_mid,),
-                    ).fetchall():
-                        doc_matches.append({
-                            "doc_id": doc_id,
-                            "file_name": file_name,
-                            "chunk_id": chunk_id,
-                            "quote": passage_text[:320],
-                        })
+                    ).fetchall()
+                    had_raw_docs = bool(raw_doc_rows)
+                    if _doc_meeting_allowed(scope_mid):
+                        for doc_id, file_name, chunk_id, passage_text in raw_doc_rows:
+                            doc_matches.append({
+                                "doc_id": doc_id,
+                                "meeting_id": scope_mid,
+                                "file_name": file_name,
+                                "chunk_id": chunk_id,
+                                "quote": passage_text[:320],
+                            })
                 else:
-                    for doc_id, file_name, d_mid, chunk_id, passage_text in db.execute(
+                    raw_doc_rows = db.execute(
                         """SELECT m.doc_id, m.file_name, m.meeting_id, p.chunk_id, p.text
                            FROM wb_local_material AS m
                            JOIN wb_local_passage AS p ON p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
                            JOIN records AS rm ON rm.kind='wb_meeting' AND rm.id=m.meeting_id
                            WHERE json_extract(rm.data,'$.project_id')=?
-                           ORDER BY m.created_at DESC, p.ordinal ASC LIMIT 12""",
+                           ORDER BY m.created_at DESC, p.ordinal ASC LIMIT 24""",
                         (project,),
-                    ).fetchall():
+                    ).fetchall()
+                    had_raw_docs = bool(raw_doc_rows)
+                    checked_doc_mids = {}
+                    for doc_id, file_name, d_mid, chunk_id, passage_text in raw_doc_rows:
+                        if d_mid not in checked_doc_mids:
+                            checked_doc_mids[d_mid] = _doc_meeting_allowed(d_mid)
+                        if not checked_doc_mids[d_mid]:
+                            continue
                         doc_matches.append({
                             "doc_id": doc_id,
                             "meeting_id": d_mid,
@@ -2781,13 +3056,30 @@ class MeetingAsk:
                             "chunk_id": chunk_id,
                             "quote": passage_text[:320],
                         })
+                        if len(doc_matches) >= 12:
+                            break
+                if not doc_matches and had_raw_docs:
+                    return self._finalize_v31_local_turn(
+                        db, principal, session, turn,
+                        answer="相关会议附件属于已排除、仅本机、未获准或正在删除的会议，当前禁止跨会读取或对比该材料。",
+                        structured={
+                            "ask_kind": "multisource_blocked_source",
+                            "purpose": "multisource_ask",
+                            "document_evidence": None,
+                            "meeting_evidence": None,
+                        },
+                        requires_cross_meeting_assist=False,
+                    )
                 if doc_matches and raw_facts:
                     chosen_doc = doc_matches[0]
+                    doc_mid = chosen_doc.get("meeting_id") or scope_mid
                     # Find matching authorized confirmed meeting fact
                     meeting_ev = None
                     pending_mids = []
                     for f in sorted(raw_facts, key=lambda x: (x.get("occurred_at") or "", x.get("known_at") or "", x["id"])):
                         if f.get("modality") != "confirmed":
+                            continue
+                        if (f.get("issue_id") or "") in cleaning_issues:
                             continue
                         auth_st, m_obj = self._v31_meeting_auth_state(
                             db, principal, session, turn, f["meeting_id"], rid, "multisource_ask",
@@ -2825,6 +3117,9 @@ class MeetingAsk:
                                 "text": ref_win["quote"],
                             }],
                             fact_ids=[f_win["id"]],
+                            source_meeting_ids=[m for m in (doc_mid, f_win["meeting_id"]) if m],
+                            issue_ids=[f_win.get("issue_id")] if f_win.get("issue_id") else (),
+                            doc_ref={"meeting_id": doc_mid, "doc_id": chosen_doc["doc_id"]} if doc_mid else None,
                             structured={
                                 "ask_kind": "multisource_comparison",
                                 "purpose": "multisource_ask",
@@ -2842,6 +3137,8 @@ class MeetingAsk:
                     return self._finalize_v31_local_turn(
                         db, principal, session, turn,
                         answer=f"当前仅核对到文档《{chosen_doc['file_name']}》摘录「{chosen_doc['quote']}」；跨会会议来源已被排除、待询问或已失效，暂无法并列对照会议定案。",
+                        source_meeting_ids=[doc_mid] if doc_mid else (),
+                        doc_ref={"meeting_id": doc_mid, "doc_id": chosen_doc["doc_id"]} if doc_mid else None,
                         structured={
                             "ask_kind": "multisource_comparison",
                             "purpose": "multisource_ask",
@@ -2859,6 +3156,7 @@ class MeetingAsk:
                         db, principal, session, turn,
                         answer="当前沿用原有范围，尚未开启跨会辅助；无法展开跨会演进时间线。",
                         structured={"ask_kind": "evolution_blocked_consent", "consent_required": True},
+                        requires_cross_meeting_assist=False,
                     )
 
                 # Identify target initiative/issue from question
@@ -2893,6 +3191,7 @@ class MeetingAsk:
                             db, principal, session, turn,
                             answer="该事项已停止使用，正在清理受影响记录与旧问答，当前不可用。",
                             structured={"ask_kind": "cleaning_blocked", "status": "cleaning"},
+                            requires_cross_meeting_assist=False,
                         )
 
                 allowed_items = []
@@ -2936,6 +3235,7 @@ class MeetingAsk:
                         db, principal, session, turn,
                         answer="相关历史会议已被排除出跨会记忆，当前禁止引用其原话或推导结论。",
                         structured={"ask_kind": "evolution_excluded", "excluded": True},
+                        requires_cross_meeting_assist=False,
                     )
 
                 is_progress_q = bool(re.search(r"部署完成了吗|部署进展|复测通过了吗", q))
@@ -3046,6 +3346,11 @@ class MeetingAsk:
                     answer=ans,
                     citations=citations_out,
                     fact_ids=used_fids,
+                    source_meeting_ids=[f["meeting_id"] for f, _ in allowed_items if f.get("meeting_id")],
+                    issue_ids=[
+                        *(f.get("issue_id") for f, _ in allowed_items if f.get("issue_id")),
+                        *(slot_k[0] for slot_k, _ in matched_invalid_slots),
+                    ],
                     structured={
                         "ask_kind": "evolution",
                         "purpose": "evolution_ask",

@@ -325,7 +325,7 @@ enum LocalOnlyStopSmokeMain {
             blockedAppend = true
         }
         check(blockedAppend && socket.sentPCMBytes == 3200, "Subsequent append must throw authorizationEnded with 0 bytes sent")
-        print("PASS 1/8: DashScopeRecognition synchronous cloud stop & PCM buffer clear verified.")
+        print("PASS 1/9: DashScopeRecognition synchronous cloud stop & PCM buffer clear verified.")
     }
 
     // 2. LiveCaptureRecognition instant synchronous block + qwen_local same-session hot-takeover:
@@ -442,7 +442,7 @@ enum LocalOnlyStopSmokeMain {
         check(finals[1].provider == "qwen_local" && finals[1].change.startMS == 500 && finals[1].change.endMS == 1400,
               "Second final must start seamlessly at 500ms and end at 1400ms on qwen_local, got \(finals[1])")
         check(createdSockets.count == 1, "Must never create another cloud socket")
-        print("PASS 2/8: LiveCaptureRecognition synchronous block + qwen_local seamless boundary hot-takeover verified.")
+        print("PASS 2/9: LiveCaptureRecognition synchronous block + qwen_local seamless boundary hot-takeover verified.")
     }
 
     // 3. Fallback when no local ASR engine is ready -> local_asr_unavailable (recording continues, cloud never reopens),
@@ -504,7 +504,7 @@ enum LocalOnlyStopSmokeMain {
         try await Task.sleep(for: .milliseconds(25))
         check(prefencedSockets == 0, "Pre-fenced epoch must never open a cloud socket even if started with cloud config")
         await prefenced.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
-        print("PASS 3/8: local_asr_unavailable fallback & pre-fenced epoch zero-cloud guarantee verified.")
+        print("PASS 3/9: local_asr_unavailable fallback & pre-fenced epoch zero-cloud guarantee verified.")
     }
 
     // 4. AudioHelper Host.dispatch("switch_to_local_only") emits structured JSONL receipt.
@@ -569,7 +569,7 @@ enum LocalOnlyStopSmokeMain {
         check(matchedReceipt?["buffer_cleared"] as? Bool == true, "Receipt buffer_cleared must be true")
         check(matchedReceipt?["fallback_provider"] as? String == "local_asr_unavailable",
               "Expected fallback_provider == local_asr_unavailable when preferred=none")
-        print("PASS 4/8: AudioHelper JSONL switch_to_local_only command & structured receipt verified.")
+        print("PASS 4/9: AudioHelper JSONL switch_to_local_only command & structured receipt verified.")
     }
 
     // 6. Dual-track (system + microphone) simultaneous cloud DashScope -> switchEpochToLocalOnly qwen_local hot-takeover:
@@ -757,7 +757,7 @@ enum LocalOnlyStopSmokeMain {
               "Multi-track receipt must fail closed if any single track fails bufferCleared, got \(partialReceipt)")
         await partSys.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
         await partMic.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
-        print("PASS 6/8: Dual-track (system + microphone) simultaneous qwen_local hot-takeover, asymmetric replay continuity, zero lease leak, and fail-closed receipt aggregation verified.")
+        print("PASS 6/9: Dual-track (system + microphone) simultaneous qwen_local hot-takeover, asymmetric replay continuity, zero lease leak, and fail-closed receipt aggregation verified.")
     }
 
     static func main() async throws {
@@ -769,7 +769,8 @@ enum LocalOnlyStopSmokeMain {
         try await testDualTrackSimultaneousQwenHotTakeoverAndReceiptAggregation()
         try await DesktopController.runReverifyLocalOnlyRecoverySmoke()
         try await DesktopController.runResumeFromLocalOnlyZeroReplaySmoke()
-        print("LocalOnlyStopSmoke passed: all 8 native stop, dual-track hot-takeover, reverify, zero-replay resume, and receipt-gate checks green.")
+        try await DesktopController.runLateStaleReceiptIsolationSmoke()
+        print("LocalOnlyStopSmoke passed: all 9 native stop, dual-track hot-takeover, reverify, zero-replay resume, stale-receipt isolation, and receipt-gate checks green.")
     }
 }
 
@@ -969,7 +970,7 @@ extension DesktopController {
               && deadReqs[1].body["reason"] as? String == "helper_unavailable"
               && deadReqs[1].body["capture_epoch"] as? String == "ep-dead-helper",
               "Dead AudioHelper must synchronize /local-only then /local-only/verify-timeout (helper_unavailable) to backend, got \(deadReqs)")
-        print("PASS 5/8: DesktopHost synchronous pipe cutover, camelCase schema, zero-flash backend ACK gate, failReceiptAck, watchdog timeout, and dead-helper backend sync verified.")
+        print("PASS 5/9: DesktopHost synchronous pipe cutover, camelCase schema, zero-flash backend ACK gate, failReceiptAck, watchdog timeout, and dead-helper backend sync verified.")
     }
 
     // 7. DesktopController.reverifyLocalOnly ("重新核实"):
@@ -1068,7 +1069,7 @@ extension DesktopController {
               && controller.localOnlySwitchState?["fallbackProvider"] as? String == "qwen_local"
               && controller.localOnlySwitchState?["reason"] is NSNull,
               "After verified receipt + backend 200 ACK, reverifyLocalOnly must settle to local_only: \(String(describing: controller.localOnlySwitchState))")
-        print("PASS 7/8: DesktopHost reverifyLocalOnly recovery & backend 200 ACK gate verified.")
+        print("PASS 7/9: DesktopHost reverifyLocalOnly recovery & backend 200 ACK gate verified.")
     }
 
     // 8. DesktopController.resumeFromLocalOnly & M33 zero-replay native buffer purge:
@@ -1209,7 +1210,126 @@ extension DesktopController {
               && recog.minimumReplayFrameFloorForTesting == 16_000,
               "Pre-resume audio buffers must be 100% purged with replay floor locked at 16,000 frames (M33 zero replay)")
         await recog.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(200)))
-        print("PASS 8/8: DesktopHost resumeFromLocalOnly backend approval guard & M33 zero-replay buffer purge verified.")
+        print("PASS 8/9: DesktopHost resumeFromLocalOnly backend approval guard & M33 zero-replay buffer purge verified.")
+    }
+
+    // 9. M4: Late / stale AudioHelper receipts from an older meeting or expired capture epoch
+    //    must NEVER overwrite the current meeting's topbar `localOnlySwitchState` or trigger backend `/receipt` calls.
+    fileprivate static func runLateStaleReceiptIsolationSmoke() async throws {
+        let check: (@autoclosure () -> Bool, String) -> Void = { cond, msg in
+            LocalOnlyStopSmokeMain.check(cond(), msg)
+        }
+        SlowBackendURLProtocol.reset()
+
+        let controller = DesktopController()
+        let urlCfg = URLSessionConfiguration.ephemeral
+        urlCfg.protocolClasses = [SlowBackendURLProtocol.self]
+        controller.session = URLSession(configuration: urlCfg)
+        controller.port = 19879
+        controller.ownerToken = "YOUR_OWNER_TOKEN"
+        controller.agentToken = "YOUR_AGENT_TOKEN"
+        controller.speechToken = "YOUR_SPEECH_TOKEN"
+        controller.activeMeeting = "mtg-old"
+        controller.activeEpoch = "ep-old"
+        controller.activeInput = "live"
+
+        let dummyHelper = Process()
+        dummyHelper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummyHelper.arguments = ["5"]
+        try dummyHelper.run()
+        controller.helper = dummyHelper
+        let pipe = Pipe()
+        controller.helperInput = pipe.fileHandleForWriting
+        defer {
+            controller.closing = true
+            if dummyHelper.isRunning { dummyHelper.terminate() }
+            controller.helper = nil
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
+        }
+
+        // Start switchToLocalOnly on mtg-old, then immediately switch activeMeeting to mtg-new BEFORE mtg-old receipt arrives!
+        controller.switchToLocalOnly(meetingID: "mtg-old", notifyBackend: false)
+        check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-old",
+              "Expected initial localOnlySwitchState for mtg-old")
+
+        // 9a: Switching activeMeeting to mtg-new clears stale mtg-old banner while preserving mtg-old fence;
+        //     a delayed pipe receipt from mtg-old must NOT resurrect mtg-old in localOnlySwitchState!
+        controller.activeMeeting = "mtg-new"
+        controller.activeEpoch = "ep-new"
+        check(controller.localOnlySwitchState == nil && controller.localOnlyMeetings.contains("mtg-old"),
+              "Switching activeMeeting to mtg-new must clear mtg-old UI banner while preserving mtg-old fence")
+
+        let staleOldMeetingVerified = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_receipt",
+            "meeting_id": "mtg-old",
+            "capture_epoch": "ep-old",
+            "cloud_stopped": true,
+            "buffer_cleared": true,
+            "fallback_provider": "qwen_local",
+        ])
+        controller.audioLine(staleOldMeetingVerified)
+        try await Task.sleep(for: .milliseconds(25))
+        check(controller.localOnlySwitchState == nil,
+              "Delayed mtg-old receipt must not populate localOnlySwitchState while mtg-new is active, got \(String(describing: controller.localOnlySwitchState))")
+        check(SlowBackendURLProtocol.requests.isEmpty,
+              "Delayed mtg-old receipt must not fire backend HTTP requests")
+
+        // 9b: mtg-new enters its own switchToLocalOnly (ep-new, stopping_external);
+        //     neither a late unverified mtg-old receipt NOR a stale prior-epoch (ep-stale) receipt for mtg-new
+        //     may corrupt mtg-new's stopping_external state!
+        controller.switchToLocalOnly(meetingID: "mtg-new", notifyBackend: false)
+        check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-new"
+              && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-new"
+              && controller.localOnlySwitchState?["state"] as? String == "stopping_external",
+              "Expected mtg-new ep-new in stopping_external")
+
+        let staleOldMeetingUnverified = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_receipt",
+            "meeting_id": "mtg-old",
+            "capture_epoch": "ep-old",
+            "cloud_stopped": false,
+            "buffer_cleared": false,
+            "fallback_provider": "local_asr_unavailable",
+        ])
+        controller.audioLine(staleOldMeetingUnverified)
+
+        let staleEpochSameMeeting = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_receipt",
+            "meeting_id": "mtg-new",
+            "capture_epoch": "ep-stale-0",
+            "cloud_stopped": true,
+            "buffer_cleared": false,
+            "fallback_provider": "apple_local",
+        ])
+        controller.audioLine(staleEpochSameMeeting)
+        try await Task.sleep(for: .milliseconds(25))
+        check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-new"
+              && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-new"
+              && controller.localOnlySwitchState?["state"] as? String == "stopping_external",
+              "Stale old-meeting and old-epoch receipts must not corrupt mtg-new ep-new state: \(String(describing: controller.localOnlySwitchState))")
+
+        // Real current-epoch receipt for (mtg-new, ep-new) waits for backend 200 ACK, then settles cleanly to local_only!
+        let validNewReceipt = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_receipt",
+            "meeting_id": "mtg-new",
+            "capture_epoch": "ep-new",
+            "cloud_stopped": true,
+            "buffer_cleared": true,
+            "fallback_provider": "qwen_local",
+        ])
+        controller.audioLine(validNewReceipt)
+        check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
+              "Must stay stopping_external before backend receipt 200 ACK")
+        try await Task.sleep(for: .milliseconds(35))
+        check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-new"
+              && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-new"
+              && controller.localOnlySwitchState?["state"] as? String == "local_only",
+              "Current (mtg-new, ep-new) receipt must settle cleanly to local_only, got \(String(describing: controller.localOnlySwitchState))")
+        let m4Reqs = SlowBackendURLProtocol.requests
+        check(m4Reqs.allSatisfy({ $0.path.contains("/mtg-new/") }),
+              "Only mtg-new may hit backend receipt endpoint, never stale mtg-old: \(m4Reqs)")
+        print("PASS 9/9: M4 stale old-meeting & expired-epoch receipt isolation verified.")
     }
 }
 SWIFT

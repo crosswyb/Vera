@@ -75,10 +75,12 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
   const [modal, setModal] = useState<MemoryModalState | null>(null)
   const [optinUi, setOptinUi] = useState<'auto' | 'dismissed' | 'reopened'>('auto')
   const [busy, setBusy] = useState(false), [promotingHotword, setPromotingHotword] = useState(false), [statusMsg, setStatusMsg] = useState('')
-  const locateSeqRef = useRef(0), loadSeqRef = useRef(0), searchSeqRef = useRef(0)
-  const searchAbortRef = useRef<AbortController | null>(null), mountedSearchRef = useRef(false)
+  const locateSeqRef = useRef(0), loadSeqRef = useRef(0), issuesSeqRef = useRef(0)
+  const searchAbortRef = useRef<AbortController | null>(null), lastIssuesQueryRef = useRef<string | null>(null)
+  const mountedRef = useRef(true), displaySharedRef = useRef(Boolean(displayShared)), searchQueryRef = useRef(searchQuery)
   const modalTriggerRef = useRef<HTMLElement | null>(null), apiRef = useRef(api)
-  apiRef.current = api
+  apiRef.current = api; displaySharedRef.current = Boolean(displayShared); searchQueryRef.current = searchQuery
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; searchAbortRef.current?.abort() } }, [])
   const openModal = useCallback((next: MemoryModalState, trigger: HTMLElement | null = null) => { modalTriggerRef.current = trigger; setModal(next) }, [])
   const closeModal = useCallback(() => { setModal(null); const el = modalTriggerRef.current; modalTriggerRef.current = null; if (el?.isConnected) queueMicrotask(() => el.focus()) }, [])
   const withBusy = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => { setBusy(true); try { return await fn() } finally { setBusy(false) } }, [])
@@ -86,38 +88,51 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
   const postCorr = useCallback((body: Record<string, unknown>) => apiRef.current<MemoryCorrectionResponse>('/live/v2/business-memory/corrections', { method: 'POST', body }), [])
 
   const loadAll = useCallback(async (qOverride?: string) => {
-    if (displayShared) return
-    const seq = ++loadSeqRef.current, q = (qOverride ?? searchQuery).trim()
+    if (displaySharedRef.current) return
+    searchAbortRef.current?.abort()
+    const seq = ++loadSeqRef.current, issSeq = ++issuesSeqRef.current
+    const q = (qOverride ?? searchQueryRef.current).trim()
+    lastIssuesQueryRef.current = q
     const [bmRes, histRes, issRes, clnRes] = await Promise.allSettled([
       apiRef.current<BusinessMemorySnapshot>('/live/v2/settings/business-memory'),
       apiRef.current<{ recipient?: { recipient_id?: string; id?: string }; meetings?: HistoryGrantItem[]; default_allowed?: boolean }>('/live/v2/settings/memory/history'),
       apiRef.current<BusinessMemoryIssuesResponse>(q ? `/live/v2/settings/business-memory/issues?q=${encodeURIComponent(q)}` : '/live/v2/settings/business-memory/issues'),
       apiRef.current<{ cleanups?: MemoryCleanupRecord[] }>('/live/v2/business-memory/cleanups'),
     ])
-    if (seq !== loadSeqRef.current) return
+    if (!mountedRef.current || displaySharedRef.current || seq !== loadSeqRef.current) return
     if (bmRes.status === 'fulfilled' && bmRes.value && typeof bmRes.value === 'object') setSnap(bmRes.value)
     else if (bmRes.status === 'rejected') setStatusMsg(bmRes.reason instanceof Error ? bmRes.reason.message : '读取记忆失败')
     if (histRes.status === 'fulfilled' && histRes.value) {
       setHistoryGrants(histRes.value.meetings ?? [])
       setHistoryRecipient({ id: histRes.value.recipient?.recipient_id || histRes.value.recipient?.id, defaultAllowed: histRes.value.default_allowed === true })
     }
-    const issCleanups = issRes.status === 'fulfilled' && Array.isArray(issRes.value?.groups) ? issRes.value.cleanups : undefined
-    if (issRes.status === 'fulfilled' && Array.isArray(issRes.value?.groups)) setIssuesData(issRes.value)
+    const issFresh = issSeq === issuesSeqRef.current && issRes.status === 'fulfilled' && Array.isArray(issRes.value?.groups)
+    const issCleanups = issFresh ? issRes.value.cleanups : undefined
+    if (issFresh) setIssuesData(issRes.value)
     const apiCleanups = clnRes.status === 'fulfilled' && Array.isArray(clnRes.value?.cleanups) ? clnRes.value.cleanups : undefined
     if (issCleanups || apiCleanups) setCleanups(mergeCleanups([issCleanups, apiCleanups]))
-  }, [displayShared, searchQuery])
+  }, [])
   const loadAllRef = useRef(loadAll); loadAllRef.current = loadAll
 
-  useEffect(() => { if (!displayShared) void loadAllRef.current('') }, [displayShared])
+  useEffect(() => {
+    if (displayShared) {
+      searchAbortRef.current?.abort()
+      loadSeqRef.current += 1; issuesSeqRef.current += 1; lastIssuesQueryRef.current = null
+      return
+    }
+    void loadAllRef.current()
+  }, [displayShared])
   useEffect(() => {
     if (displayShared) return
-    if (!mountedSearchRef.current) { mountedSearchRef.current = true; return }
+    const q = searchQuery.trim()
+    if (lastIssuesQueryRef.current === q) return
+    lastIssuesQueryRef.current = q
     searchAbortRef.current?.abort()
     const ctrl = new AbortController(); searchAbortRef.current = ctrl
-    const seq = ++searchSeqRef.current, q = searchQuery.trim()
+    const seq = ++issuesSeqRef.current
     void apiRef.current<BusinessMemoryIssuesResponse>(q ? `/live/v2/settings/business-memory/issues?q=${encodeURIComponent(q)}` : '/live/v2/settings/business-memory/issues', { signal: ctrl.signal })
-      .then((res) => { if (seq === searchSeqRef.current && !ctrl.signal.aborted && Array.isArray(res?.groups)) { setIssuesData(res); if (Array.isArray(res.cleanups)) setCleanups((p) => mergeCleanups([p, res.cleanups])) } })
-      .catch((e) => { if (!ctrl.signal.aborted) setStatusMsg(e instanceof Error ? e.message : '检索业务记忆失败') })
+      .then((res) => { if (mountedRef.current && !displaySharedRef.current && seq === issuesSeqRef.current && !ctrl.signal.aborted && Array.isArray(res?.groups)) { setIssuesData(res); if (Array.isArray(res.cleanups)) setCleanups((p) => mergeCleanups([p, res.cleanups])) } })
+      .catch((e) => { if (mountedRef.current && !displaySharedRef.current && seq === issuesSeqRef.current && !ctrl.signal.aborted) setStatusMsg(e instanceof Error ? e.message : '检索业务记忆失败') })
     return () => ctrl.abort()
   }, [searchQuery, displayShared])
 
@@ -133,12 +148,18 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
   const hasActiveCleaning = Boolean(!displayShared && activeCleanups.length > 0)
   useEffect(() => {
     if (!hasActiveCleaning) return
+    let cancelled = false, pollSeq = 0
+    let activeCtrl: AbortController | null = null
     const t = window.setInterval(() => {
-      void apiRef.current<{ cleanups?: MemoryCleanupRecord[] }>('/live/v2/business-memory/cleanups')
-        .then((res) => { if (Array.isArray(res?.cleanups)) setCleanups(res.cleanups) })
-        .catch((e) => setStatusMsg(e instanceof Error ? e.message : '暂时无法核实清理进度，请稍后重试。'))
+      if (cancelled) return
+      activeCtrl?.abort()
+      const ctrl = new AbortController(); activeCtrl = ctrl
+      const seq = ++pollSeq
+      void apiRef.current<{ cleanups?: MemoryCleanupRecord[] }>('/live/v2/business-memory/cleanups?verify=1', { signal: ctrl.signal })
+        .then((res) => { if (!cancelled && mountedRef.current && !displaySharedRef.current && !ctrl.signal.aborted && seq === pollSeq && Array.isArray(res?.cleanups)) setCleanups(res.cleanups) })
+        .catch((e) => { if (!cancelled && mountedRef.current && !displaySharedRef.current && !ctrl.signal.aborted && seq === pollSeq) setStatusMsg(e instanceof Error ? e.message : '暂时无法核实清理进度，请稍后重试。') })
     }, 2500)
-    return () => window.clearInterval(t)
+    return () => { cancelled = true; activeCtrl?.abort(); window.clearInterval(t) }
   }, [hasActiveCleaning])
 
   const recipientId = snap?.recipient_identity?.recipient_id || issuesData?.recipient_identity?.recipient_id || snap?.recipient?.recipient_id || snap?.recipient?.id || historyRecipient.id || ''

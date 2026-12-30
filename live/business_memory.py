@@ -2516,6 +2516,7 @@ class BusinessMemory:
             if not eff_caps["in_meeting_local"]:
                 self._retract_project_reminders_in(db, project, reason="consent_or_capability_disabled")
             if was_assist_on and not (config.get("enabled") and config.get("cross_meeting_assist")):
+                self._purge_ask_turns_for_consent_revocation_in(db, project)
                 self._record_cleanup_task_in(
                     db, project,
                     target_kind="consent_revocation",
@@ -2524,6 +2525,9 @@ class BusinessMemory:
                     forgotten_ids=(),
                     verify_immediately=True,
                 )
+                ask = getattr(self.wb, "meeting_ask", None)
+                if ask is not None and hasattr(ask, "refresh_artifact_turns"):
+                    self.store.notify_after_commit(db, lambda: ask.refresh_artifact_turns(project))
             for key, source in archive_grants:
                 mid = key.split(":", 1)[1]
                 self._revoke_artifact_sources(db, key, archive_only=True)
@@ -7463,6 +7467,7 @@ class BusinessMemory:
                     project_id=project,
                     recipient_id=recipient_id,
                     negative_bindings=neg_bindings,
+                    feature_key=self._opaque_feature_key(utterance_text),
                 )
                 ctx_res = evo.build_context(
                     selection,
@@ -8988,7 +8993,14 @@ class BusinessMemory:
             mid = fact.get("meeting_id")
             if mid:
                 meeting = meetings_by_id.get(mid)
-                if not meeting or meeting.get("project_id") != project or meeting.get("state") != "ended" or meeting.get("mode") == "demo":
+                if (
+                    not meeting
+                    or meeting.get("project_id") != project
+                    or meeting.get("state") != "ended"
+                    or meeting.get("mode") == "demo"
+                    or self.wb._is_meeting_local_only_active(meeting)
+                    or self.wb._has_unapproved_local_only_segments(meeting)
+                ):
                     continue
                 if artifact:
                     src = self._artifact_source(
@@ -9008,7 +9020,12 @@ class BusinessMemory:
                 for ev in ev_list:
                     sid = ev.get("segment_id", "")
                     seg = segments_by_key.get(f"{mid}:{sid}")
-                    if not seg or seg.get("type", "transcript.final") != "transcript.final" or seg.get("transcript_disputed"):
+                    if (
+                        not seg
+                        or seg.get("type", "transcript.final") != "transcript.final"
+                        or seg.get("transcript_disputed")
+                        or self.wb._is_local_only_restricted_segment(meeting, seg)
+                    ):
                         ev_ok = False
                         continue
                     if seg.get("revision") != ev.get("revision"):
@@ -10041,6 +10058,7 @@ class BusinessMemory:
         )
         invariant_key = (
             project,
+            bool(self._memory_evolution_enabled()),
             config.get("epoch", ""),
             config.get("memory_revision", ""),
             config.get("artifact_grant", ""),
@@ -10056,17 +10074,6 @@ class BusinessMemory:
             if cached_entry is not None:
                 c_bm_epoch, c_ext, c_ref_sig, cached_bundle = cached_entry
                 if c_bm_epoch == bm_epoch and c_ext == cur_ext:
-                    if return_bundle:
-                        return cached_bundle
-                    chosen = cached_bundle["all_targets"] if include_non_active else cached_bundle["active_targets"]
-                    return list(chosen), cached_bundle["target_meta"]
-                # If `bm_epoch` rotated solely due to a new active meeting (`wb.create`) or active reminder publish
-                # in the same process (`c_ext == cur_ext`, cache not cleared by any memory/source/control write),
-                # verify referenced historical segments did not change via raw SQL before reusing!
-                if c_ext == cur_ext and self._referenced_segments_signature_in(db, project) == c_ref_sig:
-                    with self._lookup_target_cache_lock:
-                        if self._lookup_target_cache.get(invariant_key) is cached_entry:
-                            self._lookup_target_cache[invariant_key] = (bm_epoch, cur_ext, c_ref_sig, cached_bundle)
                     if return_bundle:
                         return cached_bundle
                     chosen = cached_bundle["all_targets"] if include_non_active else cached_bundle["active_targets"]
@@ -10419,17 +10426,32 @@ class BusinessMemory:
         if generation == "v11" and isinstance(fact_or_ant, dict):
             mid = fact_or_ant.get("meeting_id") or ""
             m = self._meeting(db, project, mid) if mid else None
-            m_title = (m or {}).get("title") or ""
+            if (
+                not m
+                or m.get("state") != "ended"
+                or m.get("mode") == "demo"
+                or self.wb._is_meeting_local_only_active(m)
+                or self.wb._has_unapproved_local_only_segments(m)
+            ):
+                return []
+            s_row = self._read(db, _SOURCE, _entry_key(project, mid))
+            if s_row and (s_row.get("excluded") or s_row.get("reopen_id")):
+                return []
+            m_title = m.get("title") or ""
             m_date = self._date_prefix(
-                fact_or_ant.get("occurred_at") or (m or {}).get("occurred_at"),
-                _today((m or {}).get("created_at")) if m else "",
+                fact_or_ant.get("occurred_at") or m.get("occurred_at"),
+                _today(m.get("created_at")),
             )
             for idx, ev in enumerate(fact_or_ant.get("evidence") or (), 1):
                 if not isinstance(ev, dict):
                     continue
                 sid = ev.get("segment_id") or ""
                 seg = self._segment(db, mid, sid) if mid and sid else None
-                if not seg or seg.get("revision") != ev.get("revision"):
+                if (
+                    not seg
+                    or seg.get("revision") != ev.get("revision")
+                    or self.wb._is_local_only_restricted_segment(m, seg)
+                ):
                     continue
                 off, ln = int(ev.get("offset", 0)), int(ev.get("length", len(seg["text"])))
                 if _token(seg["text"][off:off + ln]) != ev.get("quote_hash"):
@@ -10451,13 +10473,23 @@ class BusinessMemory:
                     continue
                 mid = g.get("meeting_id") or ""
                 m = self._meeting(db, project, mid) if mid else None
-                if not m or m.get("state") != "ended":
+                if (
+                    not m
+                    or m.get("state") != "ended"
+                    or m.get("mode") == "demo"
+                    or self.wb._is_meeting_local_only_active(m)
+                    or self.wb._has_unapproved_local_only_segments(m)
+                ):
                     continue
                 for q in g.get("quotes") or ():
                     if not isinstance(q, dict) or not q.get("segment_id"):
                         continue
                     seg = self._resolve_meeting_segment_in(db, mid, q["segment_id"])
-                    if not seg or seg.get("revision") != q.get("revision"):
+                    if (
+                        not seg
+                        or seg.get("revision") != q.get("revision")
+                        or self.wb._is_local_only_restricted_segment(m, seg)
+                    ):
                         continue
                     refs.append({
                         "quote_id": f"{fact_or_ant['id']}:{q['segment_id']}",
@@ -10604,14 +10636,16 @@ class BusinessMemory:
                 }
 
             cur_ts_sec = float(latest.get("audio_end_ms") or latest.get("audio_start_ms") or 0) / 1000.0
+            latest_txt = str(latest.get("text") or "")
             selection = evo.select_candidates(
-                str(latest.get("text") or ""),
+                latest_txt,
                 shortlisted_targets,
                 project_id=project,
                 prior_turns=prior_turns,
                 current_timestamp_seconds=cur_ts_sec if cur_ts_sec > 0 else None,
                 recipient_id=rid or config.get("recipient_id"),
                 negative_bindings=neg_bindings,
+                feature_key=self._opaque_feature_key(latest_txt),
                 segment_id=str(latest.get("segment_id") or latest.get("id") or ""),
             )
             # Proactive in-meeting reminders require exact single-initiative resolution (§05.2 / M03–M06).
@@ -10929,7 +10963,8 @@ class BusinessMemory:
                 return {"published": False, "reason": "ignored_in_meeting"}
 
             neg_bindings = self._load_negative_bindings_in(db, project)
-            feat_key = str(reminder_payload.get("feature_key") or "").strip()
+            raw_feat_key = str(reminder_payload.get("feature_key") or "").strip() or trig_text
+            feat_key = self._opaque_feature_key(raw_feat_key)
             for nb in neg_bindings:
                 if nb.wrong_target_id in {issue_id, active["id"]} and (
                     (nb.meeting_id == meeting_id and trig_sid and nb.segment_id == str(trig_sid))
@@ -11082,17 +11117,19 @@ class BusinessMemory:
                     fact_ids=fact_ids,
                 )
 
-    def should_attach_snapshot_continuity(self, db, project):
+    def should_attach_snapshot_continuity(self, db, project, *, config=None):
         if not self._memory_evolution_enabled():
             return False
-        config = self._config(db, project)
+        if config is None:
+            config = self._config(db, project)
         return bool(config.get("enabled") and config.get("cross_meeting_assist"))
 
-    def snapshot_continuity_in(self, db, meeting, actor, *, display_shared=False):
+    def snapshot_continuity_in(self, db, meeting, actor, *, display_shared=False, config=None):
         if actor.get("role") != "owner":
             return None
         return self._meeting_continuity_in(
-            db, meeting["project_id"], meeting, display_shared=display_shared, include_private_delta=False,
+            db, meeting["project_id"], meeting,
+            display_shared=display_shared, include_private_delta=False, config=config,
         )
 
     def meeting_continuity(self, principal, meeting_id, *, display_shared=False):
@@ -11107,9 +11144,10 @@ class BusinessMemory:
                 include_private_delta=True,
             )
 
-    def _meeting_continuity_in(self, db, project, meeting, *, display_shared=False, include_private_delta=True):
+    def _meeting_continuity_in(self, db, project, meeting, *, display_shared=False, include_private_delta=True, config=None):
         mid = meeting["id"]
-        config = self._config(db, project)
+        if config is None:
+            config = self._config(db, project)
         consent_mode = self._consent_mode(config)
         if display_shared:
             return {
@@ -11191,6 +11229,7 @@ class BusinessMemory:
                     project_id=project,
                     recipient_id=rid,
                     negative_bindings=neg_bindings,
+                    feature_key=self._opaque_feature_key(title_str),
                 )
                 if (
                     title_sel.initiative_level == "exact"
@@ -11215,13 +11254,16 @@ class BusinessMemory:
                         )
                         for ps in ordered_segs[max(0, idx - 4):idx]
                     ] if hasattr(evo, "TopicTurn") else ()
+                    cur_txt = str(cur_seg.get("text") or "")
                     seg_sel = evo.select_candidates(
-                        str(cur_seg.get("text") or ""),
+                        cur_txt,
                         seg_probe,
                         project_id=project,
                         prior_turns=prior_turns,
                         recipient_id=rid,
                         negative_bindings=neg_bindings,
+                        feature_key=self._opaque_feature_key(cur_txt),
+                        segment_id=str(cur_seg.get("segment_id") or ""),
                     )
                     if (
                         seg_sel.initiative_level == "exact"
@@ -11934,6 +11976,17 @@ class BusinessMemory:
         items.sort(key=lambda x: (x["category"] != "outcome_unknown", -(x.get("updated_at") or 0)))
         return items
 
+    @staticmethod
+    def _opaque_feature_key(text_or_key: str) -> str:
+        """Hash utterance/feature text into an opaque SHA-256 digest so zero raw transcript plaintext enters SQLite."""
+        s = str(text_or_key or "").strip()
+        if not s:
+            return ""
+        if s.startswith(("fk:", "seg:", "manual:")):
+            return s
+        norm = re.sub(r"\W+", "", _canonical(s))[:48] or _canonical(s)
+        return f"fk:{_token(norm)[:24]}"
+
     def apply_memory_correction(self, principal, payload):
         """Unified Phase C correction state machine: ignore / wrong_link / undo_correction / relink / edit / pin / revoke / forget."""
         data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload or {})
@@ -11995,7 +12048,7 @@ class BusinessMemory:
                 mid = str(data.get("meeting_id") or "").strip() or None
                 seg_id = str(data.get("segment_id") or "").strip() or None
                 scope = str(data.get("scope") or "").strip()
-                feat_key = str(data.get("feature_key") or "").strip()
+                feat_key = self._opaque_feature_key(data.get("feature_key") or "")
                 seg_rev = None
                 if mid:
                     meeting = self._meeting(db, project, mid)
@@ -12005,7 +12058,7 @@ class BusinessMemory:
                         if seg:
                             seg_rev = seg["revision"]
                             if not feat_key:
-                                feat_key = _canonical(seg["text"])[:48]
+                                feat_key = self._opaque_feature_key(seg["text"])
                 if not feat_key:
                     feat_key = f"manual:{mid or 'global'}:{seg_id or target_id}"
 
@@ -12120,11 +12173,21 @@ class BusinessMemory:
                 if mid:
                     m = self._meeting(db, project, mid)
                     s_row = self._read(db, _SOURCE, _entry_key(project, mid))
-                    if not m or m.get("state") in {"deleting", "delete_failed"} or (s_row and s_row.get("excluded")):
+                    if (
+                        not m
+                        or m.get("state") in {"deleting", "delete_failed"}
+                        or (s_row and s_row.get("excluded"))
+                        or self.wb._is_meeting_local_only_active(m)
+                        or self.wb._has_unapproved_local_only_segments(m)
+                    ):
                         src_ok = False
                     elif udoc.get("segment_id"):
                         seg = self._resolve_meeting_segment_in(db, mid, udoc["segment_id"])
-                        if not seg or (udoc.get("segment_revision") is not None and seg["revision"] != udoc["segment_revision"]):
+                        if (
+                            not seg
+                            or (udoc.get("segment_revision") is not None and seg["revision"] != udoc["segment_revision"])
+                            or self.wb._is_local_only_restricted_segment(m, seg)
+                        ):
                             src_ok = False
 
                 issue_id = udoc.get("issue_id") or target_id
@@ -12486,12 +12549,29 @@ class BusinessMemory:
                     })
 
                 require(bool(forgotten_ids or issue_doc), "这条事项记录已不可用", 404)
-                # Remove any source_invalidated markers for forgotten issue so no metadata lingers
+                # Remove any source_invalidated, neg_bind, ignore, and undo control markers for forgotten issue/facts
+                f_targets = set(forgotten_ids) | {target_id}
                 for row_id, _ in db.execute(
                     "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
                     (_CONTROL, f"{project}:src_invalid:{target_id}:", f"{project}:src_invalid:{target_id};"),
                 ).fetchall():
                     self._delete(db, _CONTROL, row_id)
+                for ctrl_ns in ("neg_bind", "ignore", "undo"):
+                    for row_id, raw_ctrl in db.execute(
+                        "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+                        (_CONTROL, f"{project}:{ctrl_ns}:", f"{project}:{ctrl_ns};"),
+                    ).fetchall():
+                        try:
+                            ctrl_doc = json.loads(raw_ctrl)
+                        except ValueError:
+                            continue
+                        if {
+                            ctrl_doc.get("wrong_target_id"),
+                            ctrl_doc.get("target_id"),
+                            ctrl_doc.get("issue_id"),
+                            ctrl_doc.get("active_id"),
+                        } & f_targets:
+                            self._delete(db, _CONTROL, row_id)
 
                 self._retract_project_reminders_in(
                     db, project,
@@ -12499,7 +12579,7 @@ class BusinessMemory:
                     fact_ids=frozenset(forgotten_ids),
                     issue_id=target_id,
                 )
-                self._purge_ask_turns_for_forgotten_in(db, project, forgotten_ids)
+                self._purge_ask_turns_for_forgotten_in(db, project, forgotten_ids, target_id=target_id)
 
                 defer_verify = bool(self.wb.capabilities.get("defer_forget_cleanup_verification"))
                 cleanup_doc = self._record_cleanup_task_in(
@@ -12525,12 +12605,13 @@ class BusinessMemory:
                     "cleanup": cleanup_doc,
                 }
 
-    def _purge_ask_turns_for_forgotten_in(self, db, project, forgotten_ids):
-        if not forgotten_ids:
+    def _purge_ask_turns_for_forgotten_in(self, db, project, forgotten_ids, *, target_id=""):
+        fset = set(forgotten_ids or ())
+        if not fset and not target_id:
             return
-        fset = set(forgotten_ids)
         for row_id, raw in db.execute(
-            "SELECT id, data FROM records WHERE kind='wb_ask_turn'",
+            "SELECT id, data FROM records WHERE kind='wb_ask_turn' AND json_extract(data,'$.project')=?",
+            (project,),
         ).fetchall():
             try:
                 turn = json.loads(raw)
@@ -12539,16 +12620,64 @@ class BusinessMemory:
             receipt = turn.get("artifact_receipt") or {}
             cards = receipt.get("cards") or ()
             turn_fids = set(turn.get("v31_fact_ids") or ())
-            if any(isinstance(c, list) and c and c[0] in fset for c in cards) or (turn_fids & fset):
+            turn_iids = set(turn.get("v31_issue_ids") or ())
+            turn_aids = {str(x) for x in (turn.get("artifact_ids") or ())}
+            if (
+                any(isinstance(c, list) and c and c[0] in fset for c in cards)
+                or bool(turn_fids & fset)
+                or bool(target_id and target_id in turn_iids)
+                or bool(turn_aids & fset)
+            ):
                 turn.update(
                     status="forgotten",
                     question="",
                     answer="",
+                    answer_literals=[],
                     citations=[],
                     uncertainty=[],
                     coverage=[],
+                    provenance=[],
+                    authorized_sources={},
                     v31_fact_ids=[],
+                    v31_issue_ids=[],
+                    v31_source_meeting_ids=[],
+                    v31_structured=None,
+                    v31_doc_ref=None,
                 )
+                turn.pop("artifact_receipt", None)
+                turn.pop("artifact_ids", None)
+                self.store._put(db, "wb_ask_turn", row_id, turn)
+
+    def _purge_ask_turns_for_consent_revocation_in(self, db, project):
+        for row_id, raw in db.execute(
+            "SELECT id, data FROM records WHERE kind='wb_ask_turn' AND json_extract(data,'$.project')=?",
+            (project,),
+        ).fetchall():
+            try:
+                turn = json.loads(raw)
+            except ValueError:
+                continue
+            if turn.get("status") == "forgotten":
+                continue
+            if turn.get("v31_requires_cross_meeting_assist") or turn.get("artifact_receipt"):
+                turn.update(
+                    status="forgotten",
+                    question="",
+                    answer="",
+                    answer_literals=[],
+                    citations=[],
+                    uncertainty=[],
+                    coverage=[],
+                    provenance=[],
+                    authorized_sources={},
+                    v31_fact_ids=[],
+                    v31_issue_ids=[],
+                    v31_source_meeting_ids=[],
+                    v31_structured=None,
+                    v31_doc_ref=None,
+                )
+                turn.pop("artifact_receipt", None)
+                turn.pop("artifact_ids", None)
                 self.store._put(db, "wb_ask_turn", row_id, turn)
 
     def _record_cleanup_task_in(self, db, project, *, target_kind, target_id, label,
@@ -12569,7 +12698,7 @@ class BusinessMemory:
             "status": "cleaning",
             "status_label": "已停止使用，正在清理",
             "forgotten_ids": list(forgotten_ids),
-            "residual_checks": ["facts", "lookups", "issues", "reminders", "ask_turns", "view_cache"],
+            "residual_checks": ["facts", "lookups", "issues", "reminders", "controls", "ask_turns", "view_cache"],
             "created_at": now,
             "updated_at": now,
             "verified_at": None,
@@ -12584,6 +12713,7 @@ class BusinessMemory:
             return doc
         fids = set(doc.get("forgotten_ids") or ())
         target_id = doc.get("target_id") or ""
+        f_targets = fids | ({target_id} if target_id else set())
         residuals = []
 
         for fid in fids:
@@ -12607,6 +12737,22 @@ class BusinessMemory:
             iss = self._read(db, _ISSUE, _entry_key(project, target_id))
             if iss and (not iss.get("forgotten") or iss.get("subject") or iss.get("owner_note")):
                 residuals.append(f"issue:{target_id}")
+            for ctrl_ns in ("neg_bind", "ignore", "undo"):
+                for row_id, raw_ctrl in db.execute(
+                    "SELECT id, data FROM records WHERE kind=? AND id>=? AND id<?",
+                    (_CONTROL, f"{project}:{ctrl_ns}:", f"{project}:{ctrl_ns};"),
+                ):
+                    try:
+                        ctrl_doc = json.loads(raw_ctrl)
+                    except ValueError:
+                        continue
+                    if {
+                        ctrl_doc.get("wrong_target_id"),
+                        ctrl_doc.get("target_id"),
+                        ctrl_doc.get("issue_id"),
+                        ctrl_doc.get("active_id"),
+                    } & f_targets:
+                        residuals.append(f"control:{row_id}")
 
         # Verify zero active reminders still cite any forgotten ID
         for _, raw in db.execute(
@@ -12620,6 +12766,33 @@ class BusinessMemory:
                 or doc.get("target_kind") == "consent_revocation"
             ):
                 residuals.append(f"reminder:{rem.get('id')}")
+
+        # Verify zero un-forgotten wb_ask_turn rows still cite forgotten IDs / revoked consent
+        for row_id, raw_turn in db.execute(
+            "SELECT id, data FROM records WHERE kind='wb_ask_turn' AND json_extract(data,'$.project')=?",
+            (project,),
+        ):
+            try:
+                t = json.loads(raw_turn)
+            except ValueError:
+                continue
+            if t.get("status") == "forgotten":
+                continue
+            if doc.get("target_kind") == "consent_revocation":
+                if t.get("v31_requires_cross_meeting_assist") or t.get("artifact_receipt"):
+                    residuals.append(f"ask_turn:{row_id}")
+            else:
+                cards = ((t.get("artifact_receipt") or {}).get("cards") or ())
+                t_fids = set(t.get("v31_fact_ids") or ())
+                t_iids = set(t.get("v31_issue_ids") or ())
+                t_aids = {str(x) for x in (t.get("artifact_ids") or ())}
+                if (
+                    any(isinstance(c, list) and c and c[0] in fids for c in cards)
+                    or bool(t_fids & fids)
+                    or bool(target_id and target_id in t_iids)
+                    or bool(t_aids & fids)
+                ):
+                    residuals.append(f"ask_turn:{row_id}")
 
         if residuals:
             doc["residuals"] = residuals

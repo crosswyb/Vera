@@ -92,6 +92,7 @@ export interface ActiveInMeetingReminder {
   body?: string
   summary?: string
   status_label?: string
+  trigger_segment_id?: string | null
   source_refs?: ContinuitySourceRef[]
   created_at?: number
   [key: string]: unknown

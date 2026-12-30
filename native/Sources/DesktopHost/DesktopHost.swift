@@ -255,6 +255,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var privateStateRejected = false
     private var activeMeeting: String? {
         didSet {
+            if let active = activeMeeting,
+               let tracked = localOnlySwitchState?["meetingId"] as? String,
+               tracked != active {
+                localOnlyReceiptWatchdog?.cancel()
+                localOnlyReceiptWatchdog = nil
+                localOnlyBackendSwitchTask?.cancel()
+                localOnlyBackendSwitchTask = nil
+                localOnlySwitchState = nil
+            }
             if backgroundMeeting == nil {
                 captureStartedAt = nil
                 recordingStatusTimer?.invalidate()
@@ -4009,13 +4018,49 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         )
     }
 
-    private func handleLocalOnlyReceipt(_ receipt: LocalOnlySwitchReceipt, notifyBackend: Bool = true) {
-        if let current = localOnlySwitchState,
-           let expectedMeeting = current["meetingId"] as? String,
-           expectedMeeting == receipt.meetingID {
-            localOnlyReceiptWatchdog?.cancel()
-            localOnlyReceiptWatchdog = nil
+    private func isCurrentLocalOnlyReceiptTarget(_ receipt: LocalOnlySwitchReceipt, fromHelperPipe: Bool = false) -> Bool {
+        guard !receipt.meetingID.isEmpty else { return false }
+        // Helper pipe receipts belong strictly to the currently active live capture meeting & epoch.
+        if fromHelperPipe {
+            guard let active = activeMeeting, !active.isEmpty, receipt.meetingID == active else { return false }
+            if let currentEpoch = activeEpoch, !currentEpoch.isEmpty, receipt.captureEpoch != currentEpoch {
+                return false
+            }
         }
+        let trackedMeeting = localOnlySwitchState?["meetingId"] as? String
+        let trackedEpoch = localOnlySwitchState?["captureEpoch"] as? String
+        let trackedState = localOnlySwitchState?["state"] as? String
+
+        if let trackedMeeting, !trackedMeeting.isEmpty {
+            guard receipt.meetingID == trackedMeeting else { return false }
+            // Never allow a late pre-resume receipt to overwrite an already-resumed `normal` state.
+            if trackedState == "normal" { return false }
+        } else if let active = activeMeeting, !active.isEmpty {
+            guard receipt.meetingID == active else { return false }
+        } else {
+            return false
+        }
+
+        if activeMeeting == receipt.meetingID, let currentEpoch = activeEpoch, !currentEpoch.isEmpty {
+            guard receipt.captureEpoch == currentEpoch else { return false }
+        } else if let trackedEpoch, !trackedEpoch.isEmpty, trackedEpoch != "idle" {
+            guard receipt.captureEpoch == trackedEpoch else { return false }
+        }
+        return true
+    }
+
+    private func handleLocalOnlyReceipt(
+        _ receipt: LocalOnlySwitchReceipt,
+        notifyBackend: Bool = true,
+        fromHelperPipe: Bool = false
+    ) {
+        // M4: Discard late receipts from older meetings or expired capture epochs so they can never
+        // overwrite the current meeting's topbar `localOnlySwitchState` or emit stale DOM events.
+        guard isCurrentLocalOnlyReceiptTarget(receipt, fromHelperPipe: fromHelperPipe) else {
+            return
+        }
+        localOnlyReceiptWatchdog?.cancel()
+        localOnlyReceiptWatchdog = nil
         let verified = receipt.cloudStopped && receipt.bufferCleared
         let needsBackendAck = notifyBackend && port > 0 && !agentToken.isEmpty && !speechToken.isEmpty
 
@@ -5758,7 +5803,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                             cloudStopped: cloudStopped,
                             bufferCleared: bufferCleared,
                             fallbackProvider: fallback
-                        )
+                        ),
+                        fromHelperPipe: true
                     )
                 }
             }

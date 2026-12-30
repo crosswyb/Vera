@@ -2074,6 +2074,7 @@ class WorkbenchRuntime:
         self.next_refiner_check = 0
         self.reminder_coordinator = InMeetingReminderCoordinator(clock=self._clock)
         self._reminder_meeting_watermarks = {}
+        self._reminder_meeting_project_ids = {}
         self._ephemeral_reminder_model = None
         # Keep the task identity until its local outcome has been recorded.
         # A done Future can still contain a failed SQLite write.
@@ -2802,6 +2803,8 @@ class WorkbenchRuntime:
                 if m.get("mode") == "demo":
                     continue
                 active_ids.add(mid)
+                if m.get("project_id"):
+                    self._reminder_meeting_project_ids[mid] = m["project_id"]
                 seq = int(m.get("seq") or 0)
                 auth_gen = int(m.get("authorization_generation") or m.get("generation") or 0)
                 lo_state = m.get("local_only")
@@ -2979,7 +2982,31 @@ class WorkbenchRuntime:
         resolved_actors = list(actors) if actors is not None else (self.principals() if hasattr(self.wb, "store") else [])
         if not resolved_actors:
             return False
-        actor = resolved_actors[0]
+        actors_by_project = {}
+        for a in resolved_actors:
+            if isinstance(a, dict) and a.get("project_id"):
+                actors_by_project.setdefault(a["project_id"], a)
+
+        def _actor_for_meeting(target_mid, meeting_doc=None):
+            proj_id = (
+                meeting_doc.get("project_id")
+                if isinstance(meeting_doc, dict) and meeting_doc.get("project_id")
+                else self._reminder_meeting_project_ids.get(target_mid)
+            )
+            if proj_id is None and hasattr(self.wb, "store"):
+                with self.wb.store.read_transaction() as db:
+                    row = db.execute(
+                        "SELECT json_extract(data,'$.project_id') FROM records WHERE kind='wb_meeting' AND id=?",
+                        (target_mid,),
+                    ).fetchone()
+                if row is not None and row[0]:
+                    proj_id = str(row[0])
+            if proj_id:
+                self._reminder_meeting_project_ids[target_mid] = proj_id
+                return actors_by_project.get(proj_id)
+            if isinstance(memory, BusinessMemory):
+                return None
+            return resolved_actors[0] if len(resolved_actors) == 1 else None
 
         def _recipient_readonly(svc):
             try:
@@ -3019,24 +3046,35 @@ class WorkbenchRuntime:
 
         progressed = False
 
-        def _do_retract(mid_for_ret):
+        def _do_retract(mid_for_ret, m_actor):
             def _inner(rid, reason):
-                if can_retract:
-                    memory.retract_in_meeting_reminder(actor, mid_for_ret, rid, reason=reason)
+                if can_retract and m_actor is not None:
+                    memory.retract_in_meeting_reminder(m_actor, mid_for_ret, rid, reason=reason)
             return _inner
 
         for dead_mid in sorted(stale_watermarked_mids | ended_pending_mids):
+            dead_actor = _actor_for_meeting(dead_mid)
+            if (
+                dead_actor is None
+                and isinstance(memory, BusinessMemory)
+                and self._reminder_meeting_project_ids.get(dead_mid) is not None
+            ):
+                continue
             self._reminder_meeting_watermarks.pop(dead_mid, None)
+            self._reminder_meeting_project_ids.pop(dead_mid, None)
             retracted = self.reminder_coordinator.retract_active_for_meeting(
                 dead_mid,
                 reason="meeting_not_active",
-                retract_fn=_do_retract(dead_mid),
+                retract_fn=_do_retract(dead_mid, dead_actor),
             )
             if retracted or dead_mid in ended_pending_mids:
                 progressed = True
 
         if can_screen:
             for mid, _m, seq, prev_seq, auth_gen, local_only_active, display_shared, segs in active_meetings:
+                m_actor = _actor_for_meeting(mid, _m)
+                if m_actor is None:
+                    continue
                 prev_wm = self._reminder_meeting_watermarks.get(mid)
                 self._reminder_meeting_watermarks[mid] = (seq, auth_gen, local_only_active, display_shared)
                 if display_shared or (
@@ -3046,7 +3084,7 @@ class WorkbenchRuntime:
                     self.reminder_coordinator.retract_active_for_meeting(
                         mid,
                         reason="visibility_or_auth_epoch_changed",
-                        retract_fn=_do_retract(mid),
+                        retract_fn=_do_retract(mid, m_actor),
                     )
                     progressed = True
                 new_segs = [s for s in segs if int(s.get("event_seq", 0)) > prev_seq]
@@ -3054,7 +3092,7 @@ class WorkbenchRuntime:
                     continue
                 t_start = self._clock()
                 try:
-                    screen_res = memory.screen_in_meeting_candidates(actor, mid, segs, recipient)
+                    screen_res = memory.screen_in_meeting_candidates(m_actor, mid, segs, recipient)
                 except sqlite3.OperationalError:
                     continue
                 elapsed_ms = (self._clock() - t_start) * 1000.0
@@ -3065,7 +3103,7 @@ class WorkbenchRuntime:
                     screen_elapsed_ms=elapsed_ms,
                     display_shared=display_shared,
                     local_only=local_only_active,
-                    retract_fn=_do_retract(mid),
+                    retract_fn=_do_retract(mid, m_actor),
                 )
                 progressed = True
 
@@ -3074,16 +3112,22 @@ class WorkbenchRuntime:
             def _publish(mid_pub, payload):
                 if not can_publish:
                     return False
-                return memory.publish_in_meeting_reminder(actor, mid_pub, payload)
+                pub_actor = _actor_for_meeting(mid_pub)
+                if pub_actor is None:
+                    return False
+                return memory.publish_in_meeting_reminder(pub_actor, mid_pub, payload)
 
             def _refine(pending_cand):
                 active_svc = _get_reminder_service()
                 if active_svc is None or pending_cand.local_only or not pending_cand.authorized_model:
                     return None
+                ref_actor = _actor_for_meeting(pending_cand.meeting_id)
+                if ref_actor is None:
+                    raise LiveError("缺少会议所属项目授权主体", 409)
 
                 def _verify_before_send():
                     self._verify_refinement_handoff_readonly(
-                        actor, pending_cand, active_svc, recipient, _recipient_readonly
+                        ref_actor, pending_cand, active_svc, recipient, _recipient_readonly
                     )
 
                 turn_items = [
@@ -3103,7 +3147,9 @@ class WorkbenchRuntime:
                     # Find meeting owning `rid`
                     for m_key, shown_map in list(self.reminder_coordinator._shown_by_meeting.items()):
                         if rid in shown_map:
-                            memory.retract_in_meeting_reminder(actor, m_key, rid, reason=reason)
+                            ret_actor = _actor_for_meeting(m_key)
+                            if ret_actor is not None:
+                                memory.retract_in_meeting_reminder(ret_actor, m_key, rid, reason=reason)
                             return
 
             events = self.reminder_coordinator.drain_due(

@@ -404,7 +404,7 @@ function MinutesSession({
   onExitDisplayShared, onInspectContinuityQuotes, onContinuityChanged, onNotify,
 }: MinutesProps) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
-  const path = base + '/minutes?section=focus'
+  const path = base + '/minutes?section=focus' + (displayShared ? '&display_shared=1' : '')
   const [panel, setPanel] = useState<Panel | null>(null)
   const [reload, setReload] = useState(0)
   const [page, setPage] = useState<Page | null>(null)
@@ -456,7 +456,7 @@ function MinutesSession({
     let settled = false
     const forceFresh = forceFreshNextRef.current
     forceFreshNextRef.current = false
-    const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
+    const prefetched = !displayShared && !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
     const requestPromise = prefetched
       ? (prefetched as Promise<Page>).catch((err) => {
           const isAbort =
@@ -528,14 +528,15 @@ function MinutesSession({
 
   useLayoutEffect(() => {
     if (!page?.enabled) setPanel(null)
-    else if (readOnly || submitting) {
+    else if (readOnly || submitting || displayShared) {
       setPanel(current => {
-        if (current === 'draft' || current === 'verify') return null
+        if (displayShared && (current === 'notes' || current === 'brief')) return null
+        if ((readOnly || submitting) && (current === 'draft' || current === 'verify')) return null
         if (readOnly && (current === 'notes' || current === 'brief')) return null
         return current
       })
     }
-  }, [readOnly, submitting, page?.enabled])
+  }, [readOnly, submitting, displayShared, page?.enabled])
 
   const showDraft = !!(page?.enabled && page.draft)
   const showArticle = !!(page?.enabled && (page.draft || page.reading))
@@ -800,8 +801,8 @@ function MinutesSession({
     close()
     onLocate(id, revision)
   }
-  const facts = page && <FactBrowser key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly])}
-    api={api} base={base} meetingId={meetingId} initial={page} readOnly={readOnly}
+  const facts = page && <FactBrowser key={JSON.stringify([base, page.run, page.revision, page.basis_digest, readOnly, displayShared])}
+    api={api} base={base} meetingId={meetingId} initial={page} readOnly={readOnly} displayShared={displayShared}
     onLocate={showArticle ? openEvidence : onLocate} onChange={refresh} />
   const articleFacts = page && !basisStale && page.complete ? [
     ...items, ...(page.reading?.topics.flatMap(t => t.items) ?? []),
@@ -809,7 +810,7 @@ function MinutesSession({
   const uniqueFacts = [...new Map(articleFacts.map(item => [item.id, item])).values()]
   const footer = <div className="flex items-center flex-wrap gap-4">
     {canReview && !showDraft && <button className={link} onClick={() => setPanel('review')}>议题核对</button>}
-    {!readOnly && <button className={link} onClick={() => setPanel('notes')}>个人手记</button>}
+    {!readOnly && !displayShared && <button className={link} onClick={() => setPanel('notes')}>个人手记</button>}
   </div>
 
   return <section aria-label={showArticle ? '会议纪要' : '纪要工作区'} data-glass-skip="">
@@ -840,8 +841,8 @@ function MinutesSession({
       {page && legacySummary?.()}
       {page && (canReview || items.length > 0 || (!page.mode && !empty)) && facts}
       {page && !readOnly && <div className="mt-4 flex flex-wrap gap-3">
-        {canReview && <button className={link} aria-expanded={panel === 'brief'} onClick={() => setPanel(panel === 'brief' ? null : 'brief')}>个人会议笔记</button>}
-        <button className={link} onClick={() => setPanel('notes')}>个人手记</button>
+        {canReview && !displayShared && <button className={link} aria-expanded={panel === 'brief'} onClick={() => setPanel(panel === 'brief' ? null : 'brief')}>个人会议笔记</button>}
+        {!displayShared && <button className={link} onClick={() => setPanel('notes')}>个人手记</button>}
         {!canReview && hasTranscript && !retry && !submitting && onTranscript &&
           <button className={link} onClick={onTranscript}>查看原话</button>}
         {!canReview && hasTranscript && !riskCount && onRiskAudit &&
@@ -853,12 +854,12 @@ function MinutesSession({
         mode={panel} recipient={modelUnavailable ? undefined : modelRecipient} manual={page.draft?.manual}
         first={!showArticle && !legacySummary} unknown={hasUnknown} onClose={close} onModelSetup={onModelSetup}
         onConfirm={() => { close(); void generate(panel) }} />}
-    {page && panel === 'notes' && !readOnly && <MinutesSheet title="个人手记" wide onClose={close}>
+    {page && panel === 'notes' && !readOnly && !displayShared && <MinutesSheet title="个人手记" wide onClose={close}>
       <PersonalNotes api={api} base={base} />
     </MinutesSheet>}
-    {page && panel === 'brief' && !readOnly && !showArticle &&
+    {page && panel === 'brief' && !readOnly && !displayShared && !showArticle &&
       <PersonalBrief key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />}
-    {page && panel === 'brief' && !readOnly && showArticle && <MinutesSheet title="个人会议笔记" wide onClose={close}>
+    {page && panel === 'brief' && !readOnly && !displayShared && showArticle && <MinutesSheet title="个人会议笔记" wide onClose={close}>
       <PersonalBrief key={base + ':' + page.revision} api={api} base={base} onLocate={openEvidence} />
     </MinutesSheet>}
     {page && panel === 'review' && <MinutesSheet title="核对结果" wide onClose={close}
@@ -868,7 +869,7 @@ function MinutesSession({
       {page.reading && <ReviewTopics reading={page.reading} onLocate={openEvidence} />}
       <div className="flex flex-wrap gap-3 pt-3 border-t border-[var(--line)]">
         <button className={link} onClick={() => setPanel('facts')}>全部事实</button>
-        {!readOnly && <button className={link} onClick={() => setPanel('brief')}>个人会议笔记</button>}
+        {!readOnly && !displayShared && <button className={link} onClick={() => setPanel('brief')}>个人会议笔记</button>}
         {!readOnly && !hasUnknown && <button className={link} disabled={busy || checking || submitting || stale}
           onClick={() => ask('verify')}>重新核对原话…</button>}
       </div>
@@ -890,12 +891,13 @@ function MinutesSession({
   </section>
 }
 
-function FactBrowser({ api, base, meetingId, initial, readOnly, onLocate, onChange }: {
+function FactBrowser({ api, base, meetingId, initial, readOnly, displayShared = false, onLocate, onChange }: {
   api: LocalApi
   base: string
   meetingId: string
   initial: Page
   readOnly: boolean
+  displayShared?: boolean
   onLocate: MinutesProps['onLocate']
   onChange: () => void
 }) {
@@ -915,6 +917,9 @@ function FactBrowser({ api, base, meetingId, initial, readOnly, onLocate, onChan
   if (section === 'actions') {
     query.set('filter', filter)
     if (role) query.set('role', role)
+  }
+  if (displayShared) {
+    query.set('display_shared', '1')
   }
   const path = base + '/minutes?' + query.toString()
   const previous = useRef(path)
@@ -1029,7 +1034,7 @@ function FactBrowser({ api, base, meetingId, initial, readOnly, onLocate, onChan
   if (!page) return alert || <p role="status">正在读取核对结果…</p>
   return <>
     {alert}
-    <FactSearch key={base + ':' + page.revision} api={api} base={base} onLocate={onLocate} />
+    <FactSearch key={base + ':' + page.revision + ':' + (displayShared ? '1' : '0')} api={api} base={base} displayShared={displayShared} onLocate={onLocate} />
     {/* Section navigation: 7 primary capsules + .vera-select dropdown */}
     <div
       aria-label="纪要分区"
@@ -1202,10 +1207,12 @@ function FactBrowser({ api, base, meetingId, initial, readOnly, onLocate, onChan
 const FactSearch = memo(function FactSearch({
   api,
   base,
+  displayShared = false,
   onLocate,
 }: {
   api: LocalApi
   base: string
+  displayShared?: boolean
   onLocate: (sid: string, revision?: number) => void
 }) {
   const [open, setOpen] = useState(false)
@@ -1262,6 +1269,7 @@ const FactSearch = memo(function FactSearch({
     if (!more) setMatch(null)
     const params = new URLSearchParams({ q })
     if (cursor) params.set('cursor', cursor)
+    if (displayShared) params.set('display_shared', '1')
     try {
       const r = await api<Page>(base + '/minutes/search?' + params.toString(), {
         fresh: true,
@@ -2079,8 +2087,9 @@ const MinuteCard = memo(function MinuteCard({
   )
 })
 
-export function LivePersonalNotes({ api, meetingId }: { api: LocalApi; meetingId: string }) {
+export function LivePersonalNotes({ api, meetingId, displayShared = false }: { api: LocalApi; meetingId: string; displayShared?: boolean }) {
   const [open, setOpen] = useState(false)
+  if (displayShared) return null
   return (
     <div className="mb-3 space-y-2">
       <button

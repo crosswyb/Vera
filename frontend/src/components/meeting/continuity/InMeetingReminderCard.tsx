@@ -260,7 +260,7 @@ export const InMeetingReminderCard = memo(function InMeetingReminderCard({
     if (!api || !meetingId || busy) return
     const key = rem.reminder_id || rem.id
     const targetId = rem.issue_id || rem.id
-    const segId = rem.source_refs?.[0]?.segment_id
+    const segId = rem.trigger_segment_id ?? rem.source_refs?.[0]?.segment_id ?? undefined
     setBusy(true)
     setFeedbackError('')
     try {

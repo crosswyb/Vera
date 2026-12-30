@@ -1444,6 +1444,150 @@ class MemoryV31RealtimeRuntimeTests(unittest.TestCase):
             self.assertEqual(len(stub.published_reminders), 1)
             self.assertEqual(stub.published_reminders[0]["headline"], "快照保留期与现行定案不同")
 
+    def test_m3a_multi_project_active_meetings_use_matching_project_actors_with_zero_cross_project_borrowing(self) -> None:
+        """Stage 3 Interrogate M3a regression: multi-project active meetings receive their own project actor and skip unmatched projects."""
+        with tempfile.TemporaryDirectory(prefix="vera-v31-m3a-") as tmp:
+            root = Path(tmp)
+            with closing(LiveStore(root / "m3a.sqlite3")) as store:
+                seed = store.seed(fixture=True)
+                owner_p1 = store.authenticate(seed["members"][0]["token"])
+                proj_1 = owner_p1["project_id"]
+                agent_p1 = next(m for m in seed["members"] if m["role"] == "agent")
+
+                proj_2 = "project-synth-p2"
+                proj_3_no_agent = "project-synth-p3-no-agent"
+                owner_p2 = {"id": "member-owner-p2", "project_id": proj_2, "role": "owner", "name": "主持人二", "enabled": True}
+                agent_p2 = {"id": "member-agent-p2", "project_id": proj_2, "role": "agent", "name": "ZSJH-P2", "enabled": True}
+                owner_p3 = {"id": "member-owner-p3", "project_id": proj_3_no_agent, "role": "owner", "name": "主持人三", "enabled": True}
+
+                with store.transaction() as db:
+                    store._put(db, "project", proj_2, {"id": proj_2, "title": "青杉路线评审", "artifact_id": "table-synth-p2", "data_scope": "synthetic"})
+                    store._put(db, "member", owner_p2["id"], owner_p2)
+                    store._put(db, "member", agent_p2["id"], agent_p2)
+                    store._put(db, "project", proj_3_no_agent, {"id": proj_3_no_agent, "title": "无代理项目", "artifact_id": "table-synth-p3", "data_scope": "synthetic"})
+                    store._put(db, "member", owner_p3["id"], owner_p3)
+
+                wb = Workbench(store, root / "meetings", capabilities={"model_enabled": True, "debounce_seconds": 0})
+                wb.provider_settings = ProviderSettings(root / "providers.json")
+                wb.meeting_ask = MeetingAsk(wb, wb.provider_settings)
+                recipient_id = wb.meeting_ask.current_recipient()["recipient_id"]
+
+                for owner_cur, init_name, qty_cn, qty_num in (
+                    (owner_p1, "星桥", "三台", 3),
+                    (owner_p2, "青杉", "五台", 5),
+                ):
+                    wb.business_memory.configure(
+                        owner_cur,
+                        recipient_id,
+                        True,
+                        realtime=True,
+                        history=True,
+                        learn_future=True,
+                        cross_meeting_assist=True,
+                        capabilities={"in_meeting_local": True, "in_meeting_model": True, "live_reminder": True},
+                    )
+                    hist_m = wb.create(owner_cur, NewMeeting(title=f"{init_name}定案会", data_scope="synthetic"))
+                    hist_mid = hist_m["id"]
+                    wb.utterance(owner_cur, hist_mid, Utterance(segment_id="s-hist-1", text=f"{init_name}生产服务器正式定为{qty_cn}。"))
+                    wb.control(owner_cur, hist_mid, "end")
+                    with store.read_transaction() as db:
+                        seg_doc = json.loads(
+                            db.execute(
+                                "SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<? LIMIT 1",
+                                (hist_mid + ":", hist_mid + ";"),
+                            ).fetchone()[0]
+                        )
+                    wb.business_memory.ingest_v11_facts(
+                        owner_cur,
+                        hist_mid,
+                        [
+                            {
+                                "initiative": init_name,
+                                "subject": f"{init_name}生产服务器",
+                                "kind": "decision",
+                                "modality": "confirmed",
+                                "scope": "production",
+                                "aspect_key": "equipment_quantity",
+                                "value": qty_cn,
+                                "numeric_value": qty_num,
+                                "unit": "台",
+                                "changes": [{"relation": "add", "target": None, "aspect_key": "equipment_quantity"}],
+                                "evidence": [
+                                    {
+                                        "meeting_id": hist_mid,
+                                        "segment_id": seg_doc["segment_id"],
+                                        "revision": seg_doc["revision"],
+                                        "event_seq": seg_doc["event_seq"],
+                                        "quote": seg_doc["text"],
+                                    }
+                                ],
+                            }
+                        ],
+                        recipient_id=recipient_id,
+                    )
+
+                mid_p1 = wb.create(owner_p1, NewMeeting(title="星桥会中跟进", data_scope="synthetic"))["id"]
+                mid_p2 = wb.create(owner_p2, NewMeeting(title="青杉会中跟进", data_scope="synthetic"))["id"]
+                mid_p3 = wb.create(owner_p3, NewMeeting(title="无代理会中跟进", data_scope="synthetic"))["id"]
+                wb.utterance(owner_p1, mid_p1, Utterance(segment_id="s-p1", text="星桥生产服务器还是按两台排期推进吧。"))
+                wb.utterance(owner_p2, mid_p2, Utterance(segment_id="s-p2", text="青杉生产服务器还是按四台排期推进吧。"))
+                wb.utterance(owner_p3, mid_p3, Utterance(segment_id="s-p3", text="海燕生产服务器还是按两台排期推进吧。"))
+
+                meeting_project_map = {mid_p1: proj_1, mid_p2: proj_2, mid_p3: proj_3_no_agent}
+                observed_calls: list[tuple[str, str, str, str]] = []
+                orig_screen = wb.business_memory.screen_in_meeting_candidates
+                orig_publish = wb.business_memory.publish_in_meeting_reminder
+                orig_retract = wb.business_memory.retract_in_meeting_reminder
+
+                def spy_screen(act, mid, segs, rec):
+                    observed_calls.append(("screen", act["project_id"], act["id"], mid))
+                    return orig_screen(act, mid, segs, rec)
+
+                def spy_publish(act, mid, payload):
+                    observed_calls.append(("publish", act["project_id"], act["id"], mid))
+                    return orig_publish(act, mid, payload)
+
+                def spy_retract(act, mid, rid, *, reason):
+                    observed_calls.append(("retract", act["project_id"], act["id"], mid))
+                    return orig_retract(act, mid, rid, reason=reason)
+
+                clk = FakeMonotonicClock(50000.0)
+                with (
+                    patch.object(wb.business_memory, "screen_in_meeting_candidates", side_effect=spy_screen),
+                    patch.object(wb.business_memory, "publish_in_meeting_reminder", side_effect=spy_publish),
+                    patch.object(wb.business_memory, "retract_in_meeting_reminder", side_effect=spy_retract),
+                    closing(WorkbenchRuntime(wb, model=self.text_model, clock=clk)) as rt,
+                ):
+                    # 1. Screen active meetings across all projects: P1 gets agent_p1, P2 gets agent_p2, P3 (no agent) skipped!
+                    self.assertTrue(rt.step_in_meeting_reminders())
+                    screen_mids = {mid for op, _, _, mid in observed_calls if op == "screen"}
+                    self.assertEqual(screen_mids, {mid_p1, mid_p2})
+                    self.assertNotIn(mid_p3, screen_mids)
+
+                    # 2. Drain stability window -> BOTH P1 and P2 publish reminders using their own project actors!
+                    clk.advance(3.2)
+                    self.assertTrue(rt.step_in_meeting_reminders())
+                    pub_by_mid = {mid: (proj, aid) for op, proj, aid, mid in observed_calls if op == "publish"}
+                    self.assertEqual(pub_by_mid[mid_p1], (proj_1, agent_p1["id"]))
+                    self.assertEqual(pub_by_mid[mid_p2], (proj_2, agent_p2["id"]))
+                    self.assertEqual(len(wb.business_memory.meeting_continuity(owner_p1, mid_p1)["active_reminders"]), 1)
+                    self.assertEqual(len(wb.business_memory.meeting_continuity(owner_p2, mid_p2)["active_reminders"]), 1)
+
+                    # 3. Switch P2 active meeting to `display_shared=True` -> retraction uses P2's actor (`agent_p2`), never P1's actor!
+                    with store.transaction() as db:
+                        m2_doc = store._get(db, "wb_meeting", mid_p2)
+                        m2_doc["display_shared"] = True
+                        wb._save(db, m2_doc)
+                    self.assertTrue(rt.step_in_meeting_reminders())
+                    ret_by_mid = {mid: (proj, aid) for op, proj, aid, mid in observed_calls if op == "retract"}
+                    self.assertEqual(ret_by_mid[mid_p2], (proj_2, agent_p2["id"]))
+
+                    # 4. Global invariant: ZERO cross-project actor calls and ZERO calls on actor-less project `proj_3_no_agent`!
+                    self.assertTrue(observed_calls)
+                    for op, act_proj, _act_id, call_mid in observed_calls:
+                        self.assertNotEqual(call_mid, mid_p3, f"unexpected {op} on unmatched project meeting")
+                        self.assertEqual(act_proj, meeting_project_map[call_mid], f"cross-project actor used in {op} for {call_mid}")
+
 
 if __name__ == "__main__":
     unittest.main()

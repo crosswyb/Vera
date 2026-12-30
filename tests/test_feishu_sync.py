@@ -768,6 +768,55 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertTrue(self.latest()['url'])
         self.cli.send_message.assert_not_called()
 
+    def test_b1_local_only_and_restricted_segments_block_enqueue_and_cancel_in_flight_jobs(self):
+        self.configure()
+        # 1) Orthogonal matrix: active local_only, restricted_segment_ids, resumed without approval, and DB segment flag
+        cases = [
+            ("active_local_only", {"local_only": {"active": True}}, None),
+            ("unapproved_restricted_ids", {"local_only": {"active": False, "restricted_segment_ids": ["s-priv"]}}, None),
+            ("resumed_unapproved", {"local_only": {"active": False, "has_resumed_from_local_only": True}}, None),
+            ("db_restricted_segment_row", {}, {"id": "s-priv", "meeting_id": "M", "type": "transcript.final",
+                                               "text": "仅本机受限片段", "local_only_restricted": True}),
+        ]
+        for label, meeting_patch, seg_row in cases:
+            with self.subTest(case=label):
+                with self.store.transaction() as db:
+                    db.execute("DELETE FROM records WHERE kind='wb_feishu_job'")
+                    db.execute("DELETE FROM records WHERE kind='wb_segment'")
+                    m_doc = {**self.meeting, **meeting_patch}
+                    self.store._put(db, "wb_meeting", m_doc["id"], m_doc)
+                    self.store._put(db, "wb_question", self.question["id"], self.question)
+                    self.store._put(db, "wb_document", self.doc["id"], self.doc)
+                    if seg_row is not None:
+                        self.store._put(db, "wb_segment", f"M:{seg_row['id']}", seg_row)
+                    self.sync.enqueue_saved(db, m_doc, self.question, self.doc)
+                self.assertEqual(self.sync.recent(self.owner), [])
+
+        # 2) In-flight auto job queued BEFORE local_only is activated must be cancelled at claim/dispatch time
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_segment'")
+        self.publish()
+        self.assertEqual(self.latest()["state"], "queued")
+        self.change("wb_meeting", "M", local_only={"active": True})
+        self.assertTrue(self.sync.process_one())
+        self.assertEqual(self.latest()["state"], "cancelled")
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
+
+        # 3) Awaiting manual review job also fails closed (409) once a local_only_restricted segment exists
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_feishu_job'")
+            self.store._put(db, "wb_meeting", self.meeting["id"], self.meeting)
+        jid = self.pending_card()
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_segment", "M:s-late-priv", {
+                "id": "s-late-priv", "meeting_id": "M", "type": "transcript.final",
+                "text": "会中切仅本机段落", "local_only_restricted": True,
+            })
+        with self.assertRaises(LiveError) as ctx:
+            self.sync.review(self.owner, jid)
+        self.assertEqual(ctx.exception.status, 409)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1682,21 +1682,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return live_interims, ephem_new_count
 
     def _build_delta_cursor(self, mid, m, actor, *, max_durable_seq, db_visible_count, retracted_count,
-                            max_event_seq=None, extra_caps_sig="", db=None):
+                            max_event_seq=None, extra_caps_sig="", db=None, bm_config=None, display_shared=False):
         caps_sig = digest(encode(self._public_capabilities(actor)))[:16]
         bm_suffix = ""
         if (
             db is not None
             and actor["role"] == "owner"
-            and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"])
+            and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"], config=bm_config)
         ):
             bm_ep = self.business_memory._hotwords_epoch(db) or ""
             if bm_ep:
                 bm_suffix = f".{bm_ep[:12]}"
+        ds_suffix = ".ds1" if (display_shared or m.get("display_shared")) else ""
         with self._ephemeral_lock:
             q_ver = f"{self._q_version}:{self._ephemeral_q_seq.get(mid, 0)}"
             d_ver = str(self._d_version)
-            m_ver = f"{self._m_version}{bm_suffix}:{caps_sig}:{extra_caps_sig}"
+            m_ver = f"{self._m_version}{bm_suffix}{ds_suffix}:{caps_sig}:{extra_caps_sig}"
             interim_seq = self._interim_seq.get(mid, 0)
             seg_reset_ver = self._seg_reset_version
         ev_seq = int(m.get("seq", 0)) if max_event_seq is None else max(int(m.get("seq", 0)), int(max_event_seq))
@@ -1714,6 +1715,104 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             "retracted_count": int(retracted_count),
             "seg_reset_ver": int(seg_reset_ver),
             "role": actor["role"],
+        }
+
+    @staticmethod
+    def _is_meeting_local_only_active(meeting) -> bool:
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get("local_only")
+        if info is True or meeting.get("local_only_mode") is True:
+            return True
+        if isinstance(info, dict) and (
+            info.get("active") is True
+            or info.get("state") in {"local_only", "stopping", "pending_verification"}
+        ):
+            return True
+        perms = meeting.get("permissions")
+        return bool(isinstance(perms, dict) and perms.get("local_only") is True)
+
+    @staticmethod
+    def _has_unapproved_local_only_segments(meeting) -> bool:
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get("local_only")
+        if not isinstance(info, dict):
+            return False
+        if info.get("allow_post_meeting_restricted_segments") is True:
+            return False
+        return bool(
+            info.get("restricted_segment_ids")
+            or info.get("restricted_seq_ranges")
+            or info.get("has_resumed_from_local_only")
+        )
+
+    @staticmethod
+    def _is_local_only_restricted_segment(meeting, segment) -> bool:
+        if not isinstance(segment, dict):
+            return False
+        if segment.get("local_only_restricted") is True:
+            if isinstance(meeting, dict) and (meeting.get("local_only") or {}).get("allow_post_meeting_restricted_segments") is True:
+                return False
+            return True
+        if not isinstance(meeting, dict):
+            return False
+        info = meeting.get("local_only")
+        if not isinstance(info, dict) or info.get("allow_post_meeting_restricted_segments") is True:
+            return False
+        sid = segment.get("segment_id") or segment.get("id")
+        if sid and sid in set(info.get("restricted_segment_ids") or ()):
+            return True
+        seq = segment.get("event_seq")
+        if type(seq) is int:
+            for item in info.get("restricted_seq_ranges") or ():
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    lo, hi = item
+                    if type(lo) is int and seq >= lo and (hi is None or (type(hi) is int and seq <= hi)):
+                        return True
+        if info.get("has_resumed_from_local_only") is True:
+            active_text_gen = int(info.get("text_model_resume_gen") or 0)
+            if active_text_gen <= 0:
+                return True
+            allowed_sids = set(info.get("text_model_sendable_segment_ids") or ())
+            if "created_after_resume" in segment or "resume_gen" in segment or "allowed_for_text_model" in segment:
+                if not (
+                    segment.get("created_after_resume") is True
+                    and int(segment.get("resume_gen") or 0) == active_text_gen
+                    and segment.get("allowed_for_text_model") is True
+                ):
+                    return True
+            elif sid:
+                if sid not in allowed_sids:
+                    return True
+            else:
+                return True
+        return False
+
+    def set_meeting_display_shared(self, principal, mid, display_shared: bool):
+        next_val = bool(display_shared)
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] not in {"deleting", "delete_failed"}, "会议正在删除，无法切换展示模式", 409)
+            changed = bool(m.get("display_shared")) != next_val
+            m["display_shared"] = next_val
+            retracted_ids = []
+            if next_val:
+                retracted_ids = self.business_memory._retract_meeting_reminders_in(
+                    db, m["project_id"], m, reason="display_shared",
+                )
+            if changed or retracted_ids:
+                self._save(db, m)
+                self.business_memory._bump_bm_epoch(db)
+                with self._ephemeral_lock:
+                    self._q_version += 1
+                    self._ephemeral_q_seq[mid] = self._ephemeral_q_seq.get(mid, 0) + 1
+                    self._bump_ephemeral(mid)
+        return {
+            "meeting_id": mid,
+            "display_shared": next_val,
+            "retracted_reminder_ids": retracted_ids,
         }
 
     @staticmethod
@@ -1735,7 +1834,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ("basis", cursor.get("basis", "")),
         ])
 
-    def _project_snapshot_access(self, db, m, actor, *, display_shared=False):
+    def _project_snapshot_access(self, db, m, actor, *, display_shared=False, bm_config=None):
         # Ordinary snapshots only use the public revision hints. The document
         # itself is read on the fenced, owner-only minutes route.
         summary = m.get("summary") or {}
@@ -1753,13 +1852,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["permissions"] = {**permissions, "model": False, "auto_summary": False, "model_recipient_changed": True}
         if display_shared:
             m["title"] = "当前会议（共享展示）"
+            m["directory"] = ""
             if actor["role"] == "owner":
                 m["continuity"] = self.business_memory.snapshot_continuity_in(
-                    db, m, actor, display_shared=True,
+                    db, m, actor, display_shared=True, config=bm_config,
                 )
-        elif actor["role"] == "owner" and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"]):
+        elif actor["role"] == "owner" and self.business_memory.should_attach_snapshot_continuity(
+            db, m["project_id"], config=bm_config,
+        ):
             m["continuity"] = self.business_memory.snapshot_continuity_in(
-                db, m, actor, display_shared=False,
+                db, m, actor, display_shared=False, config=bm_config,
             )
 
     def _prepare_meeting_for_snapshot(self, db, raw_meeting, actor):
@@ -1768,14 +1870,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             lvl = self._ephemeral_levels.get(m["id"])
         if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
-        self._project_snapshot_access(db, m, actor, display_shared=False)
+        prep_cfg = (
+            self.business_memory._config(db, m["project_id"])
+            if actor["role"] == "owner" and self.business_memory._memory_evolution_enabled()
+            else None
+        )
+        self._project_snapshot_access(
+            db, m, actor,
+            display_shared=bool(raw_meeting.get("display_shared")),
+            bm_config=prep_cfg,
+        )
         return self._redact_meeting_for_role(m, actor["role"])
 
-    def _apply_snapshot_display_shared(self, db, prepared_m, raw_meeting, actor):
+    def _apply_snapshot_display_shared(self, db, prepared_m, raw_meeting, actor, *, bm_config=None):
         prepared_m["title"] = "当前会议（共享展示）"
+        prepared_m["directory"] = ""
         if actor["role"] == "owner":
             prepared_m["continuity"] = self.business_memory.snapshot_continuity_in(
-                db, raw_meeting, actor, display_shared=True,
+                db, raw_meeting, actor, display_shared=True, config=bm_config,
             )
         return prepared_m
 
@@ -1850,6 +1962,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         db_visible_count = int(db_stats[0] or 0)
         max_durable_seq = int(db_stats[1] or 0)
         legacy_db_interims = int(db_stats[2] or 0)
+        eff_display_shared = bool(display_shared or raw_meeting.get("display_shared"))
+        bm_config = (
+            self.business_memory._config(db, raw_meeting["project_id"])
+            if actor["role"] == "owner" and self.business_memory._memory_evolution_enabled()
+            else None
+        )
         current_cursor = self._build_delta_cursor(
             mid, raw_meeting, actor,
             max_durable_seq=max_durable_seq,
@@ -1857,6 +1975,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             retracted_count=retracted_count,
             extra_caps_sig=extra_caps_sig,
             db=db,
+            bm_config=bm_config,
+            display_shared=eff_display_shared,
         )
 
         # Fail-safe reset checks: any mismatch or non-monotonic history forces a full snapshot.
@@ -1954,13 +2074,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
         if m_changed:
             prepared_m = self._prepare_meeting_for_snapshot(db, dict(raw_meeting), actor)
-            if display_shared:
-                self._apply_snapshot_display_shared(db, prepared_m, raw_meeting, actor)
+            if eff_display_shared:
+                self._apply_snapshot_display_shared(db, prepared_m, raw_meeting, actor, bm_config=bm_config)
             delta["meeting"] = prepared_m
             delta["output_directory"] = (
-                str(Path(raw_meeting["output_root"]) / raw_meeting["directory"])
-                if raw_meeting["directory"]
-                else "已按期限清理"
+                "共享展示已隐藏"
+                if eff_display_shared
+                else (
+                    str(Path(raw_meeting["output_root"]) / raw_meeting["directory"])
+                    if raw_meeting["directory"]
+                    else "已按期限清理"
+                )
             )
             if c_changed:
                 delta["capabilities"] = self._public_capabilities(actor)
@@ -1977,7 +2101,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
                                         if actor["role"] == "owner" else None)
             bm_memo = None
-            bm_config = None
             for question in questions:
                 self._apply_ephemeral_question(question, consume=False)
                 if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
@@ -1986,9 +2109,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
                 if question.get("memory_used"):
                     selection = question["memory_used"]
-                    if actor["role"] == "owner":
+                    if actor["role"] == "owner" and not eff_display_shared:
                         if bm_memo is None:
                             bm_memo = self.business_memory._new_memo()
+                        if bm_config is None:
                             bm_config = self.business_memory._config(db, raw_meeting["project_id"])
                         question["memory_used"] = self.business_memory.public_entries(
                             db, raw_meeting["project_id"], selection, config=bm_config, memo=bm_memo
@@ -2182,6 +2306,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         final_total = int(agg[2] or 0)
         processed = int(agg[3] or 0)
         pending_chars = int(agg[4] or 0)
+        eff_display_shared = bool(display_shared or raw_meeting.get("display_shared"))
         questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
         raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
                                     if actor["role"] == "owner" else None)
@@ -2195,7 +2320,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
             if question.get("memory_used"):
                 selection = question["memory_used"]
-                if actor["role"] == "owner":
+                if actor["role"] == "owner" and not eff_display_shared:
                     if bm_memo is None:
                         bm_memo = self.business_memory._new_memo()
                         bm_config = self.business_memory._config(db, m["project_id"])
@@ -2230,6 +2355,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             (mid,),
         ).fetchall()
         retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
+        if (
+            bm_config is None
+            and actor["role"] == "owner"
+            and (eff_display_shared or self.business_memory._memory_evolution_enabled())
+        ):
+            bm_config = self.business_memory._config(db, m["project_id"])
         if cursor_out is not None:
             max_ev_seq = int(activity[-1]["seq"]) if activity and isinstance(activity[-1].get("seq"), int) else None
             cursor_out.update(self._build_delta_cursor(
@@ -2240,9 +2371,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 max_event_seq=max_ev_seq,
                 extra_caps_sig=extra_caps_sig,
                 db=db,
+                bm_config=bm_config,
+                display_shared=eff_display_shared,
             ))
-        self._project_snapshot_access(db, m, actor, display_shared=display_shared)
+        self._project_snapshot_access(db, m, actor, display_shared=eff_display_shared, bm_config=bm_config)
         m = self._redact_meeting_for_role(m, actor["role"])
+        out_dir_str = (
+            "共享展示已隐藏"
+            if eff_display_shared
+            else (str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理")
+        )
         payload = {"server_time": time.time(), "meeting": m, "segments": segments,
                    "transcript_page": {"has_more": has_earlier,
                                        "next_before": max(segments[0]["event_seq"], agg[1]) if has_earlier else None,
@@ -2262,7 +2400,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                            "held_questions": sum(self._automation_held(m, q) for q in questions)},
                    "activity": activity, "speech_gaps": self._speech_gaps(db, m),
                    "counts": counts, "capabilities": self._public_capabilities(actor),
-                   "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
+                   "output_directory": out_dir_str}
         if actor["role"] == "owner":
             try:
                 feishu_pending = project_meeting_pending(

@@ -642,7 +642,7 @@ export function App() {
   const routeRef = useRef(route)
   routeRef.current = route
   // Keep the pending refresh on its owning request, never on a shared boolean.
-  const snapshotInFlightRef = useRef<{ queued: boolean } | null>(null)
+  const snapshotInFlightRef = useRef<{ queued: boolean; sharedFlag: boolean } | null>(null)
   const lastSnapshotPollAtRef = useRef(0)
   const fastRefreshTimerRef = useRef<number | null>(null)
   const bootPrefetchRef = useRef<{
@@ -674,6 +674,7 @@ export function App() {
     prev.releaseHome()
   }, [])
   const consumeBootPrefetchedMinutes = useCallback((path: string): Promise<unknown> | null => {
+    if (displaySharedRef.current) return null
     const entry = bootPrefetchRef.current
     if (
       !entry ||
@@ -1703,12 +1704,16 @@ export function App() {
     async (mid: string, showSpinner = false) => {
       if (!mid || routeRef.current !== 'meeting' || activeMeetingIdRef.current !== mid || !authed) return
       if (snapshotInFlightRef.current) {
-        // An explicit retry may join a poll that has already started.
+        // An explicit retry may join a poll that has already started; if displayShared flipped mid-flight,
+        // ALWAYS queue a fresh reload so the new shared/private mode never gets dropped.
+        if (snapshotInFlightRef.current.sharedFlag !== displaySharedRef.current) {
+          snapshotInFlightRef.current.queued = true
+        }
         if (showSpinner) setSnapshotFailed(false)
         else snapshotInFlightRef.current.queued = true
         return
       }
-      const request = { queued: false }
+      const request = { queued: false, sharedFlag: displaySharedRef.current }
       const authGeneration = authGenRef.current
       const isCurrent = () =>
         snapshotInFlightRef.current === request &&
@@ -1723,40 +1728,45 @@ export function App() {
       if (showSpinner) setSnapshotFailed(false)
       try {
         const baseSnapshotPath = `/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`
-        const sharedFlag = displaySharedRef.current
-        const snapshotCacheKey = sharedFlag ? `${baseSnapshotPath}?display_shared=1` : baseSnapshotPath
-        const prevSnapBeforeReq = snapshotRef.current
-        const held = snapshotDeltaCursorRef.current
-        const validator = prevSnapBeforeReq?.meeting.id === mid && held?.meetingId === mid ? held : null
-        const sharedQuery = sharedFlag ? 'display_shared=1' : ''
-        const requestPath = !showSpinner && validator?.cursor
-          ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}${sharedQuery ? `&${sharedQuery}` : ''}`
-          : sharedQuery
-            ? `${baseSnapshotPath}?${sharedQuery}`
-            : baseSnapshotPath
-        const readSnapshot = () => api<MeetingSnapshot>(requestPath, {
-          isCurrent,
-          onServerTime: syncServerClock,
-          snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
-          etagCacheKey: snapshotCacheKey,
-          // A 304 cannot restore a lost cursor. Ask for a fresh baseline once
-          // after a failed poll, while retaining 304s on older full-only servers.
-          etag: validator?.etag ?? null,
-          transformForCache: (raw, prevCached, headers) => {
-            const baseline =
-              (snapshotRef.current?.meeting.id === mid ? snapshotRef.current : null) ??
-              ((prevCached as MeetingSnapshot | null)?.meeting?.id === mid
-                ? (prevCached as MeetingSnapshot)
-                : null)
-            const response = readSnapshotResponse(mid, baseline, raw, headers)
-            snapshotDeltaCursorRef.current = response.validator
-            return response.snapshot
-          },
-        })
+        const readSnapshot = () => {
+          // Evaluate displayShared dynamically so a fallback after discarding a non-shared boot prefetch
+          // ALWAYS fetches the current ?display_shared=1 mode with isolated ETag cache key.
+          const sharedFlag = displaySharedRef.current
+          request.sharedFlag = sharedFlag
+          const snapshotCacheKey = sharedFlag ? `${baseSnapshotPath}?display_shared=1` : baseSnapshotPath
+          const prevSnapBeforeReq = snapshotRef.current
+          const held = snapshotDeltaCursorRef.current
+          const validator = prevSnapBeforeReq?.meeting.id === mid && held?.meetingId === mid ? held : null
+          const sharedQuery = sharedFlag ? 'display_shared=1' : ''
+          const requestPath = !showSpinner && validator?.cursor
+            ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}${sharedQuery ? `&${sharedQuery}` : ''}`
+            : sharedQuery
+              ? `${baseSnapshotPath}?${sharedQuery}`
+              : baseSnapshotPath
+          return api<MeetingSnapshot>(requestPath, {
+            isCurrent,
+            onServerTime: syncServerClock,
+            snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
+            etagCacheKey: snapshotCacheKey,
+            // A 304 cannot restore a lost cursor. Ask for a fresh baseline once
+            // after a failed poll, while retaining 304s on older full-only servers.
+            etag: validator?.etag ?? null,
+            transformForCache: (raw, prevCached, headers) => {
+              const baseline =
+                (snapshotRef.current?.meeting.id === mid ? snapshotRef.current : null) ??
+                ((prevCached as MeetingSnapshot | null)?.meeting?.id === mid
+                  ? (prevCached as MeetingSnapshot)
+                  : null)
+              const response = readSnapshotResponse(mid, baseline, raw, headers)
+              snapshotDeltaCursorRef.current = response.validator
+              return response.snapshot
+            },
+          })
+        }
         const prefetch = bootPrefetchRef.current
         let data: MeetingSnapshot
         if (
-          showSpinner && prefetch?.homeAuthorized && prefetch.snapshotPromise &&
+          showSpinner && !displaySharedRef.current && prefetch?.homeAuthorized && prefetch.snapshotPromise &&
           prefetch.generation === authGeneration && prefetch.meetingId === mid &&
           !prefetch.snapshotController.signal.aborted
         ) {
@@ -1765,7 +1775,9 @@ export function App() {
           try {
             const result = await pending
             if (!isCurrent()) return
-            if (prefetch.snapshotController.signal.aborted) throw new DOMException('预取已取消', 'AbortError')
+            if (displaySharedRef.current || prefetch.snapshotController.signal.aborted) {
+              throw new DOMException('预取已取消', 'AbortError')
+            }
             data = result.snapshot
             snapshotDeltaCursorRef.current = result.validator
             if (result.clockOffset !== null) syncServerClock((Date.now() - result.clockOffset) / 1000)
@@ -1778,6 +1790,11 @@ export function App() {
           data = await readSnapshot()
         }
         if (!isCurrent()) return
+        if (request.sharedFlag !== displaySharedRef.current) {
+          // Display privacy flipped while this response was in flight; discard stale view & reload!
+          request.queued = true
+          return
+        }
         if (data.meeting.id !== mid) throw new Error('会议不匹配')
         const preview = filePreviewRef.current
         if (preview && preview.revisionKey !== previewRevisionKey(data.meeting, preview.kind)) {
@@ -3223,6 +3240,12 @@ export function App() {
   }, [activeRecordingMeeting, route, activeSnapshot?.meeting])
 
   const flowTargetMeetingId = flowTargetMeeting?.id ?? ''
+  const flowTargetMeetingIdRef = useRef(flowTargetMeetingId)
+  flowTargetMeetingIdRef.current = flowTargetMeetingId
+  const activeRecordingMeetingIdRef = useRef(activeRecordingMeeting?.id ?? '')
+  activeRecordingMeetingIdRef.current = activeRecordingMeeting?.id ?? ''
+  const isOwnerRef = useRef(isOwner)
+  isOwnerRef.current = isOwner
   const isControllingBackgroundRecording = Boolean(
     activeRecordingMeeting && (route !== 'meeting' || activeRecordingMeeting.id !== activeMeetingId),
   )
@@ -3254,33 +3277,67 @@ export function App() {
     return epochKeys.length > 0 ? epochKeys[epochKeys.length - 1] : undefined
   }, [])
 
+  const syncDisplaySharedToBackend = useCallback(
+    (next: boolean) => {
+      if (!authed || !isOwnerRef.current) return
+      const targetIds = Array.from(
+        new Set(
+          [
+            activeRecordingMeetingIdRef.current,
+            routeRef.current === 'meeting' ? activeMeetingIdRef.current : '',
+            flowTargetMeetingIdRef.current,
+          ].filter(Boolean),
+        ),
+      )
+      for (const mid of targetIds) {
+        void api(`/live/v2/meetings/${encodeURIComponent(mid)}/display-shared`, {
+          method: 'POST',
+          body: { display_shared: next },
+        }).catch((err) => {
+          const isAbort =
+            (err instanceof Error || err instanceof DOMException) && err.name === 'AbortError'
+          if (isAbort) return
+          toast(
+            next
+              ? '已在本机隐藏私人视图，但同步共享展示状态到后台失败，请稍后重试'
+              : '已切回私人视图，但同步共享展示状态到后台失败',
+          )
+        })
+      }
+    },
+    [api, authed],
+  )
+
   const handleToggleDisplayShared = useCallback(() => {
     const next = !displaySharedRef.current
     displaySharedRef.current = next
     setDisplayShared(next)
     setMeetingSearchOpen(false)
     if (next) {
+      abortBootPrefetch()
       if (typeof toast.dismiss === 'function') toast.dismiss()
       toast('已切至共享展示，私人历史已隐藏')
     } else {
       toast('已切回私人视图')
     }
+    syncDisplaySharedToBackend(next)
     snapshotDeltaCursorRef.current = null
     if (routeRef.current === 'meeting' && activeMeetingIdRef.current) {
       void loadSnapshot(activeMeetingIdRef.current, true)
     }
-  }, [loadSnapshot])
+  }, [abortBootPrefetch, loadSnapshot, syncDisplaySharedToBackend])
 
   const handleExitDisplayShared = useCallback(() => {
     if (!displaySharedRef.current) return
     displaySharedRef.current = false
     setDisplayShared(false)
     toast('已切回私人视图')
+    syncDisplaySharedToBackend(false)
     snapshotDeltaCursorRef.current = null
     if (routeRef.current === 'meeting' && activeMeetingIdRef.current) {
       void loadSnapshot(activeMeetingIdRef.current, true)
     }
-  }, [loadSnapshot])
+  }, [loadSnapshot, syncDisplaySharedToBackend])
 
   const handleSwitchToLocalOnly = useCallback(
     (target: MeetingRecord) => {

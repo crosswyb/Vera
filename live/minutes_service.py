@@ -2087,12 +2087,38 @@ _PRIVATE_CONTINUITY_KEYS = frozenset({
 
 
 def strip_private_continuity(payload):
-    """Ensure private cross-meeting continuity data never enters shareable minutes or outbound payloads."""
-    if not isinstance(payload, dict):
-        return payload
-    if not (_PRIVATE_CONTINUITY_KEYS & payload.keys()):
-        return payload
-    return {k: v for k, v in payload.items() if k not in _PRIVATE_CONTINUITY_KEYS}
+    """Recursively strip private cross-meeting continuity data across nested dicts and lists/tuples."""
+    if isinstance(payload, dict):
+        out = {}
+        changed = False
+        for k, v in payload.items():
+            if k in _PRIVATE_CONTINUITY_KEYS:
+                changed = True
+                continue
+            nv = strip_private_continuity(v)
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return out if changed else payload
+    if isinstance(payload, list):
+        changed = False
+        out_list = []
+        for item in payload:
+            ni = strip_private_continuity(item)
+            if ni is not item:
+                changed = True
+            out_list.append(ni)
+        return out_list if changed else payload
+    if isinstance(payload, tuple):
+        changed = False
+        out_items = []
+        for item in payload:
+            ni = strip_private_continuity(item)
+            if ni is not item:
+                changed = True
+            out_items.append(ni)
+        return tuple(out_items) if changed else payload
+    return payload
 
 
 def render(projection):
@@ -2322,6 +2348,10 @@ def register_minutes(app, wb):
             s = request.args.get("section", "focus")
             flt = request.args.get("filter", "all")
             role = request.args.get("role")
+            display_shared = (
+                (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+                or bool(m.get("display_shared"))
+            )
             require(
                 s in SECTIONS
                 and flt
@@ -2373,6 +2403,7 @@ def register_minutes(app, wb):
                         desired,
                         cursor,
                         file_state,
+                        int(display_shared),
                     ]
                 )[:32]
                 + '"'
@@ -2385,9 +2416,16 @@ def register_minutes(app, wb):
                 db,
                 m,
                 principal["id"],
-                allow_edits=principal["role"] == "owner",
+                allow_edits=principal["role"] == "owner" and not display_shared,
                 return_digest=True,
             )
+            if display_shared:
+                obj = strip_private_continuity(obj)
+                obj["title"] = "当前会议（共享展示）"
+                obj["display_shared"] = True
+                if isinstance(obj.get("sections"), dict):
+                    obj["sections"]["personal"] = []
+                    obj["sections"]["materials"] = []
             if desired:
                 require(desired == obj["run"], "纪要已有新版，请重新查看", 409)
             if s == "focus" and not cursor and principal["role"] == "owner":
@@ -2421,7 +2459,9 @@ def register_minutes(app, wb):
                                      start_ms=first["start_ms"], end_ms=last["end_ms"])
             arr = obj.pop("sections")[s]
             locator_keys = []
-            if s == "materials" and principal["role"] == "owner":
+            if display_shared and (s in ("personal", "materials") or flt in ("mine", "initiated") or role):
+                arr = []
+            elif s == "materials" and principal["role"] == "owner":
                 # Display only to the owner in the local reader. Never feed
                 # titles/passages to the minutes model, shared 03, vault export,
                 # cross-meeting evidence or even the generic search endpoint.
@@ -2464,7 +2504,7 @@ def register_minutes(app, wb):
                                 "document_locator": {"doc_id": did, "chunk_id": chunk},
                             }
                         )
-            if s == "actions":
+            if s == "actions" and not (display_shared and (flt in ("mine", "initiated") or role)):
                 arr = [f for f in arr if matches_filter(f, flt, role)]
             binding = stable(
                 [
@@ -2477,6 +2517,7 @@ def register_minutes(app, wb):
                     flt,
                     role,
                     locator_keys,
+                    int(display_shared),
                 ]
             )[:24]
             offset = 0
@@ -2503,7 +2544,7 @@ def register_minutes(app, wb):
                 }
             if m.get("summary", {}).get("error") == "minutes_cancelled":
                 obj["stopped"] = True
-            read_only = not wb.capabilities.get("minutes_v2")
+            read_only = not wb.capabilities.get("minutes_v2") or display_shared
             response = jsonify(
                 **obj,
                 section=s,
@@ -2532,14 +2573,22 @@ def register_minutes(app, wb):
                 wb.capabilities.get("minutes_v2") or head(db, m), "新版纪要未启用", 404
             )
             principal = wb.store._acl(db, g.member, m["project_id"])
+            display_shared = (
+                (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+                or bool(m.get("display_shared"))
+            )
             obj, cur_digest = make_projection(
                 wb,
                 db,
                 m,
                 principal["id"],
-                allow_edits=principal["role"] == "owner",
+                allow_edits=principal["role"] == "owner" and not display_shared,
                 return_digest=True,
             )
+            if display_shared:
+                obj = strip_private_continuity(obj)
+                obj["title"] = "当前会议（共享展示）"
+                obj["display_shared"] = True
             results = []
             seen = set()
             for section, rows in obj.pop("sections").items():
@@ -2593,6 +2642,13 @@ def register_minutes(app, wb):
     @app.get("/live/v2/meetings/<mid>/personal-brief")
     def minute_personal(mid):
         local_only()
+        with wb.store.read_transaction(fenced=True) as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            if (
+                (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+                or bool(m.get("display_shared"))
+            ):
+                return jsonify(title="当前会议（共享展示）", display_shared=True, notes=[], actions=[], items=[])
         return jsonify(project(g.member, mid))
 
     @app.put("/live/v2/meetings/<mid>/minutes/draft")
@@ -2926,6 +2982,11 @@ def register_minutes(app, wb):
         gate()
         with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid, True)
+            if (
+                (request.args.get("display_shared") or "").strip().lower() in {"1", "true", "yes"}
+                or bool(m.get("display_shared"))
+            ):
+                return jsonify(notes=[], display_shared=True)
             rows = db.execute(
                 "SELECT id,rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND NOT COALESCE(json_extract(data,'$.deleted'),0) ORDER BY id",
                 (m["project_id"], mid, g.member["id"]),

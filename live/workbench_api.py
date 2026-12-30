@@ -879,6 +879,17 @@ def register_workbench(app, store):
             g.member, mid, display_shared=display_shared,
         )), 200, {"Cache-Control": "no-store"}
 
+    @app.post("/live/v2/meetings/<mid>/display-shared")
+    def workbench_meeting_display_shared(mid):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", "仅工作区主持人在本机可切换共享展示模式", 403)
+        raw = request.get_json(silent=True)
+        require(
+            isinstance(raw, dict) and isinstance(raw.get("display_shared"), bool),
+            "请提供布尔值 display_shared",
+            400,
+        )
+        return jsonify(wb.set_meeting_display_shared(g.member, mid, raw["display_shared"]))
+
     @app.post("/live/v2/meetings/<mid>/original-date")
     def workbench_meeting_original_date(mid):
         require(g.member["role"] == "owner", "仅工作区主持人可修订原始会议日期", 403)

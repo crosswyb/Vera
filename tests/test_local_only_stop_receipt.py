@@ -24,6 +24,7 @@ from live.workbench_contracts import (
     AudioImport,
     AudioImportFinish,
     AudioImportResume,
+    MeetingPermissionsUpdate,
     NewMeeting,
     NewQuestion,
     SpeechAuthorization,
@@ -1119,6 +1120,195 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
             ).status_code,
             409,
         )
+
+    def test_stage3_b3abc_and_b4_companion_regressions(self):
+        """Stage 3 Interrogate regressions:
+        - B3a: Concurrent `permissions(model=True)` vs `switch_to_local_only()` never commits `local_only.active=True`
+               alongside `permissions.model=True` (no TOCTOU split).
+        - B3b: After single-channel cloud-audio-only resume (`has_resumed_from_local_only=True, text_model_resumed=False`),
+               `POST /permissions` with `model=True` is rejected with 409 so `permissions.model` and `text_model_resumed` never split.
+        - B3c: Revising a pre-switch historical segment (created BEFORE `local_only`, lacking `local_only_restricted`/`resume_gen`)
+               after `resume_local_only` NEVER upgrades it into `created_after_resume=True` or `text_model_sendable_segment_ids`.
+        - B4 companion: Switching a `had_model=False` meeting to `local_only` unconditionally bumps `memory_revision`
+               and clears `business_memory._lookup_target_cache`.
+        """
+        # --- B4 companion: had_model == False meeting still bumps memory_revision & clears _lookup_target_cache ---
+        no_model_resp = self.client.post(
+            "/live/v2/meetings",
+            headers=self.owner_headers,
+            json={
+                "title": "星桥无外部模型切仅本机缓存失效测试",
+                "data_scope": "real",
+                "permissions": {
+                    "model": False,
+                    "search": False,
+                    "auto_search": False,
+                    "auto_summary": False,
+                },
+            },
+        )
+        self.assertEqual(no_model_resp.status_code, 201, no_model_resp.get_json())
+        mid_b4 = no_model_resp.get_json()["id"]
+        pid = self.owner["project_id"]
+        with self.wb.store.read_transaction() as db:
+            rev_before = self.wb.business_memory._config(db, pid).get("memory_revision")
+        bm = self.wb.business_memory
+        if hasattr(bm, "_lookup_target_cache") and hasattr(bm, "_lookup_target_cache_lock"):
+            with bm._lookup_target_cache_lock:
+                bm._lookup_target_cache[("synthetic-cache-probe", pid)] = {"stale": True}
+
+        sw_b4 = self.wb.switch_to_local_only(self.owner, mid_b4)
+        self.assertTrue(sw_b4["active"])
+        with self.wb.store.read_transaction() as db:
+            rev_after = self.wb.business_memory._config(db, pid).get("memory_revision")
+        self.assertNotEqual(rev_before, rev_after, "B4: memory_revision must advance even when had_model == False")
+        if hasattr(bm, "_lookup_target_cache") and hasattr(bm, "_lookup_target_cache_lock"):
+            with bm._lookup_target_cache_lock:
+                self.assertEqual(len(bm._lookup_target_cache), 0, "B4: _lookup_target_cache must be cleared")
+
+        # --- B3b & B3c: Cloud-only resume blocks /permissions bypass; pre-switch ASR revision never upgrades ---
+        mid, model_rec, search_rec = self._create_external_meeting("星桥B3b与B3c回归测试")
+        self._start_cloud_live_capture(mid, epoch="ep-pre-b3")
+        # Pre-switch segment created BEFORE ever entering local_only (no local_only_restricted or resume_gen keys!).
+        pre_ev = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-pre-b3",
+                "source": "system",
+                "stream_id": "system-ep-pre-b3",
+                "seq": 1,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "seg-pre-switch",
+                "revision": 1,
+                "audio_start_ms": 100,
+                "audio_end_ms": 1200,
+                "provider": "qwen_local",
+                "text": "切仅本机之前的历史敏感初稿",
+            },
+        )
+        self.assertEqual(pre_ev.status_code, 200, pre_ev.get_json())
+        pre_sid = "ep-pre-b3:system-ep-pre-b3:seg-pre-switch"
+
+        # Enter local_only, then resume ONLY cloud_audio (`resume_text_model=False, resume_cloud_audio=True`).
+        self.wb.switch_to_local_only(self.owner, mid, capture_epoch="ep-pre-b3")
+        res_cloud_only = self.wb.speech.resume_local_only(
+            mid, resume_text_model=False, resume_cloud_audio=True, actor=self.owner,
+        )
+        self.assertFalse(res_cloud_only["text_model_resumed"])
+        self.assertTrue(res_cloud_only["cloud_audio_resumed"])
+
+        # B3b: Attempting to turn on `permissions.model=True` via `/permissions` while `text_model_resumed=False`
+        # MUST reject with 409 instead of splitting `permissions.model=True` and `text_model_resumed=False`!
+        bypass_resp = self.client.post(
+            f"/live/v2/meetings/{mid}/permissions",
+            headers=self.owner_headers,
+            json={
+                "model": True,
+                "model_recipient": model_rec,
+                "search": False,
+                "auto_search": False,
+                "auto_summary": True,
+            },
+        )
+        self.assertEqual(bypass_resp.status_code, 409, bypass_resp.get_json())
+        snap_after_b3b = self.wb.snapshot(self.owner, mid)["meeting"]
+        self.assertFalse(snap_after_b3b["permissions"]["model"])
+        self.assertFalse(snap_after_b3b["local_only"]["text_model_resumed"])
+
+        # Now legitimately switch to local_only and resume text_model=True (`resume_gen=2`),
+        # then send a revision (revision=2) to the PRE-SWITCH segment `seg-pre-switch`!
+        self.wb.switch_to_local_only(self.owner, mid, capture_epoch="ep-pre-b3")
+        res_text = self.wb.speech.resume_local_only(
+            mid, resume_text_model=True, resume_cloud_audio=False, actor=self.owner, model_recipient=model_rec,
+        )
+        self.assertEqual(res_text["resume_gen"], 2)
+        self.assertEqual(res_text["text_model_resume_gen"], 2)
+
+        rev_pre_ev = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=self.agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-pre-b3",
+                "source": "system",
+                "stream_id": "system-ep-pre-b3",
+                "seq": 2,
+                "occurred_at": self.now,
+                "type": "transcript.final",
+                "segment_id": "seg-pre-switch",
+                "revision": 2,
+                "audio_start_ms": 100,
+                "audio_end_ms": 1200,
+                "provider": "qwen_local",
+                "text": "切仅本机之前的历史敏感初稿（本机复听修订）",
+            },
+        )
+        self.assertEqual(rev_pre_ev.status_code, 200, rev_pre_ev.get_json())
+
+        # B3c assertion: `pre_sid` MUST NOT appear in `text_model_sendable_segment_ids`,
+        # `get_channel_post_resume_segments`, or `coordinator_work`!
+        st_b3c = self.wb.local_only_status(self.owner, mid)
+        self.assertNotIn(pre_sid, st_b3c["text_model_sendable_segment_ids"])
+        self.assertEqual(st_b3c["text_model_sendable_segment_ids"], [])
+        self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "text_model"), [])
+        self.assertIsNone(self.wb.coordinator_work(self.agent))
+        with self.wb.store.read_transaction() as db:
+            saved_pre = self.wb.store._get(db, "wb_segment", f"{mid}:{pre_sid}")
+            self.assertFalse(saved_pre.get("created_after_resume", False))
+            self.assertEqual(saved_pre.get("resume_gen", 0), 0)
+            self.assertFalse(saved_pre.get("allowed_for_text_model", False))
+
+        # --- B3a: Concurrent `permissions(model=True)` vs `switch_to_local_only()` race stress ---
+        for round_idx in range(12):
+            race_mid, r_model_rec, r_search_rec = self._create_external_meeting(f"星桥并发竞态-{round_idx}")
+            barrier = threading.Barrier(2)
+            perm_update = MeetingPermissionsUpdate(
+                model=True,
+                model_recipient=r_model_rec,
+                search=True,
+                search_recipient=r_search_rec,
+                auto_search=False,
+                auto_summary=True,
+            )
+            errors: list[Exception] = []
+
+            def _run_perm():
+                try:
+                    barrier.wait(timeout=5)
+                    self.wb.permissions(self.owner, race_mid, perm_update, require_recipient=False)
+                except LiveError:
+                    pass
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def _run_switch():
+                try:
+                    barrier.wait(timeout=5)
+                    self.wb.switch_to_local_only(self.owner, race_mid)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_run_perm)
+            t2 = threading.Thread(target=_run_switch)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertEqual(errors, [])
+
+            with self.wb.store.read_transaction(fenced=True) as db:
+                raw_m = self.wb.store._get(db, "wb_meeting", race_mid)
+                lo_active = bool((raw_m.get("local_only") or {}).get("active"))
+                perm_model = bool((raw_m.get("permissions") or {}).get("model"))
+                perm_search = bool((raw_m.get("permissions") or {}).get("search"))
+                # B3a invariant: `local_only.active == True` and `permissions.model/search == True` MUST NEVER coexist!
+                self.assertFalse(
+                    lo_active and (perm_model or perm_search),
+                    f"TOCTOU violation on round {round_idx}: local_only={raw_m.get('local_only')}, permissions={raw_m.get('permissions')}",
+                )
 
 
 if __name__ == "__main__":

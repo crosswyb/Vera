@@ -826,6 +826,309 @@ class MemoryV31MinutesAndAskTest(unittest.TestCase):
         self.assertGreaterEqual(len(r_m47["recurring_patterns"]), 1)
         self.assertTrue(any(c["initiative"] == "翠竹" for c in r_m47["counterexamples"]), r_m47["counterexamples"])
 
+    # ------------------------------------------------------------------
+    # 4. Stage 3.5 Interrogate + Carbon L4 Counterexamples:
+    #    Recursive strip_private_continuity, B2b/B2c display_shared
+    #    Ask & Minutes ETag/personal isolation, B5a/B5b/B5c + _history_policy,
+    #    and M2b single-use one-time grant consumption
+    # ------------------------------------------------------------------
+    def test_stage35_interrogate_b2bc_b5abc_m2b_and_recursive_strip_guards(self):
+        # 1) Carbon: Deep recursive strip_private_continuity across nested dicts, lists, and tuples
+        nested_payload = {
+            "title": "公开纪要",
+            "sections": {
+                "focus": [
+                    {
+                        "id": "f1",
+                        "text": "保留公开条目",
+                        "continuity": {"secret": "剥离1"},
+                        "nested_tuple": ({"private_delta": "剥离2", "public": "保留2"},),
+                    }
+                ],
+            },
+            "meta": {"wrapper": {"pre_meeting_summary": "剥离3", "active_reminders": ["剥离4"], "ok": True}},
+        }
+        cleaned = strip_private_continuity(nested_payload)
+        dumped_cleaned = json.dumps(cleaned, ensure_ascii=False)
+        for bad in ("剥离1", "剥离2", "剥离3", "剥离4", "private_delta", "pre_meeting_summary", "active_reminders"):
+            self.assertNotIn(bad, dumped_cleaned)
+        self.assertEqual(cleaned["sections"]["focus"][0]["text"], "保留公开条目")
+        self.assertEqual(cleaned["sections"]["focus"][0]["nested_tuple"][0]["public"], "保留2")
+        self.assertTrue(cleaned["meta"]["wrapper"]["ok"])
+
+        self._enable_assist(allow_history_default=True)
+        m_pub = self._create_ended_meeting(
+            "银杏方案定案会",
+            [("s1", "银杏核心库最终确定采用 6 台存储节点。")],
+            occurred_at="2026-12-03T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_pub,
+            [{
+                "id": "f-ginkgo-6",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "银杏",
+                "subject": "银杏存储",
+                "issue_id": "ginkgo-storage-nodes",
+                "aspect_key": "node_count",
+                "scope": "生产环境",
+                "value": "6 台存储节点",
+                "numeric_value": 6,
+                "unit": "count",
+                "source_root": "root-ginkgo",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+        )
+
+        # 2) B2c: GET /live/v2/meetings/<mid>/minutes?display_shared=1 isolates ETag (no 304 poisoning),
+        #    redacts title, disables editable, and blocks/clears section=personal, materials & personal-notes!
+        self.wb.capabilities["minutes_v2"] = True
+        r_att_pub = self.client.post(
+            f"/live/v2/meetings/{m_pub}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("内部预算底牌八十万。".encode("utf-8")), "银杏内部参考.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_pub.status_code, 201)
+        r_note = self.client.put(
+            f"/live/v2/meetings/{m_pub}/personal-notes/note-1",
+            headers=self.owner_h,
+            json={"expected_revision": 0, "text": "仅主持人私人手记：预算底牌八十万"},
+        )
+        self.assertIn(r_note.status_code, (200, 201))
+
+        r_min_norm = self.client.get(f"/live/v2/meetings/{m_pub}/minutes?section=materials", headers=self.owner_h)
+        self.assertEqual(r_min_norm.status_code, 200)
+        self.assertEqual(r_min_norm.json["title"], "银杏方案定案会")
+        self.assertGreaterEqual(len(r_min_norm.json["items"]), 1)
+        etag_norm = r_min_norm.headers.get("ETag")
+        self.assertTrue(etag_norm)
+
+        r_min_shared = self.client.get(
+            f"/live/v2/meetings/{m_pub}/minutes?section=materials&display_shared=1",
+            headers={**self.owner_h, "If-None-Match": etag_norm},
+        )
+        self.assertEqual(r_min_shared.status_code, 200)
+        self.assertNotEqual(r_min_shared.headers.get("ETag"), etag_norm)
+        self.assertEqual(r_min_shared.json["title"], "当前会议（共享展示）")
+        self.assertFalse(r_min_shared.json["editable"])
+        self.assertEqual(r_min_shared.json["items"], [])
+        self.assertNotIn("银杏内部参考", json.dumps(r_min_shared.json, ensure_ascii=False))
+
+        r_pers_shared = self.client.get(
+            f"/live/v2/meetings/{m_pub}/minutes?section=personal&display_shared=1",
+            headers=self.owner_h,
+        )
+        self.assertEqual(r_pers_shared.status_code, 200)
+        self.assertEqual(r_pers_shared.json["title"], "当前会议（共享展示）")
+        self.assertEqual(r_pers_shared.json["items"], [])
+
+        r_notes_shared = self.client.get(
+            f"/live/v2/meetings/{m_pub}/personal-notes?display_shared=1",
+            headers=self.owner_h,
+        )
+        self.assertEqual(r_notes_shared.status_code, 200)
+        self.assertEqual(r_notes_shared.json["notes"], [])
+        self.assertNotIn("八十万", json.dumps(r_notes_shared.json, ensure_ascii=False))
+
+        # 3) B2b: Top-of-ask() display_shared interception blocks outbound model even when VERA_MEMORY_EVOLUTION_V2=0
+        #    AND source_refs are attached!
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+        in_sid = self.client.post(f"/live/v2/meetings/{m_pub}/ask/session", headers=self.owner_h, json={}).json["session_id"]
+        with (
+            unittest.mock.patch.dict("os.environ", {"VERA_MEMORY_EVOLUTION_V2": "0"}),
+            unittest.mock.patch("live.meeting_ask.TextModel", side_effect=AssertionError("outbound model must not run")),
+        ):
+            r_b2b = self.client.post(
+                f"/live/v2/meetings/{m_pub}/ask",
+                headers=self.owner_h,
+                json={
+                    "session_id": in_sid,
+                    "question": "总结一下银杏核心库配置",
+                    "display_shared": True,
+                    "source_refs": [{"segment_id": "s1", "revision": 1}],
+                },
+            )
+            self.assertEqual(r_b2b.status_code, 200)
+            self.assertEqual(r_b2b.json["ask_kind"], "display_shared_redacted")
+            self.assertNotIn("6 台", json.dumps(r_b2b.json, ensure_ascii=False))
+
+        # 4) B5a + Carbon _history_policy: Saved V3.1 evolution turn reloads when valid, and immediately degrades to
+        #    status="forgotten" (empty citations & answer) when cited meeting enters local_only, is excluded, or consent revokes!
+        r_evo = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "银杏之前是不是定过八台？"},
+        ).json
+        self.assertEqual(r_evo["ask_kind"], "evolution")
+        self.assertIn("6 台存储节点", r_evo["answer"])
+        evo_tid = r_evo["turn_id"]
+
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_ok = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_ok = next(t for t in reloaded_ok["turns"] if t["turn_id"] == evo_tid)
+        self.assertEqual(t_ok["status"], "local")
+        self.assertIn("6 台存储节点", t_ok["answer"])
+
+        # Switch m_pub into local_only -> _history_policy & history_settings immediately mark excluded=True, allowed=False,
+        # and GET /live/v2/ask/session/<sid> dynamically degrades t_ok to forgotten!
+        with self.store.transaction() as db:
+            m_doc = self.store._get(db, "wb_meeting", m_pub)
+            m_doc["local_only"] = {"active": True}
+            self.store._put(db, "wb_meeting", m_pub, m_doc)
+        hist_cfg = self.client.get("/live/v2/settings/memory/history", headers=self.owner_h).json
+        m_pub_hist = next(m for m in hist_cfg["meetings"] if m["meeting_id"] == m_pub)
+        self.assertTrue(m_pub_hist["excluded"])
+        self.assertFalse(m_pub_hist["allowed"])
+
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_lo = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_lo = next(t for t in reloaded_lo["turns"] if t["turn_id"] == evo_tid)
+        self.assertEqual(t_lo["status"], "forgotten")
+        self.assertEqual(t_lo["citations"], [])
+        self.assertNotIn("6 台存储节点", json.dumps(t_lo, ensure_ascii=False))
+
+        # 5) B5b: Homophone disambiguation NEVER leaks initiative names from local_only / excluded / unauthorized meetings!
+        m_priv_homo = self._create_ended_meeting(
+            "青鸾内控会",
+            [("s1", "青鸾专线采用双链路加密。")],
+            occurred_at="2026-12-05T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_priv_homo,
+            [{
+                "id": "f-qingluan-priv",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青鸾",
+                "subject": "青鸾专线",
+                "aspect_key": "network_link",
+                "scope": "生产",
+                "value": "双链路加密",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+        )
+        self.wb.business_memory.exclude(self.owner, m_priv_homo, True)
+        with unittest.mock.patch("live.meeting_ask.TextModel") as mock_tm:
+            # Excluded meeting's name "青鸾" must NOT trigger homophone disambiguation on "清峦"!
+            mock_inst = mock_tm.return_value
+            mock_inst.sessions = None
+            r_homo_check = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": "清峦之前是不是定过单链路？"},
+            )
+            self.assertNotIn("青鸾", json.dumps(r_homo_check.json, ensure_ascii=False))
+
+        # 6) B5c: is_multisource blocks attachments from local_only / excluded meetings AND enforces consent_mode!
+        m_lo_doc = self._create_ended_meeting(
+            "玄武仅本机资料会",
+            [("s1", "玄武现场核对配置。")],
+            occurred_at="2026-12-06T10:00:00+08:00",
+        )
+        r_att_lo = self.client.post(
+            f"/live/v2/meetings/{m_lo_doc}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("玄武绝密清单记载：核心交换机 88 台。".encode("utf-8")), "玄武绝密清单.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_lo.status_code, 201)
+        with self.store.transaction() as db:
+            m_lo_obj = self.store._get(db, "wb_meeting", m_lo_doc)
+            m_lo_obj["local_only"] = {"active": True}
+            self.store._put(db, "wb_meeting", m_lo_doc, m_lo_obj)
+        r_ms_lo = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "配置清单和会上说的数量一样吗？"},
+        ).json
+        self.assertNotIn("88 台", json.dumps(r_ms_lo, ensure_ascii=False))
+        self.assertNotIn("玄武绝密清单", json.dumps(r_ms_lo, ensure_ascii=False))
+
+        # 7) M2b: Single-use consumption of turn_one_time_grants + 409 on forgotten/cancelled turn continuation
+        with self.store.transaction() as db:
+            m_doc = self.store._get(db, "wb_meeting", m_pub)
+            m_doc.pop("local_only", None)
+            self.store._put(db, "wb_meeting", m_pub, m_doc)
+        m_ask_once = self._create_ended_meeting(
+            "朱雀单次授权复盘",
+            [("s1", "朱雀压测一次通过，上游板卡顺延三天。")],
+            occurred_at="2026-12-08T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_ask_once,
+            [{
+                "id": "f-zhuque-once",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "朱雀",
+                "subject": "朱雀",
+                "aspect_key": "delivery_delay",
+                "scope": "生产",
+                "value": "压测一次通过，上游板卡顺延三天",
+                "source_root": "root-zhuque",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+        )
+        self.client.put(
+            f"/live/v2/settings/memory/history/{m_ask_once}",
+            headers=self.owner_h,
+            json={"allowed": False, "excluded": False, "recipient_id": self.rid},
+        )
+        r_cp_init = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "过去几个项目延期，哪些原因反复出现？"},
+        ).json
+        cp_tid = r_cp_init["turn_id"]
+        self.assertTrue(any(p["meeting_id"] == m_ask_once for p in r_cp_init["pending_grant_meetings"]))
+
+        # Grant once -> succeeds for that exact call
+        r_cp_once = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={
+                "session_id": sid,
+                "turn_id": cp_tid,
+                "grant_meeting_id": m_ask_once,
+                "grant_purpose": "cross_project_ask",
+            },
+        ).json
+        self.assertIn("朱雀", r_cp_once["authorized_initiatives"])
+
+        # Subsequent continuation on the SAME turn_id without re-granting must NOT retain the consumed one-time grant!
+        r_cp_replay = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={
+                "session_id": sid,
+                "turn_id": cp_tid,
+                "scope_initiatives": ["朱雀"],
+            },
+        ).json
+        self.assertNotIn("朱雀", r_cp_replay["authorized_initiatives"])
+        self.assertEqual(r_cp_replay["counterexamples"], [])
+
+        # Once a turn is forgotten, continuing on turn_id raises 409!
+        self.wb.meeting_ask.forget_meeting(m_pub)
+        r_dead_turn = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={
+                "session_id": sid,
+                "turn_id": cp_tid,
+                "scope_initiatives": ["银杏"],
+            },
+        )
+        self.assertEqual(r_dead_turn.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

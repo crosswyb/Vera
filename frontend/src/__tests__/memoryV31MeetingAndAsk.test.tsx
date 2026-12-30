@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { ApiError } from '../lib/api'
+import { App } from '../App'
+import { ApiError, clearApiEtagCache } from '../lib/api'
 import type {
   AskTurn,
   LocalOnlyStatusResponse,
@@ -955,5 +956,329 @@ describe('V3.1 Production Frontend: VeraChatView Dynamic Scope, Structured Evolu
     expect(evoBox).toHaveTextContent('依据失效 · 当前无法确认')
     expect(evoBox).not.toHaveTextContent('现行有效')
     expect(evoBox).not.toHaveTextContent('三台，保留扩容位')
+  })
+})
+
+describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_shared minutes), M3b & m2 (App displayShared sync + boot prefetch fence)', () => {
+  it('M1: sends trigger_segment_id instead of historical source_refs[0].segment_id on wrong_link, falling back only when omitted', async () => {
+    const api = vi.fn(async () => ({ applied: true, undo_token: 'tok-m1', undo_window_seconds: 5 })) as unknown as LocalApi
+    const view = render(
+      <QuestionsPane
+        questions={[]}
+        meetingId="m-star-7"
+        selectedQuestionId={null}
+        filter="all"
+        isEnded={false}
+        isOwner
+        effectiveTheme="light"
+        onFilterChange={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        localApi={api}
+        continuity={{
+          meeting_id: 'm-star-7',
+          active_reminders: [
+            {
+              id: 'rem-m1',
+              issue_id: 'issue-star',
+              aspect_key: 'server_count',
+              scope: '生产环境',
+              headline: '数量和上次定案不同',
+              body: '11 月 25 日定为三台。',
+              trigger_segment_id: 'seg-live-trigger-99',
+              source_refs: [{ meeting_id: 'm-star-prev', segment_id: 'seg-hist-e5', quote: '改为三台' }],
+            },
+          ],
+        }}
+        onInspectContinuityQuotes={vi.fn()}
+      />,
+    )
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '记错了' }))
+    })
+    expect(api).toHaveBeenCalledWith(
+      '/live/v2/business-memory/corrections',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.objectContaining({
+          action: 'wrong_link',
+          segment_id: 'seg-live-trigger-99',
+        }),
+      }),
+    )
+
+    // Fallback when trigger_segment_id is absent
+    view.unmount()
+    const apiFallback = vi.fn(async () => ({ applied: true, undo_token: 'tok-m1-fb', undo_window_seconds: 5 })) as unknown as LocalApi
+    render(
+      <QuestionsPane
+        questions={[]}
+        meetingId="m-star-8"
+        selectedQuestionId={null}
+        filter="all"
+        isEnded={false}
+        isOwner
+        effectiveTheme="light"
+        onFilterChange={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        localApi={apiFallback}
+        continuity={{
+          meeting_id: 'm-star-8',
+          active_reminders: [
+            {
+              id: 'rem-m1-fb',
+              issue_id: 'issue-star',
+              headline: '数量和上次定案不同',
+              source_refs: [{ meeting_id: 'm-star-prev', segment_id: 'seg-fallback-e5', quote: '改为三台' }],
+            },
+          ],
+        }}
+        onInspectContinuityQuotes={vi.fn()}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '记错了' }))
+    })
+    expect(apiFallback).toHaveBeenCalledWith(
+      '/live/v2/business-memory/corrections',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.objectContaining({
+          action: 'wrong_link',
+          segment_id: 'seg-fallback-e5',
+        }),
+      }),
+    )
+  })
+
+  it('B2c: hides personal notes & brief and appends display_shared=1 on all /minutes GETs when displayShared is true', async () => {
+    const requestedUrls: string[] = []
+    const consumeBootPrefetch = vi.fn(() => null)
+    const api = vi.fn(async (url: string) => {
+      requestedUrls.push(url)
+      if (url.includes('/minutes?')) {
+        return {
+          enabled: true,
+          meeting_id: 'm-star-7',
+          revision: 1,
+          run: 'run-1',
+          complete: true,
+          total: 0,
+          items: [],
+        }
+      }
+      if (url.includes('/personal-notes')) {
+        return { notes: [] }
+      }
+      return {}
+    }) as unknown as LocalApi
+
+    const view = render(
+      <MinutesWorkspace
+        api={api}
+        meetingId="m-star-7"
+        native={false}
+        onLocate={vi.fn()}
+        isEnded
+        isOwner
+        displayShared={false}
+        consumeBootPrefetch={consumeBootPrefetch}
+      />,
+    )
+
+    // Private view shows personal notes & personal brief entries
+    expect(await screen.findByRole('button', { name: '个人手记' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '个人会议笔记' })).toBeVisible()
+    // Open personal notes sheet before switching to shared display
+    fireEvent.click(screen.getByRole('button', { name: '个人手记' }))
+    expect(screen.getByRole('dialog', { name: '个人手记' })).toBeVisible()
+
+    // Switch to displayShared=true -> sheet closes, triggers hidden, /minutes appends display_shared=1 and skips prefetch!
+    consumeBootPrefetch.mockClear()
+    view.rerender(
+      <MinutesWorkspace
+        api={api}
+        meetingId="m-star-7"
+        native={false}
+        onLocate={vi.fn()}
+        isEnded
+        isOwner
+        displayShared
+        consumeBootPrefetch={consumeBootPrefetch}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u === '/live/v2/meetings/m-star-7/minutes?section=focus&display_shared=1'),
+      ).toBe(true)
+    })
+    expect(consumeBootPrefetch).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: '个人手记' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '个人手记' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '个人会议笔记' })).toBeNull()
+
+    // Switching section inside FactBrowser under displayShared ALSO appends display_shared=1!
+    fireEvent.click(screen.getByRole('button', { name: '决定' }))
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u === '/live/v2/meetings/m-star-7/minutes?section=decisions&display_shared=1'),
+      ).toBe(true)
+    })
+  })
+
+  it('M3b & m2: App syncs POST /display-shared on toggle/exit and discards non-shared boot prefetch snapshot if shared mode activates mid-flight', async () => {
+    vi.useFakeTimers()
+    clearApiEtagCache()
+    const origFetch = globalThis.fetch
+    const origHash = window.location.hash
+    const origToken = window.sessionStorage.getItem('wb_access')
+    const displaySharedPosts: Array<{ url: string; body: unknown }> = []
+    const snapshotGets: string[] = []
+    let resolvePrefetchSnapshot!: (res: Response) => void
+    let snapshotCallIndex = 0
+
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    try {
+      window.sessionStorage.setItem('wb_access', 'synthetic-test-token')
+      window.location.hash = '#/meeting/m-star-7'
+
+      const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = (init?.method ?? 'GET').toUpperCase()
+
+        if (url === '/live/v2/home') {
+          return Promise.resolve(
+            jsonResponse({
+              member: { id: 'owner-1', name: '主持人', role: 'owner' },
+              meetings: [makeMeeting({ id: 'm-star-7', title: '星桥机密讨论', state: 'active' })],
+              materials: [],
+              capabilities: { model_enabled: true, business_memory: true },
+            }),
+          )
+        }
+        if (url === '/live/v2/settings') {
+          return Promise.resolve(jsonResponse({ revision: 1, model: { enabled: true, name: 'DeepSeek' } }))
+        }
+        if (url.startsWith('/live/v2/meetings/m-star-7/local-only')) {
+          return Promise.resolve(jsonResponse({ active: false, state: 'normal' }))
+        }
+        if (url === '/live/v2/meetings/m-star-7/display-shared' && method === 'POST') {
+          displaySharedPosts.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
+          return Promise.resolve(jsonResponse({ ok: true }))
+        }
+        if (url.startsWith('/live/v2/meetings/m-star-7/snapshot')) {
+          snapshotGets.push(url)
+          snapshotCallIndex += 1
+          if (snapshotCallIndex === 1 && !url.includes('display_shared=1')) {
+            // Hold the initial non-shared boot prefetch snapshot in flight!
+            return new Promise<Response>((resolve) => {
+              resolvePrefetchSnapshot = resolve
+            })
+          }
+          return Promise.resolve(
+            jsonResponse({
+              meeting: makeMeeting({
+                id: 'm-star-7',
+                title: url.includes('display_shared=1') ? '星桥机密讨论' : '星桥机密讨论',
+                state: 'active',
+                display_shared: url.includes('display_shared=1'),
+              }),
+              segments: [],
+              questions: [],
+              documents: [],
+              capabilities: { model_enabled: true, business_memory: true },
+              continuity: url.includes('display_shared=1')
+                ? { meeting_id: 'm-star-7', display_shared: true, pre_meeting_summary: null, active_reminders: [] }
+                : {
+                    meeting_id: 'm-star-7',
+                    display_shared: false,
+                    consent_mode: 'enabled',
+                    initiative: '星桥',
+                    pre_meeting_summary: { status: 'active', lines: ['秘密历史进展三台'] },
+                    active_reminders: [],
+                  },
+            }),
+          )
+        }
+        return Promise.resolve(jsonResponse({}))
+      })
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      render(<App />)
+
+      // Flush microtasks so /home completes and TopBar renders while non-shared boot prefetch is STILL in flight!
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      const sharedToggle = document.getElementById('btn-display-shared-toggle') as HTMLButtonElement | null
+      expect(sharedToggle).not.toBeNull()
+
+      // User enters shared display WHILE non-shared boot prefetch is in flight!
+      await act(async () => {
+        fireEvent.click(sharedToggle!)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // Resolve the stale non-shared boot prefetch AFTER entering shared mode -> must be discarded (m2)!
+      await act(async () => {
+        resolvePrefetchSnapshot?.(
+          jsonResponse({
+            meeting: makeMeeting({ id: 'm-star-7', title: '星桥机密讨论', state: 'active' }),
+            segments: [],
+            questions: [],
+            documents: [],
+            capabilities: { model_enabled: true, business_memory: true },
+            continuity: {
+              meeting_id: 'm-star-7',
+              display_shared: false,
+              consent_mode: 'enabled',
+              initiative: '星桥',
+              pre_meeting_summary: { status: 'active', lines: ['绝不能出现的非共享预取摘要'] },
+              active_reminders: [],
+            },
+          }),
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // M3b: POST /display-shared { display_shared: true } fired!
+      expect(displaySharedPosts).toContainEqual({
+        url: '/live/v2/meetings/m-star-7/display-shared',
+        body: { display_shared: true },
+      })
+      // m2: Fresh ?display_shared=1 snapshot fetched and non-shared prefetch summary NEVER appeared!
+      expect(snapshotGets.some((u) => u.includes('display_shared=1'))).toBe(true)
+      expect(screen.queryByText('绝不能出现的非共享预取摘要')).toBeNull()
+
+      // Exit shared display -> POST /display-shared { display_shared: false } fired!
+      await act(async () => {
+        fireEvent.click(sharedToggle!)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(displaySharedPosts).toContainEqual({
+        url: '/live/v2/meetings/m-star-7/display-shared',
+        body: { display_shared: false },
+      })
+    } finally {
+      globalThis.fetch = origFetch
+      window.location.hash = origHash
+      if (origToken === null) window.sessionStorage.removeItem('wb_access')
+      else window.sessionStorage.setItem('wb_access', origToken)
+      clearApiEtagCache()
+      vi.useRealTimers()
+    }
   })
 })

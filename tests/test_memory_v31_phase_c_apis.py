@@ -1381,6 +1381,352 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertEqual(len(scr_jan6["candidates"]), 1)
         self.assertEqual(scr_jan6["candidates"][0]["active_id"], "eg-1")
 
+    # ------------------------------------------------------------------
+    # 7. Stage 3.5 Interrogate + Carbon L4 Counterexamples:
+    #    M3b/B2a display-shared route & snapshot redaction, B4 cache
+    #    epoch/flag invalidation, B6 opaque neg_bind & honest cleanup
+    #    wb_ask_turn check, and M2a undo_correction local_only guard
+    # ------------------------------------------------------------------
+    def test_stage35_interrogate_b2a_b4_b6_m2a_m3b_adversarial_guards(self):
+        self._enable_cross_meeting_assist()
+        m_hist = self._create_ended_meeting(
+            "赤狐架构定案会",
+            [("s1", "赤狐生产集群统一部署 4 台网关节点。")],
+            occurred_at="2026-12-01T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_hist,
+            [{
+                "id": "fact-redfox-4",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "赤狐",
+                "subject": "赤狐网关",
+                "issue_id": "redfox-gateway-count",
+                "aspect_key": "server_count",
+                "scope": "生产环境",
+                "value": "4 台网关节点",
+                "numeric_value": 4,
+                "unit": "count",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+        )
+
+        # Create active meeting with published reminder + question carrying memory_used
+        perms = MeetingPermissions(model=True, model_recipient=self.rid)
+        m_live = self.wb.create(
+            self.owner,
+            NewMeeting(title="赤狐机密联调会", permissions=perms),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_live, Utterance(segment_id="rf-1", text="赤狐生产环境这次先按 2 台网关节点排期上线。"))
+        scr = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner,
+            m_live,
+            [{"segment_id": "rf-1", "revision": 1, "text": "赤狐生产环境这次先按 2 台网关节点排期上线。"}],
+            self.rid,
+        )
+        self.assertEqual(len(scr["candidates"]), 1)
+        pub = self.wb.business_memory.publish_in_meeting_reminder(
+            self.agent,
+            m_live,
+            {
+                "issue_id": "redfox-gateway-count",
+                "aspect_key": "server_count",
+                "scope": "生产环境",
+                "active_id": "fact-redfox-4",
+                "active_version": 1,
+                "alert_kind": "numeric_diff",
+                "auth_epoch": scr["auth_epoch"],
+                "trigger_segment_id": "rf-1",
+                "trigger_revision": 1,
+            },
+        )
+        self.assertTrue(pub["published"])
+
+        r_v10 = self.client.post(
+            "/live/v2/settings/business-memory/entries",
+            headers=self.owner_h,
+            json={
+                "kind": "rule",
+                "subject": "赤狐灾备策略",
+                "key": "backup_policy",
+                "scope": "生产环境",
+                "text": "赤狐灾备策略：每日零点异地备份",
+                "aliases": [],
+            },
+        )
+        self.assertEqual(r_v10.status_code, 201)
+        e_v10 = r_v10.json["entries"][0]
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_question", "q-rf-mem", {
+                "id": "q-rf-mem",
+                "meeting_id": m_live,
+                "project_id": self.project_id,
+                "title": "赤狐网关数量核对",
+                "state": "completed",
+                "version": 1,
+                "generation": 1,
+                "created_at": 120.0,
+                "updated_at": 120.0,
+                "source_refs": [],
+                "memory_used": {"entries": [{"id": e_v10["id"], "version": e_v10["version"]}], "conflicts": []},
+            })
+
+        # M3b + B2a: Member / non-bool rejected; Owner POST /display-shared persists & retracts reminders + redacts snapshot
+        self.assertEqual(
+            self.client.post(f"/live/v2/meetings/{m_live}/display-shared", headers=self.member_h, json={"display_shared": True}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(f"/live/v2/meetings/{m_live}/display-shared", headers=self.owner_h, json={"display_shared": "yes"}).status_code,
+            400,
+        )
+        r_ds_on = self.client.post(
+            f"/live/v2/meetings/{m_live}/display-shared",
+            headers=self.owner_h,
+            json={"display_shared": True},
+        )
+        self.assertEqual(r_ds_on.status_code, 200)
+        self.assertTrue(r_ds_on.json["display_shared"])
+        self.assertEqual(len(r_ds_on.json["retracted_reminder_ids"]), 1)
+
+        # Ordinary snapshot (even without ?display_shared=1!) is fully redacted while meeting display_shared is True
+        snap_shared = self.client.get(f"/live/v2/meetings/{m_live}/snapshot", headers=self.owner_h).json
+        self.assertEqual(snap_shared["meeting"]["title"], "当前会议（共享展示）")
+        self.assertEqual(snap_shared["meeting"]["directory"], "")
+        self.assertEqual(snap_shared["output_directory"], "共享展示已隐藏")
+        self.assertEqual(snap_shared["questions"][0]["memory_used"], [])
+        self.assertEqual(snap_shared["meeting"]["continuity"]["active_reminders"], [])
+
+        # Turning display_shared off restores title, directory, output_directory, and memory_used
+        r_ds_off = self.client.post(
+            f"/live/v2/meetings/{m_live}/display-shared",
+            headers=self.owner_h,
+            json={"display_shared": False},
+        )
+        self.assertEqual(r_ds_off.status_code, 200)
+        snap_restored = self.client.get(f"/live/v2/meetings/{m_live}/snapshot", headers=self.owner_h).json
+        self.assertEqual(snap_restored["meeting"]["title"], "赤狐机密联调会")
+        self.assertNotEqual(snap_restored["output_directory"], "共享展示已隐藏")
+        self.assertEqual(len(snap_restored["questions"][0]["memory_used"]), 1)
+
+        # B4: _lookup_target_cache invalidates immediately when bm_epoch advances (e.g. historical segment restricted)
+        # AND isolates VERA_MEMORY_EVOLUTION_V2=0 vs 1!
+        scr_warm = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner,
+            m_live,
+            [{"segment_id": "rf-1", "revision": 1, "text": "赤狐生产环境这次先按 2 台网关节点排期上线。"}],
+            self.rid,
+        )
+        self.assertEqual(len(scr_warm["candidates"]), 1)
+        with unittest.mock.patch.dict(os.environ, {"VERA_MEMORY_EVOLUTION_V2": "0"}):
+            scr_v2_off = self.wb.business_memory.screen_in_meeting_candidates(
+                self.owner,
+                m_live,
+                [{"segment_id": "rf-1", "revision": 1, "text": "赤狐生产环境这次先按 2 台网关节点排期上线。"}],
+                self.rid,
+            )
+            self.assertIsNone(scr_v2_off)
+            with self.store.read_transaction() as db:
+                cfg_off = self.wb.business_memory._config(db, self.project_id)
+                t_off, _ = self.wb.business_memory._build_project_lookup_targets_in(
+                    db, self.project_id, cfg_off, recipient_id=self.rid, include_non_active=True,
+                )
+                self.assertFalse(any(t.target_version_id == "fact-redfox-4" for t in t_off))
+        with self.store.read_transaction() as db:
+            cfg_on = self.wb.business_memory._config(db, self.project_id)
+            t_on, _ = self.wb.business_memory._build_project_lookup_targets_in(
+                db, self.project_id, cfg_on, recipient_id=self.rid, include_non_active=True,
+            )
+            self.assertTrue(any(t.target_version_id == "fact-redfox-4" for t in t_on))
+
+        # Mark historical evidence segment local_only_restricted=True and advance ONLY _bump_bm_epoch (same external_version!)
+        with self.store.transaction() as db:
+            hist_seg_id, raw_seg_hist = db.execute(
+                "SELECT id, data FROM records WHERE kind='wb_segment' AND id>=? AND id<? LIMIT 1",
+                (f"{m_hist}:", f"{m_hist};"),
+            ).fetchone()
+            seg_hist = json.loads(raw_seg_hist)
+            seg_hist["local_only_restricted"] = True
+            self.store._put(db, "wb_segment", hist_seg_id, seg_hist)
+            self.wb.business_memory._bump_bm_epoch(db)
+        scr_after_restrict = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner,
+            m_live,
+            [{"segment_id": "rf-1", "revision": 1, "text": "赤狐生产环境这次先按 2 台网关节点排期上线。"}],
+            self.rid,
+        )
+        self.assertEqual(scr_after_restrict["candidates"], [])
+
+        # Restore historical segment for B6 & M2a tests
+        with self.store.transaction() as db:
+            seg_hist = self.store._get(db, "wb_segment", hist_seg_id)
+            seg_hist.pop("local_only_restricted", None)
+            self.store._put(db, "wb_segment", hist_seg_id, seg_hist)
+            self.wb.business_memory._bump_bm_epoch(db)
+
+        # B6 + M2a: wrong_link stores ZERO transcript plaintext in SQLite, still suppresses matching utterance,
+        # and M2a rejects undo_correction (409) if the segment becomes local_only_restricted!
+        secret_phrase = "赤狐生产环境绝密口令九五二七先按两台排期"
+        self.wb.utterance(self.owner, m_live, Utterance(segment_id="rf-secret", text=secret_phrase))
+        r_wl = self.client.post(
+            "/live/v2/business-memory/corrections",
+            headers=self.owner_h,
+            json={
+                "action": "wrong_link",
+                "issue_id": "redfox-gateway-count",
+                "target_id": "redfox-gateway-count",
+                "aspect_key": "server_count",
+                "scope": "生产环境",
+                "meeting_id": m_live,
+                "segment_id": "rf-secret",
+            },
+        )
+        self.assertEqual(r_wl.status_code, 200)
+        wl_undo_tok = r_wl.json["undo_token"]
+        with self.store.read_transaction() as db:
+            nb_rows = db.execute(
+                "SELECT data FROM records WHERE kind='wb_memory_control' AND id LIKE '%:neg_bind:%'",
+            ).fetchall()
+            self.assertGreaterEqual(len(nb_rows), 1)
+            for (raw_nb,) in nb_rows:
+                self.assertNotIn("九五二七", raw_nb)
+                self.assertNotIn(secret_phrase, raw_nb)
+                nb_obj = json.loads(raw_nb)
+                self.assertTrue(nb_obj["feature_key"].startswith("fk:"), nb_obj["feature_key"])
+            non_seg_matches = db.execute(
+                "SELECT kind, id FROM records WHERE kind!='wb_segment' AND instr(data, '九五二七')>0",
+            ).fetchall()
+            self.assertEqual(non_seg_matches, [])
+
+        # Even on a different segment_id with the same utterance text, hashed feature_key suppresses candidate!
+        scr_suppressed = self.wb.business_memory.screen_in_meeting_candidates(
+            self.owner,
+            m_live,
+            [{"segment_id": "rf-secret-repeat", "revision": 1, "text": secret_phrase}],
+            self.rid,
+        )
+        self.assertEqual(scr_suppressed["candidates"], [])
+
+        # M2a: Mark rf-secret local_only_restricted -> undo_correction within 5s window MUST reject with 409!
+        with self.store.transaction() as db:
+            sec_key, raw_sec = db.execute(
+                "SELECT id, data FROM records WHERE kind='wb_segment' AND id>=? AND id<? AND id LIKE '%rf-secret' LIMIT 1",
+                (f"{m_live}:", f"{m_live};"),
+            ).fetchone()
+            seg_sec = json.loads(raw_sec)
+            seg_sec["local_only_restricted"] = True
+            self.store._put(db, "wb_segment", sec_key, seg_sec)
+        r_undo_restricted = self.client.post(
+            "/live/v2/business-memory/corrections",
+            headers=self.owner_h,
+            json={"action": "undo_correction", "undo_token": wl_undo_tok},
+        )
+        self.assertEqual(r_undo_restricted.status_code, 409)
+
+        # B6: forget deletes neg_bind/ignore/undo controls and purges wb_ask_turn; verify_cleanups honestly checks wb_ask_turn!
+        self.client.post(
+            "/live/v2/business-memory/corrections",
+            headers=self.owner_h,
+            json={
+                "action": "ignore",
+                "meeting_id": m_live,
+                "issue_id": "redfox-gateway-count",
+                "aspect_key": "server_count",
+            },
+        )
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_ask_turn", "sess-rf:turn-rf-1", {
+                "turn_id": "turn-rf-1",
+                "sequence": 1,
+                "status": "local",
+                "question": "赤狐之前怎么定的？",
+                "answer": "赤狐网关：4 台网关节点",
+                "citations": [],
+                "coverage": [],
+                "uncertainty": [],
+                "provenance": [],
+                "authorized_sources": {},
+                "source_meeting_ids": [m_hist],
+                "v31_turn": True,
+                "v31_fact_ids": ["fact-redfox-4"],
+                "v31_issue_ids": ["redfox-gateway-count"],
+                "project": self.project_id,
+            })
+
+        self.wb.capabilities["defer_forget_cleanup_verification"] = True
+        try:
+            r_fg = self.client.post(
+                "/live/v2/business-memory/corrections",
+                headers=self.owner_h,
+                json={"action": "forget", "issue_id": "redfox-gateway-count"},
+            )
+            self.assertEqual(r_fg.status_code, 200)
+            cln_id = r_fg.json["cleanup"]["id"]
+            self.assertEqual(r_fg.json["cleanup"]["status"], "cleaning")
+
+            # Verify neg_bind & ignore for redfox-gateway-count were synchronously deleted and wb_ask_turn scrubbed
+            with self.store.read_transaction() as db:
+                rem_ctrls = [
+                    json.loads(r[0])
+                    for r in db.execute(
+                        "SELECT data FROM records WHERE kind='wb_memory_control' AND (id LIKE '%:neg_bind:%' OR id LIKE '%:ignore:%' OR id LIKE '%:undo:%')",
+                    )
+                ]
+                self.assertFalse(
+                    any(
+                        c.get("wrong_target_id") == "redfox-gateway-count"
+                        or c.get("target_id") == "redfox-gateway-count"
+                        or c.get("issue_id") == "redfox-gateway-count"
+                        for c in rem_ctrls
+                    )
+                )
+                scrubbed_turn = self.store._get(db, "wb_ask_turn", "sess-rf:turn-rf-1")
+                self.assertEqual(scrubbed_turn["status"], "forgotten")
+                self.assertEqual(scrubbed_turn["answer"], "")
+
+            # Adversarial check: inject a lingering un-forgotten wb_ask_turn citing fact-redfox-4 ->
+            # GET /live/v2/business-memory/cleanups?verify=1 MUST refuse to mark status="cleaned"!
+            with self.store.transaction() as db:
+                self.store._put(db, "wb_ask_turn", "sess-rf:turn-rogue", {
+                    "turn_id": "turn-rogue",
+                    "sequence": 2,
+                    "status": "local",
+                    "question": "残留轮次",
+                    "answer": "残留回答",
+                    "citations": [],
+                    "coverage": [],
+                    "uncertainty": [],
+                    "provenance": [],
+                    "authorized_sources": {},
+                    "source_meeting_ids": [],
+                    "v31_fact_ids": ["fact-redfox-4"],
+                    "project": self.project_id,
+                })
+            r_verify_blocked = self.client.get(
+                "/live/v2/business-memory/cleanups?verify=1",
+                headers=self.owner_h,
+            ).json
+            row_blocked = next(c for c in r_verify_blocked["cleanups"] if c["id"] == cln_id)
+            self.assertEqual(row_blocked["status"], "cleaning")
+            self.assertTrue(any(r.startswith("ask_turn:") for r in row_blocked.get("residuals", [])))
+
+            # Remove the rogue residual -> GET /cleanups?verify=1 now transitions cleanly to "cleaned"!
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM records WHERE kind='wb_ask_turn' AND id='sess-rf:turn-rogue'")
+            r_verify_ok = self.client.get(
+                "/live/v2/business-memory/cleanups?verify=1",
+                headers=self.owner_h,
+            ).json
+            row_ok = next(c for c in r_verify_ok["cleanups"] if c["id"] == cln_id)
+            self.assertEqual(row_ok["status"], "cleaned")
+            self.assertIsNotNone(row_ok["verified_at"])
+        finally:
+            self.wb.capabilities.pop("defer_forget_cleanup_verification", None)
+
 
 if __name__ == "__main__":
     unittest.main()

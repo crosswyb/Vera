@@ -388,7 +388,7 @@ describe('V3.1 MemorySettingsTab: F7 opt-in, M31 capabilities, timeline, search,
           base.cleanups = cleanupState === 'none' ? [] : [{ id: 'cln-1', target_id: 'iss-star-srv', label: '已忘掉事项记录', status: cleanupState, status_label: cleanupState === 'cleaning' ? '已停止使用，正在清理' : '已完成受控清理核验', updated_at: 100 }]
           return base
         }
-        if (path === '/live/v2/business-memory/cleanups') {
+        if (path.startsWith('/live/v2/business-memory/cleanups') && !path.endsWith('/verify')) {
           return { cleanups: cleanupState === 'none' ? [] : [{ id: 'cln-1', target_id: 'iss-star-srv', label: '已忘掉事项记录', status: cleanupState, updated_at: 100 }] }
         }
         if (path === '/live/v2/business-memory/cleanups/verify' && opts?.method === 'POST') {
@@ -506,7 +506,7 @@ describe('V3.1 MemorySettingsTab: F7 opt-in, M31 capabilities, timeline, search,
       const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
         await act(async () => { await vi.advanceTimersByTimeAsync(2600) })
-        expect(api).toHaveBeenCalledWith('/live/v2/business-memory/cleanups')
+        expect(api).toHaveBeenCalledWith('/live/v2/business-memory/cleanups?verify=1', { signal: expect.any(AbortSignal) })
 
         // Manual verify transitions cleaning -> cleaned
         fireEvent.click(screen.getByRole('button', { name: '核实清理结果' }))
@@ -560,6 +560,194 @@ describe('V3.1 MemorySettingsTab: F7 opt-in, M31 capabilities, timeline, search,
       fireEvent.click(screen.getByRole('button', { name: '切回私人视图' }))
       expect(onExitDisplayShared).toHaveBeenCalledOnce()
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves non-empty searchQuery when exiting displayShared without unfiltered overwrite and drops stale out-of-order responses', async () => {
+    vi.useFakeTimers()
+    try {
+      const issuesCalls: string[] = []
+      const unfilteredFixture = buildIssuesFixture({
+        groups: [
+          ...buildIssuesFixture().groups,
+          {
+            initiative_id: 'init-backup',
+            initiative: '归档方案',
+            issue_count: 1,
+            issues: [{
+              issue_id: 'iss-backup',
+              subject: '冷备留存周期',
+              aspect_key: 'retention_window',
+              status: 'active' as const,
+              status_label: '现行',
+              current_summary: '保留 90 天快照',
+              timeline: [],
+            }],
+          },
+        ],
+      })
+      const filteredFixture = buildIssuesFixture({
+        query: '两台',
+        groups: [{
+          ...buildIssuesFixture().groups[0],
+          issues: [{ ...buildIssuesFixture().groups[0].issues[0], matched_historical: true, auto_expand_history: true }],
+        }],
+      })
+      let holdNextUnfiltered = true
+      let releaseUnfiltered: (() => void) | null = null
+
+      const api = vi.fn(async (path: string) => {
+        if (path === '/live/v2/settings/business-memory') return { enabled: true, cross_meeting_assist: true, consent_mode: 'enabled', entries: [], sources: [] }
+        if (path === '/live/v2/settings/memory/history') return { meetings: [] }
+        if (path.startsWith('/live/v2/business-memory/cleanups')) return { cleanups: [] }
+        if (path.startsWith('/live/v2/settings/business-memory/issues')) {
+          issuesCalls.push(path)
+          if (path.includes('q=')) return filteredFixture
+          if (holdNextUnfiltered) {
+            holdNextUnfiltered = false
+            return await new Promise<BusinessMemoryIssuesResponse>((resolve) => {
+              releaseUnfiltered = () => resolve(unfilteredFixture)
+            })
+          }
+          return unfilteredFixture
+        }
+        return {}
+      })
+
+      const { rerender } = render(
+        <MemorySettingsTab
+          api={api as never}
+          displayShared={false}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+
+      // Type search query BEFORE initial loadAll /issues resolves -> search wins, late loadAll must NOT overwrite
+      const searchInput = screen.getByLabelText('搜索项目、事项、历史版本或原话') as HTMLInputElement
+      fireEvent.change(searchInput, { target: { value: '两台' } })
+      await flushMicrotasks()
+      expect(screen.getByText('生产环境服务器')).toBeInTheDocument()
+      expect(screen.queryByText('冷备留存周期')).not.toBeInTheDocument()
+
+      await act(async () => { releaseUnfiltered?.(); await Promise.resolve() })
+      expect(screen.getByText('生产环境服务器')).toBeInTheDocument()
+      expect(screen.queryByText('冷备留存周期')).not.toBeInTheDocument()
+
+      // Enter displayShared -> then exit displayShared while searchQuery is still '两台'
+      issuesCalls.length = 0
+      rerender(
+        <MemorySettingsTab
+          api={api as never}
+          displayShared={true}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+      expect(issuesCalls).toEqual([])
+
+      rerender(
+        <MemorySettingsTab
+          api={api as never}
+          displayShared={false}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+
+      // Must issue ONLY the filtered query — zero competing unfiltered /issues request!
+      expect(issuesCalls).toEqual(['/live/v2/settings/business-memory/issues?q=%E4%B8%A4%E5%8F%B0'])
+      expect(screen.getByText('生产环境服务器')).toBeInTheDocument()
+      expect(screen.queryByText('冷备留存周期')).not.toBeInTheDocument()
+
+      // Clearing search returns full list cleanly
+      fireEvent.change(screen.getByLabelText('搜索项目、事项、历史版本或原话'), { target: { value: '' } })
+      await flushMicrotasks()
+      expect(screen.getByText('冷备留存周期')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('polls /live/v2/business-memory/cleanups?verify=1 with AbortController and aborts/ignores in-flight poll on unmount', async () => {
+    vi.useFakeTimers()
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const capturedSignals: AbortSignal[] = []
+      let resolvePendingPoll: ((val: { cleanups: Array<Record<string, unknown>> }) => void) | null = null
+      let pollCount = 0
+
+      const api = vi.fn(async (path: string, opts?: { signal?: AbortSignal }) => {
+        if (path === '/live/v2/settings/business-memory') return { enabled: true, cross_meeting_assist: true, consent_mode: 'enabled', entries: [], sources: [] }
+        if (path === '/live/v2/settings/memory/history') return { meetings: [] }
+        if (path.startsWith('/live/v2/settings/business-memory/issues')) return buildIssuesFixture({ groups: [] })
+        if (path === '/live/v2/business-memory/cleanups') {
+          return { cleanups: [{ id: 'cln-poll', target_id: 'iss-1', label: '待核验记录', status: 'cleaning', updated_at: 100 }] }
+        }
+        if (path === '/live/v2/business-memory/cleanups?verify=1') {
+          pollCount += 1
+          if (opts?.signal) capturedSignals.push(opts.signal)
+          if (pollCount === 1) {
+            return await new Promise((resolve) => {
+              resolvePendingPoll = resolve
+            })
+          }
+          return { cleanups: [{ id: 'cln-poll', target_id: 'iss-1', label: '待核验记录', status: 'cleaned', updated_at: 200 }], has_cleaning: false }
+        }
+        return {}
+      })
+
+      // Part 1: Unmount while ?verify=1 poll is in-flight -> aborts signal, ignores late response, stops timer
+      const view1 = render(
+        <MemorySettingsTab
+          api={api as never}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+      expect(screen.getByText(/待核验记录.*已停止使用，正在清理/)).toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+      expect(pollCount).toBe(1)
+      expect(capturedSignals).toHaveLength(1)
+      expect(capturedSignals[0]?.aborted).toBe(false)
+
+      view1.unmount()
+      expect(capturedSignals[0]?.aborted).toBe(true)
+
+      await act(async () => {
+        resolvePendingPoll?.({ cleanups: [{ id: 'cln-poll', target_id: 'iss-1', label: '待核验记录', status: 'cleaning', updated_at: 150 }] })
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+      expect(pollCount).toBe(1)
+      expect(errSpy).not.toHaveBeenCalled()
+
+      // Part 2: When ?verify=1 returns cleaned, amber banner clears and polling stops
+      render(
+        <MemorySettingsTab
+          api={api as never}
+          onOpenTranscriptSource={vi.fn()}
+          onOpenSummaryRevision={vi.fn()}
+        />,
+      )
+      await flushMicrotasks()
+      expect(screen.getByText(/待核验记录.*已停止使用，正在清理/)).toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+      await flushMicrotasks()
+      expect(pollCount).toBe(2)
+      expect(screen.queryByText(/待核验记录.*已停止使用，正在清理/)).not.toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(pollCount).toBe(2)
+      expect(errSpy).not.toHaveBeenCalled()
+    } finally {
+      errSpy.mockRestore()
       vi.useRealTimers()
     }
   })

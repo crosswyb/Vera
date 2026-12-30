@@ -1,5 +1,6 @@
 """Meeting audio upload scope, short-lived permissions, local-only switch, and capture completion."""
 
+from contextlib import contextmanager, nullcontext
 import functools
 import json
 import os
@@ -12,6 +13,7 @@ import weakref
 
 from live.artifact_writer import digest
 from live.recording_archive import identity, same_persisted_identity
+from live.source_reader import is_grounded_explanation, needs_internal_records
 from live.speech_settings import (
     DASHSCOPE_VOCABULARY_PATH,
     LOCAL_SPEECH_PROVIDERS,
@@ -19,6 +21,7 @@ from live.speech_settings import (
     DashScopeVocabularySync,
 )
 from live.store import encode, require
+from live.workbench_contracts import has_consent_receipt
 
 
 SPEECH_LEASE_SECONDS = 30
@@ -39,6 +42,37 @@ class SpeechWorkbench:
     @property
     def speech(self):
         return self
+
+    def _get_local_only_serial_lock(self):
+        lock = getattr(self, '_local_only_serial_lock', None)
+        if lock is not None:
+            return lock
+        with _VOCAB_SYNC_LOCK:
+            lock = getattr(self, '_local_only_serial_lock', None)
+            if lock is None:
+                lock = threading.RLock()
+                self._local_only_serial_lock = lock
+            return lock
+
+    @contextmanager
+    def _local_only_write_lock(self):
+        """Acquire settings lock -> local_only serial RLock in fixed global lock order."""
+        ask = getattr(self, 'meeting_ask', None)
+        outer = ask.settings.lock if ask is not None else nullcontext()
+        serial = self._get_local_only_serial_lock()
+        with outer, serial:
+            yield
+
+    def _invalidate_business_memory_caches_in_tx(self, db, project_id: str):
+        bm = getattr(self, 'business_memory', None)
+        if bm is None:
+            return
+        bump_mem = getattr(bm, '_bump_memory', None)
+        if callable(bump_mem):
+            bump_mem(db, project_id)
+        clear_v31_cache = getattr(bm, '_clear_v31_lookup_cache', None)
+        if callable(clear_v31_cache):
+            clear_v31_cache()
     def _get_vocab_sync(self):
         sync = getattr(self, '_vocab_sync', None)
         if sync is not None:
@@ -748,6 +782,9 @@ class SpeechWorkbench:
                 'permission': None,
                 'reason': 'local_only',
             })
+            # B4 companion: unconditionally bump memory_revision & clear M24 _lookup_target_cache
+            # even when had_model == False so local-only exclusion takes effect immediately.
+            self._invalidate_business_memory_caches_in_tx(db, project_id)
         # Also cancel any V3.1 wb_memory_fact_job rows for this meeting (direct SQL, zero coupling).
         for row_id, raw_job in db.execute(
             """SELECT id, data FROM records
@@ -893,7 +930,7 @@ class SpeechWorkbench:
 
     def switch_to_local_only(self, principal, mid: str, *, capture_epoch: str | None = None, reason: str | None = None):
         now = time.time()
-        with self.store.transaction() as db:
+        with self._local_only_write_lock(), self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting['project_id'], {'owner'})
             require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除，无法切换模式', 409)
@@ -913,7 +950,7 @@ class SpeechWorkbench:
         require(receipt.meeting_id == mid, '原生停发回执的会议标识不匹配', 409)
         now = time.time()
         affected_vids = []
-        with self.store.transaction() as db:
+        with self._local_only_write_lock(), self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting['project_id'], {'owner', 'agent'})
             require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除', 409)
@@ -986,7 +1023,7 @@ class SpeechWorkbench:
     def mark_local_only_unverified(self, principal, mid: str, *, capture_epoch: str | None = None, reason: str = 'native_receipt_timeout'):
         now = time.time()
         affected_vids = []
-        with self.store.transaction() as db:
+        with self._local_only_write_lock(), self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting['project_id'], {'owner', 'agent'})
             require(meeting['state'] in {'active', 'ended'}, '会议已清理或正在删除', 409)
@@ -1105,9 +1142,8 @@ class SpeechWorkbench:
             400,
         )
         ask = getattr(self, 'meeting_ask', None)
-        lock = ask.settings.lock if ask is not None else threading.RLock()
         now = time.time()
-        with lock, self.store.transaction() as db:
+        with self._local_only_write_lock(), self.store.transaction() as db:
             principal, mid = self._resolve_local_only_actor_in_tx(
                 db, '', mid_or_principal, mid_positional, actor,
             )
@@ -1190,6 +1226,7 @@ class SpeechWorkbench:
                     'permission': None,
                     'reason': 'local_only_text_not_resumed',
                 })
+            self._invalidate_business_memory_caches_in_tx(db, meeting['project_id'])
 
             if resume_text_model and resume_cloud_audio:
                 summary = '已按确认恢复文字模型与云端音频转写，仅本机及历史代次受限片段未补发。'
@@ -1273,8 +1310,7 @@ class SpeechWorkbench:
     def authorize_local_only_post_meeting_scope(self, principal, mid: str, *, allow_restricted_segments: bool, model_recipient: str):
         """Explicit post-meeting owner consent to process segments recorded during a local-only window (§9.3.4)."""
         ask = getattr(self, 'meeting_ask', None)
-        lock = ask.settings.lock if ask is not None else threading.RLock()
-        with lock, self.store.transaction() as db:
+        with self._local_only_write_lock(), self.store.transaction() as db:
             meeting = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, meeting['project_id'], {'owner'})
             require(meeting['state'] == 'ended', '请在会议结束后再明确选择仅本机受限片段的处理范围', 409)
@@ -1354,92 +1390,206 @@ class SpeechWorkbench:
             @functools.wraps(orig_permissions)
             def _guarded_permissions(self, principal, mid, value, *, require_recipient=False, audio_digest=None):
                 enabling_external = bool(value.model or value.search or value.auto_search or value.auto_summary)
-                with self.store.read_transaction() as rdb:
-                    current = self._meeting(rdb, principal, mid)
-                    was_local_only_active = self._is_meeting_local_only_active(current)
-                    has_local_only_record = isinstance(current.get('local_only'), dict)
-                if was_local_only_active and enabling_external:
-                    # §9.3(4): Restoring external processing after local_only requires explicit recipient verification.
+                # B3a & B3b: Execute local_only verification, recipient enforcement, and permission update
+                # inside ONE single serial lock + ONE single BEGIN IMMEDIATE write transaction (zero TOCTOU).
+                with self._local_only_write_lock(), self.store.transaction() as db:
+                    m = self._meeting(db, principal, mid, True)
+                    self.store._acl(db, principal, m['project_id'], {'owner'})
+                    require(m['state'] in {'active', 'ended'}, '会议数据已清理，无法查证', 409)
+                    if audio_digest:
+                        self._check_audio_import(db, m['project_id'], audio_digest, target=m)
                     require(
-                        (not value.model or bool(value.model_recipient))
-                        and (not value.search or bool(value.search_recipient)),
-                        '从仅本机恢复外部处理时，必须重新核验并确认当前接收方',
+                        m.get('mode') != 'demo' or not enabling_external,
+                        '内置演示不启用联网服务，请新建会议使用查证',
                         409,
                     )
-                    require_recipient = True
-                updated = orig_permissions(
-                    self, principal, mid, value, require_recipient=require_recipient, audio_digest=audio_digest,
-                )
-                if not has_local_only_record:
-                    return updated
-                if was_local_only_active and enabling_external:
+                    self._validate_permissions(value)
+
+                    info = m.get('local_only') if isinstance(m.get('local_only'), dict) else None
+                    was_local_only_active = self._is_meeting_local_only_active(m)
+
+                    # B3b: If the meeting resumed ONLY cloud audio (`has_resumed_from_local_only` & `not text_model_resumed`),
+                    # block enabling text model / search via `/permissions` so `permissions.model` and `text_model_resumed`
+                    # can never split; owner must go through explicit `POST /local-only/resume` (`resume_local_only`).
+                    if (
+                        not was_local_only_active
+                        and info is not None
+                        and info.get('has_resumed_from_local_only') is True
+                        and not info.get('text_model_resumed')
+                        and enabling_external
+                    ):
+                        require(
+                            False,
+                            '本场仅恢复了云端音频通道，文字模型仍受仅本机保护；请通过恢复外部处理入口显式确认恢复文字通道',
+                            409,
+                        )
+
+                    if was_local_only_active and enabling_external:
+                        # §9.3(4): Restoring external processing after local_only requires explicit recipient verification.
+                        require(
+                            (not value.model or bool(value.model_recipient))
+                            and (not value.search or bool(value.search_recipient)),
+                            '从仅本机恢复外部处理时，必须重新核验并确认当前接收方',
+                            409,
+                        )
+                        require_recipient = True
+
                     now = time.time()
-                    with self.store.transaction() as db:
-                        m = self._meeting(db, principal, mid, True)
-                        info = m.get('local_only')
-                        if isinstance(info, dict):
-                            auth_gen = int(m.get('authorization_generation', 0)) + 1
-                            m['authorization_generation'] = auth_gen
-                            m['permissions']['authorization_generation'] = auth_gen
-                            m['permissions'].pop('local_only', None)
-                            next_resume_gen = int(info.get('resume_gen') or 0) + 1
-                            text_gen = next_resume_gen if bool(value.model) else 0
-                            ranges = info.get('restricted_seq_ranges') or []
-                            if ranges and ranges[-1][1] is None:
-                                ranges[-1][1] = int(m.get('seq', 0))
-                            info.update(
-                                active=False,
-                                state='restored_external',
-                                authorization_generation=auth_gen,
-                                restored_at=now,
-                                has_resumed_from_local_only=True,
-                                resume_gen=next_resume_gen,
-                                text_model_resume_gen=text_gen,
-                                cloud_audio_resume_gen=0,
-                                text_model_resumed=bool(value.model),
-                                cloud_audio_resumed=False,
-                                channels_enabled={
-                                    'text_model': bool(value.model),
-                                    'cloud_audio': False,
-                                    'search': bool(value.search),
-                                },
-                                text_model_sendable_segment_ids=[],
-                                cloud_audio_sendable_segment_ids=[],
-                                resume_floor_seq=int(m.get('seq', 0)),
-                                last_restored_outbound_summary='已恢复文字处理通道，云端音频保持关闭，仅本机受限片段未补发。',
+                    previous = m.get('permissions') or {}
+                    valid_previous_format = has_consent_receipt(m)
+                    dumped = value.model_dump()
+                    if dumped.get('auto_summary') is None:
+                        dumped['auto_summary'] = bool(value.model)
+                    prev_auto_summary = (
+                        bool(previous.get('model'))
+                        if previous.get('auto_summary') is None
+                        else bool(previous.get('auto_summary'))
+                    )
+                    m['permissions'] = {**dumped, 'updated_at': now, 'actor_id': principal['id']}
+                    self._bind_model(db, m, value, require_recipient)
+                    self._bind_search(db, m, value, require_recipient)
+                    new_search = m['permissions'].get('search_recipient')
+                    changed_search = bool(
+                        previous.get('search_recipient') != new_search
+                        or previous.get('search') != value.search
+                        or (new_search and not previous.get('search_grant_id'))
+                    )
+                    if new_search and not changed_search and previous.get('search_grant_id'):
+                        m['permissions']['search_grant_id'] = previous['search_grant_id']
+                    changed = previous.get('model') and (
+                        not valid_previous_format
+                        or not value.model
+                        or previous.get('model_recipient') != m['permissions'].get('model_recipient')
+                    )
+                    if not was_local_only_active and previous.get('model') and previous.get('updated_at') and not changed:
+                        if (
+                            not changed_search
+                            and prev_auto_summary == dumped['auto_summary']
+                            and all(previous.get(key) == flag for key, flag in dumped.items() if key != 'auto_summary')
+                        ):
+                            m['permissions'] = previous
+                            return m
+                        m['permissions']['model_granted_at'] = previous.get('model_granted_at', previous.get('updated_at'))
+                    if changed:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
+                            db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?", (m['project_id'], mid))
+                        self._stop_pending_summary(db, m)
+                        self._stop_pending_claim_audit(db, m)
+                        for task in self._detection_tasks(db, mid):
+                            if task['state'] in {'pending', 'running'}:
+                                task.update(state='needs_review', lease=None, updated_at=now)
+                                self.store._put(db, 'wb_detection_task', task['id'], task)
+                    for q in self._items(db, 'wb_question', mid):
+                        automatic_query_revoked = not value.auto_search and q.get('public_query_origin') == 'model'
+                        if automatic_query_revoked:
+                            q.update(public_query='', public_query_origin='')
+                        if (
+                            (q['state'] == 'running' and (
+                                not value.model
+                                or automatic_query_revoked
+                                or ((not value.search or changed_search) and (
+                                    q.get('web_search_requested')
+                                    or not (needs_internal_records(q) or is_grounded_explanation(q))
+                                ))
+                            ))
+                            or (changed and q['state'] in {'running', 'queued', 'backlog', 'candidate', 'waiting_dependency'})
+                        ):
+                            self._apply_ephemeral_question(q)
+                            self._clear_ephemeral_question(q['id'], mid)
+                            q.update(
+                                state='paused',
+                                generation=q['generation'] + 1,
+                                stage='本场联网授权已变更，请确认后重试',
+                                updated_at=now,
                             )
-                            # M33: Never auto-backfill speech or backlog from before/during local_only!
-                            m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
-                            m['refiner_cursor'] = int(m.get('seq', 0))
-                            m['coordinator_state'] = 'idle'
-                            m['coordinator_error'] = None
-                            m['coordinator_continuations'] = 0
-                            m.pop('coordinator_retry', None)
-                            # Keep post-meeting learning fenced until explicit scope confirmation (§9.3.4).
-                            src_key = f"{m['project_id']}:{mid}"
-                            self.store._put(db, 'wb_business_memory_source', src_key, {
-                                'excluded': False,
-                                'reopen_id': uuid4().hex,
-                                'reason': 'local_only_restricted_segments',
-                            })
-                            self._event(db, m, 'meeting.local_only_restored', {
-                                'authorization_generation': auth_gen,
-                                'restricted_segment_count': len(info.get('restricted_segment_ids') or ()),
-                            })
-                            self._save(db, m)
-                            return m
-                elif was_local_only_active and not enabling_external:
-                    with self.store.transaction() as db:
-                        m = self._meeting(db, principal, mid, True)
-                        if isinstance(m.get('local_only'), dict) and m['local_only'].get('active'):
-                            m['permissions']['local_only'] = True
-                            m['permissions']['authorization_generation'] = int(m.get('authorization_generation', 1))
-                            m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
-                            m['refiner_cursor'] = int(m.get('seq', 0))
-                            m['coordinator_state'] = 'idle'
-                            self._save(db, m)
-                            return m
-                return updated
+                        self.store._put(db, 'wb_question', q['id'], q)
+                    m.update(generation=m['generation'] + 1, coordinator_error=None, coordinator_continuations=0)
+                    m['coordinator_state'] = 'pending' if m['semantic_seq'] > m['coordinator_cursor'] else 'idle'
+                    from live.meeting_archive import runtime_identity
+                    perm_event = value.model_dump(exclude_none=True)
+                    if os.environ.get('VERA_DISABLE_SUMMARY_DIAGNOSTICS') != '1':
+                        perm_event['phase'] = 'permissions_updated'
+                        perm_event['runtime'] = runtime_identity(include_backend=True)
+                    self._event(db, m, 'meeting.permissions', perm_event)
+                    old_model = (previous.get('model'), previous.get('model_recipient'))
+                    new_model = (m['permissions'].get('model'), m['permissions'].get('model_recipient'))
+                    if old_model == new_model and previous.get('updated_at') is not None:
+                        m['permissions']['memory_source_version'] = previous.get('memory_source_version', previous['updated_at'])
+
+                    if was_local_only_active and enabling_external:
+                        if info is None:
+                            info = m.setdefault('local_only', {})
+                        auth_gen = int(m.get('authorization_generation', 0)) + 1
+                        m['authorization_generation'] = auth_gen
+                        m['permissions']['authorization_generation'] = auth_gen
+                        m['permissions'].pop('local_only', None)
+                        if value.model:
+                            m['permissions']['model_granted_at'] = now
+                        next_resume_gen = int(info.get('resume_gen') or 0) + 1
+                        text_gen = next_resume_gen if bool(value.model) else 0
+                        ranges = info.get('restricted_seq_ranges') or []
+                        if ranges and ranges[-1][1] is None:
+                            ranges[-1][1] = int(m.get('seq', 0))
+                        info.update(
+                            active=False,
+                            state='restored_external',
+                            authorization_generation=auth_gen,
+                            restored_at=now,
+                            has_resumed_from_local_only=True,
+                            resume_gen=next_resume_gen,
+                            text_model_resume_gen=text_gen,
+                            cloud_audio_resume_gen=0,
+                            text_model_resumed=bool(value.model),
+                            cloud_audio_resumed=False,
+                            channels_enabled={
+                                'text_model': bool(value.model),
+                                'cloud_audio': False,
+                                'search': bool(value.search),
+                            },
+                            text_model_sendable_segment_ids=[],
+                            cloud_audio_sendable_segment_ids=[],
+                            resume_floor_seq=int(m.get('seq', 0)),
+                            last_restored_outbound_summary='已恢复文字处理通道，云端音频保持关闭，仅本机受限片段未补发。',
+                        )
+                        # M33: Never auto-backfill speech or backlog from before/during local_only!
+                        m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                        m['refiner_cursor'] = int(m.get('seq', 0))
+                        m['coordinator_state'] = 'idle'
+                        m['coordinator_error'] = None
+                        m['coordinator_continuations'] = 0
+                        m.pop('coordinator_retry', None)
+                        src_key = f"{m['project_id']}:{mid}"
+                        self.store._put(db, 'wb_business_memory_source', src_key, {
+                            'excluded': False,
+                            'reopen_id': uuid4().hex,
+                            'reason': 'local_only_restricted_segments',
+                        })
+                        self._invalidate_business_memory_caches_in_tx(db, m['project_id'])
+                        self._event(db, m, 'meeting.local_only_restored', {
+                            'authorization_generation': auth_gen,
+                            'restricted_segment_count': len(info.get('restricted_segment_ids') or ()),
+                        })
+                    elif was_local_only_active and not enabling_external:
+                        m['permissions']['local_only'] = True
+                        m['permissions']['authorization_generation'] = int(m.get('authorization_generation', 1))
+                        m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
+                        m['refiner_cursor'] = int(m.get('seq', 0))
+                        m['coordinator_state'] = 'idle'
+                    elif info is not None and info.get('has_resumed_from_local_only') is True and not value.model:
+                        # Owner turned text model back off via /permissions after resuming; reflect in channels_enabled.
+                        info['text_model_resumed'] = False
+                        info['text_model_resume_gen'] = 0
+                        info['text_model_sendable_segment_ids'] = []
+                        ch = dict(info.get('channels_enabled') or {})
+                        ch['text_model'] = False
+                        ch['search'] = False
+                        info['channels_enabled'] = ch
+
+                    self._save(db, m)
+                    if old_model != new_model and not was_local_only_active:
+                        self.business_memory.invalidate_source(db, m)
+                self._notify_work('learning')
+                return m
 
             cls.permissions = _guarded_permissions
 
@@ -1475,6 +1625,9 @@ class SpeechWorkbench:
                         elif sid in pending_interims and isinstance(pending_interims[sid], dict):
                             prior_seg = dict(pending_interims[sid])
 
+                    was_coord_caught_up = int(m.get('coordinator_cursor', 0)) >= int(m.get('semantic_seq', 0))
+                    was_refiner_caught_up = int(m.get('refiner_cursor', 0)) >= int(m.get('seq', 0))
+
                     event, effects = orig_audio_item(
                         self, db, principal, mid, value, m=m, pending_interims=pending_interims,
                         manual=manual, event_id=event_id,
@@ -1483,11 +1636,10 @@ class SpeechWorkbench:
                         cur_gen = int(info.get('resume_gen') or 0)
                         text_gen = int(info.get('text_model_resume_gen') or 0)
                         cloud_gen = int(info.get('cloud_audio_resume_gen') or 0)
-                        if prior_seg is not None and (
-                            prior_seg.get('local_only_restricted') is True
-                            or 'resume_gen' in prior_seg
-                            or sid in set(info.get('restricted_segment_ids') or ())
-                        ):
+                        # B3c: ANY pre-existing segment (`prior_seg is not None`, including segments spoken BEFORE
+                        # entering `local_only` that lack `local_only_restricted` / `resume_gen` keys!) MUST retain
+                        # its pre-resume origin and NEVER upgrade into `created_after_resume=True` on revision!
+                        if prior_seg is not None:
                             stamp = {
                                 'local_only_restricted': bool(
                                     prior_seg.get('local_only_restricted')
@@ -1549,10 +1701,12 @@ class SpeechWorkbench:
                         ):
                             # Text model was not enabled for this segment's generation; advance unread text cursors
                             # if no current-gen text-model segments remain unread.
-                            if not info.get('text_model_resumed') or text_gen <= 0:
+                            if not info.get('text_model_resumed') or text_gen <= 0 or was_coord_caught_up:
                                 m['coordinator_cursor'] = int(m.get('semantic_seq', 0))
-                                m['refiner_cursor'] = int(m.get('seq', 0))
                                 m['coordinator_state'] = 'idle'
+                                effects['meeting_dirty'] = True
+                            if not info.get('text_model_resumed') or text_gen <= 0 or was_refiner_caught_up:
+                                m['refiner_cursor'] = int(m.get('seq', 0))
                                 effects['meeting_dirty'] = True
                     return event, effects
                 # M32 / §9.3(3): Drop late cloud ASR transcript results without writing to SQLite or triggering steps.
