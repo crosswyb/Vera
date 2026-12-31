@@ -72,7 +72,10 @@ _V31_ENV_CANONICAL_FAMILIES: dict[str, frozenset[str]] = {
         "development", "dev", "开发", "开发环境", "联调环境",
     }),
     "local": frozenset({
-        "local", "本地", "本地环境", "线下", "线下环境", "内网", "内网环境", "内部环境",
+        "local", "本地", "本地环境", "内网", "内网环境", "内部环境",
+    }),
+    "offline": frozenset({
+        "offline", "线下", "线下环境",
     }),
     "external": frozenset({
         "external", "外网", "外网环境", "外部环境",
@@ -85,8 +88,22 @@ _V31_ENV_CANONICAL_FAMILIES: dict[str, frozenset[str]] = {
         "容灾", "容灾环境", "容灾站", "备站", "异地灾备",
     }),
     "cloud": frozenset({
-        "cloud", "云端", "云端环境", "云上", "云上环境", "公有云", "公有云环境", "私有云", "私有云环境",
-        "专有云", "专有云环境", "政务云", "混合云",
+        "cloud", "云端", "云端环境", "云上", "云上环境",
+    }),
+    "public_cloud": frozenset({
+        "public_cloud", "public cloud", "公有云", "公有云环境",
+    }),
+    "private_cloud": frozenset({
+        "private_cloud", "private cloud", "私有云", "私有云环境",
+    }),
+    "dedicated_cloud": frozenset({
+        "dedicated_cloud", "专有云", "专有云环境",
+    }),
+    "gov_cloud": frozenset({
+        "gov_cloud", "政务云", "政务云环境",
+    }),
+    "hybrid_cloud": frozenset({
+        "hybrid_cloud", "混合云", "混合云环境",
     }),
     "simulation": frozenset({
         "simulation", "sim", "仿真", "仿真环境", "模拟", "模拟环境", "演练环境",
@@ -107,7 +124,10 @@ _V31_ENV_CJK_WORDS: frozenset[str] = frozenset(
     t for t in _V31_ALL_ENV_TOKENS if not t.isascii() and re.fullmatch(r"[\u4e00-\u9fff]+", t)
 )
 _V31_ENV_ASCII_WORDS: frozenset[str] = frozenset(
-    folded(t).strip() for t in _V31_ALL_ENV_TOKENS if t.isascii()
+    part
+    for t in _V31_ALL_ENV_TOKENS if t.isascii()
+    for part in (folded(t).strip(), *re.findall(r"[a-z0-9_]+", folded(t)))
+    if len(part) >= 2
 )
 
 _V31_BASE_NON_ENV_GENERIC_WORDS: frozenset[str] = frozenset({
@@ -168,6 +188,36 @@ _V31_SORTED_CJK_ENV_ENTRIES: tuple[tuple[str, str], ...] = tuple(
 )
 
 
+_V31_SORTED_ASCII_ENV_ENTRIES: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            (folded(tok).strip(), fam_key)
+            for fam_key, fam_tokens in _V31_ENV_CANONICAL_FAMILIES.items()
+            for tok in fam_tokens
+            if tok.isascii() and folded(tok).strip()
+        ),
+        key=lambda item: (len(item[0]), item[0]),
+        reverse=True,
+    )
+)
+
+_V31_GENERAL_SCOPE_TOKENS: frozenset[str] = frozenset({
+    "", "general", "all", "all_groups", "all_orders", "通用", "全量", "全局", "默认", "全部", "所有",
+})
+
+_V31_SHORT_XIA_SAFE_FOLLOW_PATTERN: str = "|".join(
+    re.escape(w)
+    for w in sorted(
+        (
+            {w for w in _V31_GENERIC_NON_ENTITY_WORDS if len(w) >= 2}
+            | {"过去", "历次", "为什么", "怎么", "多少", "几台", "几套", "几个", "哪些", "什么"}
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+
 def _detect_v31_scope_families(src_text: str) -> set[str]:
     """Detect canonical environment/scope families from `_V31_ENV_CANONICAL_FAMILIES` (longest-match first)."""
     st_fold = folded(src_text or "").strip()
@@ -204,17 +254,16 @@ def _detect_v31_scope_families(src_text: str) -> set[str]:
                 consumed[idx_c] = True
             fams.add(fam_key)
 
-    # 2. ASCII environment token boundary matching
-    for fam_key, fam_tokens in _V31_ENV_CANONICAL_FAMILIES.items():
-        if fam_key in fams:
-            continue
-        for tok in fam_tokens:
-            if not tok.isascii():
+    # 2. Longest-first non-overlapping ASCII environment boundary matching (`public_cloud`/`private_cloud` before `cloud`)
+    for tf, fam_key in _V31_SORTED_ASCII_ENV_ENTRIES:
+        tlen = len(tf)
+        for m_asc in re.finditer(rf"(?<![a-z0-9_-]){re.escape(tf)}(?![a-z0-9_-])", st_fold):
+            a_start, a_end = m_asc.start(), m_asc.end()
+            if any(consumed[a_start:a_end]):
                 continue
-            tf = folded(tok).strip()
-            if tf and re.search(rf"(?<![a-z0-9_-]){re.escape(tf)}(?![a-z0-9_-])", st_fold):
-                fams.add(fam_key)
-                break
+            for idx_c in range(a_start, a_end):
+                consumed[idx_c] = True
+            fams.add(fam_key)
     return fams
 
 
@@ -2908,17 +2957,20 @@ class MeetingAsk:
         is_multisource = bool(re.search(r"(?:pdf|配置清单|合同|文档|清单).*(?:一样|一致|不同|区别|差异)|(?:一样|一致|不同).*(?:pdf|配置清单|合同|文档)", q, re.IGNORECASE))
         is_evolution = bool(re.search(r"之前[^。？?\n]{0,12}定过|之前是不是定过|是不是提过|历次变更|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗", q))
 
-        # Strictly forbid bare trailing `下` before Chinese/alphanumeric characters so proper names starting with `下`
-        # (e.g. "请问下沙，之前定过几台？") NEVER have their leading `下` swallowed!
+        # Short `...下` openers strip `下` ONLY before punctuation/end OR known environment/generic/interrogative tokens
+        # (e.g. "请问下生产环境之前定过几台？" -> "生产环境之前定过几台？"), while 100% preserving proper names like "下沙"
+        # in "请问下沙，之前定过几台？"!
         _CONVERSATIONAL_OPENER_RE = re.compile(
             r"^(?:[，,、：:\s]*("
             r"你好|您好|嗨|对了|另外|顺便问一下|再问一下|请教一下|"
-            r"请问一下|请问|麻烦你|麻烦您|麻烦|劳驾|能不能|可不可以|可以不可以|能否|请帮我|请帮忙|"
+            r"请问一下|麻烦你|麻烦您|麻烦|劳驾|能不能|可不可以|可以不可以|能否|请帮我|请帮忙|"
+            r"(?:顺便问下|再问下|请教下|请问下|我想问下|想问下|问下|帮我看下|帮我查下|帮我核对下|帮我确认下|麻烦看下|麻烦查下|看下|查下|核对下|确认下)"
+            rf"(?=[，,、：:\s《》「」『』“”\"'（）()\[\]]|$|(?:{_V31_SHORT_XIA_SAFE_FOLLOW_PATTERN}))|"
+            r"请问|"
             r"(?:我)?想(?:问一下|问问|问|知道|了解|确认一下|确认|查一下|查查|看一下|看看)|"
             r"问一下|"
             r"(?:帮我|帮忙|给我|替我)(?:看看|看一下|看一眼|看|查查|查一下|查询一下|查询|查|核对一下|核对|对比一下|对比|确认一下|确认|找找|找一下|理一下|捋一下)|"
-            r"看看|看一下|查查|查一下|查询一下|核对一下|对比一下|确认一下|"
-            r"(?:顺便问下|再问下|请教下|请问下|我想问下|想问下|问下|帮我看下|帮我查下|帮我核对下|帮我确认下|看下|查下|核对下|确认下)(?=[，,、：:\s]|$)"
+            r"看看|看一下|查查|查一下|查询一下|核对一下|对比一下|确认一下"
             r"))+[，,、：:\s]*"
         )
 
@@ -3784,9 +3836,11 @@ class MeetingAsk:
                         owner_ents = set(title_ents)
                     else:
                         body_pos_ents = _extract_named_entities(positive_body_text, is_filename=False)
+                        # Only filter against `excluded_ents` when `excluded_ents` is non-empty!
+                        # (`_entity_sets_compatible({e}, set())` returns True on empty sets!)
                         owner_ents = {
                             e for e in body_pos_ents
-                            if not _entity_sets_compatible({e}, excluded_ents)
+                            if not (excluded_ents and _entity_sets_compatible({e}, excluded_ents))
                         }
                     return owner_ents, title_ents, excluded_ents, positive_body_text
 
@@ -3904,6 +3958,9 @@ class MeetingAsk:
                     # 2. Disambiguate issue/aspect/scope within the matched initiative (single-source `_V31_ENV_CANONICAL_FAMILIES`)
                     cue_fold = folded(combined_text)
                     known_slot_scopes = {s[2] for s in init_slots if s[2]}
+                    q_scope_families = _detect_v31_scope_families(primary_query)
+                    if not q_scope_families and fallback_doc_text:
+                        q_scope_families = _detect_v31_scope_families(fallback_doc_text)
                     q_scope_aliases = _detect_v31_scope_aliases(primary_query)
                     if not q_scope_aliases and fallback_doc_text:
                         q_scope_aliases = _detect_v31_scope_aliases(fallback_doc_text)
@@ -3928,6 +3985,18 @@ class MeetingAsk:
 
                     scored = []
                     for s in init_slots:
+                        s_scp_raw = str(s[2] or "").strip()
+                        s_scp_fold = folded(s_scp_raw).strip()
+                        if s_scp_fold not in _V31_GENERAL_SCOPE_TOKENS:
+                            slot_scope_families = _detect_v31_scope_families(s_scp_raw)
+                            # Hard environment conflict exclusion BEFORE scoring (Major 1):
+                            # never let a high project/aspect/unit match score override a conflicting explicit environment!
+                            if q_scope_families and slot_scope_families and not (q_scope_families & slot_scope_families):
+                                continue
+                            if q_scope_aliases and (slot_scope_families or "环境" in s_scp_fold):
+                                if s_scp_raw not in q_scope_aliases and s_scp_fold not in q_scope_aliases:
+                                    continue
+
                         sm = slot_meta[s]
                         sc = 0.0
                         spec_hits = 0
@@ -3949,11 +4018,10 @@ class MeetingAsk:
                             else:
                                 sc -= 25.0
                         if q_scope_aliases:
-                            s_scp_fold = folded(s[2]).strip()
-                            if s[2] in q_scope_aliases or s_scp_fold in q_scope_aliases:
+                            if s_scp_raw in q_scope_aliases or s_scp_fold in q_scope_aliases:
                                 sc += 4.0
                                 spec_hits += 1
-                            elif s_scp_fold != "":
+                            elif s_scp_fold not in _V31_GENERAL_SCOPE_TOKENS:
                                 sc -= 25.0
                         if prefer_progress:
                             if sm["has_progress"]:
@@ -4185,56 +4253,77 @@ class MeetingAsk:
                         return True
                     return False
 
-                doc_matches = []
-                doc_full_texts = {}
+                allowed_docs = []
                 had_raw_docs = False
                 if scope_mid:
-                    raw_doc_rows = db.execute(
-                        """SELECT m.doc_id, m.file_name, p.chunk_id, p.text
+                    raw_mat_rows = db.execute(
+                        """SELECT m.doc_id, m.file_name, m.meeting_id
                            FROM wb_local_material AS m
-                           JOIN wb_local_passage AS p ON p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
-                           WHERE m.meeting_id=? ORDER BY m.created_at ASC, p.ordinal ASC LIMIT 12""",
+                           WHERE m.meeting_id=? AND EXISTS (
+                               SELECT 1 FROM wb_local_passage AS p
+                               WHERE p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
+                           )
+                           ORDER BY m.created_at ASC LIMIT 12""",
                         (scope_mid,),
                     ).fetchall()
-                    had_raw_docs = bool(raw_doc_rows)
-                    if _doc_meeting_allowed(scope_mid):
-                        for doc_id, file_name, chunk_id, passage_text in raw_doc_rows:
-                            doc_full_texts[(doc_id, chunk_id)] = passage_text or ""
-                            doc_matches.append({
-                                "doc_id": doc_id,
-                                "meeting_id": scope_mid,
-                                "file_name": file_name,
-                                "chunk_id": chunk_id,
-                                "quote": passage_text[:320],
-                            })
+                    had_raw_docs = bool(raw_mat_rows)
+                    if raw_mat_rows and _doc_meeting_allowed(scope_mid):
+                        allowed_docs.extend(raw_mat_rows)
                 else:
-                    raw_doc_rows = db.execute(
-                        """SELECT m.doc_id, m.file_name, m.meeting_id, p.chunk_id, p.text
+                    raw_mat_rows = db.execute(
+                        """SELECT m.doc_id, m.file_name, m.meeting_id
                            FROM wb_local_material AS m
-                           JOIN wb_local_passage AS p ON p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
                            JOIN records AS rm ON rm.kind='wb_meeting' AND rm.id=m.meeting_id
                            WHERE json_extract(rm.data,'$.project_id')=?
-                           ORDER BY m.created_at DESC, p.ordinal ASC LIMIT 24""",
+                             AND EXISTS (
+                                 SELECT 1 FROM wb_local_passage AS p
+                                 WHERE p.meeting_id=m.meeting_id AND p.doc_id=m.doc_id
+                             )
+                           ORDER BY m.created_at DESC LIMIT 24""",
                         (project,),
                     ).fetchall()
-                    had_raw_docs = bool(raw_doc_rows)
+                    had_raw_docs = bool(raw_mat_rows)
                     checked_doc_mids = {}
-                    for doc_id, file_name, d_mid, chunk_id, passage_text in raw_doc_rows:
+                    for doc_id, file_name, d_mid in raw_mat_rows:
                         if d_mid not in checked_doc_mids:
                             checked_doc_mids[d_mid] = _doc_meeting_allowed(d_mid)
                         if not checked_doc_mids[d_mid]:
                             continue
-                        doc_full_texts[(doc_id, chunk_id)] = passage_text or ""
-                        doc_matches.append({
+                        allowed_docs.append((doc_id, file_name, d_mid))
+                        if len(allowed_docs) >= 12:
+                            break
+
+                doc_bundles = []
+                for doc_id, file_name, d_mid in allowed_docs:
+                    chunk_rows = db.execute(
+                        """SELECT chunk_id, text
+                           FROM wb_local_passage
+                           WHERE meeting_id=? AND doc_id=?
+                           ORDER BY ordinal ASC""",
+                        (d_mid, doc_id),
+                    ).fetchall()
+                    if not chunk_rows:
+                        continue
+                    chunks = [
+                        {
                             "doc_id": doc_id,
                             "meeting_id": d_mid,
                             "file_name": file_name,
                             "chunk_id": chunk_id,
-                            "quote": passage_text[:320],
-                        })
-                        if len(doc_matches) >= 12:
-                            break
-                if not doc_matches and had_raw_docs:
+                            "quote": (passage_text or "")[:320],
+                            "_full_text": passage_text or "",
+                        }
+                        for chunk_id, passage_text in chunk_rows
+                    ]
+                    doc_bundles.append({
+                        "doc_id": doc_id,
+                        "meeting_id": d_mid,
+                        "file_name": file_name,
+                        "whole_text": "\n".join(c["_full_text"] for c in chunks),
+                        "chunks": chunks,
+                    })
+
+                if not doc_bundles and had_raw_docs:
                     return self._finalize_v31_local_turn(
                         db, principal, session, turn,
                         answer="相关会议附件属于已排除、仅本机、未获准或正在删除的会议，当前禁止跨会读取或对比该材料。",
@@ -4246,7 +4335,7 @@ class MeetingAsk:
                         },
                         requires_cross_meeting_assist=False,
                     )
-                if doc_matches and (raw_facts or v10_antecedents):
+                if doc_bundles and (raw_facts or v10_antecedents):
                     (
                         raw_buckets,
                         _select_matching_slots,
@@ -4260,34 +4349,52 @@ class MeetingAsk:
                     q_fold_ms = folded(q)
                     query_entities_ms = _extract_named_entities(q, is_filename=False)
 
-                    # Two-layer document ownership & exclusion consistency (B5a / B5b / B5-R2):
-                    # 1. `dm_title_ents` (from `file_name` / doc `title` ONLY, never host `meeting_title`) locks primary ownership;
-                    # 2. `dm_excl_ents` (`严禁用于青杉项目`, `不适用于...`, `除...外`) hard-rejects any overlapping query entity;
-                    # 3. `dm_owner_ents` must satisfy every requested entity in `query_entities_ms`.
-                    eligible_docs = []
-                    for dm in doc_matches:
-                        dm_full_text = doc_full_texts.get((dm.get("doc_id"), dm.get("chunk_id")), dm.get("quote", ""))
-                        dm_owner_ents, dm_title_ents, dm_excl_ents, dm_pos_body = _analyze_doc_entities(dm, dm_full_text)
+                    # Whole-document ownership & exclusion consistency across ALL chunks of `(meeting_id, doc_id)` (Blocker 2):
+                    # 1. `doc_title_ents` (from `file_name` / doc `title` ONLY, never host `meeting_title`) locks primary ownership;
+                    # 2. `doc_excl_ents` aggregated across ALL chunks of the document hard-rejects any overlapping query entity;
+                    # 3. `doc_owner_ents` aggregated across ALL chunks must satisfy every requested entity in `query_entities_ms`.
+                    eligible_chunks = []
+                    for bundle in doc_bundles:
+                        doc_meta_stub = {
+                            "doc_id": bundle["doc_id"],
+                            "meeting_id": bundle["meeting_id"],
+                            "file_name": bundle["file_name"],
+                        }
+                        doc_owner_ents, doc_title_ents, doc_excl_ents, doc_pos_body = _analyze_doc_entities(
+                            doc_meta_stub, bundle["whole_text"]
+                        )
                         if query_entities_ms:
-                            if dm_excl_ents and _entity_sets_compatible(query_entities_ms, dm_excl_ents):
+                            if doc_excl_ents and _entity_sets_compatible(query_entities_ms, doc_excl_ents):
                                 continue
-                            if dm_title_ents and not all(
-                                any(_entity_token_matches(qe, te) for te in dm_title_ents) for qe in query_entities_ms
+                            if doc_title_ents and not all(
+                                any(_entity_token_matches(qe, te) for te in doc_title_ents) for qe in query_entities_ms
                             ):
                                 continue
-                            if dm_owner_ents:
+                            if doc_owner_ents:
                                 if not all(
-                                    any(_entity_token_matches(qe, oe) for oe in dm_owner_ents) for qe in query_entities_ms
+                                    any(_entity_token_matches(qe, oe) for oe in doc_owner_ents) for qe in query_entities_ms
                                 ):
                                     continue
                             else:
-                                # Unnamed generic doc: examine ONLY positive non-excluded text; allow only if scoped directly or positively names entity
-                                dm_pos_fold = folded(f"{dm.get('file_name', '')} {dm_pos_body}")
-                                if not (scope_mid and dm.get("meeting_id") == scope_mid) and not any(qe in dm_pos_fold for qe in query_entities_ms):
+                                # Unnamed generic doc with 0 positive entities across all chunks:
+                                # allow only if attached directly to explicitly scoped meeting or positively mentions query entity
+                                doc_pos_fold = folded(f"{bundle['file_name']} {doc_pos_body}")
+                                if not (scope_mid and bundle["meeting_id"] == scope_mid) and not any(
+                                    qe in doc_pos_fold for qe in query_entities_ms
+                                ):
                                     continue
-                        eligible_docs.append((dm, dm_owner_ents, dm_excl_ents, dm_pos_body))
+                        for ch in bundle["chunks"]:
+                            _, _, _, ch_pos_body = _analyze_doc_entities(doc_meta_stub, ch["_full_text"])
+                            clean_chunk = {
+                                "doc_id": ch["doc_id"],
+                                "meeting_id": ch["meeting_id"],
+                                "file_name": ch["file_name"],
+                                "chunk_id": ch["chunk_id"],
+                                "quote": ch["quote"],
+                            }
+                            eligible_chunks.append((clean_chunk, doc_owner_ents, doc_excl_ents, ch_pos_body or doc_pos_body[:320]))
 
-                    if not eligible_docs:
+                    if not eligible_chunks:
                         ent_label = "、".join(sorted(query_entities_ms))
                         return self._finalize_v31_local_turn(
                             db, principal, session, turn,
@@ -4304,15 +4411,15 @@ class MeetingAsk:
                         )
 
                     def _doc_rank(idx_pair):
-                        idx, (dm, dm_ents, _, dm_pos_body) = idx_pair
-                        dm_fold = folded(f"{dm.get('file_name', '')} {dm_pos_body}")
+                        idx, (dm, dm_ents, _, ch_pos_body) = idx_pair
+                        dm_fold = folded(f"{dm.get('file_name', '')} {ch_pos_body}")
                         ent_score = 20 if (query_entities_ms and dm_ents and _entity_sets_compatible(query_entities_ms, dm_ents)) else 0
                         q_grams = {g for g in re.findall(r"[\u4e00-\u9fff]{2,6}", q_fold_ms)} - {"配置", "清单", "合同", "文档", "会议", "一样", "一致", "不同"}
                         gram_score = sum(1 for g in q_grams if g in dm_fold)
                         return (-ent_score, -gram_score, idx)
 
                     chosen_doc, chosen_doc_ents, chosen_doc_excl, chosen_pos_body = sorted(
-                        enumerate(eligible_docs), key=_doc_rank
+                        enumerate(eligible_chunks), key=_doc_rank
                     )[0][1]
                     doc_mid = chosen_doc.get("meeting_id") or scope_mid
                     matched_slots = _select_matching_slots(

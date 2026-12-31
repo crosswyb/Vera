@@ -3105,6 +3105,337 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertIsNone(r_b5r2_gen_unnamed_q["meeting_evidence"])
         self.assertNotIn("99", r_b5r2_gen_unnamed_q["answer"])
 
+    def test_codex_astra_round4_final_five_closures_doc_body_owner_multichunk_excl_hard_env_split_and_qingwenxia(self):
+        """Codex 6.3 Astra High Round 4 (#143) 5 exact final closures:
+        1) [Blocker 1] Generic filename `《配置清单.pdf.md》` WITHOUT exclusion clause whose body states
+           `星桥项目生产环境服务器配置为 6 台。`: asking `青杉配置清单 PDF 和会议定的一样吗？` (both globally and in-meeting)
+           MUST preserve `owner_ents={"星桥"}` and return `no_matching_document` (never wiped by empty `excluded_ents`!);
+        2) [Blocker 2] Multi-chunk (3 chunks: ~897 / ~890 / ~227 chars) generic `《配置清单.pdf.md》` where ONLY chunk 3
+           contains `严禁用于青杉项目。`: whole-document `(meeting_id, doc_id)` aggregation MUST reject all chunks and return
+           `no_matching_document` in BOTH in-meeting and global Ask;
+        3) [Major 1] Named-project explicit environment conflict hard exclusion: with sole `青杉` `production` 99 台,
+           asking `青杉灾备环境之前定过几台？` / `青杉云端环境...` / `青杉仿真环境...` / `青杉试点环境...` / `青杉准生产环境...`
+           MUST ALL hard-exclude `production` before scoring (0 false recall of 99 台);
+        4) [Major 2] Fine-grained split of `offline` vs `local` AND `private_cloud` vs `public_cloud` vs `cloud`
+           (zero cross-talk + exact self-recall + M-R3 SSOT invariant preserved);
+        5) [Minor 1] Colloquial `请问下生产环境之前定过几台？` strips `请问下` before known environment/generic token
+           and recalls `99 台`, while `请问下沙，之前定过几台？` preserves `下沙` with 0 false recall!
+        """
+        import io
+        from live import meeting_ask as ma_mod
+
+        # Verify Major 2 family independence at SSOT registry level first
+        self.assertEqual(ma_mod._detect_v31_scope_families("本地环境"), {"local"})
+        self.assertEqual(ma_mod._detect_v31_scope_families("线下环境"), {"offline"})
+        self.assertEqual(ma_mod._detect_v31_scope_families("公有云环境"), {"public_cloud"})
+        self.assertEqual(ma_mod._detect_v31_scope_families("私有云环境"), {"private_cloud"})
+        self.assertEqual(ma_mod._detect_v31_scope_families("云端环境"), {"cloud"})
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # Seed sole project `青杉` (`production` = 99 台)
+        m_qs = self._create_ended_meeting(
+            "青杉生产定案会",
+            [("s1", "青杉生产环境服务器最终正式拍板定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs,
+            [{
+                "id": "f-r4-qs-prod-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "r4-qs-srv",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # ------------------------------------------------------------------
+        # (5) Minor 1: `请问下生产环境之前定过几台？` recalls 99 台, while `请问下沙，之前定过几台？` stays 0 false recall!
+        # ------------------------------------------------------------------
+        for q_ok in (
+            "请问下生产环境之前定过几台？",
+            "查下生产环境之前定过几台？",
+            "看下之前服务器定过几台？",
+        ):
+            r_qwx_ok = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": q_ok},
+            ).json
+            self.assertEqual(r_qwx_ok["ask_kind"], "evolution", q_ok)
+            self.assertIn("99 台", r_qwx_ok["answer"], q_ok)
+
+        for q_xiasha in ("请问下沙，之前定过几台？", "请问下沙之前定过几台？"):
+            r_qwx_xs = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": q_xiasha},
+            ).json
+            self.assertEqual(r_qwx_xs["ask_kind"], "evolution", q_xiasha)
+            self.assertEqual(r_qwx_xs["timeline"], [], q_xiasha)
+            self.assertNotIn("99", r_qwx_xs["answer"], q_xiasha)
+
+        # ------------------------------------------------------------------
+        # (3) Major 1: Named-project explicit environment conflict hard exclusion (`青杉 + 灾备/云端/仿真/试点/准生产环境`)
+        # ------------------------------------------------------------------
+        for q_hard_env in (
+            "青杉灾备环境之前定过几台？",
+            "青杉云端环境之前定过几台？",
+            "青杉仿真环境之前定过几台？",
+            "青杉试点环境之前定过几台？",
+            "青杉准生产环境之前定过几台？",
+        ):
+            r_hard_env = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": q_hard_env},
+            ).json
+            self.assertEqual(r_hard_env["ask_kind"], "evolution", q_hard_env)
+            self.assertEqual(r_hard_env["timeline"], [], q_hard_env)
+            self.assertEqual(r_hard_env["resolved_issues"], [], q_hard_env)
+            self.assertNotIn("99", r_hard_env["answer"], q_hard_env)
+            self.assertNotIn("99 台", json.dumps(r_hard_env, ensure_ascii=False), q_hard_env)
+
+        # ------------------------------------------------------------------
+        # (1) Blocker 1: Generic filename `《配置清单.pdf.md》` with NO exclusion clause, body = `星桥项目生产环境服务器配置为 6 台。`
+        #     Both in-meeting (`m_b1_host`) and global Ask for `青杉配置清单 PDF 和会议定的一样吗？` MUST return `no_matching_document`!
+        # ------------------------------------------------------------------
+        m_b1_host = self._create_ended_meeting(
+            "清单文件核对会",
+            [("s1", "核对收到的通用命名服务器清单。")],
+            occurred_at="2026-11-21T10:00:00+08:00",
+        )
+        r_att_b1 = self.client.post(
+            f"/live/v2/meetings/{m_b1_host}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("星桥项目生产环境服务器配置为 6 台。".encode("utf-8")), "配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_b1.status_code, 201)
+        b1_scoped_sid = self.client.post(
+            f"/live/v2/meetings/{m_b1_host}/ask/session",
+            headers=self.owner_h,
+            json={},
+        ).json["session_id"]
+
+        for url_b1, sid_b1 in (
+            (f"/live/v2/meetings/{m_b1_host}/ask", b1_scoped_sid),
+            ("/live/v2/ask", sid),
+        ):
+            r_b1 = self.client.post(
+                url_b1,
+                headers=self.owner_h,
+                json={"session_id": sid_b1, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_b1["ask_kind"], "multisource_comparison", url_b1)
+            self.assertIsNone(r_b1["document_evidence"], url_b1)
+            self.assertIsNone(r_b1["meeting_evidence"], url_b1)
+            self.assertEqual(r_b1["meeting_resolution_status"], "no_matching_document", url_b1)
+            self.assertNotIn("99", r_b1["answer"], url_b1)
+            self.assertNotIn("6 台", r_b1["answer"], url_b1)
+
+        # ------------------------------------------------------------------
+        # (2) Blocker 2: 3-chunk generic `《配置清单.pdf.md》` (~897 / ~890 / ~227 chars) where ONLY chunk 3 has `严禁用于青杉项目。`
+        #     Both in-meeting (`m_b2_chunks`) and global Ask for `青杉配置清单 PDF 和会议定的一样吗？` MUST return `no_matching_document`!
+        # ------------------------------------------------------------------
+        m_b2_chunks = self._create_ended_meeting(
+            "多页通用配置评审",
+            [("s1", "核对多页分块通用配置材料。")],
+            occurred_at="2026-11-22T10:00:00+08:00",
+        )
+        para_1 = ("标准生产环境双路机架式应用服务器配置为 6 台，配备双万兆光口模块与冗余热插拔电源单元。" * 21) + "\n\n"
+        para_2 = ("存储与网络接入层采用双上联万兆交换架构，单节点本地固态阵列容量不低于四太字节并开启巡检。" * 20) + "\n\n"
+        para_3 = "附则与适用范围边界说明（第三章）：本套通用硬件基准参数供外部新建节点参考，严禁用于青杉项目。"
+        multi_chunk_body = para_1 + para_2 + para_3
+        r_att_b2 = self.client.post(
+            f"/live/v2/meetings/{m_b2_chunks}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO(multi_chunk_body.encode("utf-8")), "配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_b2.status_code, 201)
+        b2_doc_id = r_att_b2.json["doc_id"]
+        self.assertGreaterEqual(r_att_b2.json["chunk_count"], 3)
+        with self.store.read_transaction(fenced=True) as db:
+            b2_passages = db.execute(
+                "SELECT ordinal, length(text), text FROM wb_local_passage WHERE meeting_id=? AND doc_id=? ORDER BY ordinal ASC",
+                (m_b2_chunks, b2_doc_id),
+            ).fetchall()
+        self.assertGreaterEqual(len(b2_passages), 3)
+        self.assertNotIn("青杉", b2_passages[0][2])
+        self.assertNotIn("青杉", b2_passages[1][2])
+        self.assertIn("严禁用于青杉项目", b2_passages[-1][2])
+
+        b2_scoped_sid = self.client.post(
+            f"/live/v2/meetings/{m_b2_chunks}/ask/session",
+            headers=self.owner_h,
+            json={},
+        ).json["session_id"]
+        for url_b2, sid_b2 in (
+            (f"/live/v2/meetings/{m_b2_chunks}/ask", b2_scoped_sid),
+            ("/live/v2/ask", sid),
+        ):
+            r_b2 = self.client.post(
+                url_b2,
+                headers=self.owner_h,
+                json={"session_id": sid_b2, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_b2["ask_kind"], "multisource_comparison", url_b2)
+            self.assertIsNone(r_b2["document_evidence"], url_b2)
+            self.assertIsNone(r_b2["meeting_evidence"], url_b2)
+            self.assertEqual(r_b2["meeting_resolution_status"], "no_matching_document", url_b2)
+            self.assertNotIn("99", r_b2["answer"], url_b2)
+            self.assertNotIn("6 台", r_b2["answer"], url_b2)
+
+        # ------------------------------------------------------------------
+        # (4) Major 2: `offline` vs `local` AND `private_cloud` vs `public_cloud` strict isolation + exact self-recall!
+        # ------------------------------------------------------------------
+        # First seed ONLY `local` (3 台) and `public_cloud` (12 台) for `青杉`:
+        # asking `线下环境` (`offline`) MUST NOT match `local` (3 台), and asking `私有云` (`private_cloud`) MUST NOT match `public_cloud` (12 台)!
+        m_qs_loc_pub = self._create_ended_meeting(
+            "青杉本地与公有云定案",
+            [("s1", "青杉本地环境定为 3 台，青杉公有云环境定为 12 台。")],
+            occurred_at="2026-11-24T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_loc_pub,
+            [
+                {
+                    "id": "f-r4-qs-local-3",
+                    "modality": "confirmed",
+                    "kind": "decision",
+                    "initiative": "青杉",
+                    "subject": "青杉服务器",
+                    "issue_id": "r4-qs-srv",
+                    "aspect_key": "equipment_quantity",
+                    "scope": "local",
+                    "value": "3 台",
+                    "numeric_value": 3,
+                    "unit": "台",
+                    "evidence_ids": [1],
+                },
+                {
+                    "id": "f-r4-qs-pubcloud-12",
+                    "modality": "confirmed",
+                    "kind": "decision",
+                    "initiative": "青杉",
+                    "subject": "青杉服务器",
+                    "issue_id": "r4-qs-srv",
+                    "aspect_key": "equipment_quantity",
+                    "scope": "public_cloud",
+                    "value": "12 台",
+                    "numeric_value": 12,
+                    "unit": "台",
+                    "evidence_ids": [1],
+                },
+            ],
+            recipient_id=self.rid,
+            known_at="2026-11-24T10:30:00+08:00",
+        )
+
+        for miss_split_q in (
+            "线下环境之前定过几台？",
+            "青杉线下环境之前定过几台？",
+            "私有云之前定过几台？",
+            "青杉私有云环境之前定过几台？",
+        ):
+            r_miss_sp = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": miss_split_q},
+            ).json
+            self.assertEqual(r_miss_sp["ask_kind"], "evolution", miss_split_q)
+            self.assertEqual(r_miss_sp["timeline"], [], miss_split_q)
+            self.assertNotIn("3 台", r_miss_sp["answer"], miss_split_q)
+            self.assertNotIn("12 台", r_miss_sp["answer"], miss_split_q)
+            self.assertNotIn("99 台", r_miss_sp["answer"], miss_split_q)
+
+        # Now seed `offline` (5 台) and `private_cloud` (8 台) and verify all 4 fine-grained scopes recall their exact own values without cross-talk!
+        m_qs_off_priv = self._create_ended_meeting(
+            "青杉线下与私有云定案",
+            [("s1", "青杉线下环境定为 5 台，青杉私有云环境定为 8 台。")],
+            occurred_at="2026-11-25T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_off_priv,
+            [
+                {
+                    "id": "f-r4-qs-offline-5",
+                    "modality": "confirmed",
+                    "kind": "decision",
+                    "initiative": "青杉",
+                    "subject": "青杉服务器",
+                    "issue_id": "r4-qs-srv",
+                    "aspect_key": "equipment_quantity",
+                    "scope": "offline",
+                    "value": "5 台",
+                    "numeric_value": 5,
+                    "unit": "台",
+                    "evidence_ids": [1],
+                },
+                {
+                    "id": "f-r4-qs-privcloud-8",
+                    "modality": "confirmed",
+                    "kind": "decision",
+                    "initiative": "青杉",
+                    "subject": "青杉服务器",
+                    "issue_id": "r4-qs-srv",
+                    "aspect_key": "equipment_quantity",
+                    "scope": "private_cloud",
+                    "value": "8 台",
+                    "numeric_value": 8,
+                    "unit": "台",
+                    "evidence_ids": [1],
+                },
+            ],
+            recipient_id=self.rid,
+            known_at="2026-11-25T10:30:00+08:00",
+        )
+
+        for exact_q, expected_val, expected_fid, forbidden_vals in (
+            ("青杉本地环境之前定过几台？", "3 台", "f-r4-qs-local-3", ("5 台", "8 台", "12 台", "99 台")),
+            ("青杉线下环境之前定过几台？", "5 台", "f-r4-qs-offline-5", ("3 台", "8 台", "12 台", "99 台")),
+            ("青杉公有云环境之前定过几台？", "12 台", "f-r4-qs-pubcloud-12", ("3 台", "5 台", "8 台", "99 台")),
+            ("青杉私有云环境之前定过几台？", "8 台", "f-r4-qs-privcloud-8", ("3 台", "5 台", "12 台", "99 台")),
+        ):
+            r_exact_sp = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": exact_q},
+            ).json
+            self.assertEqual(r_exact_sp["ask_kind"], "evolution", exact_q)
+            self.assertEqual([ri["active_id"] for ri in r_exact_sp["resolved_issues"]], [expected_fid], exact_q)
+            self.assertIn(expected_val, r_exact_sp["answer"], exact_q)
+            for fb_v in forbidden_vals:
+                self.assertNotIn(fb_v, r_exact_sp["answer"], exact_q)
+
 
 if __name__ == "__main__":
     unittest.main()
