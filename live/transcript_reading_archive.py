@@ -13,7 +13,7 @@ from pathlib import Path
 
 from live.artifact_writer import digest
 from live.recording_archive import same_persisted_dir_inode
-from live.store import LiveError, require
+from live.store import LiveError, WB_MEETING_RECOVER_EXTRA_WHERE, require
 from live.transcript_reading import ReadingTextError, render_reading_html
 
 
@@ -231,6 +231,35 @@ def _sync_directory(directory):
 
 class TranscriptReadingArchive:
     @staticmethod
+    def _defer_transcript_archive(meeting):
+        # Stop, End and a late final all dirty the same original. Only a
+        # completed import in an active meeting is a reading-only refresh.
+        refresh = meeting["state"] == "active" and meeting.get("input_kind") == "audio_file"
+        meeting.update(transcript_archive_pending=True, transcript_archive_reading_refresh=refresh)
+        if transcript := meeting.get("base_files", {}).get("transcript"):
+            transcript["state"] = "stale"
+        if meeting.get("audio_import", {}).get("transcript_path"):
+            meeting["audio_import"]["transcript_state"] = "stale"
+        reading = meeting.get("transcript_reading")
+        if reading and reading["state"] != "pending":
+            invalidate_reading(meeting)
+        if refresh:
+            reading["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
+
+    def _background_live_archive(self, meeting):
+        return (self.background_archives and meeting.get("input_kind", "live") == "live"
+                and meeting.get("transcript_archive_pending")
+                and meeting.get("transcript_archive_reading_refresh") is False
+                and (meeting["state"] == "active" or
+                     (meeting.get("transcript_reading") or {}).get("state") == "pending"))
+
+    def _paused_archive_due(self, meeting):
+        capture = meeting.get("capture") or {}
+        return (meeting["state"] == "active" and self._background_live_archive(meeting)
+                and capture.get("status") in {"stopped", "disconnected"}
+                and capture.get("updated_at", 0) + LIVE_TRANSCRIPT_TAIL_SECONDS <= time.time())
+
+    @staticmethod
     def _reading_is_eligible(meeting):
         if meeting["state"] not in {"active", "ended"} or not meeting.get("transcript_reading"):
             return False
@@ -438,6 +467,17 @@ class TranscriptReadingArchive:
 
     def publish_due_transcript_readings(self):
         with self.store.read_transaction() as db:
+            # A pause needs the local Markdown archive, not the post-meeting
+            # HTML. Reuse the recovery index and recheck under the write lock.
+            paused = []
+            if self.background_archives:
+                rows = db.execute(
+                    f"""SELECT data FROM records INDEXED BY idx_wb_m_recover_extra
+                    WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}
+                    AND json_extract(data,'$.state')='active'
+                    AND json_extract(data,'$.transcript_archive_pending')=1"""
+                )
+                paused = [m["id"] for (raw,) in rows if self._paused_archive_due(m := json.loads(raw))]
             due_rows = db.execute(
                 """SELECT id, json_extract(data,'$.transcript_archive_pending')
                                AND json_type(data,'$.transcript_archive_reading_refresh') IS NOT NULL
@@ -448,12 +488,14 @@ class TranscriptReadingArchive:
                    ORDER BY json_extract(data,'$.transcript_reading.not_before'), id LIMIT 4""",
                 (time.time(),),
             ).fetchall()
+        for mid in paused[:4]:
+            self.archive_meeting(mid, pending="pause")
         for mid, archive_pending in due_rows:
             if archive_pending:
                 self._flush_pending_transcript_archive(mid)
             else:
                 self.publish_transcript_reading(mid)
-        return bool(due_rows)
+        return bool(due_rows or paused)
 
     def _recover_reading_stages(self, db, meeting):
         reading = meeting.get("transcript_reading") or {}

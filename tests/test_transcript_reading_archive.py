@@ -3,6 +3,7 @@
 import hashlib
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
@@ -121,6 +122,123 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         clock = self.meeting(mid).get('ended_at', 0) + seconds
         with patch('live.transcript_reading_archive.time.time', return_value=clock):
             return self.wb.publish_due_transcript_readings()
+
+    def test_live_stop_end_and_recovery_share_one_background_archive(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.recording(mid)
+        self.event(mid, 1)
+        with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('inline archive')):
+            self.seal(mid)
+            self.end(mid)
+            self.end(mid, expected=409)
+            self.assertEqual(self.meeting(mid)['state'], 'ended')
+            self.wb.recover()
+            self.assertEqual(self.meeting(mid)['state'], 'ended')
+            self.assertNotIn('end_grant', self.meeting(mid)['transcript_reading'])
+        with patch.object(self.wb, 'archive_meeting', wraps=self.wb.archive_meeting) as publish:
+            self.assertTrue(self.make_due(mid))
+            self.assertFalse(self.make_due(mid))
+            self.assertEqual(publish.call_count, 1)
+        self.assertEqual(self.meeting(mid)['base_files']['transcript']['state'], 'saved')
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'ready')
+
+    def test_desktop_runtime_returns_end_before_archive_and_preserves_next_meeting(self):
+        from live.workbench_runtime import WorkbenchRuntime
+
+        mid = self.new()
+        self.manual(mid)
+        entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+        original = self.wb.archive_meeting
+
+        def stalled(target, **kwargs):
+            self.assertNotEqual(threading.current_thread(), caller)
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('archive was never released')
+            result = original(target, **kwargs)
+            completed.set()
+            return result
+
+        caller = threading.current_thread()
+        runtime = WorkbenchRuntime.configured(self.wb).start()
+        self.addCleanup(runtime.close)
+        with patch.object(self.wb, 'archive_meeting', side_effect=stalled):
+            try:
+                self.end(mid)
+                self.assertEqual(self.meeting(mid)['state'], 'ended')
+                self.assertTrue(entered.wait(10))
+                self.assertFalse(completed.is_set())
+                next_mid = self.new()
+            finally:
+                release.set()
+            self.assertTrue(completed.wait(5))
+        self.assertEqual(self.meeting(next_mid)['state'], 'active')
+        self.assertEqual(self.meeting(mid)['base_files']['transcript']['state'], 'saved')
+
+    def test_live_pause_is_archived_without_ending_or_enrolling_reading(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.recording(mid)
+        self.event(mid, 1)
+        with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('inline archive')):
+            self.seal(mid)
+        with patch('live.transcript_reading_archive.time.time', return_value=self.meeting(mid)['created_at'] + 60):
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+            self.assertFalse(self.wb.publish_due_transcript_readings())
+        m = self.meeting(mid)
+        self.assertEqual(m['state'], 'active')
+        self.assertNotIn('transcript_reading', m)
+        self.assertEqual(m['base_files']['transcript']['state'], 'saved')
+
+    def test_pause_losing_to_end_does_not_flush_early_and_archive_failure_survives(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.recording(mid, tracked=False)
+        self.event(mid, 1)
+        self.event(mid, 8, 'audio.recording', state='saved', frames_received=32000, audio_end_ms=2000)
+        self.event(mid, 9, 'audio.status', state='stopped')
+        self.end(mid)
+        self.assertIsNone(self.wb.archive_meeting(mid, pending='pause'))
+        self.event(mid, 10, text='最后一条合成更正', segment_id='s1', revision=2)
+        with patch.object(self.wb, '_write_original_transcript', side_effect=OSError('busy')):
+            with self.assertRaises(OSError):
+                self.make_due(mid)
+            self.wb.recover()
+            self.assertEqual(self.meeting(mid)['state'], 'ended')
+            other = self.new()
+            self.assertEqual(self.meeting(other)['state'], 'active')
+        self.assertTrue(self.make_due(mid))
+        self.assertIn('最后一条合成更正', self.current(mid).read_text())
+        self.assertIsNone(self.wb.archive_meeting(mid, pending='reading'))
+
+    def test_later_permissions_cannot_authorize_earlier_end(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        with patch.object(self.wb, '_auto_summary_enabled', return_value=True), \
+             patch.object(self.wb, '_summary_allowed', return_value=True), \
+             patch.object(self.wb, '_queue_summary') as summary, \
+             patch.object(self.wb, '_maybe_queue_auto_claim_audit') as audit:
+            self.assertTrue(self.make_due(mid))
+            summary.assert_not_called()
+            audit.assert_not_called()
+
+    def test_original_end_grant_queues_once_and_is_rechecked(self):
+        self.wb.background_archives = True
+        for still_allowed in (True, False):
+            mid = self.new()
+            self.manual(mid)
+            with patch.object(self.wb, '_auto_summary_enabled', return_value=True), \
+                 patch.object(self.wb, '_summary_allowed', return_value=True) as allowed, \
+                 patch.object(self.wb, '_queue_summary', wraps=self.wb._queue_summary) as summary:
+                self.end(mid)
+                summary.assert_not_called()
+                allowed.return_value = still_allowed
+                self.assertTrue(self.make_due(mid))
+                self.assertFalse(self.make_due(mid))
+                self.assertEqual(summary.call_count, int(still_allowed))
 
     def begin_import(self, mid, *, write_source=True):
         audio = b'synthetic source file, not a real recording:' + mid.encode('ascii')

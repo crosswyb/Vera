@@ -49,7 +49,7 @@ from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import SpeechWorkbench, capture_released
-from live.transcript_reading_archive import (IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
+from live.transcript_reading_archive import (
     LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
     enroll_reading, invalidate_reading, public_reading)
 from live.store import (
@@ -266,6 +266,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.capabilities.setdefault("topics_enabled", False)
         self.capabilities.setdefault("topic_ask_enabled", False)
         self.on_work_available = None
+        # Embedded callers without a running publisher still need inline files.
+        self.background_archives = False
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
         self._ephemeral_levels = {}
@@ -3915,39 +3917,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 )
                 refresh_index = bool(staled) or value.type != "transcript.retracted"
             effects["meeting_dirty"] = True
-        reading_import = bool(
-            m.get("transcript_reading")
-            and m.get("input_kind") == "audio_file"
-            and m.get("audio_import", {}).get("state") == "completed"
-        )
-        defer_transcript_archive = bool(
-            is_transcript
-            and value.type != "transcript.interim"
-            and (m["state"] == "ended" or reading_import)
-            and m.get("transcript_reading")
-        )
-        if defer_transcript_archive:
-            m["transcript_archive_pending"] = True
-            is_active_import_refresh = bool(reading_import and m["state"] == "active")
-            m["transcript_archive_reading_refresh"] = is_active_import_refresh
-            if transcript := m.get("base_files", {}).get("transcript"):
-                transcript["state"] = "stale"
-            if m.get("audio_import", {}).get("transcript_path"):
-                m["audio_import"]["transcript_state"] = "stale"
-            if m["transcript_reading"].get("state") != "pending":
-                invalidate_reading(m)
-            if is_active_import_refresh:
-                m["transcript_reading"]["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
+        stopped = value.type == "audio.status" and value.state == "stopped"
+        revised = is_transcript and value.type != "transcript.interim"
+        if ((stopped and self.background_archives and m.get("input_kind", "live") == "live")
+                or (revised and self._reading_is_eligible(m))):
+            self._defer_transcript_archive(m)
             effects["meeting_dirty"] = True
+        elif stopped or (revised and m["state"] == "ended"):
+            effects["archive_meeting"] = True
         effects["refresh_index"] = bool(refresh_index or value.type == "audio.recording")
-        if not defer_transcript_archive:
-            if (is_transcript and value.type != "transcript.interim" and m["state"] == "ended") or (
-                    value.type == "audio.status" and value.state == "stopped"):
-                effects["archive_meeting"] = True
         if is_transcript:
             effects["notify_work"] = ()
-        elif value.type == "audio.status" and value.state == "stopped":
-            effects["notify_work"] = ("audio",)
+        elif stopped:
+            effects["notify_work"] = ("audio", "reading")
         elif value.type == "audio.recording" and m["state"] == "ended":
             effects["notify_work"] = ("audio", "reading") if m.get("transcript_reading") else ("audio",)
         return event, effects
@@ -4594,6 +4576,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="ended", ended_at=ended_at, capture={"status": "stopped"})
                 self.store.notify_after_commit(db, lambda: self._retire_ephemeral_interims_on_end(mid, ended_at))
                 enroll_reading(m, "live")
+                deferred = self.background_archives and m.get("input_kind", "live") == "live"
+                if deferred:
+                    self._defer_transcript_archive(m)
+                    # End freezes the maximum authority. Publication also checks
+                    # current permissions and the current recipient under lock.
+                    m["transcript_reading"]["end_grant"] = (
+                        _grant_version(m) if self._auto_summary_enabled(m) and self._summary_allowed(db, m) else None
+                    )
                 self._schedule_merged_audio_if_needed(m)
             else:
                 paused = action == "pause_research"
@@ -4629,10 +4619,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "meeting." + action, {})
             self._save(db, m)
         if action == "end":
-            result = self.archive_meeting(mid, trigger_claim_audit=True)
+            if not deferred:
+                m = self.archive_meeting(mid, trigger_claim_audit=True)
             self._notify_work("audio", "reading", "learning")
-            return self._redact_meeting_for_role(result, actor["role"])
-        if action in {"resume_research", "retry_coordinator"}:
+        elif action in {"resume_research", "retry_coordinator"}:
             self._notify_work()
         return self._redact_meeting_for_role(m, actor["role"])
 
@@ -5716,7 +5706,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if m.get("transcript_archive_pending"):
                         if m.get("transcript_archive_reading_refresh"):
                             reading_interrupted_mids.add(m["id"])
-                        else:
+                        elif not self._background_live_archive(m):
                             interrupted.append(m["id"])
                     elif reading.get("state") == "pending" and reading.get("needs_original_pass"):
                         reading_interrupted_mids.add(m["id"])

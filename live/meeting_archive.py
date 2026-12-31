@@ -1190,17 +1190,18 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
     def _deferred_import_archive(self, meeting):
         return meeting.get("input_kind") == "audio_file" and self._deferred_transcript_archive(meeting)
 
-    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False, deferred_only=False):
+    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False, pending=None):
         if reading_refresh:
             # A reading-only refresh stays local. An interrupted End may
             # instead still have a full import archive to complete.
             return self._refresh_original_for_reading(mid)
         with self.store.transaction() as db:
-            if deferred_only:
-                # A competing open or a deletion may have finished while the
-                # due worker was waiting for this transaction.
-                m = self._read_reading_meeting(db, mid)
-                if not m or not self._deferred_transcript_archive(m):
+            if pending:
+                # Recheck after acquiring the writer. A pause may now be an
+                # End, or a concurrent publisher or deletion may have won.
+                row = db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND id=?", (mid,)).fetchone()
+                eligible = {"pause": self._paused_archive_due, "reading": self._deferred_transcript_archive}[pending]
+                if not row or not eligible(m := json.loads(row[0])):
                     return None
             else:
                 m = self.store._get(db, "wb_meeting", mid)
@@ -1222,6 +1223,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             transcript = m.get("base_files", {}).get("transcript", {})
             summary_file = m.get("base_files", {}).get("summary", {})
             reading = m.get("transcript_reading")
+            end_authorized = True
+            if reading and "end_grant" in reading:
+                end_authorized = reading.pop("end_grant") == _grant_version(m)
+                trigger_claim_audit = end_authorized
             reading_source = reading_source_signature(transcript_segments) if reading else None
             normal_archive_write = (refresh or old.get("latest_fingerprint", old.get("fingerprint")) != fingerprint
                                     or not self._saved_file_exists(m, transcript))
@@ -1256,6 +1261,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             else:
                 can_start = (
                     m["state"] == "ended"
+                    and end_authorized
                     and segments
                     and self._auto_summary_enabled(m)
                     and self._summary_allowed(db, m)
@@ -1842,7 +1848,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if not pending_tail:
                 saved = self._refresh_original_in(db, meeting)
         if pending_tail:
-            return self.archive_meeting(mid, deferred_only=True)
+            return self.archive_meeting(mid, pending="reading")
         if saved is not None:
             self._publish_original_reading_refresh(mid, original_saved=saved)
         return meeting
@@ -1985,7 +1991,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 # End or recovery may already have saved the original.
                 self._save(db, meeting)
         if deferred and not reading_refresh:
-            self.archive_meeting(mid, deferred_only=True)  # The live HTML tail fence stays in force.
+            self.archive_meeting(mid, pending="reading")  # The live HTML tail fence stays in force.
         elif deferred:
             self._publish_original_reading_refresh(mid, original_saved=saved)
             return saved
