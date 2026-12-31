@@ -66,7 +66,8 @@ _V31_ENV_CANONICAL_FAMILIES: dict[str, frozenset[str]] = {
         "testing", "test", "qa", "测试", "测试环境", "测试机房", "测试集群", "qa环境",
     }),
     "staging": frozenset({
-        "staging", "stage", "preprod", "uat", "预发", "预发环境", "灰度", "灰度环境", "uat环境", "准生产", "准生产环境",
+        "staging", "stage", "preprod", "pre_prod", "pre-prod", "pre prod",
+        "uat", "预发", "预发环境", "灰度", "灰度环境", "uat环境", "准生产", "准生产环境",
     }),
     "development": frozenset({
         "development", "dev", "开发", "开发环境", "联调环境",
@@ -84,26 +85,28 @@ _V31_ENV_CANONICAL_FAMILIES: dict[str, frozenset[str]] = {
         "temporary", "临时环境",
     }),
     "dr_site": frozenset({
-        "dr", "dr_site", "disaster_recovery", "灾备", "灾备环境", "灾备站", "灾备中心", "灾备机房",
+        "dr", "dr_site", "dr-site", "dr site",
+        "disaster_recovery", "disaster-recovery", "disaster recovery",
+        "灾备", "灾备环境", "灾备站", "灾备中心", "灾备机房",
         "容灾", "容灾环境", "容灾站", "备站", "异地灾备",
     }),
     "cloud": frozenset({
         "cloud", "云端", "云端环境", "云上", "云上环境",
     }),
     "public_cloud": frozenset({
-        "public_cloud", "public cloud", "公有云", "公有云环境",
+        "public_cloud", "public-cloud", "public cloud", "公有云", "公有云环境",
     }),
     "private_cloud": frozenset({
-        "private_cloud", "private cloud", "私有云", "私有云环境",
+        "private_cloud", "private-cloud", "private cloud", "私有云", "私有云环境",
     }),
     "dedicated_cloud": frozenset({
-        "dedicated_cloud", "专有云", "专有云环境",
+        "dedicated_cloud", "dedicated-cloud", "dedicated cloud", "专有云", "专有云环境",
     }),
     "gov_cloud": frozenset({
-        "gov_cloud", "政务云", "政务云环境",
+        "gov_cloud", "gov-cloud", "gov cloud", "政务云", "政务云环境",
     }),
     "hybrid_cloud": frozenset({
-        "hybrid_cloud", "混合云", "混合云环境",
+        "hybrid_cloud", "hybrid-cloud", "hybrid cloud", "混合云", "混合云环境",
     }),
     "simulation": frozenset({
         "simulation", "sim", "仿真", "仿真环境", "模拟", "模拟环境", "演练环境",
@@ -112,7 +115,7 @@ _V31_ENV_CANONICAL_FAMILIES: dict[str, frozenset[str]] = {
         "pilot", "trial", "试点", "试点范围", "试点环境", "试运行", "试运行环境",
     }),
     "core_network": frozenset({
-        "core_network", "backbone", "核心网", "核心网环境", "骨干网",
+        "core_network", "core-network", "core network", "backbone", "核心网", "核心网环境", "骨干网",
     }),
     "sandbox": frozenset({
         "sandbox", "沙箱", "沙箱环境", "隔离沙箱",
@@ -123,11 +126,11 @@ _V31_ALL_ENV_TOKENS: frozenset[str] = frozenset().union(*_V31_ENV_CANONICAL_FAMI
 _V31_ENV_CJK_WORDS: frozenset[str] = frozenset(
     t for t in _V31_ALL_ENV_TOKENS if not t.isascii() and re.fullmatch(r"[\u4e00-\u9fff]+", t)
 )
+# Register ONLY complete ASCII environment tokens/phrases (NEVER split on `_`/`-`/space into bare `private`/`public`/`core`!)
 _V31_ENV_ASCII_WORDS: frozenset[str] = frozenset(
-    part
-    for t in _V31_ALL_ENV_TOKENS if t.isascii()
-    for part in (folded(t).strip(), *re.findall(r"[a-z0-9_]+", folded(t)))
-    if len(part) >= 2
+    folded(t).strip()
+    for t in _V31_ALL_ENV_TOKENS
+    if t.isascii() and len(folded(t).strip()) >= 2
 )
 
 _V31_BASE_NON_ENV_GENERIC_WORDS: frozenset[str] = frozenset({
@@ -160,7 +163,7 @@ _V31_BASE_NON_ENV_ASCII_WORDS: frozenset[str] = frozenset({
     "san", "vip", "vpc", "vpn", "idc", "cdn", "sla", "slo", "qps", "tps", "rps", "p50",
     "p90", "p95", "p99", "mbps", "gbps", "kbps", "mib", "gib", "kib", "vera", "zsjh",
     "spec", "specs", "config", "configs", "cfg", "plan", "plans", "checklist", "list",
-    "draft", "final", "general", "default", "core", "site", "batch",
+    "draft", "final", "general", "default", "batch",
     "phase", "group", "readme", "notes", "note", "summary", "minutes", "server", "servers",
     "gateway", "cluster", "network", "bandwidth", "timeout",
     "os", "ip", "id", "io", "ui", "ux", "ci", "cd", "ha", "vm", "kb", "mb", "gb", "tb",
@@ -205,16 +208,31 @@ _V31_GENERAL_SCOPE_TOKENS: frozenset[str] = frozenset({
     "", "general", "all", "all_groups", "all_orders", "通用", "全量", "全局", "默认", "全部", "所有",
 })
 
+_V31_ASCII_ENV_PHRASE_STRIP_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    + "|".join(re.escape(tf) for tf, _ in _V31_SORTED_ASCII_ENV_ENTRIES)
+    + r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
 _V31_SHORT_XIA_SAFE_FOLLOW_PATTERN: str = "|".join(
-    re.escape(w)
-    for w in sorted(
-        (
-            {w for w in _V31_GENERIC_NON_ENTITY_WORDS if len(w) >= 2}
-            | {"过去", "历次", "为什么", "怎么", "多少", "几台", "几套", "几个", "哪些", "什么"}
+    [
+        *(
+            re.escape(w)
+            for w in sorted(
+                (
+                    {w for w in _V31_GENERIC_NON_ENTITY_WORDS if len(w) >= 2}
+                    | {"过去", "历次", "为什么", "怎么", "多少", "几台", "几套", "几个", "哪些", "什么"}
+                ),
+                key=len,
+                reverse=True,
+            )
         ),
-        key=len,
-        reverse=True,
-    )
+        *(
+            rf"(?:{re.escape(tf)})(?![A-Za-z0-9_-])"
+            for tf, _ in _V31_SORTED_ASCII_ENV_ENTRIES
+        ),
+    ]
 )
 
 
@@ -3565,8 +3583,14 @@ class MeetingAsk:
                     out = set()
                     if not raw_str:
                         return out
-                    # Match 2..24 char ASCII proper/code names (e.g. "AB", "X1", "Starbridge") even adjacent to CJK!
-                    for m_a in re.findall(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9_-]{1,23}(?![A-Za-z0-9])", str(raw_str)):
+                    # Strip matched complete ASCII environment phrases FIRST (e.g. `private-cloud`, `public cloud`, `dr-site`)
+                    # so environment phrases are NEVER split into `private`/`public` while standalone `Private 项目` is preserved!
+                    cleaned_ascii_src = _V31_ASCII_ENV_PHRASE_STRIP_RE.sub(" ", str(raw_str))
+                    # Match 2..24 char ASCII proper/code names (e.g. "AB", "X1", "Starbridge", "Private") even adjacent to CJK!
+                    for m_a in re.findall(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9_-]{1,23}(?![A-Za-z0-9])", cleaned_ascii_src):
+                        f_whole = folded(m_a).strip()
+                        if f_whole in _GENERIC_ASCII_NON_ENTITY_WORDS:
+                            continue
                         for part in re.split(r"[_-]+", m_a):
                             fa = folded(part).strip()
                             if (
@@ -4384,15 +4408,95 @@ class MeetingAsk:
                                 ):
                                     continue
                         for ch in bundle["chunks"]:
-                            _, _, _, ch_pos_body = _analyze_doc_entities(doc_meta_stub, ch["_full_text"])
+                            # Analyze each chunk's OWN body entities without inheriting sibling chunks' other-project entities (R5-1)!
+                            ch_body_ents, _, ch_excl_ents, ch_pos_body = _analyze_doc_entities(
+                                {"doc_id": ch["doc_id"], "meeting_id": ch["meeting_id"], "file_name": ""},
+                                ch["_full_text"],
+                            )
+                            if doc_title_ents:
+                                ch_owner_ents = set(doc_title_ents)
+                            else:
+                                ch_owner_ents = {
+                                    e for e in ch_body_ents
+                                    if not (doc_excl_ents and _entity_sets_compatible({e}, doc_excl_ents))
+                                }
+                            has_foreign_chunk_ent = False
+                            if query_entities_ms:
+                                if ch_excl_ents and _entity_sets_compatible(query_entities_ms, ch_excl_ents):
+                                    continue
+                                # If this chunk explicitly belongs ONLY to other project(s) (e.g. chunk 1 is `{"星桥"}` while query asks `{"青杉"}`),
+                                # forbid selecting this chunk even in a multi-project generic document!
+                                if ch_owner_ents and not all(
+                                    any(_entity_token_matches(qe, ce) for ce in ch_owner_ents) for qe in query_entities_ms
+                                ):
+                                    continue
+                                has_foreign_chunk_ent = any(
+                                    not any(_entity_token_matches(ce, qe) for qe in query_entities_ms)
+                                    for ce in ch_owner_ents
+                                )
+                            ch_direct_hit = bool(
+                                query_entities_ms
+                                and ch_owner_ents
+                                and all(any(_entity_token_matches(qe, ce) for ce in ch_owner_ents) for qe in query_entities_ms)
+                            )
+                            # If a single chunk spans multiple projects (e.g. ~900-char chunk packer boundary spillover or short combined table),
+                            # focus `quote` onto the queried entity's own lines/clauses so foreign project lines never bleed into `quote`!
+                            eff_quote = ch["quote"]
+                            if query_entities_ms and has_foreign_chunk_ent:
+                                focused_segs = []
+                                started = False
+                                for seg_line in re.split(r"(?<=[。\n；;])", ch["_full_text"]):
+                                    sl = seg_line.strip()
+                                    if not sl:
+                                        continue
+                                    sl_ents, _, sl_excl, _ = _analyze_doc_entities({"file_name": ""}, sl)
+                                    if sl_excl and _entity_sets_compatible(query_entities_ms, sl_excl):
+                                        continue
+                                    sl_matches_q = bool(sl_ents and _entity_sets_compatible(query_entities_ms, sl_ents)) or any(
+                                        qe in folded(sl) for qe in query_entities_ms
+                                    )
+                                    sl_has_foreign = any(
+                                        not any(_entity_token_matches(se, qe) for qe in query_entities_ms)
+                                        for se in sl_ents
+                                    )
+                                    if sl_matches_q and not sl_has_foreign:
+                                        started = True
+                                        focused_segs.append(sl)
+                                    elif started and not sl_ents:
+                                        focused_segs.append(sl)
+                                    elif started and sl_has_foreign:
+                                        break
+                                if focused_segs:
+                                    eff_quote = "".join(focused_segs)[:320]
+
+                            # Pass narrowed entity set for slot matching (NEVER a multi-project union!)
+                            if query_entities_ms and ch_direct_hit:
+                                slot_doc_ents = {
+                                    ce for ce in ch_owner_ents
+                                    if any(_entity_token_matches(ce, qe) for qe in query_entities_ms)
+                                }
+                            elif ch_owner_ents and len(ch_owner_ents) == 1:
+                                slot_doc_ents = set(ch_owner_ents)
+                            elif not ch_owner_ents and len(doc_owner_ents) == 1:
+                                slot_doc_ents = set(doc_owner_ents)
+                            else:
+                                slot_doc_ents = set(ch_owner_ents)
+
                             clean_chunk = {
                                 "doc_id": ch["doc_id"],
                                 "meeting_id": ch["meeting_id"],
                                 "file_name": ch["file_name"],
                                 "chunk_id": ch["chunk_id"],
-                                "quote": ch["quote"],
+                                "quote": eff_quote,
                             }
-                            eligible_chunks.append((clean_chunk, doc_owner_ents, doc_excl_ents, ch_pos_body or doc_pos_body[:320]))
+                            eligible_chunks.append((
+                                clean_chunk,
+                                slot_doc_ents,
+                                doc_excl_ents | ch_excl_ents,
+                                ch_pos_body or doc_pos_body[:320],
+                                ch_direct_hit,
+                                not has_foreign_chunk_ent,
+                            ))
 
                     if not eligible_chunks:
                         ent_label = "、".join(sorted(query_entities_ms))
@@ -4411,14 +4515,23 @@ class MeetingAsk:
                         )
 
                     def _doc_rank(idx_pair):
-                        idx, (dm, dm_ents, _, ch_pos_body) = idx_pair
+                        idx, (dm, dm_ents, _, ch_pos_body, ch_direct_hit, ch_pure_owner) = idx_pair
                         dm_fold = folded(f"{dm.get('file_name', '')} {ch_pos_body}")
+                        quote_fold = folded(dm.get("quote", ""))
+                        direct_score = 40 if ch_direct_hit else 0
+                        pure_score = 35 if (ch_direct_hit and ch_pure_owner) else 0
+                        quote_hit_score = 25 if (query_entities_ms and all(qe in quote_fold for qe in query_entities_ms)) else 0
                         ent_score = 20 if (query_entities_ms and dm_ents and _entity_sets_compatible(query_entities_ms, dm_ents)) else 0
-                        q_grams = {g for g in re.findall(r"[\u4e00-\u9fff]{2,6}", q_fold_ms)} - {"配置", "清单", "合同", "文档", "会议", "一样", "一致", "不同"}
+                        q_grams = {
+                            run[i:i + size]
+                            for run in re.findall(r"[\u4e00-\u9fff]{2,12}", q_fold_ms)
+                            for size in (2, 3)
+                            for i in range(0, max(0, len(run) - size + 1))
+                        } - {"配置", "清单", "配置清", "置清单", "合同", "文档", "会议", "一样", "一致", "不同", "和会", "会议定", "议定的", "的一样", "一样吗"}
                         gram_score = sum(1 for g in q_grams if g in dm_fold)
-                        return (-ent_score, -gram_score, idx)
+                        return (-direct_score, -pure_score, -quote_hit_score, -ent_score, -gram_score, idx)
 
-                    chosen_doc, chosen_doc_ents, chosen_doc_excl, chosen_pos_body = sorted(
+                    chosen_doc, chosen_doc_ents, chosen_doc_excl, chosen_pos_body, _, _ = sorted(
                         enumerate(eligible_chunks), key=_doc_rank
                     )[0][1]
                     doc_mid = chosen_doc.get("meeting_id") or scope_mid

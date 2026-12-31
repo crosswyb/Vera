@@ -3436,6 +3436,205 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
             for fb_v in forbidden_vals:
                 self.assertNotIn(fb_v, r_exact_sp["answer"], exact_q)
 
+    def test_codex_astra_round5_mixed_project_chunk_ownership_and_ascii_env_phrase_ssot_invariants(self):
+        """Codex 6.3 Astra High Round 5 (#146) final 2 regressions:
+        1) [Blocker R5-1] Multi-project generic `《配置清单.pdf.md》` with Chunk 1 = `星桥 6 台` and Chunk 2 = `青杉 99 台`
+           (both projects having active meeting decisions) MUST check chunk-level own ownership `chunk_owner_ents`:
+           - Order A (Chunk 1 `星桥 6 台` + Chunk 2 `青杉 99 台`): asking `青杉配置清单 PDF 和会议定的一样吗？` MUST cite Chunk 2 (`青杉 99 台`) vs `青杉` meeting decision (NEVER Chunk 1 `星桥 6 台`)!
+           - Order B (swapped: Chunk 1 `青杉 99 台` + Chunk 2 `星桥 6 台`): asking `星桥配置清单 PDF 和会议定的一样吗？` MUST cite Chunk 2 (`星桥 6 台`) vs `星桥` meeting decision (NEVER Chunk 1 `青杉 99 台`)!
+        2) [Major R5-2] Complete ASCII environment phrase SSOT (`_` / `-` / space) without splitting bare words (`private`/`public`/`dedicated`/`gov`/`hybrid`/`core`/`dr_site` -> `site`) into `_V31_GENERIC_ASCII_NON_ENTITY_WORDS`:
+           - ASCII SSOT invariant: EVERY env-derived token in `_V31_ENV_ASCII_WORDS` (`_V31_GENERIC_ASCII_NON_ENTITY_WORDS - _V31_BASE_NON_ENV_ASCII_WORDS`) MUST activate `_detect_v31_scope_aliases`, and bare words `private`/`public`/`dedicated`/`gov`/`hybrid`/`core`/`site` MUST NOT be in `_V31_GENERIC_ASCII_NON_ENTITY_WORDS`!
+           - With sole `青杉` `production` 99 台: `private-cloud` / `public-cloud` / `private cloud` / `public cloud` / `Private 项目` / `Public 项目` ALL produce 0 false recall of `青杉` `production` 99 台!
+        """
+        import io
+        from live import meeting_ask as ma_mod
+
+        # ------------------------------------------------------------------
+        # 0) R5-2 ASCII SSOT Invariant Assertion
+        # ------------------------------------------------------------------
+        for forbidden_bare in ("private", "public", "dedicated", "gov", "hybrid", "core", "site"):
+            self.assertNotIn(
+                forbidden_bare,
+                ma_mod._V31_GENERIC_ASCII_NON_ENTITY_WORDS,
+                f"bare word {forbidden_bare!r} must NOT be split into _V31_GENERIC_ASCII_NON_ENTITY_WORDS",
+            )
+        env_derived_ascii = ma_mod._V31_GENERIC_ASCII_NON_ENTITY_WORDS - ma_mod._V31_BASE_NON_ENV_ASCII_WORDS
+        self.assertEqual(env_derived_ascii, ma_mod._V31_ENV_ASCII_WORDS)
+        for asc_tok in ma_mod._V31_ENV_ASCII_WORDS:
+            aliases = ma_mod._detect_v31_scope_aliases(f"{asc_tok} 之前定过几台？")
+            self.assertTrue(aliases, f"env-derived ASCII token {asc_tok!r} must activate _detect_v31_scope_aliases")
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # Seed sole project `青杉` (`production` = 99 台) first to test R5-2 single-project fallback isolation!
+        m_qs = self._create_ended_meeting(
+            "青杉生产定案评审",
+            [("s1", "青杉生产环境服务器最终定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs,
+            [{
+                "id": "f-r5-qs-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "r5-qs-srv",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # ------------------------------------------------------------------
+        # 1) R5-2: `private-cloud` / `public-cloud` / `private cloud` / `public cloud` / `Private 项目` / `Public 项目`
+        #    MUST ALL produce 0 false recall of `青杉` `production` 99 台!
+        # ------------------------------------------------------------------
+        for r52_q in (
+            "private-cloud之前定过几台？",
+            "public-cloud之前定过几台？",
+            "private cloud之前定过几台？",
+            "public cloud之前定过几台？",
+            "青杉 private-cloud 之前定过几台？",
+            "青杉 public-cloud 之前定过几台？",
+            "Private 项目之前定过几台？",
+            "Public 项目之前定过几台？",
+            "Core 项目之前定过几台？",
+        ):
+            r_r52 = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": r52_q},
+            ).json
+            self.assertEqual(r_r52["ask_kind"], "evolution", r52_q)
+            self.assertEqual(r_r52["timeline"], [], r52_q)
+            self.assertEqual(r_r52["resolved_issues"], [], r52_q)
+            self.assertNotIn("99", r_r52["answer"], r52_q)
+            self.assertNotIn("99 台", json.dumps(r_r52, ensure_ascii=False), r52_q)
+
+        # ------------------------------------------------------------------
+        # 2) R5-1: Bidirectional multi-project generic `《配置清单.pdf.md》` chunk ownership verification!
+        #    Seed `星桥` (`production` = 6 台) alongside `青杉` (`production` = 99 台).
+        # ------------------------------------------------------------------
+        m_star = self._create_ended_meeting(
+            "星桥生产定案评审",
+            [("s1", "星桥生产环境服务器最终定为 6 台。")],
+            occurred_at="2026-11-21T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star,
+            [{
+                "id": "f-r5-star-6",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "r5-star-srv",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "6 台",
+                "numeric_value": 6,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-21T10:30:00+08:00",
+        )
+
+        # Test BOTH boundary-packed chunks (~810 chars each) AND strictly disjoint chunks (>950 chars each)!
+        for suffix_lbl, mult in (("packed", 18), ("disjoint", 23)):
+            star_chunk_text = "第一章：星桥项目生产环境应用服务器配置为 6 台，采用双路机架式主机与双万兆冗余网卡模块。" * mult
+            qs_chunk_text = "第二章：青杉项目生产环境应用服务器配置为 99 台，采用高密度计算节点与双电源热插拔模块。" * mult
+
+            # Order A: Chunk 1 = `星桥 6 台`, Chunk 2 = `青杉 99 台` -> asking `青杉配置清单 PDF 和会议定的一样吗？` MUST pick `青杉 99 台`!
+            m_mix_order_a = self._create_ended_meeting(
+                f"多项目合册清单核对A_{suffix_lbl}",
+                [("s1", "核对星桥在前、青杉在后的合册配置清单。")],
+                occurred_at="2026-11-22T10:00:00+08:00",
+            )
+            r_att_mix_a = self.client.post(
+                f"/live/v2/meetings/{m_mix_order_a}/references",
+                headers=self.owner_h,
+                data={"file": (io.BytesIO(f"{star_chunk_text}\n\n{qs_chunk_text}".encode("utf-8")), "配置清单.pdf.md")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r_att_mix_a.status_code, 201)
+            self.assertGreaterEqual(r_att_mix_a.json["chunk_count"], 2)
+
+            sid_mix_a = self.client.post(
+                f"/live/v2/meetings/{m_mix_order_a}/ask/session",
+                headers=self.owner_h,
+                json={},
+            ).json["session_id"]
+            r_mix_a_qs = self.client.post(
+                f"/live/v2/meetings/{m_mix_order_a}/ask",
+                headers=self.owner_h,
+                json={"session_id": sid_mix_a, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_mix_a_qs["ask_kind"], "multisource_comparison", suffix_lbl)
+            self.assertIsNotNone(r_mix_a_qs["document_evidence"], suffix_lbl)
+            self.assertIn("青杉", r_mix_a_qs["document_evidence"]["quote"], suffix_lbl)
+            self.assertIn("99 台", r_mix_a_qs["document_evidence"]["quote"], suffix_lbl)
+            self.assertNotIn("星桥", r_mix_a_qs["document_evidence"]["quote"], suffix_lbl)
+            self.assertNotIn("6 台", r_mix_a_qs["document_evidence"]["quote"], suffix_lbl)
+            self.assertEqual(r_mix_a_qs["meeting_evidence"]["fact_id"], "f-r5-qs-99", suffix_lbl)
+
+            # Order B (swapped): Chunk 1 = `青杉 99 台`, Chunk 2 = `星桥 6 台` -> asking `星桥配置清单 PDF 和会议定的一样吗？` MUST pick `星桥 6 台`!
+            m_mix_order_b = self._create_ended_meeting(
+                f"多项目合册清单核对B_{suffix_lbl}",
+                [("s1", "核对青杉在前、星桥在后的合册配置清单。")],
+                occurred_at="2026-11-23T10:00:00+08:00",
+            )
+            r_att_mix_b = self.client.post(
+                f"/live/v2/meetings/{m_mix_order_b}/references",
+                headers=self.owner_h,
+                data={"file": (io.BytesIO(f"{qs_chunk_text}\n\n{star_chunk_text}".encode("utf-8")), "配置清单.pdf.md")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r_att_mix_b.status_code, 201)
+            self.assertGreaterEqual(r_att_mix_b.json["chunk_count"], 2)
+
+            sid_mix_b = self.client.post(
+                f"/live/v2/meetings/{m_mix_order_b}/ask/session",
+                headers=self.owner_h,
+                json={},
+            ).json["session_id"]
+            for url_b, s_b in ((f"/live/v2/meetings/{m_mix_order_b}/ask", sid_mix_b), ("/live/v2/ask", sid)):
+                r_mix_b_star = self.client.post(
+                    url_b,
+                    headers=self.owner_h,
+                    json={"session_id": s_b, "question": "星桥配置清单 PDF 和会议定的一样吗？"},
+                ).json
+                self.assertEqual(r_mix_b_star["ask_kind"], "multisource_comparison", f"{suffix_lbl}:{url_b}")
+                self.assertIsNotNone(r_mix_b_star["document_evidence"], f"{suffix_lbl}:{url_b}")
+                self.assertIn("星桥", r_mix_b_star["document_evidence"]["quote"], f"{suffix_lbl}:{url_b}")
+                self.assertIn("6 台", r_mix_b_star["document_evidence"]["quote"], f"{suffix_lbl}:{url_b}")
+                self.assertNotIn("青杉", r_mix_b_star["document_evidence"]["quote"], f"{suffix_lbl}:{url_b}")
+                self.assertNotIn("99 台", r_mix_b_star["document_evidence"]["quote"], f"{suffix_lbl}:{url_b}")
+                self.assertEqual(r_mix_b_star["meeting_evidence"]["fact_id"], "f-r5-star-6", f"{suffix_lbl}:{url_b}")
+
 
 if __name__ == "__main__":
     unittest.main()
