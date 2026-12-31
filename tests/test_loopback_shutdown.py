@@ -1,14 +1,47 @@
 """The native host can quit during a save, including on a reused connection."""
 
 import json
+import os
 import socket
+import sys
+import tempfile
 import threading
 import unittest
 from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
 
 from flask import Flask, request
+from filelock import FileLock, Timeout
 
+from live import workbench_cli
 from live.workbench_cli import make_loopback_server
+
+
+class DesktopWorkspaceTests(unittest.TestCase):
+    def test_parent_loss_during_startup_does_not_open_workspace(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / "credentials.json").write_text("{}")
+            args = ["workbench", "serve", "--desktop", "--state-dir", root,
+                    "--output-root", str(directory / "output"), "--env-file", str(directory / "unused")]
+            lock = FileLock(str(directory / "workbench.sqlite3.workbench-runtime.lock"), timeout=0)
+            with (patch.dict(os.environ, clear=True, HOME=root), patch.object(sys, "argv", args),
+                  patch.object(workbench_cli, "_raise_nofile_limit"),
+                  patch.object(workbench_cli, "_run_workspace") as run):
+                for parents in ([1], [123, 1]):
+                    with patch.object(os, "getppid", side_effect=parents):
+                        workbench_cli._main()
+                    run.assert_not_called()
+                def observe_lock(*_):
+                    with self.assertRaises(Timeout):
+                        lock.acquire()
+                run.side_effect = observe_lock
+                with patch.object(os, "getppid", return_value=123):
+                    workbench_cli._main()
+                run.assert_called_once()
+                with lock:
+                    self.assertTrue(lock.is_locked)
 
 
 class LoopbackShutdownTests(unittest.TestCase):
@@ -52,6 +85,16 @@ class LoopbackShutdownTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
+
+    def test_only_desktop_server_stops_on_parent_loss(self):
+        parent = os.getppid()
+        with patch("live.workbench_cli.os.getppid", return_value=parent + 1):
+            self.client.request("OPTIONS", "/save")
+            self.client.getresponse().read()
+            self.assertTrue(self.thread.is_alive())
+            self.server.desktop_parent_pid = parent
+            self.thread.join(2)
+        self.assertFalse(self.thread.is_alive(), "orphaned desktop backend kept serving")
 
     def test_shutdown_interrupts_unfinished_upload_without_applying_partial_json(self):
         self.client.request("OPTIONS", "/save")

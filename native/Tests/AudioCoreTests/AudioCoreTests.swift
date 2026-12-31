@@ -299,15 +299,24 @@ final class TimelineAlignmentTests: XCTestCase {
         system.push(original)
         try await Task.sleep(for: .milliseconds(40))
         let oldNotification = mic.onRateChange
+        let oldAudio = mic.onAudio
         oldNotification?()
-        try await Task.sleep(for: .milliseconds(450))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while replacement.starts == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(replacement.starts, 1)
         XCTAssertEqual(system.stops, 0)
         system.push(original)
-        replacement.push(try chunk(16000))
+        let resumed = try chunk(16000)
+        resumed.floatChannelData![0].update(repeating: -0.25, count: 1024)
+        replacement.push(resumed)
+        oldAudio?(original)
         oldNotification?()
         mic.onFailure?("late failure")
-        try await Task.sleep(for: .milliseconds(80))
+        while states.last != "running", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(states, ["reconnecting", "running"])
         XCTAssertEqual(core.state, "running")
         XCTAssertEqual(replacement.stops, 0)
@@ -318,9 +327,20 @@ final class TimelineAlignmentTests: XCTestCase {
         XCTAssertEqual(input.state, "partial")
         XCTAssertEqual(input.sampleRate, 48000)
         XCTAssertGreaterThan(input.nonSilentFrames ?? input.framesReceived ?? 0, 1024)
-        // Two short packets separated by a real route gap. The raw CAF must
-        // not grow by the duration of the reconnect delay.
-        XCTAssertLessThan(input.framesReceived ?? 0, 12_000)
+        // Measure the two packets, excluding legitimate alignment silence at
+        // either end. A padded reconnect gap or a stale packet must fail.
+        let url = try CaptureRecording.fileURL(directory: directory, epoch: "switch", source: .microphone)
+        let recording = try AVAudioFile(forReading: url)
+        XCTAssertEqual(UInt64(recording.length), input.framesReceived)
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: recording.processingFormat,
+                                                frameCapacity: AVAudioFrameCount(recording.length)))
+        try readMonoTestRecording(recording, into: pcm)
+        let samples = UnsafeBufferPointer(start: pcm.floatChannelData![0], count: Int(pcm.frameLength))
+        let first = try XCTUnwrap(samples.firstIndex { $0 > 0.1 })
+        let last = try XCTUnwrap(samples.lastIndex { $0 < -0.1 })
+        XCTAssertEqual(samples.filter { $0 > 0.1 }.count, 1024)
+        XCTAssertGreaterThan(last - first, 3000)
+        XCTAssertLessThanOrEqual(last - first + 1, 1024 + 3 * 1024 + 64)
         XCTAssertEqual(events.filter { $0.type == "audio.gap" }.map(\.source), [.microphone])
         XCTAssertEqual(replacement.stops, 1)
     }

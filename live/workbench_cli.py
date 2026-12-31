@@ -1,7 +1,6 @@
 """One local entry point; synthetic demos work without cloud configuration."""
 
 import argparse
-import atexit
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 import json
@@ -407,6 +406,21 @@ class LoopbackWSGIServer(ThreadedWSGIServer):
 
     max_workers = 32
     shutdown_reply_timeout = 0.25
+    desktop_parent_pid: int | None = None
+
+    def verify_request(self, request, client_address):
+        if self.desktop_parent_pid is not None and os.getppid() != self.desktop_parent_pid:
+            return False
+        return super().verify_request(request, client_address)
+
+    def service_actions(self):
+        super().service_actions()
+        # The onedir backend is a direct child. A dead host reparents us
+        # even if its numeric PID is reused. Never signal a process by PID.
+        if self.desktop_parent_pid is not None and os.getppid() != self.desktop_parent_pid:
+            # Same unwinding path as SIGTERM. shutdown() here would deadlock
+            # waiting for the very serve_forever loop executing this hook.
+            raise KeyboardInterrupt
 
     def __init__(self, host, port, app, handler=None, *, request_timeout=None, keep_alive_timeout=None, **kwargs):
         self._closing = False
@@ -917,18 +931,35 @@ def _main():
     if args.command == "compact":
         print(json.dumps(compact_database(database, dry_run=args.dry_run), ensure_ascii=False))
         return
+    local_cleanup = _existing_speaker_cleanup_config(args, database) if args.existing_speaker_cleanup else {}
+    parent_pid = os.getppid() if args.command == "serve" and args.desktop else None
+    desktop_lock = None
+    if parent_pid is not None:
+        if parent_pid <= 1:
+            return
+        # Wait for the previous desktop service to drain before create_app
+        # can touch this workspace. Maintenance stays strictly fail-fast.
+        desktop_lock = FileLock(str(database) + ".workbench-runtime.lock")
+        try:
+            desktop_lock.acquire(timeout=0 if local_cleanup else 5)
+        except Timeout as exc:
+            if local_cleanup:
+                raise StateDirectoryError("请先退出占用同一隔离工作区的应用，再进入只清理模式。") from exc
+            raise
+    try:
+        if parent_pid is None or os.getppid() == parent_pid:
+            _run_workspace(args, selected_state_dir, local_cleanup, desktop_lock, parent_pid)
+    finally:
+        if desktop_lock is not None:
+            desktop_lock.release(force=True)
+
+
+def _run_workspace(args, selected_state_dir, local_cleanup, desktop_lock, parent_pid):
     from live_api import create_app
+    database = args.state_dir / "workbench.sqlite3"
+    credentials_path = args.state_dir / "credentials.json"
     speech_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
     speaker_local_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
-    local_cleanup = _existing_speaker_cleanup_config(args, database) if args.existing_speaker_cleanup else {}
-    cleanup_lock = None
-    if local_cleanup:
-        cleanup_lock = FileLock(str(database) + ".workbench-runtime.lock")
-        try:
-            cleanup_lock.acquire(timeout=0)
-        except Timeout as exc:
-            raise StateDirectoryError("请先退出占用同一隔离工作区的应用，再进入只清理模式。") from exc
-        atexit.register(cleanup_lock.release)
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,
                               "WORKBENCH_SETTINGS_PATH": args.state_dir / "providers.json",
                               "WORKBENCH_SPEECH_TOKEN": speech_token,
@@ -950,6 +981,8 @@ def _main():
         print(json.dumps(result, ensure_ascii=False))
         return
     from live.workbench_runtime import WorkbenchRuntime
+    if parent_pid is not None and os.getppid() != parent_pid:
+        return
     startup_index_maintenance = attachment_index_maintenance_enabled(
         selected_state_dir, desktop=args.desktop, synthetic_network=args.synthetic_network,
     )
@@ -957,50 +990,62 @@ def _main():
     if local_cleanup:
         wb.speaker_cleanup.recover()
     else:
-        runtime = WorkbenchRuntime.configured(wb).start(maintain_attachment_index=startup_index_maintenance)
-    server = make_loopback_server(args.port, app)
-    feishu_worker = app.extensions["feishu_worker"]
-    if runtime is not None:
-        feishu_worker.start()
-    if args.desktop:
-        credentials = json.loads(credentials_path.read_text())
-        # The OS may reuse the port after exit. Only boot-local aliases go to
-        # WebKit and the native client, and the store still checks revocation.
-        aliases = {}
-        ready = {"type": "ready", "port": server.server_port, "speech_token": speech_token}
-        for role in ("owner", "agent"):
-            member = next(m for m in credentials["members"] if m["role"] == role)
-            token = secrets.token_urlsafe(32)
-            aliases[token] = member["token"]
-            ready[role + "_token"] = token
-        app.extensions["desktop_credentials"] = aliases
-        if speaker_local_token:
-            ready["speaker_local_token"] = speaker_local_token
-            ready["speaker_local_wake"] = True
-        if local_cleanup:
-            ready["speaker_cleanup_token"] = local_cleanup["WORKBENCH_SPEAKER_CLEANUP_TOKEN"]
-        print(json.dumps(ready), flush=True)
-        if speaker_local_token:
-            wb.speaker_local.on_work_available = _wake_speaker_local
-    else:
-        print(f"Workbench: http://127.0.0.1:{server.server_port}/workbench", flush=True)
-        print("成员访问码保存在私有 credentials.json；不会输出到日志。", flush=True)
-    def stop(_signum, _frame):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop)
+        runtime = WorkbenchRuntime.configured(wb)
+        if desktop_lock is not None:
+            # Re-enter the same FileLock on the main thread. The outer
+            # acquisition covers startup failures and the entire shutdown.
+            runtime.lock = desktop_lock
+        runtime.start(maintain_attachment_index=startup_index_maintenance)
+    server = None
+    delivery_started = False
     try:
+        if parent_pid is not None and os.getppid() != parent_pid:
+            return
+        server = make_loopback_server(args.port, app)
+        server.desktop_parent_pid = parent_pid
+        if runtime is not None:
+            app.extensions["feishu_worker"].start()
+            delivery_started = True
+        if args.desktop:
+            credentials = json.loads(credentials_path.read_text())
+            # The OS may reuse the port after exit. Only boot-local aliases go to
+            # WebKit and the native client, and the store still checks revocation.
+            aliases = {}
+            ready = {"type": "ready", "port": server.server_port, "speech_token": speech_token}
+            for role in ("owner", "agent"):
+                member = next(m for m in credentials["members"] if m["role"] == role)
+                token = secrets.token_urlsafe(32)
+                aliases[token] = member["token"]
+                ready[role + "_token"] = token
+            app.extensions["desktop_credentials"] = aliases
+            if speaker_local_token:
+                ready["speaker_local_token"] = speaker_local_token
+                ready["speaker_local_wake"] = True
+            if local_cleanup:
+                ready["speaker_cleanup_token"] = local_cleanup["WORKBENCH_SPEAKER_CLEANUP_TOKEN"]
+            print(json.dumps(ready), flush=True)
+            if speaker_local_token:
+                wb.speaker_local.on_work_available = _wake_speaker_local
+        else:
+            print(f"Workbench: http://127.0.0.1:{server.server_port}/workbench", flush=True)
+            print("成员访问码保存在私有 credentials.json；不会输出到日志。", flush=True)
+
+        def stop(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, stop)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         if speaker_local_token:
             wb.speaker_local.on_work_available = None
+        if server is not None:
+            server.server_close()
+        if delivery_started:
+            app.extensions["feishu_worker"].close()
         if runtime is not None:
-            feishu_worker.close()
             runtime.close()
-        server.server_close()
-        if cleanup_lock is not None:
-            cleanup_lock.release()
 
 
 def main():
