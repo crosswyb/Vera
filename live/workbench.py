@@ -3929,7 +3929,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if is_transcript:
             effects["notify_work"] = ()
         elif stopped:
-            effects["notify_work"] = ("audio", "reading")
+            effects["notify_work"] = ("audio",)
         elif value.type == "audio.recording" and m["state"] == "ended":
             effects["notify_work"] = ("audio", "reading") if m.get("transcript_reading") else ("audio",)
         return event, effects
