@@ -323,21 +323,34 @@ struct NativePerfR7TapVaultOutboxSmoke {
                 try check(file.length - 480, 2)
             }
         }
-        // The synchronous stop drain can exceed AsyncStream's 128-packet
-        // budget. A waiting iterator can accept one more packet directly.
-        let tap = DelayedSystemTap()
-        let core = AudioCore(makeSource: { _, _ in tap })
-        var errors = [String](), receipt: AudioEvent?
-        core.onEvent = {
-            if $0.type == "audio.error" { errors.append($0.code ?? "") }
-            if $0.type == "audio.recording" { receipt = $0 }
+        // Synchronous stop cannot run the main-actor consumer until the
+        // source has drained. A 1.4 s burst must survive; 4 s must not.
+        for packets in [140, 400] {
+            let tap = DelayedSystemTap()
+            let core = AudioCore(makeSource: { _, _ in tap })
+            var errors = [String](), receipt: AudioEvent?
+            core.onEvent = {
+                if $0.type == "audio.error" || $0.type == "audio.gap" { errors.append($0.code ?? "") }
+                if $0.type == "audio.recording" { receipt = $0 }
+            }
+            try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                       recordingDirectory: dir, captureEpoch: "burst-\(packets)"))
+            for index in 1...packets { tap.push(index, timed: false) }
+            await core.stop()
+            precondition(!tap.hasPendingAudio)
+            let accepted = min(packets, 300)
+            precondition(errors == (packets == 140 ? [] : ["capture_overflow"]))
+            precondition(receipt?.state == (packets == 140 ? "saved" : "partial"))
+            precondition(receipt?.framesReceived == UInt64(accepted * 480))
+            let url = try CaptureRecording.fileURL(directory: dir, epoch: "burst-\(packets)", source: .system)
+            let file = try AVAudioFile(forReading: url)
+            let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 480)!
+            for index in 1...accepted {
+                try file.read(into: pcm, frameCount: 480)
+                let values = UnsafeBufferPointer(start: pcm.floatChannelData![0], count: Int(pcm.frameLength))
+                precondition(values.count == 480 && values.allSatisfy { $0 == Float(index) / 128 })
+            }
         }
-        try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
-                                   recordingDirectory: dir, captureEpoch: "overflow"))
-        for index in 1...140 { tap.push(index, timed: false) }
-        await core.stop()
-        precondition(errors == ["capture_overflow"] && receipt?.state == "partial" && !tap.hasPendingAudio)
-        precondition([128, 129].contains { receipt?.framesReceived == UInt64($0 * 480) })
         print("System tap timing PASS, delayed first packet, watchdog, missing device time, stop tail, real gap and overflow.")
     }
 

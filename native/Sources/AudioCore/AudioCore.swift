@@ -99,6 +99,7 @@ public final class AudioCore {
             }
             echoTracker = EchoBleedTracker()
             let epochStartNs = DispatchTime.now().uptimeNanoseconds
+            let overflowGate = FailureGate()
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
                 let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
@@ -108,7 +109,7 @@ public final class AudioCore {
                     if status == "reconnecting" { self.captureLease?.revoke() }
                     self.onRouteState?(kind, status, self.captureLease != nil)
                 },
-                                           echoTracker: echoTracker,
+                                           echoTracker: echoTracker, overflowGate: overflowGate,
                                            speakerFeed: makeSpeakerFeed?(requested.meetingID, epoch, kind),
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
                                            onFailure: { [weak self] code, detail in
@@ -385,7 +386,9 @@ public final class AudioCore {
         event.code = code; event.detail = detail
         onEvent?(event)
         // Stop every input immediately; an error in one source must be visible.
-        for stream in streams { stream.halt(discardBuffered: true) }
+        for stream in streams {
+            stream.halt(discardBuffered: true, preserveRecording: code == "capture_overflow")
+        }
         Task { await stop(graceful: false) }
     }
 
@@ -430,10 +433,12 @@ private final class CaptureStream {
     private var silenceWatchdog: Task<Void, Never>?
     private var input: AsyncStream<ConsentGatedSpeakerRelay.CapturePacket>.Continuation?
     private var failureGate = FailureGate()
+    private let overflowGate: FailureGate
     private var consumedInputFrames: UInt64 = 0
     private var stopped = false
     private var failed = false
     private var recordingWriteFailed = false
+    private var recordingOnly = false
     private var hasReceivedRealAudio = false
     private var gapFillActive = false
     private var lastRealAudioNs: UInt64 = 0
@@ -444,24 +449,27 @@ private final class CaptureStream {
     private var lastRMS: Float = 0
     private var seconds = 0.0
     private var lastLevelSeconds = 0.0
-    private let recording: CaptureRecording?
+    private let recording: RecordingWriter?
     private let liveSpeakerRelay = ConsentGatedSpeakerRelay()
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind,
          makeSource: @escaping () -> any CapturedAudioSource, onRoute: @escaping (String) -> Void,
-         echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
+         echoTracker: EchoBleedTracker, overflowGate: FailureGate, speakerFeed: SpeakerAudioFeed?,
          onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
         self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind
         self.makeSource = makeSource; self.source = makeSource(); self.onRoute = onRoute
         self.speakerFeed = speakerFeed
+        self.overflowGate = overflowGate
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
-        self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
+        self.recording = try config.recordingDirectory.map { try RecordingWriter(directory: $0, epoch: epoch, source: kind) }
+        self.recording?.onError = { [weak self] in self?.recordingError($0) }
     }
 
     func start() throws {
+        let backlog = CaptureBacklog()
         let (buffers, continuation) = AsyncStream.makeStream(of: ConsentGatedSpeakerRelay.CapturePacket.self,
-                                                           bufferingPolicy: .bufferingOldest(128))
+                                                           bufferingPolicy: .bufferingOldest(CaptureBacklog.maxPackets))
         input = continuation
         let gate = failureGate
         let fail: (String, String) -> Void = { [weak self] code, detail in
@@ -475,10 +483,19 @@ private final class CaptureStream {
         let timedSource = source as? any TimestampedAudioSource
         let usesDeviceClock = timedSource != nil || source.alignsToWallClock
         let receive: (AVAudioPCMBuffer, AudioCaptureTiming) -> Void = { [liveSpeakerRelay] buffer, timing in
-            guard gate.failure == nil else { return }
+            guard gate.failure == nil, buffer.frameLength > 0 else { return }
+            let cost = CaptureBacklog.Cost(buffer)
+            guard backlog.reserve(cost) else {
+                fail("capture_overflow", AudioCoreError.inputOverflow.localizedDescription)
+                return
+            }
             let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: timing.firstSampleNs,
                                                         usesDeviceClock: usesDeviceClock, callbackNs: timing.callbackNs)
-            if case .dropped = continuation.yield(packet) {
+            switch continuation.yield(packet) {
+            case .enqueued: break
+            case .terminated: backlog.release(cost)
+            default:
+                backlog.release(cost)
                 fail("capture_overflow", AudioCoreError.inputOverflow.localizedDescription)
             }
         }
@@ -492,6 +509,7 @@ private final class CaptureStream {
         inputTask = Task { [weak self] in
             guard let self else { return }
             for await packet in buffers {
+                backlog.release(.init(packet.buffer))
                 guard !Task.isCancelled, self.failureGate === gate else { break }
                 guard packet.buffer.frameLength > 0 else { continue }
                 if let current = self.routeFormat, current != packet.buffer.format {
@@ -514,13 +532,15 @@ private final class CaptureStream {
                     // Jump the logical clock only. The raw recording stays
                     // compact; the mixer and source player use the gap map.
                     let target = max(self.frames, UInt64((elapsed * rate).rounded()))
-                    self.recognition?.resumeAfterDeviceChange(skipping: Int(target - self.frames), rate: rate)
+                    if !self.recordingOnly {
+                        self.recognition?.resumeAfterDeviceChange(skipping: Int(target - self.frames), rate: rate)
+                    }
                     self.frames = target
                     self.seconds = Double(target) / rate
                     self.finishRouteGap(endMS: Int((self.seconds * 1000).rounded()))
                     self.gapFillActive = false
                     self.lastRealAudioNs = nowNs
-                    self.onRoute("running")
+                    if !self.stopped { self.onRoute("running") }
                     if self.source.alignsToWallClock { self.startSilenceWatchdog() }
                 }
                 do {
@@ -559,12 +579,16 @@ private final class CaptureStream {
                     try self.recording?.append(buffer)
                 }
                 catch {
-                    self.recordingWriteFailed = true
-                    self.fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
+                    self.recordingError(error)
                     break
                 }
                 let sampleStart = self.frames
                 self.consumedInputFrames = packet.inputStartFrame + UInt64(packet.buffer.frameLength)
+                if self.recordingOnly {
+                    self.observe(buffer)
+                    await Task.yield()
+                    continue
+                }
                 let vadResult = self.vad.process(buffer)
                 self.observe(buffer, precomputedRMS: vadResult.rms)
                 var suspectedBleed = false
@@ -818,12 +842,15 @@ private final class CaptureStream {
     }
     #endif
 
-    func halt(discardBuffered: Bool = false) {
+    func halt(discardBuffered: Bool = false, preserveRecording: Bool = false) {
+        // An overflow may be delivered before the consumer gets its first
+        // turn. Preserve accepted PCM without feeding ASR or speaker analysis.
+        if preserveRecording && recording != nil { recordingOnly = true }
         speakerFeed?.invalidate()
         if discardBuffered { liveSpeakerRelay.close() }
         silenceWatchdog?.cancel()
         silenceWatchdog = nil
-        if discardBuffered { inputTask?.cancel() }
+        if discardBuffered && !recordingOnly { inputTask?.cancel() }
         guard !stopped else { return }
         stopped = true
         reconnectTask?.cancel(); reconnectTask = nil
@@ -850,21 +877,20 @@ private final class CaptureStream {
                 let tailFrames = targetEndFrames - frames
                 if tailFrames >= UInt64(0.05 * format.sampleRate) && tailFrames <= UInt64(3600 * format.sampleRate) {
                     do { try appendAlignedSilence(frames: tailFrames, format: format, feedRecognition: false) }
-                    catch { recordingWriteFailed = true }
+                    catch { recordingError(error) }
                 }
             }
         }
         // Close the file even if the recognition service never returns its tail.
-        recording?.close()
-        if let recording {
+        if let recording = await recording?.finish() {
             var event = makeEvent(type: "audio.recording")
-            if recordingWriteFailed {
+            if recordingWriteFailed || recording.writeFailed {
                 event.state = "failed"
                 event.code = "recording_failed"
                 event.detail = "录音写入失败，无法确认保存。"
-            } else if recording.frames == 0 && !failed {
+            } else if recording.frames == 0 && recording.verified {
                 event.state = "missing"
-            } else if recording.hasReadableFrames() {
+            } else if recording.verified {
                 event.state = failed || !graceful || hadRouteGap ? "partial" : "saved"
             } else {
                 event.state = "failed"
@@ -885,13 +911,26 @@ private final class CaptureStream {
         event.state = "stopped"; onEvent(event)
     }
 
+    private func recordingError(_ error: Error) {
+        if case AudioCoreError.inputOverflow = error {
+            fail(code: "capture_overflow", detail: AudioCoreError.inputOverflow.localizedDescription)
+        } else {
+            recordingWriteFailed = true
+            fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
+        }
+    }
+
     private func fail(code: String, detail: String) {
         guard !failed else { return }
         failed = true
+        if code == "capture_overflow" {
+            recordingOnly = recording != nil
+            guard overflowGate.claim(code, detail) else { return }
+        }
         if stopped {
             // A disk error while draining capture must still mark the recording
             // failed, even though the hardware has already stopped.
-            var event = makeEvent(type: "audio.error")
+            var event = makeEvent(type: code == "capture_overflow" ? "audio.gap" : "audio.error")
             event.code = code
             event.detail = detail
             onEvent(event)
@@ -923,7 +962,7 @@ private final class CaptureStream {
                 guard tickNs > self.lastRealAudioNs, tickNs - self.lastRealAudioNs >= 250_000_000 else { continue }
                 // Check in handoff order. The tap publishes completion only
                 // after the relay has counted the packet in its input cursor.
-                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat,
+                guard !self.isReconnecting, self.hasReceivedRealAudio, let fmt = self.recordingFormat,
                       !self.source.hasPendingAudio,
                       !self.liveSpeakerRelay.hasQueuedInput(after: self.consumedInputFrames) else { continue }
                 self.gapFillActive = true
@@ -934,8 +973,7 @@ private final class CaptureStream {
                     do {
                         try self.appendAlignedSilence(frames: targetFrames - self.frames, format: fmt, feedRecognition: true)
                     } catch {
-                        self.recordingWriteFailed = true
-                        self.fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
+                        self.recordingError(error)
                         return
                     }
                 }
@@ -945,11 +983,11 @@ private final class CaptureStream {
 
     private func appendAlignedSilence(frames count: UInt64, format: AVAudioFormat, feedRecognition: Bool, advanceLeadingRecognition: Bool = false) throws {
         guard count > 0 else { return }
-        if !feedRecognition {
-            try recording?.appendSilence(frames: count, format: format)
+        try recording?.appendSilence(frames: count, format: format)
+        if !feedRecognition || recordingOnly {
             frames += count
             seconds += Double(count) / format.sampleRate
-            if advanceLeadingRecognition {
+            if advanceLeadingRecognition && !recordingOnly {
                 recognition?.advanceLeadingSilence(frames: Int(count), sampleRate: format.sampleRate)
             }
             return
@@ -970,7 +1008,6 @@ private final class CaptureStream {
             guard let chunk = makeZeroBuffer(frames: batch, format: format) else {
                 throw AudioCoreError.conversionFailed
             }
-            try recording?.append(chunk)
             observe(chunk, precomputedRMS: 0)
             if kind == .system {
                 echoTracker.recordSystemPlayback(rms: 0, timestampNs: DispatchTime.now().uptimeNanoseconds)
@@ -979,7 +1016,6 @@ private final class CaptureStream {
             remaining -= UInt64(batch)
         }
         if skippedFrames > 0 {
-            try recording?.appendSilence(frames: skippedFrames, format: format)
             frames += skippedFrames
             seconds += Double(skippedFrames) / format.sampleRate
             recognition?.advanceTimelineWithoutSending(frames: Int(skippedFrames))
@@ -1031,6 +1067,121 @@ private final class CaptureStream {
         seq += 1
         return AudioEvent(meetingID: config.meetingID, captureEpoch: epoch,
                           streamID: "\(kind.rawValue)-\(epoch)", seq: seq, type: type, source: kind)
+    }
+}
+
+/// A time budget handles small device packets; the other bounds also cover
+/// oversized backing stores and a flood of very short packets.
+final class CaptureBacklog: @unchecked Sendable {
+    static let maxPackets = 2048
+    private let lock = NSLock()
+    private var count = 0
+    private var duration = 0.0
+    private var bytes = 0
+
+    struct Cost {
+        let seconds: Double
+        let bytes: Int
+        init(_ buffer: AVAudioPCMBuffer) {
+            let format = buffer.format
+            seconds = Double(buffer.frameLength) / format.sampleRate
+            let planes = format.isInterleaved ? 1 : Int(format.channelCount)
+            bytes = Int(buffer.frameCapacity) * Int(format.streamDescription.pointee.mBytesPerFrame) * planes
+        }
+        // Silence is represented by a single command, synthesized in small
+        // chunks on disk. It does not retain any PCM.
+        init() { seconds = 0; bytes = 0 }
+    }
+
+    func reserve(_ cost: Cost) -> Bool {
+        lock.withLock {
+            guard count < Self.maxPackets, cost.seconds >= 0,
+                  duration + cost.seconds <= 3.0 + 1e-9,
+                  cost.bytes <= 8 * 1024 * 1024 - bytes else { return false }
+            count += 1
+            duration += cost.seconds
+            bytes += cost.bytes
+            return true
+        }
+    }
+
+    func release(_ cost: Cost) {
+        lock.withLock {
+            count -= 1
+            duration = count == 0 ? 0 : duration - cost.seconds
+            bytes -= cost.bytes
+        }
+    }
+}
+
+/// The capture actor submits packets in timeline order. Only this serial
+/// queue may touch the CAF, even when stop races with an asynchronous failure.
+@MainActor
+final class RecordingWriter {
+    struct Receipt {
+        let frames: UInt64
+        let sampleRate: Double
+        let writeFailed: Bool
+        let verified: Bool
+    }
+
+    /// Confined to queue after construction. No buffer or file handle is
+    /// exposed back to the capture actor.
+    private final class Sink: @unchecked Sendable {
+        let recording: CaptureRecording
+        var failed = false
+        init(_ recording: CaptureRecording) { self.recording = recording }
+    }
+    private let queue: DispatchQueue
+    private let sink: Sink
+    private let backlog = CaptureBacklog()
+    var onError: ((Error) -> Void)?
+
+    init(directory: URL, epoch: String, source: AudioSourceKind, target: DispatchQueue? = nil) throws {
+        queue = DispatchQueue(label: "vera.capture.writer." + source.rawValue, qos: .userInitiated, target: target)
+        sink = try Sink(CaptureRecording(directory: directory, epoch: epoch, source: source))
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) throws {
+        let cost = CaptureBacklog.Cost(buffer)
+        guard backlog.reserve(cost) else { throw AudioCoreError.inputOverflow }
+        guard let snapshot = buffer.copy() as? AVAudioPCMBuffer else {
+            backlog.release(cost)
+            throw AudioCoreError.conversionFailed
+        }
+        enqueue(cost) { try $0.append(snapshot) }
+    }
+
+    func appendSilence(frames: UInt64, format: AVAudioFormat) throws {
+        let cost = CaptureBacklog.Cost()
+        guard backlog.reserve(cost) else { throw AudioCoreError.inputOverflow }
+        enqueue(cost) { try $0.appendSilence(frames: frames, format: format) }
+    }
+
+    private func enqueue(_ cost: CaptureBacklog.Cost, write: @escaping (CaptureRecording) throws -> Void) {
+        queue.async { [sink, backlog, onError] in
+            defer { backlog.release(cost) }
+            guard !sink.failed else { return }
+            do { try write(sink.recording) }
+            catch {
+                sink.failed = true
+                sink.recording.close()
+                DispatchQueue.main.async { onError?(error) }
+            }
+        }
+    }
+
+    func finish() async -> Receipt {
+        await withCheckedContinuation { continuation in
+            queue.async { [sink] in
+                let recording = sink.recording
+                recording.close()
+                let verified = recording.frames == 0
+                    ? recording.confirmedEmpty() : recording.hasReadableFrames()
+                continuation.resume(returning: Receipt(frames: recording.frames, sampleRate: recording.sampleRate,
+                                                      writeFailed: sink.failed, verified: verified))
+            }
+        }
     }
 }
 

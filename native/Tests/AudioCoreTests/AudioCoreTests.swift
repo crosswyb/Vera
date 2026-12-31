@@ -128,6 +128,58 @@ func readMonoTestRecording(_ file: AVAudioFile, into output: AVAudioPCMBuffer) t
 }
 
 final class CaptureRecordingTests: XCTestCase {
+    func testBacklogAlsoBoundsTinyPacketsAndRetainedCapacity() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_048_576))
+        buffer.frameLength = 1
+        let large = CaptureBacklog.Cost(buffer)
+        let queue = CaptureBacklog()
+        XCTAssertTrue(queue.reserve(large))
+        XCTAssertFalse(queue.reserve(large))
+        queue.release(large)
+        let control = CaptureBacklog.Cost()
+        for _ in 0..<2048 { XCTAssertTrue(queue.reserve(control)) }
+        XCTAssertFalse(queue.reserve(control))
+        queue.release(control)
+        XCTAssertTrue(queue.reserve(large))
+    }
+
+    @MainActor
+    func testBlockedWriterKeepsOriginalPCMAndRejectsUnboundedBacklog() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let disk = DispatchQueue(label: "fixture.disk")
+        let writer = try RecordingWriter(directory: dir, epoch: "blocked", source: .microphone, target: disk)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let packet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        packet.frameLength = 480
+        let samples = try XCTUnwrap(packet.floatChannelData?[0])
+        disk.suspend()
+        do {
+            defer { disk.resume() }
+            for i in 1...300 {
+                samples.update(repeating: Float(i) / 512, count: 480)
+                try writer.append(packet)
+            }
+            XCTAssertThrowsError(try writer.append(packet)) { error in
+                guard case AudioCoreError.inputOverflow = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+            samples.update(repeating: 0, count: 480)
+        }
+        let receipt = await writer.finish()
+        XCTAssertTrue(receipt.verified)
+        XCTAssertFalse(receipt.writeFailed)
+        XCTAssertEqual(receipt.frames, 144000)
+        let url = try CaptureRecording.fileURL(directory: dir, epoch: "blocked", source: .microphone)
+        let saved = try AVAudioFile(forReading: url)
+        for i in 1...300 {
+            try saved.read(into: packet, frameCount: 480)
+            XCTAssertEqual(packet.frameLength, 480)
+            XCTAssertTrue(UnsafeBufferPointer(start: samples, count: 480).allSatisfy { $0 == Float(i) / 512 })
+        }
+    }
+
     func testNativeRatePCMIsPreservedAcrossBuffersAndCanBeReopened() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -336,6 +388,84 @@ final class TimelineAlignmentTests: XCTestCase {
 }
 
 final class LifecycleTests: XCTestCase {
+    private final class Input: CapturedAudioSource {
+        var onAudio: ((AVAudioPCMBuffer) -> Void)?
+        var onRateChange: (() -> Void)?
+        var onFailure: ((String) -> Void)?
+        func start() throws {}
+        func stop() {}
+    }
+
+    @MainActor
+    func testRunningOverflowStopsBothSourcesAndDrainsAcceptedPrefix() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mic = Input(), system = Input()
+        let core = AudioCore(makeSource: { source, _ in source == .microphone ? mic : system },
+                             requestMicrophoneAccess: { true })
+        var events: [AudioEvent] = []
+        core.onEvent = { events.append($0) }
+        try await core.start(.init(meetingID: "fixture", sources: [.microphone, .system], transcribe: false,
+                                   recordingDirectory: dir, captureEpoch: "active"))
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let packet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128))
+        packet.frameLength = 128
+        packet.floatChannelData![0].initialize(repeating: 0.25, count: 128)
+        for _ in 0..<480 { system.onAudio?(packet) }
+        for _ in 0..<1200 { mic.onAudio?(packet) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while core.state != "stopped", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(core.state, "stopped")
+        XCTAssertEqual(events.filter { $0.code == "capture_overflow" }.count, 1)
+        let tracks = events.filter { $0.type == "audio.recording" }
+        XCTAssertEqual(tracks.map(\.state), ["partial", "partial"])
+        XCTAssertEqual(tracks.first { $0.source == .microphone }?.framesReceived, 144000)
+        XCTAssertEqual(tracks.first { $0.source == .system }?.framesReceived, 480 * 128)
+        try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                   recordingDirectory: dir, captureEpoch: "next"))
+        system.onAudio?(packet)
+        await core.stop()
+        XCTAssertEqual(events.last { $0.type == "audio.recording" }?.framesReceived, 128)
+    }
+
+    @MainActor
+    func testInterruptedEmptyTrackRequiresPositiveAbsenceAndNoWriteError() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = Input()
+        let core = AudioCore(makeSource: { _, _ in source })
+        for epoch in ["empty", "unexpected", "write-error", "removed"] {
+            var receipts: [AudioEvent] = []
+            core.onEvent = { if $0.type == "audio.recording" { receipts.append($0) } }
+            try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                       recordingDirectory: dir, captureEpoch: epoch))
+            let url = try CaptureRecording.fileURL(directory: dir, epoch: epoch, source: .system)
+            if epoch == "unexpected" { try Data().write(to: url) }
+            if epoch == "removed" { try FileManager.default.removeItem(at: dir) }
+            if epoch == "write-error" {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+                let packet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+                packet.frameLength = 480
+                packet.floatChannelData![0].initialize(repeating: 0.25, count: 480)
+                source.onAudio?(packet)
+            } else {
+                source.onFailure?("synthetic input interruption")
+            }
+            async let first: Void = core.stop()
+            async let second: Void = core.stop()
+            _ = await (first, second)
+            XCTAssertEqual(receipts.count, 1)
+            XCTAssertEqual(receipts.first?.framesReceived, 0)
+            XCTAssertEqual(receipts.first?.state, epoch == "empty" ? "missing" : "failed", epoch)
+            if epoch == "write-error" { XCTAssertEqual(receipts.first?.code, "recording_failed") }
+        }
+    }
+
     @MainActor func testInvalidConfigurationDoesNotStartCapture() async {
         let core = AudioCore()
         do { try await core.start(.init(meetingID: "", sources: [.system])); XCTFail("Expected rejection") }

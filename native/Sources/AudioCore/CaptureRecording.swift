@@ -68,6 +68,17 @@ final class CaptureRecording {
         file = nil
     }
 
+    /// An interrupted source may never have opened a file. A missing
+    /// parent, inaccessible path or unexpected file is not an empty track.
+    func confirmedEmpty() -> Bool {
+        let parent = url.deletingLastPathComponent()
+        var info = stat()
+        return closed && frames == 0 && sampleRate == 0 &&
+            lstat(parent.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR &&
+            access(parent.path, R_OK | X_OK) == 0 &&
+            Self.isAbsent(at: url)
+    }
+
     /// Verify the frame count and decode the tail after the writer closes.
     func hasReadableFrames() -> Bool {
         closed && Self.hasReadableFrames(at: url, frames: frames, sampleRate: sampleRate)
