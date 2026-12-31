@@ -758,20 +758,24 @@ class SpeechWorkbench:
                 return None
         destination = speech_settings.speech.session(configured_prov, speech_kind)['endpoint']
         active_ep_id = self._active_native_capture_epoch(meeting)
-        epochs = meeting.get('capture_epochs') or {}
-        active_ep = epochs.get(active_ep_id) if (speech_kind == 'live' and active_ep_id) else None
-        if isinstance(active_ep, dict):
-            sources = sorted(set(active_ep.get('sources') or ['system']))
-        elif speech_kind == 'file':
-            sources = ['file']
+        if speech_kind == 'live':
+            epochs = meeting.get('capture_epochs') or {}
+            active_ep = epochs.get(active_ep_id) if active_ep_id else None
+            if isinstance(active_ep, dict) and active_ep.get('state') == 'recording' and active_ep_id:
+                sources = sorted(set(active_ep.get('sources') or []))
+                target_epoch = active_ep_id if sources else None
+            else:
+                target_epoch = None
+                sources = []
         else:
-            prev_srcs = (meeting.get('speech_authorization') or {}).get('sources')
-            sources = sorted(set(prev_srcs)) if prev_srcs else ['system']
+            imp = meeting.get('audio_import') if isinstance(meeting.get('audio_import'), dict) else {}
+            target_epoch = active_ep_id or imp.get('import_id')
+            sources = ['file'] if target_epoch else []
         return {
             'provider': configured_prov,
             'destination': destination,
             'settings_revision': int(speech_settings.revision),
-            'capture_epoch': active_ep_id,
+            'capture_epoch': target_epoch,
             'sources': sources,
         }
 
@@ -1343,17 +1347,11 @@ class SpeechWorkbench:
             )
 
             current_active_epoch = self._active_native_capture_epoch(meeting)
-            if capture_epoch is not None:
+            if not resume_cloud_audio and capture_epoch is not None:
                 if current_active_epoch is not None:
                     require(
                         capture_epoch == current_active_epoch,
                         '当前采音轮次已变更，请刷新后重新确认恢复范围',
-                        409,
-                    )
-                elif resume_cloud_audio:
-                    require(
-                        capture_epoch == 'idle',
-                        '指定采音轮次已结束或不存在，请刷新后重新确认云端音频恢复范围',
                         409,
                     )
                 elif capture_epoch != 'idle' and capture_epoch != info.get('expected_capture_epoch'):
@@ -1401,28 +1399,29 @@ class SpeechWorkbench:
                     '云端语音转写服务尚未配置完整或未通过连接测试，无法恢复云端音频转写',
                     409,
                 )
-                if speech_kind == 'file':
-                    existing_digest = (
-                        (meeting.get('audio_import') or {}).get('audio_digest')
-                        or (meeting.get('speech_authorization') or {}).get('audio_digest')
-                    )
-                    require(bool(existing_digest), '缺少已核实的导入音频摘要，请重新确认音频文件后再开启云端转写', 409)
                 cloud_provider = configured_prov
                 destination = speech_settings.speech.session(cloud_provider, speech_kind)['endpoint']
                 prev_speech = meeting.get('speech_authorization') or {}
-                epochs = meeting.get('capture_epochs') or {}
-                active_ep = epochs.get(current_active_epoch) if (speech_kind == 'live' and current_active_epoch) else None
-                if isinstance(active_ep, dict):
-                    auth_sources = sorted(set(active_ep.get('sources') or ['system']))
+                # B3 / B3-R1: Live cloud audio resume strictly requires an active recording capture_epoch
+                # (idle live meetings MUST fail closed with HTTP 409 and NEVER pre-authorize arbitrary sources),
+                # explicit capture_epoch equality, and exact track-set equality against active_ep['sources'].
+                if speech_kind == 'live':
+                    epochs = meeting.get('capture_epochs') or {}
+                    active_ep = epochs.get(current_active_epoch) if current_active_epoch else None
+                    require(
+                        bool(current_active_epoch)
+                        and isinstance(active_ep, dict)
+                        and active_ep.get('state') == 'recording',
+                        '当前未处于实时采音状态，无法恢复实时云端转写',
+                        409,
+                    )
+                    auth_sources = sorted(set(active_ep.get('sources') or []))
+                    require(
+                        bool(auth_sources) and set(auth_sources) <= {'system', 'microphone'},
+                        '当前未处于实时采音状态，无法恢复实时云端转写',
+                        409,
+                    )
                     source_rev = active_ep.get('source_revision', prev_speech.get('source_revision', 0))
-                else:
-                    default_srcs = ['file'] if speech_kind == 'file' else ['system']
-                    auth_sources = sorted(set(prev_speech.get('sources') or default_srcs))
-                    source_rev = prev_speech.get('source_revision', 0)
-
-                # B3: Mandatory full target binding whenever `resume_cloud_audio=True` (omitting ANY required
-                # binding field MUST fail closed with HTTP 409 and NEVER issue a cloud speech lease!).
-                if current_active_epoch is not None:
                     require(
                         isinstance(capture_epoch, str)
                         and bool(capture_epoch)
@@ -1430,8 +1429,25 @@ class SpeechWorkbench:
                         '恢复云端音频转写必须绑定当前活跃采音轮次，请刷新后重新确认',
                         409,
                     )
-                elif capture_epoch is not None and capture_epoch != 'idle':
-                    require(False, '指定采音轮次已结束或不存在，请刷新后重新确认云端音频恢复范围', 409)
+                else:
+                    imp = meeting.get('audio_import') if isinstance(meeting.get('audio_import'), dict) else {}
+                    existing_digest = imp.get('audio_digest') or prev_speech.get('audio_digest')
+                    require(bool(existing_digest), '缺少已核实的导入音频摘要，请重新确认音频文件后再开启云端转写', 409)
+                    expected_file_epoch = current_active_epoch or imp.get('import_id')
+                    require(
+                        bool(expected_file_epoch),
+                        '缺少导入任务轮次标识，请重新确认音频文件后再开启云端转写',
+                        409,
+                    )
+                    require(
+                        isinstance(capture_epoch, str)
+                        and bool(capture_epoch)
+                        and capture_epoch == expected_file_epoch,
+                        '恢复云端音频转写必须绑定当前导入轮次，请刷新后重新确认',
+                        409,
+                    )
+                    auth_sources = ['file']
+                    source_rev = prev_speech.get('source_revision', 0)
 
                 require(
                     isinstance(speech_provider, str) and bool(speech_provider.strip()),
@@ -1464,27 +1480,19 @@ class SpeechWorkbench:
                     409,
                 )
                 require(
-                    isinstance(speech_sources, list) and len(speech_sources) > 0,
+                    isinstance(speech_sources, list)
+                    and len(speech_sources) > 0
+                    and all(isinstance(src, str) for src in speech_sources),
                     '恢复云端音频转写必须明确确认采音音源范围',
                     409,
                 )
                 normalized_sources = sorted(set(speech_sources))
-                allowed_idle_sources = {'file'} if speech_kind == 'file' else {'system', 'microphone'}
-                if isinstance(active_ep, dict) or prev_speech.get('sources'):
-                    require(
-                        len(normalized_sources) == len(speech_sources)
-                        and normalized_sources == auth_sources,
-                        '当前采音音源范围与确认内容不一致，请重新确认后再恢复',
-                        409,
-                    )
-                else:
-                    require(
-                        len(normalized_sources) == len(speech_sources)
-                        and set(normalized_sources) <= allowed_idle_sources,
-                        '确认的采音音源范围无效，请重新确认后再恢复',
-                        409,
-                    )
-                    auth_sources = normalized_sources
+                require(
+                    len(normalized_sources) == len(speech_sources)
+                    and normalized_sources == auth_sources,
+                    '当前采音音源范围与确认内容不一致，请重新确认后再恢复',
+                    409,
+                )
 
             auth_gen = int(meeting.get('authorization_generation', 0)) + 1
             meeting['authorization_generation'] = auth_gen

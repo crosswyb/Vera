@@ -818,6 +818,183 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         self.assertTrue(ok_body["cloud_audio_resumed"])
         self.assertTrue(ok_body["text_model_resumed"])
 
+    def test_b3_r1_idle_live_meeting_rejects_cloud_audio_resume_and_unshown_sources_with_409(self):
+        """Blocker B3-R1 (Codex Round-3 probe):
+        When a live meeting has NO active capture epoch (`capture_epoch is None`), `resume_cloud_audio=True`
+        MUST reject with HTTP 409 (whether `capture_epoch` is omitted, set to `'idle'`, or paired with
+        arbitrary `speech_sources=['microphone']` / `['system']`), keep `local_only.active == True` and
+        `speech_authorization.state == 'revoked'`, and ensure any subsequent microphone recording still fails
+        `POST /speech-session` with HTTP 409!
+        """
+        verified = {
+            "text": "语音转写，完整识别",
+            "duration_ms": 1200,
+            "tested_at": 1.0,
+            "sample_version": TEST_SAMPLE_VERSION,
+        }
+        wb, client, owner, agent, owner_headers, agent_headers, native_headers, model_rec = self._boot_isolated_env(
+            speech_config={
+                "live_provider": "dashscope",
+                "file_provider": "deepseek",
+                "fallback_to_apple": True,
+                "providers": {
+                    "dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "fixture-dash-key"},
+                    "deepseek": {"api_key": "fixture-ds-key"},
+                },
+                "verification": {
+                    "dashscope": {"live": verified, "file": verified},
+                    "deepseek": {"file": verified},
+                },
+            }
+        )
+        create_resp = client.post("/live/v2/meetings", headers=owner_headers, json={
+            "title": "星桥B3-R1空闲会议防绕过轮次与音源预授权测试",
+            "data_scope": "real",
+            "permissions": {"model": True, "model_recipient": model_rec},
+        })
+        self.assertEqual(create_resp.status_code, 201)
+        mid = create_resp.get_json()["id"]
+        rev = wb.provider_settings.current.revision
+        expected_dest = wb.provider_settings.current.speech.session("dashscope", "live")["endpoint"]
+
+        # Case 1: Brand-new idle meeting enters `local_only` without ever starting a capture epoch.
+        sw_idle = client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={})
+        self.assertEqual(sw_idle.status_code, 200)
+        idle_target = sw_idle.get_json()["cloud_speech_target"]
+        self.assertIsNotNone(idle_target)
+        self.assertIsNone(idle_target["capture_epoch"])
+        self.assertEqual(idle_target["sources"], [])
+
+        # (a) Exact Codex B3-R1 reproducer: omit `capture_epoch` and pass `speech_sources=["microphone"]` -> MUST 409!
+        r_omit_ep_mic = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "speech_provider": "dashscope",
+                "speech_destination": expected_dest,
+                "speech_settings_revision": rev,
+                "speech_sources": ["microphone"],
+            },
+        )
+        self.assertEqual(r_omit_ep_mic.status_code, 409, r_omit_ep_mic.get_json())
+
+        # (b) Passing `capture_epoch="idle"` or `speech_sources=["system"]` while idle -> MUST ALSO 409!
+        for bad_idle_payload in (
+            {
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "capture_epoch": "idle",
+                "speech_provider": "dashscope",
+                "speech_destination": expected_dest,
+                "speech_settings_revision": rev,
+                "speech_sources": ["microphone"],
+            },
+            {
+                "resume_text_model": True,
+                "resume_cloud_audio": True,
+                "model_recipient": model_rec,
+                "speech_provider": "dashscope",
+                "speech_destination": expected_dest,
+                "speech_settings_revision": rev,
+                "speech_sources": ["system"],
+            },
+        ):
+            r_bad_idle = client.post(
+                f"/live/v2/meetings/{mid}/local-only/resume",
+                headers=owner_headers,
+                json=bad_idle_payload,
+            )
+            self.assertEqual(r_bad_idle.status_code, 409, r_bad_idle.get_json())
+
+        st_still_locked = wb.local_only_status(owner, mid)
+        self.assertTrue(st_still_locked["active"])
+        self.assertFalse(st_still_locked["cloud_audio_resumed"])
+        self.assertEqual(wb.snapshot(owner, mid)["meeting"]["speech_authorization"]["state"], "revoked")
+
+        # Subsequent microphone recording registration on cloud provider rejects with 409, and even after
+        # registering a local microphone recording (`ep-mic-after-idle`), `/speech-session` MUST return 409!
+        cloud_rec_blocked = client.post(
+            f"/internal/live/v2/meetings/{mid}/recordings",
+            headers=native_headers,
+            json={
+                "provider": "dashscope",
+                "recording_id": "ep-mic-cloud-blocked",
+                "sources": ["microphone"],
+                "settings_revision": rev,
+                "source_revision": 1,
+            },
+        )
+        self.assertEqual(cloud_rec_blocked.status_code, 409, cloud_rec_blocked.get_json())
+
+        local_mic_rec = client.post(
+            f"/internal/live/v2/meetings/{mid}/recordings",
+            headers=native_headers,
+            json={
+                "provider": "qwen_local",
+                "recording_id": "ep-mic-after-idle",
+                "sources": ["microphone"],
+                "settings_revision": rev,
+                "source_revision": 1,
+            },
+        )
+        self.assertEqual(local_mic_rec.status_code, 200, local_mic_rec.get_json())
+        mic_sess_blocked = client.post(
+            f"/live/v2/meetings/{mid}/speech-session",
+            headers=native_headers,
+            json={"kind": "live", "task_id": "ep-mic-after-idle", "sources": ["microphone"]},
+        )
+        self.assertEqual(mic_sess_blocked.status_code, 409, mic_sess_blocked.get_json())
+
+        # Case 2: Finish `ep-mic-after-idle` so meeting returns to idle after a prior epoch existed;
+        # calling `resume_cloud_audio=True` while idle again MUST STILL reject with 409!
+        snap_m = wb.snapshot(owner, mid)["meeting"]
+        rec_entry = next(r for r in snap_m["recordings"] if r["epoch"] == "ep-mic-after-idle" and r["source"] == "microphone")
+        rec_file = wb.writer_for(snap_m).path(rec_entry["path"])
+        rec_file.parent.mkdir(parents=True, exist_ok=True)
+        rec_file.write_bytes(b"synthetic-mic-pcm")
+        self.assertEqual(
+            client.post(
+                f"/internal/live/v2/meetings/{mid}/audio-events",
+                headers=agent_headers,
+                json={
+                    "meeting_id": mid,
+                    "capture_epoch": "ep-mic-after-idle",
+                    "source": "microphone",
+                    "stream_id": "microphone-ep-mic-after-idle",
+                    "seq": 1,
+                    "occurred_at": self.now,
+                    "type": "audio.recording",
+                    "state": "saved",
+                    "frames_received": 16_000,
+                    "audio_end_ms": 1000,
+                },
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                f"/live/v2/meetings/{mid}/capture/finish",
+                headers=native_headers,
+                json={"capture_epoch": "ep-mic-after-idle", "saved": True, "no_audio": False},
+            ).status_code,
+            200,
+        )
+        r_after_finish = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "speech_provider": "dashscope",
+                "speech_destination": expected_dest,
+                "speech_settings_revision": rev,
+                "speech_sources": ["microphone"],
+            },
+        )
+        self.assertEqual(r_after_finish.status_code, 409, r_after_finish.get_json())
+
 
 if __name__ == "__main__":
     unittest.main()

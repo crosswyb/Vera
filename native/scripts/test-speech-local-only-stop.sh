@@ -137,6 +137,7 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) static var holdLocalOnlySwitch = false
     nonisolated(unsafe) static var holdLocalOnlyReceipt = false
+    nonisolated(unsafe) static var holdLocalOnlyStatusGet = false
     nonisolated(unsafe) static var failReceiptAck = false
     nonisolated(unsafe) static var failSpeechSession = false
     nonisolated(unsafe) static var failLocalOnlyStatusGet = false
@@ -150,6 +151,7 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
         lock.lock()
         holdLocalOnlySwitch = false
         holdLocalOnlyReceipt = false
+        holdLocalOnlyStatusGet = false
         failReceiptAck = false
         failSpeechSession = false
         failLocalOnlyStatusGet = false
@@ -207,8 +209,10 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
 
         Self.lock.lock()
         Self.recordedRequests.append((method: method, path: path, speechToken: token, body: parsed))
+        let shouldHoldLocalOnlyGet = Self.holdLocalOnlyStatusGet && method == "GET" && path.hasSuffix("/local-only")
         let shouldHold = (Self.holdLocalOnlySwitch && method == "POST" && path.hasSuffix("/local-only"))
             || (Self.holdLocalOnlyReceipt && path.hasSuffix("/local-only/receipt"))
+            || shouldHoldLocalOnlyGet
         let shouldFailReceipt = Self.failReceiptAck && path.hasSuffix("/local-only/receipt")
         let shouldFailSpeechSession = Self.failSpeechSession && path.hasSuffix("/speech-session")
         let shouldFailLocalOnlyGet = Self.failLocalOnlyStatusGet && method == "GET" && path.hasSuffix("/local-only")
@@ -221,9 +225,16 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
         Self.lock.unlock()
 
         if shouldFailLocalOnlyGet {
-            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            let errData = Data(#"{"error":"local-only status check failed"}"#.utf8)
+            if shouldHoldLocalOnlyGet, let client {
+                Self.lock.lock()
+                Self.parkedClients.append((self, client, resp, errData))
+                Self.lock.unlock()
+                return
+            }
             client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(#"{"error":"local-only status check failed"}"#.utf8))
+            client?.urlProtocol(self, didLoad: errData)
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -1585,10 +1596,64 @@ extension DesktopController {
         await partialSys.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(100)))
         await partialMic.finish(graceful: false, deadline: ContinuousClock.now.advanced(by: .milliseconds(100)))
 
-        // (iv) DesktopController rollback on helper `speech.local_only_resumed` (`cloud_audio_resumed: false`) AND watchdog timeout:
+        // (iv) M-R1 Codex Round-3 probe + DesktopController rollback on active-request helper `speech.local_only_resumed` (`cloud_audio_resumed: false`) AND watchdog timeout:
+        // M-R1: Right after valid `issuedResumeReqID` succeeded above (`pendingCloudResumeContext == nil`,
+        //       `!localOnlyMeetings.contains("mtg-resume-1")`, `activeLiveProvider == "dashscope"`),
+        //       injecting a late/replayed same-epoch `cloud_audio_resumed: false` with an old OR missing `resume_request_id`
+        //       MUST be completely ignored (zero re-fence, zero PUT /speech-authorization, activeLiveProvider stays dashscope)!
+        SlowBackendURLProtocol.reset()
+        let staleOldIdFailureReceipt = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_resumed",
+            "resume_request_id": "stale-old-resume-req-id-000",
+            "meeting_id": "mtg-resume-1",
+            "capture_epoch": "ep-resume-1",
+            "cloud_audio_resumed": false,
+            "buffer_cleared": true,
+        ])
+        controller.audioLine(staleOldIdFailureReceipt)
+        let missingIdFailureReceipt = try JSONSerialization.data(withJSONObject: [
+            "type": "speech.local_only_resumed",
+            "meeting_id": "mtg-resume-1",
+            "capture_epoch": "ep-resume-1",
+            "cloud_audio_resumed": false,
+            "buffer_cleared": true,
+        ])
+        controller.audioLine(missingIdFailureReceipt)
+        try await Task.sleep(for: .milliseconds(35))
+        check(!controller.localOnlyMeetings.contains("mtg-resume-1")
+              && controller.activeLiveProvider == "dashscope"
+              && controller.localOnlySwitchState?["cloudStopped"] as? Bool == false
+              && SlowBackendURLProtocol.requests.isEmpty,
+              "M-R1: Late/replayed same-epoch cloud_audio_resumed=false with old/missing resume_request_id after valid resume must be completely ignored! state=\(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider)), reqs=\(SlowBackendURLProtocol.requests)")
+
+        // Now start a fresh in-flight cloud resume (`resuming_cloud`) and deliver a matching-`resume_request_id`
+        // `cloud_audio_resumed: false` -> MUST cleanly roll back!
+        SlowBackendURLProtocol.reset()
+        SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
+        SlowBackendURLProtocol.mockBackendCloudAudioResumed = true
+        SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 2
+        controller.localOnlyMeetings.insert("mtg-resume-1")
+        controller.activeLiveProvider = "qwen_local"
+        let pipeRejectCmd = Pipe()
+        controller.helperInput = pipeRejectCmd.fileHandleForWriting
+        controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
+        try await Task.sleep(for: .milliseconds(45))
+        try? pipeRejectCmd.fileHandleForWriting.close()
+        controller.helperInput = nil
+        let rejectPipeRaw = String(decoding: pipeRejectCmd.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        try? pipeRejectCmd.fileHandleForReading.close()
+        let rejectCmdLine = rejectPipeRaw
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first ?? ""
+        let parsedRejectCmd = (try? JSONSerialization.jsonObject(with: Data(rejectCmdLine.utf8)) as? [String: Any]) ?? [:]
+        let activeRejectReqID = parsedRejectCmd["resume_request_id"] as? String ?? ""
+        check(!activeRejectReqID.isEmpty, "Expected fresh resume_request_id for active rejection test, got \(rejectCmdLine)")
+
         SlowBackendURLProtocol.reset()
         let helperRejectEvent = try JSONSerialization.data(withJSONObject: [
             "type": "speech.local_only_resumed",
+            "resume_request_id": activeRejectReqID,
             "meeting_id": "mtg-resume-1",
             "capture_epoch": "ep-resume-1",
             "cloud_audio_resumed": false,
@@ -1600,7 +1665,7 @@ extension DesktopController {
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
               && controller.localOnlySwitchState?["reason"] as? String == "helper_cloud_resume_rejected"
               && controller.activeLiveProvider != "dashscope",
-              "Helper cloud_audio_resumed=false must roll back DesktopController fence, cloudStopped, and activeLiveProvider: \(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider))")
+              "Helper cloud_audio_resumed=false with matching resume_request_id must roll back DesktopController fence, cloudStopped, and activeLiveProvider: \(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider))")
         check(SlowBackendURLProtocol.requests.contains(where: {
             $0.method == "PUT" && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
                 && ($0.body["revoke"] as? Bool == true)
@@ -1646,6 +1711,66 @@ extension DesktopController {
             $0.method == "PUT" && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
                 && ($0.body["revoke"] as? Bool == true)
         }), "M3: GET /local-only failure on resumeCloudAudio=true must revoke backend /speech-authorization")
+
+        // M-R2 (Codex Round-3 probe): Park `mtg-old`'s `GET /local-only`, switch DesktopController to `mtg-new` / `new-epoch`
+        //      (`activeLiveProvider = "dashscope"`), then release HTTP 500 for `mtg-old` ->
+        //      Helper pipe MUST receive 0 `speech_revoke` commands for `new-epoch`, `mtg-new` state MUST stay 100% untouched,
+        //      and `mtg-old` MUST still receive backend `PUT /live/v2/meetings/mtg-old/speech-authorization` (`{"revoke": true}`)!
+        SlowBackendURLProtocol.reset()
+        SlowBackendURLProtocol.holdLocalOnlyStatusGet = true
+        SlowBackendURLProtocol.failLocalOnlyStatusGet = true
+        controller.activeMeeting = "mtg-old"
+        controller.activeEpoch = "ep-old"
+        controller.activeInput = "live"
+        controller.activeLiveProvider = "qwen_local"
+        controller.localOnlyMeetings.insert("mtg-old")
+        controller.resumeFromLocalOnly(meetingID: "mtg-old", resumeCloudAudio: true)
+        try await Task.sleep(for: .milliseconds(30))
+        check(SlowBackendURLProtocol.requests.contains(where: {
+            $0.method == "GET" && $0.path == "/live/v2/meetings/mtg-old/local-only"
+        }), "M-R2: Expected mtg-old GET /local-only to be parked in SlowBackendURLProtocol")
+
+        // Switch controller to new active meeting `mtg-new` / `new-epoch` running cloud `dashscope`!
+        let pipeCrossMeeting = Pipe()
+        controller.helperInput = pipeCrossMeeting.fileHandleForWriting
+        controller.localOnlyMeetings.remove("mtg-new")
+        controller.activeMeeting = "mtg-new"
+        controller.activeEpoch = "new-epoch"
+        controller.activeInput = "live"
+        controller.activeLiveProvider = "dashscope"
+
+        // Release parked HTTP 500 for `mtg-old`'s `GET /local-only`!
+        SlowBackendURLProtocol.releaseParkedResponses()
+        try await Task.sleep(for: .milliseconds(45))
+        try? pipeCrossMeeting.fileHandleForWriting.close()
+        controller.helperInput = nil
+        let crossPipeRaw = String(decoding: pipeCrossMeeting.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        try? pipeCrossMeeting.fileHandleForReading.close()
+        let crossPipeCmds: [[String: Any]] = crossPipeRaw
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line in
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, let d = trimmed.data(using: .utf8) else { return nil }
+                return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+            }
+        let newEpochRevokes = crossPipeCmds.filter {
+            ($0["command"] as? String == "speech_revoke") && ($0["capture_epoch"] as? String == "new-epoch")
+        }
+        check(newEpochRevokes.isEmpty && crossPipeCmds.isEmpty,
+              "M-R2: Delayed mtg-old GET /local-only 500 must emit 0 speech_revoke commands for new-epoch, got \(crossPipeRaw)")
+        check(controller.activeMeeting == "mtg-new"
+              && controller.activeEpoch == "new-epoch"
+              && controller.activeLiveProvider == "dashscope"
+              && controller.localOnlySwitchState == nil
+              && !controller.localOnlyMeetings.contains("mtg-new")
+              && controller.localOnlyMeetings.contains("mtg-old"),
+              "M-R2: Delayed mtg-old GET /local-only 500 must leave mtg-new completely untouched while keeping mtg-old fenced: state=\(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider))")
+        check(SlowBackendURLProtocol.requests.contains(where: {
+            $0.method == "PUT" && $0.path == "/live/v2/meetings/mtg-old/speech-authorization"
+                && ($0.body["revoke"] as? Bool == true)
+        }) && !SlowBackendURLProtocol.requests.contains(where: {
+            $0.path.contains("/mtg-new/")
+        }), "M-R2: Delayed mtg-old GET /local-only 500 must revoke mtg-old backend /speech-authorization without touching mtg-new: \(SlowBackendURLProtocol.requests)")
 
         // 8g: Blocker B1 exact Codex reproducer — 1,600 frames queued inside CaptureStream AsyncStream during local_only,
         //     immediate cloud resume with 0 new input after resume -> mock cloud WebSocket MUST receive 0 PCM bytes!

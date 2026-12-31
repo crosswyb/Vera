@@ -953,8 +953,42 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
             )
         self.assertEqual(ctx_empty.exception.status, 400)
 
+        # B3-R1 guard: while idle (run-r4-0 finished and no active live capture epoch), `resume_cloud_audio=True` MUST reject with 409!
+        idle_target_r4 = self.wb.local_only_status(self.owner, mid)["cloud_speech_target"]
+        self.assertIsNone(idle_target_r4["capture_epoch"])
+        self.assertEqual(idle_target_r4["sources"], [])
+        with self.assertRaises(LiveError) as ctx_idle_cloud:
+            self.wb.speech.resume_local_only(
+                mid,
+                resume_text_model=False,
+                resume_cloud_audio=True,
+                actor=self.owner,
+                speech_provider=idle_target_r4["provider"],
+                speech_destination=idle_target_r4["destination"],
+                speech_settings_revision=idle_target_r4["settings_revision"],
+                speech_sources=["system"],
+            )
+        self.assertEqual(ctx_idle_cloud.exception.status, 409)
+
+        # Start local capture epoch `run-r4-gen1` while in `local_only`, then resume ONLY `cloud_audio=True, text_model=False` on active `run-r4-gen1`!
+        self.assertEqual(
+            self.client.post(
+                f"/internal/live/v2/meetings/{mid}/recordings",
+                headers=self.native_headers,
+                json={
+                    "provider": "qwen_local",
+                    "recording_id": "run-r4-gen1",
+                    "sources": ["system"],
+                    "settings_revision": self.wb.provider_settings.current.revision,
+                    "source_revision": 0,
+                },
+            ).status_code,
+            200,
+        )
+
         # 2) Cycle 1 Resume via wb.speech.resume_local_only: ONLY cloud_audio=True, text_model=False!
         target_r4 = self.wb.local_only_status(self.owner, mid)["cloud_speech_target"]
+        self.assertEqual(target_r4["capture_epoch"], "run-r4-gen1")
         res1 = self.wb.speech.resume_local_only(
             mid,
             resume_text_model=False,
@@ -978,8 +1012,14 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "text_model"), [])
         self.assertEqual(self.wb.get_channel_post_resume_segments(self.owner, mid, "cloud_audio"), [])
 
-        # Because cloud_audio was resumed, starting a new cloud speech session succeeds!
-        self._start_cloud_live_capture(mid, epoch="run-r4-gen1")
+        # Because cloud_audio was resumed on active `run-r4-gen1`, claiming `/speech-session` succeeds with 200!
+        sess_gen1 = self.client.post(
+            f"/live/v2/meetings/{mid}/speech-session",
+            headers=self.native_headers,
+            json={"kind": "live", "task_id": "run-r4-gen1", "sources": ["system"]},
+        )
+        self.assertEqual(sess_gen1.status_code, 200, sess_gen1.get_json())
+        self.assertEqual(sess_gen1.get_json()["provider"], "dashscope")
         # Speak S2 during gen=1 (cloud_audio ONLY; text_model is OFF!).
         res1_ts = float(res1["restored_at"])
         res1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(res1_ts + 1.0))

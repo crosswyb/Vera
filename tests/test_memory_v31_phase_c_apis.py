@@ -2869,6 +2869,242 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
             self.assertNotIn("99 台", json.dumps(r_b5b_dual, ensure_ascii=False), url_b5b)
             self.assertNotIn("3 台", json.dumps(r_b5b_dual, ensure_ascii=False), url_b5b)
 
+    def test_codex_astra_round3_b5r1_xia_and_multi_comma_b5r2_doc_exclusion_and_mr3_env_ssot_invariants(self):
+        """Codex 6.3 Astra High Round 3 (#138) 7+ exact structural regressions:
+        - B5-R1:
+          (1) `请问下沙，之前定过几台？` MUST NOT swallow leading `下` via `请问下` and MUST NOT fall back to `青杉 99 台`;
+          (2) `蓝海，生产环境，之前定过几台？` (multi-comma pause with intermediate environment segment) MUST extract `蓝海`
+              and NEVER fall back to `青杉 99 台`!
+        - B5-R2:
+          (3a) `《星桥配置清单.pdf.md》` (>320 chars body ending with `本清单仅用于星桥，严禁用于青杉项目。`) attached under
+               a neutral-title meeting: asking `青杉配置清单 PDF 和会议定的一样吗？` MUST return `no_matching_document`
+               (`document_evidence=None`, `meeting_evidence=None`) — primary filename title entity `星桥` is never
+               diluted by body mentions and exclusion statement `严禁用于青杉项目` hard-blocks `青杉`;
+          (3b) Entity-free generic filename `《配置清单.pdf.md》` whose body contains `严禁用于青杉项目` (even attached directly
+               to scoped meeting or queried globally) ALSO rejects `青杉` (`no_matching_document` on `青杉配置清单...`,
+               and `meeting_evidence=None` on unnamed `配置清单 PDF 和会议定的一样吗？`)!
+        - M-R3:
+          (4–7) Sole `青杉` (`production` 99 台) DB: `灾备环境之前定过几台？` / `云端环境之前定过几台？` /
+                `仿真环境之前定过几台？` / `试点环境之前定过几台？` (plus `容灾`/`公有云`/`模拟环境`/`试运行`/`沙箱环境`/`灰度环境`/`核心网`)
+                MUST NEVER fall back to `production` 99 台;
+          (SSOT Invariant) Direct module-level structural invariant assertion confirming every environment/scope token in
+                `_V31_GENERIC_NON_ENTITY_WORDS` & `_V31_GENERIC_ASCII_NON_ENTITY_WORDS` originates from
+                `_V31_ENV_CANONICAL_FAMILIES` and activates `_detect_v31_scope_aliases`!
+        """
+        import io
+        from live import meeting_ask as ma_mod
+
+        # ------------------------------------------------------------------
+        # 0) M-R3 Structural Single-Source Invariant Assertion
+        # ------------------------------------------------------------------
+        all_cjk_env = frozenset().union(*(
+            {t for t in toks if not t.isascii()}
+            for toks in ma_mod._V31_ENV_CANONICAL_FAMILIES.values()
+        ))
+        # Every `...环境` generic word (except bare `"环境"` itself) and environment root in `_V31_GENERIC_NON_ENTITY_WORDS`
+        # MUST be covered by `_V31_ENV_CANONICAL_FAMILIES` and produce non-empty scope aliases!
+        for w in ma_mod._V31_GENERIC_NON_ENTITY_WORDS:
+            if w != "环境" and (w.endswith("环境") or w in {
+                "生产", "测试", "预发", "灰度", "开发", "线上", "线下", "本地", "内网", "外网",
+                "灾备", "容灾", "备站", "灾备站", "云端", "云上", "公有云", "私有云",
+                "仿真", "模拟", "试点", "试运行", "核心网", "沙箱",
+            }):
+                self.assertIn(w, all_cjk_env, f"environment word {w!r} must come from _V31_ENV_CANONICAL_FAMILIES")
+                aliases = ma_mod._detect_v31_scope_aliases(f"{w}之前定过几台？")
+                self.assertTrue(aliases, f"environment word {w!r} must activate _detect_v31_scope_aliases")
+                if w not in ma_mod._V31_ENV_CANONICAL_FAMILIES["production"]:
+                    self.assertNotIn("production", aliases, f"non-production word {w!r} must not alias to production")
+
+        for aw in ("prod", "production", "test", "testing", "qa", "staging", "preprod", "uat", "dev", "development",
+                   "local", "dr", "cloud", "sim", "simulation", "pilot", "sandbox"):
+            self.assertIn(aw, ma_mod._V31_GENERIC_ASCII_NON_ENTITY_WORDS)
+            self.assertTrue(ma_mod._detect_v31_scope_aliases(f"{aw}环境之前定过几台？"), aw)
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # Seed sole project `青杉` (production = 99 台)
+        m_qs = self._create_ended_meeting(
+            "青杉生产定案评审",
+            [("s1", "青杉生产环境服务器最终正式拍板定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs,
+            [{
+                "id": "f-r3-qs-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "r3-qs-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # ------------------------------------------------------------------
+        # 1) B5-R1: `请问下沙，之前定过几台？` & multi-comma `蓝海，生产环境，之前定过几台？`
+        # ------------------------------------------------------------------
+        for b5r1_q in (
+            "请问下沙，之前定过几台？",
+            "我想问下沙之前定过几台？",
+            "蓝海，生产环境，之前定过几台？",
+            "请问下沙，生产环境，服务器，之前定过几台？",
+        ):
+            r_b5r1 = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": b5r1_q},
+            ).json
+            self.assertEqual(r_b5r1["ask_kind"], "evolution", b5r1_q)
+            self.assertEqual(r_b5r1["timeline"], [], b5r1_q)
+            self.assertEqual(r_b5r1["resolved_issues"], [], b5r1_q)
+            self.assertNotIn("青杉", json.dumps(r_b5r1, ensure_ascii=False), b5r1_q)
+            self.assertNotIn("99", r_b5r1["answer"], b5r1_q)
+            self.assertNotIn("99 台", json.dumps(r_b5r1, ensure_ascii=False), b5r1_q)
+
+        # Positive twin: multi-comma pause naming `青杉` ("青杉，生产环境，之前定过几台？") and colloquial `请问下，生产环境之前定过几台？` DO recall 99 台!
+        for pos_q in ("青杉，生产环境，之前定过几台？", "请问下，生产环境之前定过几台？"):
+            r_pos = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": pos_q},
+            ).json
+            self.assertEqual(r_pos["ask_kind"], "evolution", pos_q)
+            self.assertIn("99 台", r_pos["answer"], pos_q)
+
+        # ------------------------------------------------------------------
+        # 2) M-R3: Disaster recovery / cloud / simulation / pilot environment queries NEVER fall back to `production` 99 台!
+        # ------------------------------------------------------------------
+        for mr3_q in (
+            "灾备环境之前定过几台？",
+            "云端环境之前定过几台？",
+            "仿真环境之前定过几台？",
+            "试点环境之前定过几台？",
+            "容灾之前定过几台？",
+            "公有云之前定过几台？",
+            "模拟环境之前定过几台？",
+            "试运行之前定过几台？",
+            "沙箱环境之前定过几台？",
+            "灰度环境之前定过几台？",
+            "UAT环境之前定过几台？",
+            "QA环境之前定过几台？",
+        ):
+            r_mr3 = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": mr3_q},
+            ).json
+            self.assertEqual(r_mr3["ask_kind"], "evolution", mr3_q)
+            self.assertEqual(r_mr3["timeline"], [], mr3_q)
+            self.assertNotIn("99", r_mr3["answer"], mr3_q)
+            self.assertNotIn("99 台", json.dumps(r_mr3, ensure_ascii=False), mr3_q)
+
+        # ------------------------------------------------------------------
+        # 3) B5-R2 (a): `《星桥配置清单.pdf.md》` with >320-char prefix + `"本清单仅用于星桥，严禁用于青杉项目。"`
+        #    attached under a neutral-title meeting -> asking `青杉配置清单 PDF 和会议定的一样吗？` MUST return `no_matching_document`!
+        # ------------------------------------------------------------------
+        m_neutral = self._create_ended_meeting(
+            "年度附件资料归档",
+            [("s1", "归档本季度收到的硬件配置附件。")],
+            occurred_at="2026-11-22T10:00:00+08:00",
+        )
+        filler_340 = "星桥生产环境应用服务器配置明细：6 台双路机架式主机，配备冗余电源模块与双万兆光口网卡。" * 9
+        self.assertGreater(len(filler_340), 340)
+        star_body_with_exclusion = f"{filler_340} 附注说明：本清单仅用于星桥，严禁用于青杉项目。"
+        r_att_star_excl = self.client.post(
+            f"/live/v2/meetings/{m_neutral}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO(star_body_with_exclusion.encode("utf-8")), "星桥配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_star_excl.status_code, 201)
+
+        r_b5r2_named = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_b5r2_named["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_b5r2_named["document_evidence"])
+        self.assertIsNone(r_b5r2_named["meeting_evidence"])
+        self.assertEqual(r_b5r2_named["meeting_resolution_status"], "no_matching_document")
+        self.assertNotIn("星桥", json.dumps(r_b5r2_named, ensure_ascii=False))
+        self.assertNotIn("99", r_b5r2_named["answer"])
+        self.assertNotIn("6 台", r_b5r2_named["answer"])
+
+        # ------------------------------------------------------------------
+        # 4) B5-R2 (b): Entity-free generic filename `《配置清单.pdf.md》` whose body (>320 chars) contains
+        #    `"严禁用于青杉项目"` MUST ALSO reject `青杉` (both globally and in meeting-scoped Ask)!
+        # ------------------------------------------------------------------
+        m_generic_excl = self._create_ended_meeting(
+            "通用模板核对会",
+            [("s1", "核对外部发来的通用硬件配置单。")],
+            occurred_at="2026-11-23T10:00:00+08:00",
+        )
+        generic_filler_340 = "生产环境标准机架式计算节点 6 台，含双电源与本地固态阵列缓存模块。" * 11
+        self.assertGreater(len(generic_filler_340), 340)
+        generic_body_with_exclusion = f"{generic_filler_340} 适用边界声明：本配置单严禁用于青杉项目。"
+        r_att_gen_excl = self.client.post(
+            f"/live/v2/meetings/{m_generic_excl}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO(generic_body_with_exclusion.encode("utf-8")), "配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_gen_excl.status_code, 201)
+
+        gen_scoped_sid = self.client.post(
+            f"/live/v2/meetings/{m_generic_excl}/ask/session",
+            headers=self.owner_h,
+            json={},
+        ).json["session_id"]
+
+        for url_gen, sid_gen in (
+            ("/live/v2/ask", sid),
+            (f"/live/v2/meetings/{m_generic_excl}/ask", gen_scoped_sid),
+        ):
+            r_b5r2_gen = self.client.post(
+                url_gen,
+                headers=self.owner_h,
+                json={"session_id": sid_gen, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_b5r2_gen["ask_kind"], "multisource_comparison", url_gen)
+            self.assertIsNone(r_b5r2_gen["document_evidence"], url_gen)
+            self.assertIsNone(r_b5r2_gen["meeting_evidence"], url_gen)
+            self.assertEqual(r_b5r2_gen["meeting_resolution_status"], "no_matching_document", url_gen)
+            self.assertNotIn("99", r_b5r2_gen["answer"], url_gen)
+
+        # Even asking entity-free `这份配置清单 PDF 和会议定的一样吗？` inside `m_generic_excl` MUST NOT pair an excluded-青杉 doc with 青杉 99 台!
+        r_b5r2_gen_unnamed_q = self.client.post(
+            f"/live/v2/meetings/{m_generic_excl}/ask",
+            headers=self.owner_h,
+            json={"session_id": gen_scoped_sid, "question": "这份配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_b5r2_gen_unnamed_q["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_b5r2_gen_unnamed_q["meeting_evidence"])
+        self.assertNotIn("99", r_b5r2_gen_unnamed_q["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()
