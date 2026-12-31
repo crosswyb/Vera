@@ -63,7 +63,8 @@ public final class AudioCore {
         self.retryDelay = retryDelay
     }
 
-    public func start(_ requested: AudioConfig, speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil) async throws {
+    public func start(_ requested: AudioConfig, speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil,
+                      onInitialTapSetup: ((Bool) -> Void)? = nil) async throws {
         #if !arch(arm64)
         throw AudioCoreError.unsupportedMachine
         #endif
@@ -127,9 +128,9 @@ public final class AudioCore {
                 session.pendingTargets.removeAll()
                 attachSpeakerProcessing(epoch: epoch, sessionID: session.id, targets: targets)
             }
-            for stream in streams {
+            for (index, stream) in streams.enumerated() {
                 guard generation == token, !Task.isCancelled else { return }
-                try stream.start()
+                try stream.start(initialTapSetup: index == 0 ? onInitialTapSetup : nil)
             }
             guard generation == token else { return }
             state = "running"
@@ -467,7 +468,7 @@ private final class CaptureStream {
         self.recording?.onError = { [weak self] in self?.recordingError($0) }
     }
 
-    func start() throws {
+    func start(initialTapSetup: ((Bool) -> Void)? = nil) throws {
         let backlog = CaptureBacklog()
         let (buffers, continuation) = AsyncStream.makeStream(of: QueuedInput.self,
                                                            bufferingPolicy: .bufferingOldest(CaptureBacklog.maxPackets))
@@ -618,7 +619,11 @@ private final class CaptureStream {
                 await Task.yield()
             }
         }
-        try source.start()
+        if let tap = source as? SystemAudioTap, let initialTapSetup {
+            try tap.start(setup: initialTapSetup)
+        } else {
+            try source.start()
+        }
         guard !isReconnecting else { return }
         var event = makeEvent(type: "audio.ready")
         event.state = "running"

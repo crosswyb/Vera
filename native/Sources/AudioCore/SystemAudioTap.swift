@@ -502,7 +502,17 @@ final class SystemAudioTap: TimestampedAudioSource {
     }
 
     func start() throws {
+        try start(setup: nil)
+    }
+
+    func start(setup: ((Bool) -> Void)?) throws {
         stop()
+
+        // Core Audio may block synchronously awaiting permission. Disarm
+        // before starting IO, including when setup throws and is retried.
+        setup?(true)
+        var configuring = true
+        defer { if configuring { setup?(false) } }
 
         // Exclude this host only. This does not establish future AI playback-loop safety.
         let desc: CATapDescription
@@ -653,6 +663,8 @@ final class SystemAudioTap: TimestampedAudioSource {
 
         status = AudioUnitInitialize(unit)
         guard status == noErr else { throw fail(Int(status), "Cannot initialize audio unit (\(status)).") }
+        setup?(false)
+        configuring = false
         status = AudioOutputUnitStart(unit)
         guard status == noErr else { throw fail(Int(status), "Cannot start audio capture (\(status)).") }
 

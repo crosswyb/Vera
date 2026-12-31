@@ -183,6 +183,36 @@ private func sampleURL() throws -> URL {
     return sample
 }
 
+// During synchronous HAL setup the main actor cannot handle stdin EOF.
+// Only this pre-IO interval can exit without going through normal sealing.
+final class InitialTapGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timer: DispatchSourceTimer?
+    private let owner = getppid()
+
+    func setConfiguring(_ active: Bool) {
+        lock.withLock {
+            timer?.cancel()
+            timer = nil
+            guard active, owner > 1 else { return }
+            let check = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+            check.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(250))
+            check.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.lock.withLock {
+                    if self.timer != nil && getppid() == 1 {
+                        // The abandoned main thread may hold framework locks.
+                        // No device has started, so no frames need draining.
+                        _exit(0)
+                    }
+                }
+            }
+            timer = check
+            check.resume()
+        }
+    }
+}
+
 @MainActor
 private final class Host {
     let core = AudioCore()
@@ -388,7 +418,8 @@ private final class Host {
                             speakerLiveTargets: command.speakerTracks ?? [],
                             speakerPrebufferEnabled: command.speakerPrebufferEnabled ?? false,
                             speakerSessionID: command.speakerSessionID,
-                            authorizationGeneration: command.authorizationGeneration), speech: command.speech, lease: lease)
+                            authorizationGeneration: command.authorizationGeneration), speech: command.speech, lease: lease,
+                            onInitialTapSetup: command.outbox == nil ? nil : InitialTapGuard().setConfiguring)
                         if currentEpoch == command.captureEpoch, core.state == "running",
                            lease?.isValid == false, let first = sources.first {
                             // A route changed while waiting for permission or

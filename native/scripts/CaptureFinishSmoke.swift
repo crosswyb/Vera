@@ -857,6 +857,40 @@ extension DesktopController {
         print("Quit boundary passed: queue-only, missing/failed, unavailable file, stale epoch and explicit rejection denied; two closed tracks replayable without final ACK; accepted retry clears refusal; idle quits.")
     }
 
+    @MainActor static func verifyLateHelperExit() async throws {
+        let host = DesktopController()
+        let owner = Process()
+        owner.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try owner.run()
+        owner.waitUntilExit()
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        helper.arguments = ["30"]
+        try helper.run()
+        defer { if helper.isRunning { helper.terminate() } }
+        let epoch = UUID().uuidString
+        let directory = host.outboxRoot.appendingPathComponent(epoch)
+        let manifest = CaptureEventOutbox.Manifest(meetingID: "synthetic-route", epoch: epoch,
+            sources: [.system], helperPID: helper.processIdentifier, ownerPID: owner.processIdentifier)
+        try manifest.write(to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let live = CaptureEventOutbox.Manifest(meetingID: "synthetic-route", epoch: epoch,
+            sources: [.system], helperPID: helper.processIdentifier, ownerPID: getpid())
+        precondition(!host.previousOwnerExited(live) && host.retiringHelpers.isEmpty)
+        host.replaySavedCaptures()
+        await host.replayTask?.value
+        precondition(host.retiringHelpers.count == 1 && host.releaseEvidence(manifest, in: directory) == nil)
+        helper.terminate()
+        helper.waitUntilExit()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while host.releaseEvidence(manifest, in: directory) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await host.replayTask?.value
+        precondition(host.retiringHelpers.isEmpty && host.releaseEvidence(manifest, in: directory) == "helper_exited")
+        print("Late helper exit rechecked without another launch")
+    }
+
     @MainActor static func verifyConfigRecovery() async throws {
         let host = DesktopController()
         let isolated = ProcessInfo.processInfo.environment["VERA_WORKBENCH_STATE_DIR"]
@@ -3081,6 +3115,7 @@ struct CaptureFinishSmokeMain {
         try await verifySpeakerPreparation()
         try await verifyAuthorizedFirstSecond()
         try await DesktopController.verifyQuitRequiresLocalReceipt()
+        try await DesktopController.verifyLateHelperExit()
         try await DesktopController.verifyConfigRecovery()
         try await DesktopController.verifyOutboxBatchReplayAndFallback()
         if CommandLine.arguments.contains("--headless-quit-only") { return }

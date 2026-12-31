@@ -270,6 +270,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var meetingDirtyFlushTask: Task<Void, Never>?
     private var pendingDirtyMeetingID: String?
     private var replayTask: Task<Void, Never>?
+    private var retiringHelpers: [pid_t: DispatchSourceProcess] = [:]
     private var captureFinish: String?
     private var captureFinishMeetingId: String?
     private var transcription: [String: [String: String]] = [:]
@@ -6700,10 +6701,29 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         return ["helper_exited", "inputs_stopped"].first { data == Data("\(manifest.epoch) \($0)".utf8) }
     }
 
+    // A fast relaunch may scan while the previous helper is still sealing.
+    // Observe exit only. A fresh scan must still validate the journal and both PIDs.
+    private func observeRetiringHelper(_ pid: pid_t) {
+        guard retiringHelpers[pid] == nil else { return }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        retiringHelpers[pid] = source
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.retiringHelpers.removeValue(forKey: pid)?.cancel()
+                await self.replayTask?.value
+                guard !self.closing, !self.bridgeFailed else { return }
+                self.replaySavedCaptures()
+            }
+        }
+        source.resume()
+    }
+
     private func previousOwnerExited(_ manifest: CaptureEventOutbox.Manifest) -> Bool {
         if let owner = manifest.ownerPID, let child = manifest.helperPID {
-            return owner > 0 && child > 0 && kill(owner, 0) == -1 && errno == ESRCH
-                && kill(child, 0) == -1 && errno == ESRCH
+            guard owner > 0, child > 0, kill(owner, 0) == -1, errno == ESRCH else { return false }
+            if kill(child, 0) == 0 { observeRetiringHelper(child) }
+            return kill(child, 0) == -1 && errno == ESRCH
         }
         // Legacy captures have no PID. Only adopt one if the current host
         // and its idle helper are the sole instances. Unknown means wait.
@@ -7299,6 +7319,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         interruptRelisten()
         workbenchConnectionTimeout?.cancel()
         recordingStatusTimer?.invalidate(); replayTask?.cancel()
+        for source in retiringHelpers.values { source.cancel() }
+        retiringHelpers.removeAll()
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()
         cancelAudioSelectionWork()
