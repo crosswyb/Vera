@@ -7238,7 +7238,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
         guard activeMeeting != nil || beginningCapture else { return .terminateNow }
         guard !quitting else { return .terminateLater }
-        if activeCaptureHasConfirmedFailure && !hasDurableEndHandoff {
+        // A confirmed failure already rules out a durable handoff.
+        if activeCaptureHasConfirmedFailure {
             cancelUnconfirmedQuit()
             return .terminateCancel
         }
