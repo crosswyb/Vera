@@ -2396,7 +2396,7 @@ class SpeechWorkbench:
                     m = self._meeting(db, principal, mid)
                     require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，已停止向外部模型发送纪要请求', 409)
                     require(not self._has_unapproved_local_only_segments(m),
-                            '本场包含仅本机期间的受限片段，会后外发生成纪要须另行明确选择范围', 409)
+                            '本场含仅本机期间的发言，请在会议纪要页生成本场纪要', 409)
                 return orig_retry_summary(self, principal, mid, *args, **kwargs)
 
             cls.retry_summary = _guarded_retry_summary

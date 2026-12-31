@@ -159,6 +159,63 @@ class DocumentWritingTests(TestCase):
                           for s in segments], checked)
         self.assertEqual(final[0], final[1])
 
+    def test_keep_presentation_with_its_questions_when_page_nears_capacity(self):
+        self.work["segments"] = ([{"text": "前一项讨论。"}] * 219 + [{"text": "接下来请下一组演示。"}]
+                                 + [{"text": "说明设备。"}] * 20 + [{"text": "断网怎么办？"}, {"text": "可以暂存。"}])
+        pages = []
+        def answer(stage, system, data):
+            if stage == "summary_extract":
+                pages.append(list(numbered(data).values()))
+            return fixture_reply(data)
+        self.write(answer)
+        self.assertEqual(pages[1][0], "接下来请下一组演示。")
+        self.assertEqual(pages[1][-2:], ["断网怎么办？", "可以暂存。"])
+        self.assertEqual(sum(pages, []), [s["text"] for s in self.work["segments"]])
+
+    def test_repair_backwards_revision_without_rewriting_checked_pages(self):
+        self.work["segments"] = [{"text": "首批设备周一交付。"}, {"text": "更正为周四交付。"}]
+        stages = []
+        def answer(stage, system, data):
+            stages.append(stage)
+            if "items" in data:
+                fixed = "validation_feedback" in data
+                return {"overview": "交付改期。", "revisions": [
+                    {"item": 1 if fixed else 2, "basis": 2 if fixed else 1,
+                     "replacement": "首批设备改为周四交付。" if fixed else "错误改动。"}]}
+            if "topics" in data:
+                return {"checked": [1, 2], "gaps": []}
+            return {"topics": [{"title": "交付", "body": text, "evidence_ids": [i]}
+                               for i, text in numbered(data).items()]}
+        text = self.write(answer)["draft"]
+        self.assertIn("首批设备改为周四交付", text)
+        self.assertNotIn("周一", text)
+        self.assertNotIn("错误改动", text)
+        self.assertEqual(stages, ["summary_extract", "summary_review", "summary_review", "summary_review"])
+
+    def test_short_truncated_composition_strictly_shrinks_and_keeps_later_change(self):
+        self.work["segments"] = [{"text": "交付周一开始。"}, {"text": "改为周四。"}]
+        groups = []
+        def answer(stage, system, data):
+            if "items" in data:
+                keys = list(data["items"])
+                groups.append(keys)
+                if len(keys) == 2:
+                    raise OutputValidationError([], terminal=True, response={"finish_reason": "length"})
+                if "2" in keys:
+                    return {"overview": "交付改期。", "earlier_context": "周四开始。", "revisions": []}
+                return {"overview": "周四开始。", "revisions": [
+                    {"item": 1, "basis": data["later"]["basis"], "replacement": "周四开始交付。"}]}
+            if "overviews" in data:
+                return {"markdown": "本次更新交付时间。"}
+            if "topics" in data:
+                return {"checked": [1, 2], "gaps": []}
+            return {"topics": [{"title": "交付", "body": text, "evidence_ids": [i]}
+                               for i, text in numbered(data).items()]}
+        text = self.write(answer)["draft"]
+        self.assertEqual(groups, [["1", "2"], ["2"], ["1"]])
+        self.assertIn("周四开始交付", text)
+        self.assertNotIn("周一", text)
+
     def test_ten_topics_repair_missing_middle_and_keep_last_correction(self):
         self.work["segments"] = [{"text": f"方案{i}，核实货架第{j}号的安全距离和成本。"}
                                  for i in range(10) for j in range(220)]

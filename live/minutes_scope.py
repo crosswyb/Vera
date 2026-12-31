@@ -1,4 +1,4 @@
-"""One owner's one-shot choice of text for a single ended-meeting draft."""
+"""Bind a manual full-transcript draft to one owner, meeting and model."""
 
 from live.meeting_archive import final_segments
 from live.minutes_pipeline import stable
@@ -7,13 +7,6 @@ from live.workbench_contracts import has_consent_receipt
 
 def restricted(wb, meeting):
     return wb._is_meeting_local_only_active(meeting) or wb._has_unapproved_local_only_segments(meeting)
-
-
-def _eligible(wb, meeting, segment):
-    # Do not infer permission from a missing sequence or a prior resume epoch.
-    if not segment.get("segment_id") or type(segment.get("event_seq")) is not int:
-        return False
-    return not wb._is_local_only_restricted_segment(meeting, segment)
 
 
 def draft_scope(wb, db, meeting, owner, *, generation=None):
@@ -57,10 +50,9 @@ def draft_scope(wb, db, meeting, owner, *, generation=None):
     result = {"recipient": f'{recipient["name"]} · {recipient["base_url"]}', "restricted": private}
     if private:
         source = final_segments(wb, db, meeting, include_disputed=True)
-        allowed = [_eligible(wb, meeting, s) for s in source]
-        fields.extend([info, [(s["id"], s["revision"], s["text"], s.get("transcript_disputed"), ok)
-                              for s, ok in zip(source, allowed)]])
-        result.update(available=sum(allowed), total=len(source), local=active, needs_confirmation=not bound)
+        fields.extend([info, [(s["id"], s["revision"], s["text"], s.get("transcript_disputed"))
+                              for s in source]])
+        result["total"] = len(source)
     result["version"] = stable(fields)
     return result
 
@@ -70,7 +62,7 @@ def valid_choice(scope, choice, version):
         return False
     if not scope["restricted"]:
         return choice == "direct"
-    return bool((choice == "authorized" and scope["available"]) or (choice == "all" and scope["total"]))
+    return choice == "all" and scope["total"] > 0
 
 
 def current(wb, db, meeting, claimed=None):
@@ -83,20 +75,3 @@ def current(wb, db, meeting, claimed=None):
         return False
     scope = draft_scope(wb, db, meeting, summary["requested_by"], generation=summary["generation"] - 1)
     return valid_choice(scope, grant["choice"], grant["version"])
-
-
-def select_text(wb, meeting, source):
-    grant = meeting["summary"].get("draft_grant")
-    if not grant or grant["choice"] != "authorized":
-        return source
-    selected = []
-    gap = False
-    for segment in source:
-        if not _eligible(wb, meeting, segment):
-            gap = True
-            continue
-        if gap and selected:
-            segment = {**segment, "text": "【此处有未授权发言，不能跨缺口推断】\n" + segment["text"]}
-        selected.append(segment)
-        gap = False
-    return selected

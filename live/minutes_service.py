@@ -2749,7 +2749,7 @@ def register_minutes(app, wb):
                 )
                 set_document_privacy(db, m, g.member["id"], current=m.get("private_draft"), suggestion=False)
                 wb._save(db, m)
-                return jsonify(revision=body["revision"] + 1)
+                return jsonify(revision=body["revision"] + 1, private_draft=bool(m.get("private_draft")))
             # Keep an unchosen suggestion for the current transcript intact when
             # the owner continues polishing their own draft; purge superseded ones.
             latest = current["suggestion"] is not None and (
@@ -2778,8 +2778,7 @@ def register_minutes(app, wb):
             wb._event(db, m, "minutes.document_saved", {})
             wb._save(db, m)
         state = _finish_document_archive(wb, g.member, mid, plan)
-        return jsonify(revision=body["revision"] + 1, file_state=state,
-                       **({"private_draft": True} if m.get("private_draft") else {}))
+        return jsonify(revision=body["revision"] + 1, file_state=state, private_draft=bool(m.get("private_draft")))
 
     @app.post("/live/v2/meetings/<mid>/minutes/runs")
     def minutes_run(mid):
@@ -2790,7 +2789,7 @@ def register_minutes(app, wb):
             isinstance(body, dict)
             and set(body) <= {"confirm_resend", "mode", "scope", "scope_version"}
             and (not {"scope", "scope_version"}.intersection(body)
-                 or (body.get("mode") == "draft" and body.get("scope") in ("direct", "authorized", "all")
+                 or (body.get("mode") == "draft" and body.get("scope") in ("direct", "all")
                      and isinstance(body.get("scope_version"), str)))
             and body.get("mode", "draft") in ("draft", "verify")
             and type(body.get("confirm_resend", False)) is bool,
@@ -3245,14 +3244,10 @@ def finish(wb, actor, work, result):
             # dispatch. A generated alternative must be explicitly adopted.
             text = result["draft"]
             grant = summary.get("draft_grant") or {}
-            partial = grant.get("choice") == "authorized" and grant["total"] > len(work["segments"])
             previous = read_draft(wb, db, m, owner_id)
-            suggest = bool(previous and (previous["manual"] or partial))
+            suggest = bool(previous and previous["manual"])
             set_document_privacy(db, m, owner_id, current=m.get("private_draft") if suggest else grant.get("private"),
                                  suggestion=suggest and grant.get("private"))
-            if partial:
-                text = (f"本篇依据已选的 {len(work['segments'])} 条发言整理，未包含另外 "
-                        f"{grant['total'] - len(work['segments'])} 条。仅反映已选范围。\n\n" + text)
             db.execute(
                 """INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual)
                    VALUES(?,?,?,1,?,?,0) ON CONFLICT(project,mid,owner) DO UPDATE SET

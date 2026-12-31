@@ -53,14 +53,16 @@ class _OutboundAuditHandler(BaseHTTPRequestHandler):
         if "/search" in self.path:
             payload = {"results": [{"url": "https://example.org/spec", "title": "合成规范", "content": "合成公开正文。" * 6}]}
         else:
+            reply = getattr(self.server, "reply", {"entries": [], "ok": True})
+            if callable(reply):
+                reply = reply(json.loads(json.loads(raw)["messages"][-1]["content"]))
             payload = {
                 "id": "chatcmpl-synthetic",
                 "object": "chat.completion",
                 "choices": [{
                     "index": 0,
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": json.dumps(
-                        getattr(self.server, "reply", {"entries": [], "ok": True}))},
+                    "message": {"role": "assistant", "content": json.dumps(reply)},
                 }],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
             }
@@ -264,19 +266,26 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         def view(suffix=""):
             return self.client.get(base + "/minutes" + suffix, headers=self.owner_headers).json
         scope = view()["draft_scope"]
-        self.assertEqual((scope["available"], scope["total"]), (1, 2))
-        self.stub.reply = {"markdown": "合成前段整理。"}
+        self.assertEqual(scope["total"], 2)
+        def reply(data):
+            if "items" in data:
+                return {"overview": "合成前段整理。", "revisions": []}
+            if "topics" in data:
+                return {"checked": [1], "gaps": []}
+            return {"topics": [{"title": "合成议题", "body": "合成前段和保密样例。", "evidence_ids": [1, 2]}]}
+        self.stub.reply = reply
         runtime = WorkbenchRuntime.configured(self.wb)
         self.addCleanup(runtime.close)
         response = self.client.post(base + "/minutes/runs", headers=self.owner_headers, json={
-            "mode": "draft", "scope": "authorized", "scope_version": scope["version"]})
+            "mode": "draft", "scope": "all", "scope_version": scope["version"]})
         self.assertEqual(response.status_code, 202)
         work = self.wb.summary_work(self.agent)
         runtime._summarize(self.agent, work)
         requests = [str(json.loads(v["body"])) for v in self.stub.recorded_requests]
-        self.assertEqual(len(requests), 1)
-        self.assertIn("合成前段", requests[0])
-        self.assertNotIn("保密样例", requests[0])
+        self.assertEqual(len(requests), 3)
+        for request in requests:
+            self.assertIn("合成前段", request)
+            self.assertIn("保密样例", request)
         page = view()
         self.assertEqual(page["draft_delivery"]["state"], "dispatched")
         self.assertTrue(page["private_draft"])
@@ -290,6 +299,22 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         with self.wb.store.read_transaction(fenced=True) as db:
             self.assertIsNone(db.execute("SELECT body FROM wb_minutes_draft WHERE mid=? AND owner=?",
                                         (work["meeting"]["id"], self.owner["id"])).fetchone())
+
+    def test_draft_only_disputed_turn_is_marked_not_dropped(self):
+        base = self._ended_with_restricted_text(restore=False)
+        mid = base.split("/")[-1]
+        with self.wb.store.transaction() as db:
+            key = f"{mid}:manual:{self.owner['id']}:local"
+            turn = self.wb.store._get(db, "wb_segment", key)
+            turn["transcript_disputed"] = True
+            self.wb.store._put(db, "wb_segment", key, turn)
+        scope = self.client.get(base + "/minutes", headers=self.owner_headers).json["draft_scope"]
+        response = self.client.post(base + "/minutes/runs", headers=self.owner_headers, json={
+            "mode": "draft", "scope": "all", "scope_version": scope["version"]})
+        self.assertEqual(response.status_code, 202, response.json)
+        work = self.wb.summary_work(self.agent)
+        self.assertTrue(work["segments"][0]["transcript_disputed"])
+        self.wb.check_summary_work(self.agent, work)
 
     def test_draft_cancel_after_handoff_requires_confirmation_and_rejects_late_write(self):
         base = self._ended_with_restricted_text(restore=True)
@@ -315,12 +340,12 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
     def test_one_draft_scope_does_not_restore_channels_or_bypass_restart(self):
         base = self._ended_with_restricted_text(restore=False)
         scope = self.client.get(base + "/minutes", headers=self.owner_headers).json["draft_scope"]
-        self.assertEqual((scope["available"], scope["total"]), (0, 1))
+        self.assertEqual(scope["total"], 1)
         body = {"mode": "draft", "scope": "all", "scope_version": scope["version"]}
         def run(**changes):
             return self.client.post(base + "/minutes/runs", headers=self.owner_headers, json={**body, **changes})
         self.assertEqual(run(mode="verify").status_code, 400)
-        self.assertEqual(run(scope="authorized").status_code, 409)
+        self.assertEqual(run(scope="authorized").status_code, 400)
         self.assertEqual(run(scope_version="stale").status_code, 409)
         self.assertEqual(run().status_code, 202)
         work = self.wb.summary_work(self.agent)
@@ -334,43 +359,49 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         self.assertEqual(run().status_code, 409)
         self.assertTrue(self.client.get(base + "/local-only", headers=self.owner_headers).json["active"])
 
-    def test_partial_draft_excludes_private_neighbors_and_preserves_full_draft(self):
+    def test_all_transcript_regeneration_preserves_manual_draft(self):
         base = self._ended_with_restricted_text(restore=True)
         def page():
             return self.client.get(base + "/minutes", headers=self.owner_headers).json
-        def generate(which):
+        def generate(text):
             scope = page()["draft_scope"]
-            self.assertEqual((scope["available"], scope["total"]), (1, 2))
             result = self.client.post(base + "/minutes/runs", headers=self.owner_headers, json={
-                "mode": "draft", "scope": which, "scope_version": scope["version"],
+                "mode": "draft", "scope": "all", "scope_version": scope["version"],
             })
             self.assertEqual(result.status_code, 202, result.json)
-            return self.wb.summary_work(self.agent)
-        full = generate("all")
-        self.assertEqual(len(full["segments"]), 2)
-        self.wb.finish_summary(self.agent, full, {"draft": "原有完整正文。"})
-        work = generate("authorized")
-        self.assertEqual([s["text"] for s in work["segments"]], ["公开样例。"])
-        self.wb.finish_summary(self.agent, work, {"draft": "本次部分正文。"})
-        draft = page()["draft"]
-        self.assertEqual(draft["markdown"], "原有完整正文。")
-        self.assertIn("本次部分正文。", draft["suggestion"])
-        self.assertIn("未包含", draft["suggestion"])
-        self.assertTrue(self.client.get(base + "/local-only", headers=self.owner_headers).json["post_meeting_restricted_locked"])
+            work = self.wb.summary_work(self.agent)
+            self.assertEqual([s["text"] for s in work["segments"]], ["保密样例。", "公开样例。"])
+            self.wb.finish_summary(self.agent, work, {"draft": text})
         def update(**values):
             resp = self.client.put(base + "/minutes/draft", headers=self.owner_headers,
                                    json={"revision": page()["draft"]["revision"], **values})
             self.assertEqual(resp.status_code, 200, resp.json)
-        update(markdown=draft["suggestion"], from_suggestion=True)
-        self.assertFalse(page().get("private_draft"))
-        self.assertEqual(page()["draft"]["markdown"], draft["suggestion"])
-        self.wb.finish_summary(self.agent, generate("all"), {"draft": "新受限稿。"})
-        self.assertFalse(page().get("private_draft"))
+        generate("首稿。")
+        update(markdown="手改正文。")
+        # Simulate an ordinary manual baseline from an earlier build.
+        with self.wb.store.transaction() as db:
+            from live.minutes_document import set_document_privacy
+            m = self.wb._meeting(db, self.owner, base.split("/")[-1], True)
+            set_document_privacy(db, m, self.owner["id"], current=False, suggestion=False)
+            self.wb._save(db, m)
+        generate("新受限稿。")
+        self.assertEqual(page()["draft"]["markdown"], "手改正文。")
         self.assertEqual(page()["draft"]["suggestion"], "新受限稿。")
+        self.assertTrue(self.client.get(base + "/local-only", headers=self.owner_headers).json["post_meeting_restricted_locked"])
         update(dismiss_suggestion=True)
         self.assertFalse(page().get("private_draft"))
         self.assertIsNone(page()["draft"]["suggestion"])
-        self.wb.finish_summary(self.agent, generate("all"), {"draft": "受限新建议。"})
+        generate("受限新建议。")
+        revision = page()["draft"]["revision"]
+        with self.wb.store.transaction() as db:
+            db.execute("UPDATE wb_minutes_draft SET suggestion_input='stale' WHERE mid=?", (base.split("/")[-1],))
+        self.assertIsNone(page()["draft"]["suggestion"])
+        for text in ("受限新建议。", "手改后的建议。"):
+            r = self.client.put(base + "/minutes/draft", headers=self.owner_headers,
+                                json={"revision": revision, "markdown": text, "from_suggestion": True})
+            self.assertEqual(r.status_code, 409)
+        self.assertEqual(page()["draft"]["markdown"], "手改正文。")
+        generate("受限新建议。")
         update(markdown="手改后的建议。", from_suggestion=True)
         self.assertTrue(page()["private_draft"])
         self.assertEqual(page()["draft"]["markdown"], "手改后的建议。")

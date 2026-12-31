@@ -214,11 +214,7 @@ const progressLabels = {
   threads: '4/4 核对变更与撤回',
 }
 
-type DraftScope = { version: string; recipient: string } & (
-  | { restricted: false }
-  | { restricted: true; local: boolean; needs_confirmation?: boolean; total: number; available: number }
-)
-type DraftChoice = 'authorized' | 'all' | 'direct'
+type DraftScope = { version: string; recipient: string; restricted: boolean }
 
 interface Page {
   draft_scope?: DraftScope | null
@@ -562,7 +558,8 @@ function MinutesSession({
     ++seq.current
     const prevBaseline = baselineDraftRef.current
     baselineDraftRef.current = draft.markdown
-    setPage(prev => prev ? { ...prev, draft, file_state: state ?? prev.file_state } : prev)
+    setPage(prev => prev ? { ...prev, draft, private_draft: draft.private_draft ?? prev.private_draft,
+      file_state: state ?? prev.file_state } : prev)
     refresh()
     onDraftSaved?.()
 
@@ -570,6 +567,8 @@ function MinutesSession({
       isEnded &&
       isOwner &&
       !displayShared &&
+      // A correction includes the old baseline too. Never sync a transition
+      // across the private boundary, even when the replacement is public.
       draft.manual && !page?.private_draft && !draft.private_draft &&
       prevBaseline.trim() &&
       draft.markdown.trim() !== prevBaseline.trim()
@@ -661,11 +660,10 @@ function MinutesSession({
 
   const scope = page?.draft_scope
   const draftUnavailable = !scope && (modelUnavailable || page?.draft_scope === null)
-  async function generate(mode: Mode, choice?: DraftChoice) {
+  async function generate(mode: Mode) {
     if (dispatch.current || busy || checking || readOnly || submitting || displayShared) return
-    if (mode === 'draft' && scope) {
-      if (!choice) return
-    } else if (modelUnavailable || !modelRecipient) return
+    const draftScope = mode === 'draft' ? scope : undefined
+    if (!draftScope && (modelUnavailable || !modelRecipient)) return
     dispatch.current = true
     setBusy(true)
     setError('')
@@ -674,7 +672,7 @@ function MinutesSession({
       const r = await api<{ state?: string }>(base + '/minutes/runs', {
         method: 'POST',
         body: { mode, ...(hasUnknown ? { confirm_resend: true } : {}),
-          ...(choice && scope ? { scope: choice, scope_version: scope.version } : {}) },
+          ...(draftScope ? { scope: draftScope.restricted ? 'all' : 'direct', scope_version: draftScope.version } : {}) },
       })
       if (!r || !['pending', 'queued', 'running'].includes(r.state ?? '')) {
         throw Error('未取得可核对的排队回执。')
@@ -727,8 +725,8 @@ function MinutesSession({
       onModelSetup()
       return
     }
-    if (mode === 'draft' && scope && !scope.restricted && !hasUnknown) {
-      void generate('draft', 'direct')
+    if (mode === 'draft' && scope) {
+      void generate('draft')
     } else setPanel(mode)
   }
   const menu = (canReview || onRiskAudit || (!readOnly && (!hasUnknown || onFeedback))) && <GlassDropdownMenu>
@@ -738,7 +736,7 @@ function MinutesSession({
     <GlassDropdownMenuContent align="end" sideOffset={6}
       className="border border-[var(--border)] bg-[var(--raised)] !text-[var(--text)] shadow-[0_8px_24px_rgba(15,23,42,0.15)]">
       {!readOnly && !hasUnknown && <GlassDropdownMenuItem disabled={busy || checking || submitting}
-        onSelect={() => ask('draft')}>重新生成…</GlassDropdownMenuItem>}
+        onSelect={() => ask('draft')}>{scope ? '重新生成' : '重新生成…'}</GlassDropdownMenuItem>}
       {canReview ? <GlassDropdownMenuItem onSelect={() => setPanel('review')}>查看核对结果</GlassDropdownMenuItem>
         : !readOnly && !hasUnknown && !scope?.restricted && <GlassDropdownMenuItem disabled={busy || checking || submitting || stale}
           onSelect={() => ask('verify')}>核对原话…</GlassDropdownMenuItem>}
@@ -748,8 +746,14 @@ function MinutesSession({
   </GlassDropdownMenu>
 
   const notice = <>
-    {!submitting && page?.draft_delivery && !displayShared && <p className="mt-3 text-[13px] text-[var(--muted)]">
-      上次纪要{page.draft_delivery.state === 'unknown' ? '请求送达情况不明，重发可能重复计费' : '已向文字模型发送所选范围内的文字'} · {page.draft_delivery.recipient}
+    {scope?.restricted && !readOnly && !empty && !submitting && !displayShared && !editing &&
+      <p className="mt-3 break-words text-[13px] leading-relaxed text-[var(--muted)]">
+        {showArticle ? '重新生成' : '生成纪要'}会将本场全部转写（含仅本机发言）发送给 {scope.recipient}，仅用于本次纪要。不上传录音或个人手记。
+      </p>}
+    {!submitting && page?.draft_delivery && !displayShared &&
+      (page.draft_delivery.state === 'unknown' || page.draft_delivery.recipient !== scope?.recipient) &&
+      <p className="mt-3 text-[13px] text-[var(--muted)]">
+      上次纪要{page.draft_delivery.state === 'unknown' ? '请求送达情况不明，重发可能重复计费' : '已向文字模型发送转写'} · {page.draft_delivery.recipient}
     </p>}
     {error && <div role="alert" className="mt-3 flex flex-wrap gap-2 items-center text-[13px] text-[var(--danger)]">
       {error}
@@ -799,13 +803,13 @@ function MinutesSession({
         </button> : onTranscript && <button className={link} onClick={onTranscript}>查看原话</button>}
         {!readOnly && !editing && (!draftUnavailable ? <button type="button" className={action} disabled={busy || checking}
           onClick={() => ask(verify && !scope?.restricted && (!stale || hasUnknown) ? 'verify' : 'draft')}>
-          {hasUnknown ? verify ? '确认可能重复计费，继续核对' : '确认可能重复计费，重新生成'
-            : verify && !stale ? '继续核对未完成部分' : showDraft ? '重新生成'
+          {hasUnknown ? verify && !scope?.restricted ? '确认可能重复计费，继续核对' : '确认可能重复计费，重新生成'
+            : verify && !scope?.restricted && !stale ? '继续核对未完成部分' : showDraft ? '重新生成'
             : page?.mode === 'draft' ? '生成纪要正文' : issue || priorFailed || stopped ? '核对后继续生成' : '生成新版纪要'}
         </button> : onModelSetup && <button className={action} onClick={onModelSetup}>{setupLabel}</button>)}
       </div>
     </div>}
-    {localOnlyActive && (
+    {localOnlyActive && !scope?.restricted && (
       <p role="status" data-testid="minutes-local-only-notice" className="mt-3 rounded-[10px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 text-[12.5px] text-[var(--warning)]">
         本场处于仅本机或停发状态，已禁用对外导出与飞书发送；本机编辑与查阅不受影响。
       </p>
@@ -860,16 +864,16 @@ function MinutesSession({
     </MinutesDraft> : <>
       {page && (canReview || items.length > 0 || (submitting && !progress)) && <p role="status" className="text-[13px] text-[var(--muted)]">{statusText}{page.revision > 0 && ' · 第 ' + page.revision + ' 版'}</p>}
       {notice}
-      {page && !checking && !legacySummary && !canReview && !items.length && !submitting && (empty || !retry) && (
+      {page && !checking && (!legacySummary || scope) && !canReview && !items.length && !submitting && (empty || !retry) && (
         <div className="mt-6 space-y-3">
-          <p role="status" className="text-[14px] leading-relaxed text-[var(--body-ink)]">
+          {(empty || !scope?.restricted) && !legacySummary && <p role="status" className="text-[14px] leading-relaxed text-[var(--body-ink)]">
             {empty ? '本场没有可整理的转写。'
               : draftUnavailable ? '本场转写已保留。生成纪要前，请先确认文字模型和授权。'
-              : scope?.restricted ? '本场有仅本机发言，可为这次纪要单独选择文字范围。' : '本场转写已保留，可据此生成纪要。'}
-          </p>
+              : '本场转写已保留，可据此生成纪要。'}
+          </p>}
           {!readOnly && !empty && (draftUnavailable
             ? onModelSetup && <button className={action} onClick={onModelSetup}>{setupLabel}</button>
-            : <button className={action} disabled={busy || checking} onClick={() => ask('draft')}>生成纪要</button>)}
+            : <button className={action} disabled={busy || checking} onClick={() => ask('draft')}>{legacySummary ? '重新生成' : '生成纪要'}</button>)}
         </div>
       )}
       {page && legacySummary?.()}
@@ -883,27 +887,11 @@ function MinutesSession({
           <button className={link} onClick={onRiskAudit}>风险审校</button>}
       </div>}
     </>}
-    {panel === 'draft' && scope?.restricted && !submitting && !readOnly && !editing && !displayShared &&
-      <MinutesSheet key={scope.version} title="生成这场会议的纪要" onClose={close} actions={<>
-        <button className="mac-btn-secondary" onClick={close}>取消</button>
-        {scope.available > 0 && scope.available < scope.total &&
-          <button className="mac-btn-primary" onClick={() => { close(); void generate('draft', 'authorized') }}>
-            {scope.local || scope.needs_confirmation ? '仅发非受限的' : '仅用已授权的'} {scope.available} 条
-          </button>}
-        <button className="mac-btn-secondary" disabled={!scope.total} onClick={() => { close(); void generate('draft', 'all') }}>
-          仅本次发送全部 {scope.total} 条并生成
-        </button>
-      </>}>
-        <p>共 {scope.total} 条定稿发言，其中 {scope.total - scope.available} 条受保护。仅用于本次纪要，其他权限不变。</p>
-        <p className="break-all text-[13px]">文字模型 · {scope.recipient}</p>
-        <p>不上传录音或个人手记。长会可能多次调用模型并产生费用。</p>
-        {hasUnknown && <p className="text-[var(--warning)]">上次请求是否送达尚未确认，再次提交可能重复计费。</p>}
-      </MinutesSheet>}
-    {page && (panel === 'verify' || (panel === 'draft' && !scope?.restricted)) && !submitting && !readOnly && !editing &&
+    {page && (panel === 'verify' || (panel === 'draft' && !scope)) && !submitting && !readOnly && !editing &&
       <ConfirmRun key={JSON.stringify([panel, modelRecipient, modelUnavailable, generation, documentVersion, page.state, page.draft?.revision, page.revision])}
         mode={panel} recipient={modelUnavailable ? undefined : modelRecipient} manual={page.draft?.manual}
         first={!showArticle && !legacySummary} unknown={hasUnknown} onClose={close} onModelSetup={onModelSetup}
-        onConfirm={() => { close(); void generate(panel, panel === 'draft' && scope ? 'direct' : undefined) }} />}
+        onConfirm={() => { close(); void generate(panel) }} />}
     {page && panel === 'notes' && !readOnly && !displayShared && <MinutesSheet title="个人手记" wide onClose={close}>
       <PersonalNotes api={api} base={base} />
     </MinutesSheet>}

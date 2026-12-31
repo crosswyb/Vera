@@ -1570,8 +1570,6 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         from live.minutes_pipeline import batches, catalog, draft_estimate_stats
                         v2_segments = final_segments(self, db, m, include_disputed=True)
                         if summary.get("minutes_mode") == "draft":
-                            from live.minutes_scope import select_text
-                            v2_segments = select_text(self, m, v2_segments)
                             min_calls, _ = draft_estimate_stats(v2_segments, model=self.provider_settings.current.model)
                         else:
                             min_calls = 2 * len(list(batches(catalog(v2_segments)))) + 1
@@ -1603,9 +1601,6 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     work["segments"], work["minutes_transcript"] = transcript_snapshot(self, db, m)
                     work["minutes_v2_requested"] = True
                     work["draft_only"] = summary.get("minutes_mode") == "draft"
-                    if work["draft_only"] and summary.get("draft_grant"):
-                        from live.minutes_scope import select_text
-                        work["segments"] = select_text(self, m, work["segments"])
                     work["minutes_owner"] = summary.get("requested_by") or m.get("permissions", {}).get("actor_id")
                 elif summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
                     current_terms = self._summary_term_corrections(db, m, segments)
@@ -1778,19 +1773,20 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if scope:
                 view = draft_scope(self, db, m, principal["id"])
                 require(v2 and draft_only and valid_choice(view, scope, scope_version),
-                        "转写、权限或文字模型已变化，请重新选择本次纪要范围。", 409, code="minutes_scope_changed")
+                        "转写、权限或文字模型已变化，请核对后重新生成。", 409, code="minutes_scope_changed")
                 grant = {"choice": scope, "version": scope_version}
                 if view["restricted"]:
-                    grant.update(total=view["total"], recipient=view["recipient"],
-                                 private=view["needs_confirmation"] or
-                                 (scope == "all" and view["total"] > view["available"]))
+                    grant.update(recipient=view["recipient"], private=True)
             else:
                 require(not restricted(self, m) and self._summary_allowed(db, m), "本场未启用模型总结", 409)
             require(os.environ.get("VERA_DISABLE_SUMMARY_REGENERATION") != "1",
                     "已暂停重新生成，请保留原纪要并手动核对", 409)
             require(m.get("summary", {}).get("state") not in {"pending", "running"}, "纪要正在生成", 409)
             segments = final_segments(self, db, m)
-            require(bool(segments), "没有可总结的转录内容", 409)
+            # The archive fingerprint excludes disputes. The draft snapshot
+            # includes those turns with an explicit uncertainty marker.
+            require(bool(segments or (v2 and draft_only and final_segments(self, db, m, include_disputed=True))),
+                    "没有可总结的转录内容", 409)
             old = m.get("summary", {})
             require(v2 or old.get("error") != "minutes_cancelled",
                     "本轮已停止，请在「会议纪要」中核对后继续生成。", 409)

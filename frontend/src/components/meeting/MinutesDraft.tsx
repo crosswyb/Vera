@@ -241,7 +241,7 @@ export function MinutesDraft({
         </p>}
       </> : <>
         {draft?.suggestion && !readOnly && <div className="mt-4 rounded-lg bg-[var(--panel)] px-4 py-3 text-[13px] text-[var(--body-ink)]">
-          {draft.manual ? '保留了你的更改，已生成一份参考稿。' : '已保留原稿，新稿仅覆盖所选发言。'}{' '}
+          保留了你的更改，已生成一份参考稿。{' '}
           <button className={link} disabled={busy} onClick={() => { setError(''); setSuggestion(draft.revision) }}>查看新稿</button>
         </div>}
         <div className="mt-5">
@@ -255,7 +255,7 @@ export function MinutesDraft({
     </article>
     {showSuggestion && draft?.suggestion && <MinutesSheet wide title="重新生成的参考稿" busy={busy}
       onClose={() => { setSuggestion(null); setError('') }} actions={<>
-        <button className={button} disabled={busy} onClick={() => void save('dismiss')}>{draft?.manual ? '保留我的修改' : '保留原稿'}</button>
+        <button className={button} disabled={busy} onClick={() => void save('dismiss')}>保留我的修改</button>
         <button className={button} disabled={busy} onClick={() => start(draft.suggestion!, true)}>用新稿编辑</button>
         <button className="mac-btn-primary" disabled={busy} onClick={() => void save({ revision: draft.revision, value: draft.suggestion!, fromSuggestion: true })}>采用此稿</button>
       </>}>
