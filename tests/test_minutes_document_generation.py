@@ -192,6 +192,22 @@ class DocumentWritingTests(TestCase):
         self.assertNotIn("错误改动", text)
         self.assertEqual(stages, ["summary_extract", "summary_review", "summary_review", "summary_review"])
 
+    def test_ignore_verbatim_echoes_even_when_last_item_cites_itself(self):
+        self.work["segments"] = [{"text": "周一交付。"}, {"text": "改为周四。"}]
+        def answer(stage, system, data):
+            if "items" in data:
+                self.assertNotIn("validation_feedback", data)
+                return {"overview": "交付改期。", "revisions": [
+                    {"item": 1, "basis": 2, "replacement": "周四交付。"},
+                    {"item": 2, "basis": 2, "replacement": "改为周四。"}]}
+            if "topics" in data:
+                return {"checked": [1, 2], "gaps": []}
+            return {"topics": [{"title": "交付", "body": text, "evidence_ids": [i]}
+                               for i, text in numbered(data).items()]}
+        text = self.write(answer)["draft"]
+        self.assertIn("周四交付。", text)
+        self.assertNotIn("周一", text)
+
     def test_short_truncated_composition_strictly_shrinks_and_keeps_later_change(self):
         self.work["segments"] = [{"text": "交付周一开始。"}, {"text": "改为周四。"}]
         groups = []

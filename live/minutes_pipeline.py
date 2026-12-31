@@ -1976,12 +1976,19 @@ def _combine_topics(entries, limit, call):
 
         def validate(result):
             seen = set()
+            edits = []
             for edit in result.revisions:
+                # Some models echo unchanged paragraphs including the last
+                # item, which cannot have a later basis. Never apply an echo.
+                if str(edit.item) in group and edit.replacement == group[str(edit.item)][1]:
+                    continue
                 if (edit.item in seen or str(edit.item) not in group or edit.basis <= edit.item
                         or not (str(edit.basis) in group or (later and edit.basis == later["basis"]))):
                     raise OutputValidationError([{"field": "revisions", "code": "invalid_revision_basis"}])
                 seen.add(edit.item)
                 edit.replacement = _plain(edit.replacement)
+                edits.append(edit)
+            result.revisions = edits
             result.overview = _plain(result.overview)
             if carry:
                 result.earlier_context = _plain(result.earlier_context)
