@@ -270,7 +270,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var meetingDirtyFlushTask: Task<Void, Never>?
     private var pendingDirtyMeetingID: String?
     private var replayTask: Task<Void, Never>?
-    private var retiringHelpers: [pid_t: DispatchSourceProcess] = [:]
+    private var retiringHelpers: [String: DispatchSourceProcess] = [:]
     private var captureFinish: String?
     private var captureFinishMeetingId: String?
     private var transcription: [String: [String: String]] = [:]
@@ -6703,17 +6703,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     // A fast relaunch may scan while the previous helper is still sealing.
     // Observe exit only. A fresh scan must still validate the journal and both PIDs.
-    private func observeRetiringHelper(_ pid: pid_t) {
-        guard retiringHelpers[pid] == nil else { return }
+    private func observeRetiringHelper(_ pid: pid_t, manifest: CaptureEventOutbox.Manifest) {
+        let epoch = manifest.epoch
+        guard retiringHelpers[epoch] == nil else { return }
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-        retiringHelpers[pid] = source
+        retiringHelpers[epoch] = source
         source.setEventHandler { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.retiringHelpers.removeValue(forKey: pid)?.cancel()
-                await self.replayTask?.value
+                self.retiringHelpers.removeValue(forKey: epoch)?.cancel()
                 guard !self.closing, !self.bridgeFailed else { return }
-                self.replaySavedCaptures()
+                self.replaySavedCaptures(only: manifest.meetingID, epoch: epoch)
             }
         }
         source.resume()
@@ -6722,7 +6722,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private func previousOwnerExited(_ manifest: CaptureEventOutbox.Manifest) -> Bool {
         if let owner = manifest.ownerPID, let child = manifest.helperPID {
             guard owner > 0, child > 0, kill(owner, 0) == -1, errno == ESRCH else { return false }
-            if kill(child, 0) == 0 { observeRetiringHelper(child) }
+            if kill(child, 0) == 0 { observeRetiringHelper(child, manifest: manifest) }
             return kill(child, 0) == -1 && errno == ESRCH
         }
         // Legacy captures have no PID. Only adopt one if the current host
@@ -7099,10 +7099,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
-    private func replaySavedCaptures(only meeting: String? = nil) {
+    private func replaySavedCaptures(only meeting: String? = nil, epoch: String? = nil) {
         guard !privateStateRejected else { return }
-        replayTask?.cancel()
+        // Several helpers may exit together. Queue targeted retries after
+        // the current pass instead of cancelling recovery for another epoch.
+        let preceding = replayTask
+        if epoch == nil { preceding?.cancel() }
         replayTask = Task {
+            await preceding?.value
+            guard !Task.isCancelled, !closing, !privateStateRejected else { return }
             guard let directories = try? FileManager.default.contentsOfDirectory(at: outboxRoot, includingPropertiesForKeys: nil) else { return }
             for directory in directories {
                 guard !Task.isCancelled else { return }
@@ -7112,7 +7117,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 guard let manifest = try? CaptureEventOutbox.Manifest.read(from: directory), validMeetingID(manifest.meetingID),
                       UUID(uuidString: manifest.epoch) != nil, directory.lastPathComponent == manifest.epoch else { continue }
                 if let meeting, manifest.meetingID != meeting { continue }
-                if !beginningCapture, (try? CaptureEventOutbox.Seal.read(from: directory)) == nil,
+                if let epoch, manifest.epoch != epoch { continue }
+                let differentOwner = manifest.ownerPID.map { $0 != getpid() } ?? false
+                if (!beginningCapture || differentOwner), (try? CaptureEventOutbox.Seal.read(from: directory)) == nil,
                    releaseEvidence(manifest, in: directory) == nil, previousOwnerExited(manifest) {
                     markRelease(directory, manifest, evidence: "helper_exited")
                 }

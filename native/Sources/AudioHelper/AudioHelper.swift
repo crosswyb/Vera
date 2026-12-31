@@ -188,19 +188,20 @@ private func sampleURL() throws -> URL {
 final class InitialTapGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
-    private let owner = getppid()
-
     func setConfiguring(_ active: Bool) {
         lock.withLock {
+            // Check on both edges too: permission can return between timer
+            // ticks. A reparented helper must never start IO in that gap.
+            if getppid() <= 1 { _exit(0) }
             timer?.cancel()
             timer = nil
-            guard active, owner > 1 else { return }
+            guard active else { return }
             let check = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
             check.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(250))
             check.setEventHandler { [weak self] in
                 guard let self else { return }
                 self.lock.withLock {
-                    if self.timer != nil && getppid() == 1 {
+                    if self.timer != nil && getppid() <= 1 {
                         // The abandoned main thread may hold framework locks.
                         // No device has started, so no frames need draining.
                         _exit(0)
