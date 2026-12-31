@@ -8,6 +8,62 @@ const draft = { markdown: '先做一次合成演练。\n\n## 后续工作\n- 记
 const page = { enabled: true, draft, mode: 'draft', state: 'completed', complete: false, revision: 0, items: [] }
 const button = (name: string | RegExp) => screen.getByRole('button', { name })
 
+it('refreshes a rejected choice without resending to a changed recipient', async () => {
+  vi.useFakeTimers()
+  try {
+    const view = (recipient: string) => ({ enabled: true, state: 'failed', mode: 'draft', items: [],
+      draft_scope: { restricted: true, local: true, available: 4, total: 8, version: recipient, recipient } })
+    const api = vi.fn().mockResolvedValueOnce(view('原模型')).mockRejectedValueOnce(new ApiError('目标已更新', 409))
+      .mockResolvedValue(view('新模型'))
+    await act(async () => {
+      render(<MinutesWorkspace api={api as LocalApi} meetingId="one" native={false} onLocate={vi.fn()}
+        hasTranscript modelUnavailable localOnlyActive />)
+    })
+    fireEvent.click(button('生成纪要正文'))
+    expect(screen.getByText(/原模型/)).toBeVisible()
+    await act(async () => { fireEvent.click(button(/仅发非受限的/)) })
+    expect(screen.getByRole('alert')).toHaveTextContent('目标已更新')
+    expect(screen.getByRole('alert')).not.toHaveTextContent('不要重复提交')
+    fireEvent.click(button('生成纪要正文'))
+    expect(screen.getByText(/新模型/)).toBeVisible()
+    expect(api.mock.calls.filter(([, opt]) => opt?.method === 'POST')).toHaveLength(1)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each([
+  [false, 120, 'direct'],
+  [true, 80, 'authorized'],
+  [true, 0, 'all'],
+] as const)('submits just the displayed draft scope (%s, %i)', async (restricted, available, choice) => {
+  vi.useFakeTimers()
+  try {
+    const snapshot = { enabled: true, state: 'local_only', revision: 0, mode: 'draft', items: [],
+      draft_scope: { restricted, available, total: 120, version: 'bound', recipient: '示例模型 · https://text.invalid' } }
+    const api = vi.fn().mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ state: 'pending' })
+      .mockResolvedValue({ ...snapshot, state: 'running' })
+    await act(async () => {
+      render(<MinutesWorkspace api={api as LocalApi} meetingId="one" native={false} onLocate={vi.fn()}
+        hasTranscript modelUnavailable={!available} localOnlyActive={!available} />)
+    })
+    await act(async () => { fireEvent.click(button('生成纪要')) })
+    if (restricted) {
+      expect(screen.getByText(/https:\/\/text.invalid/)).toBeVisible()
+      fireEvent.click(button('取消'))
+      expect(api).toHaveBeenCalledOnce()
+      fireEvent.click(button('生成纪要'))
+      expect(screen.queryByText(/仅用已授权的/) !== null).toBe(Boolean(available))
+      await act(async () => { fireEvent.click(button(available ? /仅用已授权的/ : /仅本次发送全部/)) })
+    }
+    expect(api).toHaveBeenNthCalledWith(2, '/live/v2/meetings/one/minutes/runs',
+      { method: 'POST', body: { mode: 'draft', scope: choice, scope_version: 'bound' } })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('offers one first generation only when there is a transcript and the recipient is authorized', async () => {
   vi.useFakeTimers()
   try {

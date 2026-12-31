@@ -626,6 +626,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
 
     def _queue_summary(self, db, meeting, fingerprint, owner=None):
         summary = meeting["summary"]
+        summary.pop("draft_grant", None)
         if not owner and self.capabilities.get("minutes_v2"):
             summary.update(minutes_v2_requested=True, minutes_mode="draft")
         summary.update(state="pending", error=None, error_details=None, target=fingerprint,
@@ -647,12 +648,15 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 self.store._acl(db, {"id": requester}, meeting["project_id"], {"owner"})
             except LiveError:
                 return False
+        if slot_key == "summary" and "draft_grant" in slot:
+            from live.minutes_scope import current
+            return current(self, db, meeting, claimed)
         return self._summary_allowed(db, meeting, claimed)
 
     def _end_attempt(self, db, meeting, state, error=None, details=None):
         summary = meeting["summary"]
         summary.update(state=state, error=error, error_details=details, finished_at=time.time())
-        for key in ("regenerate", "lease_id", "target", "grant_version", "requested_by"):
+        for key in ("regenerate", "lease_id", "target", "grant_version", "requested_by", "draft_grant"):
             summary.pop(key, None)
         self._summary_event(db, meeting, state)
         self._event(db, meeting, "summary." + state, {})
@@ -1566,6 +1570,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         from live.minutes_pipeline import batches, catalog, draft_estimate_stats
                         v2_segments = final_segments(self, db, m, include_disputed=True)
                         if summary.get("minutes_mode") == "draft":
+                            from live.minutes_scope import select_text
+                            v2_segments = select_text(self, m, v2_segments)
                             min_calls, _ = draft_estimate_stats(v2_segments, model=self.provider_settings.current.model)
                         else:
                             min_calls = 2 * len(list(batches(catalog(v2_segments)))) + 1
@@ -1597,6 +1603,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     work["segments"], work["minutes_transcript"] = transcript_snapshot(self, db, m)
                     work["minutes_v2_requested"] = True
                     work["draft_only"] = summary.get("minutes_mode") == "draft"
+                    if work["draft_only"] and summary.get("draft_grant"):
+                        from live.minutes_scope import select_text
+                        work["segments"] = select_text(self, m, work["segments"])
                     work["minutes_owner"] = summary.get("requested_by") or m.get("permissions", {}).get("actor_id")
                 elif summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
                     current_terms = self._summary_term_corrections(db, m, segments)
@@ -1663,6 +1672,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     attempt["dispatch"] = "unknown"
                 elif not still_in_flight:
                     attempt["dispatch"] = dispatch
+                if attempt.get("draft_recipient") and attempt["dispatch"] in ("dispatched", "unknown"):
+                    summary["draft_delivery"] = {"recipient": attempt["draft_recipient"], "state": attempt["dispatch"]}
                 self._summary_event(db, m, "request")
                 self._save(db, m)
 
@@ -1746,7 +1757,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid)
         return state
 
-    def retry_summary(self, principal, mid, *, regenerate=False, v2=False, confirm_resend=False, draft_only=False):
+    def retry_summary(self, principal, mid, *, regenerate=False, v2=False, confirm_resend=False, draft_only=False,
+                      scope=None, scope_version=None):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
@@ -1761,7 +1773,19 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             require(self.capabilities.get("minutes_v2") or not minutes_head(db,m),"已有新版事实，只读保留，不从旧版重新派单",409)
             require(not rev_export.read_receipt(db, mid),
                     "上次修订已保存，请先重试本地归档", 409)
-            require(self._summary_allowed(db, m), "本场未启用模型总结", 409)
+            from live.minutes_scope import draft_scope, restricted, valid_choice
+            grant = None
+            if scope:
+                view = draft_scope(self, db, m, principal["id"])
+                require(v2 and draft_only and valid_choice(view, scope, scope_version),
+                        "转写、权限或文字模型已变化，请重新选择本次纪要范围。", 409, code="minutes_scope_changed")
+                grant = {"choice": scope, "version": scope_version}
+                if view["restricted"]:
+                    grant.update(total=view["total"], recipient=view["recipient"],
+                                 private=view["needs_confirmation"] or
+                                 (scope == "all" and view["total"] > view["available"]))
+            else:
+                require(not restricted(self, m) and self._summary_allowed(db, m), "本场未启用模型总结", 409)
             require(os.environ.get("VERA_DISABLE_SUMMARY_REGENERATION") != "1",
                     "已暂停重新生成，请保留原纪要并手动核对", 409)
             require(m.get("summary", {}).get("state") not in {"pending", "running"}, "纪要正在生成", 409)
@@ -1770,7 +1794,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             old = m.get("summary", {})
             require(v2 or old.get("error") != "minutes_cancelled",
                     "本轮已停止，请在「会议纪要」中核对后继续生成。", 409)
-            if v2 and old.get("state") == "outcome_unknown":
+            if v2 and (old.get("state") == "outcome_unknown"
+                       or old.get("draft_delivery", {}).get("state") == "unknown"):
                 require(confirm_resend, "上一次结果未知，再次发送可能重复计费。请确认。", 409)
             fingerprint = transcript_fingerprint(segments)
             if old.get("result") or old.get("has_result"):
@@ -1804,6 +1829,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 require(not head(db, m), "新版纪要已启用，请从新版入口继续", 409)
             m["summary"] = old
             self._queue_summary(db, m, fingerprint, principal["id"])
+            if grant:
+                old["draft_grant"] = grant
+                if "recipient" in grant:
+                    old["attempt"]["draft_recipient"] = grant["recipient"]
             self._event(db, m, "summary.requested", {})
             self._save(db, m)
         self.publish_index(mid)

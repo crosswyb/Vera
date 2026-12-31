@@ -155,24 +155,31 @@ class MinutesSliceRecoveryTests(TestCase):
         def reply(_system, data, **kwargs):
             self.assertNotIn("旧版分段草稿", str(data))
             calls.append(self.model._usage_local.stage)
-            if len(calls) == 2:
+            if len(calls) == 3:
                 raise RequestOutcomeUnknown()
-            if calls[-1] == "summary_extract":
-                if len(calls) == 3:
-                    self.assertNotIn("周五交初稿", data["transcript"])
-                return {"evidence_ids": [1]}
-            self.assertIn("周五交初稿", data["transcript"])
-            self.assertIn("前面那个改下周一", data["transcript"])
-            return {"markdown": "改到下周一交初稿。"}
+            if "items" in data:
+                self.assertIn("周五交初稿", str(data))
+                self.assertIn("前面那个改下周一", str(data))
+                return {"overview": "初稿改期。", "revisions": [
+                    {"item": 1, "basis": len(data["items"]), "replacement": "改到下周一交初稿。"}]}
+            if len(calls) > 3:
+                self.assertNotIn("周五交初稿", data["transcript"])
+            if "topics" in data:
+                return {"checked": [1], "gaps": []}
+            lines = data["transcript"].splitlines()
+            line = lines[-1] if "前面那个" in lines[-1] else lines[0]
+            n, text = line.split(" ", 1)
+            return {"topics": [{"title": f"安排{n}", "body": text + n, "evidence_ids": [int(n)]}]}
         with self.assertRaises(RequestOutcomeUnknown):
             self.run_model(reply)
         result = self.run_model(reply)
-        self.assertEqual(["summary_extract"] * 3 + ["summary_overview"], calls)
-        self.assertEqual("改到下周一交初稿。", result["draft"])
+        self.assertEqual(2 * result["parts"] + 2, len(calls))
+        self.assertIn("改到下周一交初稿。", result["draft"])
+        self.assertNotIn("周五交初稿", result["draft"])
         self.assertNotIn("facts", result)
 
-    def test_truncated_draft_has_one_shorter_correction_only_after_receipt(self):
-        self.work.update(draft_only=True, on_response=lambda: None)
+    def test_truncated_short_draft_tries_structured_recovery_without_abbreviation(self):
+        self.work.update(draft_only=True, on_response=lambda: None, segments=[{"text": "讨论合成材料。"}])
         calls = []
         def reply(_system, data, **kwargs):
             calls.append(data)
@@ -181,8 +188,9 @@ class MinutesSliceRecoveryTests(TestCase):
                                         terminal=True, response={"finish_reason": "length"})
         with self.assertRaises(OutputValidationError):
             self.run_model(reply)
-        self.assertEqual(2, len(calls))
-        self.assertIn("400", calls[1]["correction_instruction"])
+        self.assertEqual(3, len(calls))
+        self.assertNotIn("400", calls[1]["correction_instruction"])
+        self.assertIn("1 ", calls[2]["transcript"])
 
     def test_numbered_repair_binds_the_chosen_occurrence_before_independent_audit(self):
         narrow, seen = [], []

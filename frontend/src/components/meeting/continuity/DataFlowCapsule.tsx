@@ -138,9 +138,10 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   const checkedCloudTargetFingerprintRef = useRef<string | null>(null)
 
   const targetId = targetMeeting?.id ?? null
+  const ended = targetMeeting?.state === 'ended'
   const effectiveState = resolveEffectiveLocalOnlyState({
     targetMeetingId: targetId,
-    nativeSwitch,
+    nativeSwitch: ended && backendStatus?.state === 'restored_external' ? null : nativeSwitch,
     backendStatus,
     pendingSwitchMeetingId,
   })
@@ -374,7 +375,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
       onSwitchToLocalOnly(targetMeeting)
     } else if (effectiveState === 'pending_verification') {
       onReverifyLocalOnly(targetMeeting)
-    } else if (effectiveState === 'local_only') {
+    } else if (!ended && effectiveState === 'local_only') {
       setRestoreText(true)
       setRestoreCloudAudio(false)
       setRestoreError('')
@@ -482,7 +483,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
         </button>
 
-        <button
+        {!(ended && effectiveState === 'local_only') && <button
           ref={actionBtnRef}
           id="flow-action-btn"
           type="button"
@@ -497,7 +498,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           }`}
         >
           {actionLabel}
-        </button>
+        </button>}
 
         {popoverOpen && (
           <div
@@ -639,7 +640,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
       </div>
 
       {/* Explicit channel-separated restore modal (unmounted completely when closed) */}
-      {restoreOpen && (
+      {restoreOpen && effectiveState === 'local_only' && !ended && (
         <div
           role="dialog"
           aria-modal="true"

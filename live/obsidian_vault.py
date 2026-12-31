@@ -1070,7 +1070,7 @@ class VaultService:
 
     @staticmethod
     def _document_auto_allowed(m, v):
-        return (v.get("document_auto") is True and v.get("document_auto_since") is not None
+        return (not m.get("private_draft") and v.get("document_auto") is True and v.get("document_auto_since") is not None
                 and v["enabled"] and not v["paused"] and private_vault(v)
                 and "minutes" in v["outputs"] and m["state"] == "ended"
                 and m["created_at"] >= v["document_auto_since"])

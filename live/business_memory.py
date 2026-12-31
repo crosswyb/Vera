@@ -13030,6 +13030,7 @@ class BusinessMemory:
             project = self._owner(db, principal)
             meeting = self._meeting(db, project, meeting_id)
             require(meeting and meeting.get("state") == "ended", "仅已结束会议可同步纪要修订", 409)
+            require(not meeting.get("private_draft"), "单次授权的纪要不写入跨会记忆", 409)
             config = self._config(db, project)
             require(
                 bool(config.get("enabled") and config.get("cross_meeting_assist")),
@@ -13040,9 +13041,10 @@ class BusinessMemory:
             require(not (source_row and source_row.get("excluded")), "本场已排除出跨会记忆", 409)
 
             if not baseline_text:
+                from live.minutes_document import document_owner
                 row = db.execute(
                     "SELECT body FROM wb_minutes_draft WHERE project=? AND mid=? AND owner=?",
-                    (project, meeting_id, principal["id"]),
+                    (project, meeting_id, document_owner(meeting, principal["id"])),
                 ).fetchone()
                 baseline_text = (row[0] or "").strip() if row else ""
 

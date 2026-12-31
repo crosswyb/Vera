@@ -2581,7 +2581,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                             meeting.summary?.basis_stale, meeting.base_files?.minutes_document?.state,
                             meeting.title,
                           ])}
-                          key={meeting.id + ':' + props.authGeneration}
+                          key={JSON.stringify([meeting.id, props.authGeneration, displayShared])}
                           api={props.localApi}
                           meetingId={meeting.id}
                           onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}

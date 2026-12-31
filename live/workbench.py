@@ -691,6 +691,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     @staticmethod
     def _redact_meeting_for_role(meeting, role):
         row = dict(meeting)
+        # A scoped run and its recipient are only displayed by the owner's
+        # local minutes endpoint. The general meeting feed is also shared.
+        row.pop("private_draft", None)
+        row.pop("private_suggestion", None)
+        if isinstance(row.get("summary"), dict):
+            summary = dict(row["summary"])
+            summary.pop("draft_grant", None)
+            summary.pop("draft_delivery", None)
+            if isinstance(summary.get("attempt"), dict) and "draft_recipient" in summary["attempt"]:
+                summary["attempt"] = dict(summary["attempt"])
+                summary["attempt"].pop("draft_recipient")
+            row["summary"] = summary
         row.pop("transcript_reading", None)
         row.pop("audio_archive_pending", None)
         row.pop("transcript_archive_reading_refresh", None)

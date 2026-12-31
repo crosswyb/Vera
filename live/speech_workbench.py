@@ -2373,6 +2373,9 @@ class SpeechWorkbench:
                 if not work:
                     return None
                 m = work.get('meeting') or {}
+                if work.get('draft_only') and m.get('summary', {}).get('draft_grant'):
+                    # The archive checked the scoped grant in the claiming transaction.
+                    return work
                 if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
                     with self.store.transaction() as db:
                         fresh = self._meeting(db, principal, m['id'], True)
@@ -2387,6 +2390,8 @@ class SpeechWorkbench:
         if callable(orig_retry_summary):
             @functools.wraps(orig_retry_summary)
             def _guarded_retry_summary(self, principal, mid, *args, **kwargs):
+                if kwargs.get('scope') and kwargs.get('draft_only') and kwargs.get('v2'):
+                    return orig_retry_summary(self, principal, mid, *args, **kwargs)
                 with self.store.read_transaction() as db:
                     m = self._meeting(db, principal, mid)
                     require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，已停止向外部模型发送纪要请求', 409)

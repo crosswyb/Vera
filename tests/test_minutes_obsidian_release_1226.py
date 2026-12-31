@@ -264,12 +264,13 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
                     Utterance(text=f"第{idx}段：{chunk}", segment_id=f"lg-{idx}"),
                 )
             wb_lim.control(owner, mid_long, "end")
-            claimed = wb_lim.summary_work(agent)
-            self.assertTrue(claimed["draft_only"])
-            wb_lim.cancel_minutes(owner, mid_long, claimed["meeting"]["summary"]["generation"])
-            wb_lim.retry_summary(owner, mid_long, regenerate=True, v2=True)
+            # Reading and checking each batch also exceeds this synthetic limit.
             self.assertIsNone(wb_lim.summary_work(agent))
             c_lim = app_lim.test_client()
+            self.assertEqual(c_lim.get(f"/live/v2/meetings/{mid_long}/minutes", headers=h).json[
+                "generation_issue"]["code"], "minutes_call_limit_insufficient")
+            wb_lim.retry_summary(owner, mid_long, regenerate=True, v2=True)
+            self.assertIsNone(wb_lim.summary_work(agent))
             lim_page = c_lim.get(
                 f"/live/v2/meetings/{mid_long}/minutes?section=focus", headers=h
             ).json
@@ -299,9 +300,9 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
                     seg["transcript_disputed"] = True
                     wb_lim.store._put(db, "wb_segment", key, seg)
             wb_lim.control(owner, mid_disp, "end")
-            claimed = wb_lim.summary_work(agent)
-            self.assertTrue(claimed["draft_only"])
-            wb_lim.cancel_minutes(owner, mid_disp, claimed["meeting"]["summary"]["generation"])
+            self.assertIsNone(wb_lim.summary_work(agent))
+            self.assertEqual(c_lim.get(f"/live/v2/meetings/{mid_disp}/minutes", headers=h).json[
+                "generation_issue"]["code"], "minutes_call_limit_insufficient")
             wb_lim.retry_summary(owner, mid_disp, regenerate=True, v2=True)
             self.assertIsNone(wb_lim.summary_work(agent))
             disp_page = c_lim.get(

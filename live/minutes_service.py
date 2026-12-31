@@ -17,7 +17,9 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 from live.meeting_archive import final_segments
-from live.minutes_document import document_file, has_document, plan_document, publish_document
+from live.minutes_document import (
+    document_file, document_owner, has_document, plan_document, publish_document, set_document_privacy,
+)
 from live.minutes_pipeline import (
     PUBLISHABLE_FIELD_LABELS,
     READING_PASS,
@@ -2234,7 +2236,7 @@ def read_draft(wb, db, m, owner):
     check_current(wb.store, db)
     row = db.execute(
         "SELECT rev,input,body,manual,suggestion,suggestion_input FROM wb_minutes_draft "
-        "WHERE project=? AND mid=? AND owner=?", (m["project_id"], m["id"], owner),
+        "WHERE project=? AND mid=? AND owner=?", (m["project_id"], m["id"], document_owner(m, owner)),
     ).fetchone()
     if not row:
         return None
@@ -2244,6 +2246,8 @@ def read_draft(wb, db, m, owner):
 
 
 def draft_file(wb, db, m, owner):
+    if m.get("display_shared") and m.get("private_draft"):
+        raise LiveError("本次授权的纪要仅限个人视图。", 403)
     draft = read_draft(wb, db, m, owner)
     return document_file(wb, db, m, draft) if draft else None
 
@@ -2433,8 +2437,15 @@ def register_minutes(app, wb):
             if s == "focus" and not cursor and principal["role"] == "owner":
                 if obj["run"]:
                     obj["reading"] = reading_payload(obj["sections"])
-                if draft:
-                    obj["draft"] = draft
+                if not display_shared:
+                    from live.minutes_scope import draft_scope
+                    obj["draft_scope"] = draft_scope(wb, db, m, principal["id"])
+                    if m.get("private_draft"):
+                        obj["private_draft"] = True
+                    if delivery := m.get("summary", {}).get("draft_delivery"):
+                        obj["draft_delivery"] = delivery
+                if draft and not (display_shared and m.get("private_draft")):
+                    obj["draft"] = {**draft, "suggestion": None} if display_shared else draft
                     obj["file_state"] = file_state
                 summary = m.get("summary") or {}
                 obj["mode"] = summary.get("minutes_mode", "verify" if obj["run"] else "draft")
@@ -2446,8 +2457,7 @@ def register_minutes(app, wb):
                             "SELECT ix,data FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? "
                             "AND pass='reading-v1' ORDER BY ix", (m["project_id"], mid, scope))
                     ]
-                    # New checkpoints contain only local source IDs, never
-                    # attach them as paragraphs or evidence to the reader.
+                    # Working notes are not publishable paragraphs.
                     obj["draft_pages_done"] = db.execute(
                         "SELECT count(*) FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? "
                         "AND pass=?", (m["project_id"], mid, scope, READING_PASS)).fetchone()[0]
@@ -2730,12 +2740,15 @@ def register_minutes(app, wb):
             m = select_meeting(wb, db, g.member, mid, True)
             current = read_draft(wb, db, m, g.member["id"])
             require(current and current["revision"] == body["revision"], "纪要已更新，未覆盖新版本。", 409)
+            key = document_owner(m, g.member["id"])
             if dismiss:
                 require(current["suggestion"] is not None, "新稿已变化，请刷新。", 409)
                 db.execute(
                     "UPDATE wb_minutes_draft SET rev=rev+1,suggestion=NULL,suggestion_input=NULL "
-                    "WHERE project=? AND mid=? AND owner=?", (m["project_id"], mid, g.member["id"]),
+                    "WHERE project=? AND mid=? AND owner=?", (m["project_id"], mid, key),
                 )
+                set_document_privacy(db, m, g.member["id"], current=m.get("private_draft"), suggestion=False)
+                wb._save(db, m)
                 return jsonify(revision=body["revision"] + 1)
             # Keep an unchosen suggestion for the current transcript intact when
             # the owner continues polishing their own draft; purge superseded ones.
@@ -2747,20 +2760,26 @@ def register_minutes(app, wb):
                 db.execute(
                     "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=? "
                     "WHERE project=? AND mid=? AND owner=?",
-                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, g.member["id"]),
+                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, key),
                 )
             else:
                 db.execute(
                     "UPDATE wb_minutes_draft SET rev=rev+1,body=?,manual=1,input=?,suggestion=NULL,suggestion_input=NULL "
                     "WHERE project=? AND mid=? AND owner=?",
-                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, g.member["id"]),
+                    (body["markdown"].strip(), cur_digest, m["project_id"], mid, key),
                 )
+                # Only a verbatim, independently authorized alternative can
+                # replace a private baseline without inheriting its scope.
+                clean_replacement = latest and current["suggestion"].strip() == body["markdown"].strip()
+                private = (latest and m.get("private_suggestion")) or (m.get("private_draft") and not clean_replacement)
+                set_document_privacy(db, m, g.member["id"], suggestion=False, current=private)
             plan = plan_document(wb, db, m, read_draft(wb, db, m, g.member["id"]),
                                  archive=body.get("archive", False))
             wb._event(db, m, "minutes.document_saved", {})
             wb._save(db, m)
         state = _finish_document_archive(wb, g.member, mid, plan)
-        return jsonify(revision=body["revision"] + 1, file_state=state)
+        return jsonify(revision=body["revision"] + 1, file_state=state,
+                       **({"private_draft": True} if m.get("private_draft") else {}))
 
     @app.post("/live/v2/meetings/<mid>/minutes/runs")
     def minutes_run(mid):
@@ -2769,7 +2788,10 @@ def register_minutes(app, wb):
         body = request.get_json(silent=True)
         require(
             isinstance(body, dict)
-            and set(body) <= {"confirm_resend", "mode"}
+            and set(body) <= {"confirm_resend", "mode", "scope", "scope_version"}
+            and (not {"scope", "scope_version"}.intersection(body)
+                 or (body.get("mode") == "draft" and body.get("scope") in ("direct", "authorized", "all")
+                     and isinstance(body.get("scope_version"), str)))
             and body.get("mode", "draft") in ("draft", "verify")
             and type(body.get("confirm_resend", False)) is bool,
             "生成选项无效",
@@ -2778,7 +2800,8 @@ def register_minutes(app, wb):
         with wb.store.read_transaction(fenced=True) as db:
             select_meeting(wb, db, g.member, mid, True)
         wb.retry_summary(g.member, mid, regenerate=True, v2=True, confirm_resend=body.get("confirm_resend", False),
-                         draft_only=body.get("mode", "draft") == "draft")
+                         draft_only=body.get("mode", "draft") == "draft",
+                         scope=body.get("scope"), scope_version=body.get("scope_version"))
         return jsonify(state="pending"), 202
 
     @app.post("/live/v2/meetings/<mid>/minutes/runs/cancel")
@@ -3146,6 +3169,7 @@ def page_scope(wb, m, transcript, owner, *, version=None):
             m.get("permissions"),
             m.get("title"),
             wb.capabilities.get("settings_revision"),
+            m.get("authorization_generation"),
             owner,
         ]
     )
@@ -3219,18 +3243,29 @@ def finish(wb, actor, work, result):
                     "纪要内容或依据已变更", 409)
             # The active manual version wins even if the edit happened after
             # dispatch. A generated alternative must be explicitly adopted.
+            text = result["draft"]
+            grant = summary.get("draft_grant") or {}
+            partial = grant.get("choice") == "authorized" and grant["total"] > len(work["segments"])
+            previous = read_draft(wb, db, m, owner_id)
+            suggest = bool(previous and (previous["manual"] or partial))
+            set_document_privacy(db, m, owner_id, current=m.get("private_draft") if suggest else grant.get("private"),
+                                 suggestion=suggest and grant.get("private"))
+            if partial:
+                text = (f"本篇依据已选的 {len(work['segments'])} 条发言整理，未包含另外 "
+                        f"{grant['total'] - len(work['segments'])} 条。仅反映已选范围。\n\n" + text)
             db.execute(
                 """INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual)
                    VALUES(?,?,?,1,?,?,0) ON CONFLICT(project,mid,owner) DO UPDATE SET
-                   rev=rev+1, input=CASE WHEN manual THEN input ELSE excluded.input END,
-                   body=CASE WHEN manual THEN body ELSE excluded.body END,
-                   suggestion=CASE WHEN manual THEN excluded.body END,
-                   suggestion_input=CASE WHEN manual THEN excluded.input END""",
-                (m["project_id"], m["id"], owner_id, work["minutes_transcript"], result["draft"]),
+                   rev=rev+1, input=CASE WHEN ? THEN input ELSE excluded.input END,
+                   body=CASE WHEN ? THEN body ELSE excluded.body END,
+                   suggestion=CASE WHEN ? THEN excluded.body END,
+                   suggestion_input=CASE WHEN ? THEN excluded.input END""",
+                (m["project_id"], m["id"], document_owner(m, owner_id), work["minutes_transcript"], text,
+                 suggest, suggest, suggest, suggest),
             )
             document = read_draft(wb, db, m, owner_id)
             state = "local_only"
-            if not document["manual"]:
+            if not document["suggestion"]:
                 plan = plan_document(wb, db, m, document, archive=True)
                 state = plan["state"]
                 wb.store.notify_after_commit(db, lambda: _finish_document_archive(wb, owner, m["id"], plan))
@@ -3238,9 +3273,9 @@ def finish(wb, actor, work, result):
             summary["minutes_v2_requested"] = True
             wb._end_attempt(db, m, "completed")
             wb._save(db, m)
-            db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=? AND pass IN ('reading-v1',?)",
+            db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=? AND pass IN ('reading-v1','reading-v2',?)",
                        (m["project_id"], m["id"], READING_PASS))
-            return None if document["manual"] else owner
+            return None if document["suggestion"] or "recipient" in grant else owner
         source, cards, input_digest = snapshot(wb, db, m)
         original_digest = _basis_digest(source, []) if cards else input_digest
         require(original_digest == work["minutes_transcript"], "会议原始依据已变更", 409)

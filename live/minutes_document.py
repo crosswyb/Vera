@@ -24,10 +24,32 @@ _STEM = "03-会议纪要-正文"
 _NAME = re.compile(re.escape(_STEM) + r"(?:-v[0-9]+)?\.md")
 
 
+def document_owner(meeting, owner):
+    # A legacy client only knows the ordinary account key. Keep one-shot
+    # drafts out of its sync and memory queries, including after an edit.
+    isolated = meeting.get("private_draft") or meeting.get("private_suggestion")
+    return f"local-draft:{owner}" if owner and isolated else owner
+
+
+def set_document_privacy(db, meeting, owner, *, current, suggestion):
+    """Move the single row atomically. Never leave an obsolete visible copy."""
+    old = document_owner(meeting, owner)
+    for flag, enabled in (("private_draft", current), ("private_suggestion", suggestion)):
+        if enabled:
+            meeting[flag] = True
+        else:
+            meeting.pop(flag, None)
+    key = document_owner(meeting, owner)
+    if key != old:
+        db.execute("UPDATE wb_minutes_draft SET owner=? WHERE project=? AND mid=? AND owner=?",
+                   (key, meeting["project_id"], meeting["id"], old))
+
+
 def document_revision(db, meeting, owner=None):
     """Older drafts predate the revision hint in the meeting summary."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_draft'").fetchone():
         return None
+    owner = document_owner(meeting, owner)
     row = db.execute(
         "SELECT rev FROM wb_minutes_draft WHERE project=? AND mid=? AND (? IS NULL OR owner=?) LIMIT 1",
         (meeting["project_id"], meeting["id"], owner, owner),

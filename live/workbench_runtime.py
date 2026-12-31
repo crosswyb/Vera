@@ -1801,9 +1801,9 @@ class TextModel:
 
     def summarize(self, work):
         if work.get("minutes_v2_requested"):
-            from live.minutes_pipeline import generate, generate_draft
+            from live.minutes_pipeline import TopicPage, generate, generate_draft
             def structured(system, content, contract, validate, **kwargs):
-                if work.get("draft_only") and kwargs.get("usage_stage") == "summary_overview":
+                if work.get("draft_only") and (contract is TopicPage or kwargs.get("usage_stage") == "summary_overview"):
                     # Only fixed writing choices shape the final document. Never
                     # send raw rules, glossary entries, old minutes or feedback.
                     styles = [WRITING_INSTRUCTIONS[rule["value"]] for rule in work.get("preference_rules", ())

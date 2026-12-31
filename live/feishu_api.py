@@ -87,7 +87,7 @@ def register_feishu(app, wb):
                 409,
             )
             require(
-                not wb._has_unapproved_local_only_segments(meeting),
+                not wb._has_unapproved_local_only_segments(meeting) and not meeting.get("private_draft"),
                 '本场包含仅本机期间的受限片段，未另行明确授权前禁止飞书外发',
                 409,
             )

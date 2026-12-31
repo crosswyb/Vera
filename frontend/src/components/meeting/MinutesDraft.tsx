@@ -7,6 +7,7 @@ import { MinutesSheet } from './MinutesSheet'
 import type { MinuteItem, MinuteSource } from './MinutesWorkspace'
 
 export interface Draft {
+  private_draft?: boolean
   markdown: string
   revision: number
   manual: boolean
@@ -164,7 +165,7 @@ export function MinutesDraft({
     setBusy(true)
     setError('')
     try {
-      const result = await api<{ revision: number; file_state?: string }>(base + '/minutes/draft', {
+      const result = await api<{ revision: number; file_state?: string; private_draft?: boolean }>(base + '/minutes/draft', {
         method: 'PUT', signal: ctrl.signal,
         body: update === 'dismiss'
           ? { revision: draft.revision, dismiss_suggestion: true }
@@ -178,7 +179,7 @@ export function MinutesDraft({
       const clearSuggestion = update === 'dismiss' || update.fromSuggestion
         || (!!draft.suggestion && (draft.suggestion === update.value || draft.suggestion === update.value.trim()))
       onChange({
-        ...draft, revision: result.revision,
+        ...draft, revision: result.revision, private_draft: result.private_draft,
         suggestion: clearSuggestion ? undefined : draft.suggestion,
         ...(update === 'dismiss' ? {} : { markdown: update.value.trim(), manual: true, stale: false }),
       }, result.file_state)
@@ -240,7 +241,7 @@ export function MinutesDraft({
         </p>}
       </> : <>
         {draft?.suggestion && !readOnly && <div className="mt-4 rounded-lg bg-[var(--panel)] px-4 py-3 text-[13px] text-[var(--body-ink)]">
-          保留了你的更改，已生成一份参考稿。{' '}
+          {draft.manual ? '保留了你的更改，已生成一份参考稿。' : '已保留原稿，新稿仅覆盖所选发言。'}{' '}
           <button className={link} disabled={busy} onClick={() => { setError(''); setSuggestion(draft.revision) }}>查看新稿</button>
         </div>}
         <div className="mt-5">
@@ -254,7 +255,7 @@ export function MinutesDraft({
     </article>
     {showSuggestion && draft?.suggestion && <MinutesSheet wide title="重新生成的参考稿" busy={busy}
       onClose={() => { setSuggestion(null); setError('') }} actions={<>
-        <button className={button} disabled={busy} onClick={() => void save('dismiss')}>保留我的修改</button>
+        <button className={button} disabled={busy} onClick={() => void save('dismiss')}>{draft?.manual ? '保留我的修改' : '保留原稿'}</button>
         <button className={button} disabled={busy} onClick={() => start(draft.suggestion!, true)}>用新稿编辑</button>
         <button className="mac-btn-primary" disabled={busy} onClick={() => void save({ revision: draft.revision, value: draft.suggestion!, fromSuggestion: true })}>采用此稿</button>
       </>}>
