@@ -2020,8 +2020,13 @@ private func verifySpeakerBackpressure() async throws {
     try await waitForSpeakerFixture { receipts.last == ["system"] }
     // Stall the verified peer after a successful attachment. Main capture must keep advancing.
     let block = speakerPCM(0, frames: 16_000)
-    for _ in 0..<12 { source.onAudio?(block) }
-    try await waitForSpeakerFixture { core.reportStatus(); return recorded == 192_000 }
+    // Keep the peer stalled for all 12 seconds of PCM, but let capture
+    // consume each burst so this exercises speaker backpressure alone.
+    for batch in 1...4 {
+        for _ in 0..<3 { source.onAudio?(block) }
+        let expected = UInt64(batch * 48_000)
+        try await waitForSpeakerFixture { core.reportStatus(); return recorded == expected }
+    }
     try await waitForSpeakerFixture { receipts.last == [] }
     precondition(core.state == "running")
     core.revokeSpeakerProcessing(epoch: "slow", sessionID: sid)
@@ -2399,7 +2404,7 @@ private func verifySpeakerBacklog() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
-    for count in [64, 128] {
+    for count in [64, 128, 150] {
         let epoch = "queue-\(count)"
         let source = FixtureQuitAudioSource()
         let core = AudioCore(makeSource: { _, _ in source })
@@ -2416,8 +2421,8 @@ private func verifySpeakerBacklog() async throws {
         let start = UInt64(count * 320)
         let sid = "ls_1_0123456789ab"
         precondition(core.armSpeakerProcessing(epoch: epoch, sessionID: sid) == ["system": start])
-        if count == 128 {
-            // The full 128-slot stream needs a free slot before the next callback.
+        if count == 150 {
+            // At 20 ms per packet the full three-second backlog needs room.
             try await waitForSpeakerFixture { core.reportStatus(); return recorded > 0 }
         }
         source.onAudio?(speakerPCM(0.5, frames: 320))
