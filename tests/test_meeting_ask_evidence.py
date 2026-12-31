@@ -2,8 +2,9 @@
 
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from live.meeting_ask_evidence import MeetingAskEvidence, asks_history, is_followup
 from live.store import LiveError
@@ -251,13 +252,18 @@ class MeetingAskEvidenceTest(unittest.TestCase):
         self.assertEqual(ids, ["ep1:sys:s10", "ep1:mic:s20"])
         self.assertEqual(sum(1 for sid in ids if sid in {"ep1:mic:s10", "ep1:sys:s10"}), 1)
 
-    def test_title_whitespace_normalization_and_compact_mmdd_date_targeting(self):
+    @patch("live.meeting_ask_evidence.date", wraps=date)
+    def test_title_whitespace_normalization_and_compact_mmdd_date_targeting(self, calendar):
+        calendar.today.return_value = date(2026, 12, 3)
         m1121 = self.meeting("1121会议", 21, "FDE 核心事项与知识体概念讨论。")
         self.meeting("1130 知识体构建", 30, "我们先构建本体再看模版。")
         self.meeting("21会议", 15, "21会议讨论了其他事项。")
         matches, choose = self.search.global_candidates(self.owner, "1121 会议的核心要点是什么？")
         self.assertFalse(choose)
         self.assertEqual([m["meeting_id"] for m in matches], [m1121])
+        calendar.today.return_value = date(2027, 1, 1)
+        following_year, _ = self.search.global_candidates(self.owner, "1121 会议的核心要点是什么？")
+        self.assertEqual(following_year, [])
         # Compact MMDD in non-meeting contexts must not filter by date.
         dated_other = self.meeting("技术架构会", 21, "端口 1121 需要在网关放行，1121 批次下周交付。")
         for non_date_q in ("端口 1121 怎么配置？", "1121 批次什么时候交付？"):
