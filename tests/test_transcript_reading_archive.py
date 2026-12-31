@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -191,6 +192,265 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertNotIn('transcript_reading', m)
         self.assertEqual(m['base_files']['transcript']['state'], 'saved')
 
+    @contextmanager
+    def stall_archive_file(self, mid, number):
+        folder = self.folder(mid).resolve()
+        writer = self.wb.writer_for(self.meeting(mid))
+        registered = writer._register_temporary
+        sync = os.fsync
+        staged = []
+        blocked, release = threading.Event(), threading.Event()
+
+        def register(path, fd):
+            registered(path, fd)
+            if Path(path).parent == folder:
+                staged.append(os.fstat(fd))
+
+        def stall(fd):
+            if ((number and len(staged) == number and os.path.samestat(os.fstat(fd), staged[-1]))
+                    or (not number and staged and os.path.samestat(os.fstat(fd), folder.stat()))):
+                blocked.set()
+                if not release.wait(12):
+                    raise AssertionError('test did not release the archive')
+            sync(fd)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, \
+                patch.object(writer, '_register_temporary', side_effect=register), \
+                patch('os.fsync', side_effect=stall):
+            job = pool.submit(self.make_due, mid)
+            try:
+                self.assertTrue(blocked.wait(4), f'file {number} did not start')
+                yield
+            finally:
+                release.set()
+                job.result(timeout=6)
+
+    def test_stalled_archive_files_allow_a_second_meeting_to_finish(self):
+        self.wb.background_archives = True
+        # Original, minutes status, reading HTML, local index, directory sync.
+        for number in (1, 2, 3, 4, 0):
+            with self.subTest(number=number):
+                mid = self.new()
+                self.manual(mid)
+                self.end(mid)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with self.stall_archive_file(mid, number):
+                        other = pool.submit(self.new).result(timeout=2)
+                        pool.submit(self.end, other).result(timeout=2)
+                        self.assertEqual(self.meeting(other)['state'], 'ended')
+                self.assertIn('合成文字补充', self.current(mid).read_text())
+                self.make_due(other)
+
+    def test_staged_archive_cannot_restore_old_title_or_overwrite_manual_file(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        owner = self.wb.store.authenticate(self.owner['Authorization'].split()[-1])
+        with self.stall_archive_file(mid, 1):
+            self.wb.rename_meeting(owner, mid, '修订后的合成会议')
+        self.assertFalse(list(folder.glob('02-全量转录*.md')))
+        self.assertTrue(self.make_due(mid))
+        self.assertIn('修订后的合成会议', self.current(mid).read_text())
+        self.assertFalse(list(folder.glob('.zsjh-*.tmp')))
+
+        other = self.new()
+        self.manual(other)
+        self.end(other)
+        occupied = self.folder(other) / '02-全量转录.md'
+        with self.stall_archive_file(other, 1):
+            occupied.write_text('人工原件')
+        self.assertEqual(occupied.read_text(), '人工原件')
+        self.assertIn('合成文字补充', self.current(other).read_text())
+
+    def test_deleting_while_staging_cannot_restore_recording_or_leave_private_content(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        with self.stall_archive_file(mid, 1):
+            deleted = self.client.delete(self.base(mid), json={'confirmation': mid}, headers=self.owner)
+            self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(list(folder.glob('02-*')))
+        self.assertFalse(list(folder.glob('.zsjh-*.tmp')))
+        self.assertFalse(self.wb.publish_due_transcript_readings())
+
+    def test_authority_changed_while_staging_does_not_queue_an_old_end(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        with patch.object(self.wb, '_auto_summary_enabled', return_value=True), \
+                patch.object(self.wb, '_summary_allowed', return_value=True), \
+                patch.object(self.wb, '_queue_summary') as dispatch:
+            self.end(mid)
+            with self.stall_archive_file(mid, 1):
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, 'wb_meeting', mid)
+                    m['permissions']['model_recipient'] = 'other-synthetic-recipient'
+                    self.wb._save(db, m)
+            self.assertTrue(self.make_due(mid))
+            dispatch.assert_not_called()
+            self.assertIn('合成文字补充', self.current(mid).read_text())
+
+    def test_aborted_commit_reuses_immutable_original_and_does_not_dispatch_twice(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        with patch.object(self.wb.business_memory, 'schedule', side_effect=InterruptedPublication):
+            with self.assertRaises(InterruptedPublication):
+                self.make_due(mid)
+        original, = folder.glob('02-全量转录*.md')
+        inode = original.stat().st_ino
+        self.wb.recover()
+        self.assertTrue(self.make_due(mid))
+        self.assertFalse(self.make_due(mid))
+        self.assertEqual(original.stat().st_ino, inode)
+        self.assertEqual(list(folder.glob('02-全量转录*.md')), [original])
+        self.assertFalse(list(folder.glob('.zsjh-*.tmp')))
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+
+    def test_end_after_published_pause_creates_new_version_preserving_the_old_file(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.recording(mid)
+        self.event(mid, 1)
+        self.seal(mid)
+        with patch('live.transcript_reading_archive.time.time', return_value=self.meeting(mid)['created_at'] + 60):
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+        first = self.folder(mid) / '02-全量转录.md'
+        first.write_text('合成个人修订')
+        self.manual(mid, '第二段合成发言')
+        self.end(mid)
+        self.assertTrue(self.make_due(mid))
+        self.assertEqual(first.read_text(), '合成个人修订')
+        self.assertIn('第二段合成发言', self.current(mid).read_text())
+        self.assertIn('第二段合成发言', (self.folder(mid) / '02-全量转录-v2.md').read_text())
+
+    def test_shutdown_during_archive_does_not_publish_stale_work(self):
+        from live.workbench_runtime import WorkbenchRuntime
+        runtime = WorkbenchRuntime.configured(self.wb)
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        with self.stall_archive_file(mid, 1):
+            runtime.close()
+        self.assertFalse(list(self.folder(mid).glob('02-全量转录*.md')))
+        self.wb.background_archives = True
+        self.wb.recover()
+        self.assertTrue(self.make_due(mid))
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+
+    def test_busy_publishers_do_not_starve_the_next_due_meeting(self):
+        from live.transcript_reading_archive import StageBusy
+        self.wb.background_archives = True
+        meetings = []
+        for _ in range(5):
+            mid = self.new()
+            self.manual(mid)
+            self.end(mid)
+            meetings.append(mid)
+        publish = self.wb._flush_pending_transcript_archive
+
+        def occupy_first_four(mid):
+            if mid in meetings[:4]:
+                raise StageBusy
+            return publish(mid)
+
+        with patch.object(self.wb, '_flush_pending_transcript_archive', side_effect=occupy_first_four):
+            self.assertTrue(self.make_due(mid))
+            self.assertTrue(self.make_due(mid))
+            self.assertIn('合成文字补充', self.current(mid).read_text())
+        self.assertTrue(self.make_due(mid))
+        self.assertFalse(self.make_due(mid))
+
+    def test_staged_original_replaced_while_flushing_is_neither_published_nor_deleted(self):
+        from live.transcript_reading_archive import archive_slot
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        name = folder / archive_slot(mid, 'transcript')
+        with self.stall_archive_file(mid, 1):
+            name.unlink()
+            name.write_text('其他文件')
+        self.assertEqual(name.read_text(), '其他文件')
+        self.assertFalse(list(folder.glob('02-全量转录*.md')))
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'save_failed')
+
+    def test_edit_of_original_during_html_sync_is_not_confirmed_as_current(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        original = self.folder(mid) / '02-全量转录.md'
+        with patch('live.transcript_reading_archive._sync_directory',
+                   side_effect=lambda _: original.write_text('用户在发布期间修订')):
+            self.make_due(mid)
+        reading = self.meeting(mid)['transcript_reading']
+        self.assertEqual((reading['state'], reading.get('failure')), ('save_failed', 'original'))
+        self.assertEqual(original.read_text(), '用户在发布期间修订')
+
+    def test_replaced_directory_during_prepare_receives_no_archive_files(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        old = folder.with_name('原合成目录')
+        with self.stall_archive_file(mid, 1):
+            folder.rename(old)
+            folder.mkdir()
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertFalse(list(old.glob('.zsjh-*.tmp')))
+        self.assertFalse(list(old.glob('02-全量转录*.md')))
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'save_failed')
+
+    def test_restart_reclaims_a_registered_slot_after_the_archive_commit(self):
+        from live.transcript_reading_archive import archive_slot, _discard_stage
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+        slot = folder / archive_slot(mid, 'index')
+
+        def interrupt(writer, directory, name):
+            if name == slot.name and slot.is_file():
+                raise InterruptedPublication
+            return _discard_stage(writer, directory, name)
+
+        with patch('live.transcript_reading_archive._discard_stage', side_effect=interrupt):
+            with self.assertRaises(InterruptedPublication):
+                self.make_due(mid)
+        index, = folder.glob('index-*.md')
+        self.assertTrue(slot.samefile(index))
+        contents = index.read_bytes()
+        other = folder / archive_slot(mid, 'transcript')
+        other.write_text('未登记的同名文件')
+        self.wb.recover(publish=False)
+        self.assertTrue(slot.exists())
+        self.wb.recover()
+        self.assertFalse(slot.exists())
+        self.assertEqual(index.read_bytes(), contents)
+        self.assertEqual(other.read_text(), '未登记的同名文件')
+
+    def test_concurrent_publisher_does_not_clean_an_inflight_slot(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        with self.stall_archive_file(mid, 1):
+            self.wb.publish_due_transcript_readings()
+            self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'pending')
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+        self.assertEqual(len(list(self.folder(mid).glob('02-全量转录*.md'))), 1)
+
     def test_pause_losing_to_end_does_not_flush_early_and_archive_failure_survives(self):
         self.wb.background_archives = True
         mid = self.new()
@@ -222,6 +482,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
              patch.object(self.wb, '_queue_summary') as summary, \
              patch.object(self.wb, '_maybe_queue_auto_claim_audit') as audit:
             self.assertTrue(self.make_due(mid))
+            self.wb.archive_meeting(mid)
             summary.assert_not_called()
             audit.assert_not_called()
 
