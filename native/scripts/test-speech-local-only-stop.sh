@@ -133,7 +133,7 @@ private final class LocalOnlyFixtureSocket: DashScopeSocket {
     }
 }
 
-private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
+private final class SlowBackendURLProtocol: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) static var holdLocalOnlySwitch = false
     nonisolated(unsafe) static var holdLocalOnlyReceipt = false
@@ -167,6 +167,12 @@ private final class SlowBackendURLProtocol: URLProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recordedRequests
+    }
+
+    static var parkedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return parkedClients.count
     }
 
     static func releaseParkedResponses() {
@@ -298,6 +304,14 @@ private final class AtomicCounter: @unchecked Sendable {
     var value: Int { lock.withLock { raw } }
 }
 
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw = Data()
+    func append(_ chunk: Data) { lock.withLock { raw.append(chunk) } }
+    func snapshot() -> Data { lock.withLock { raw } }
+    func utf8String() -> String { lock.withLock { String(decoding: raw, as: UTF8.self) } }
+}
+
 private func makeSinePCM(amplitude: Float, frequency: Float = 850, sampleRate: Double = 16_000, frames: Int = 1600) -> AVAudioPCMBuffer {
     let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
@@ -319,6 +333,22 @@ private func cloudSpeechConfig(fallbackToApple: Bool = true) throws -> SpeechSes
         "revision": 1,
     ]
     return try JSONDecoder().decode(SpeechSessionConfig.self, from: JSONSerialization.data(withJSONObject: raw))
+}
+
+@MainActor
+@discardableResult
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    poll: Duration = .milliseconds(10),
+    _ condition: () -> Bool
+) async throws -> Bool {
+    if condition() { return true }
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while ContinuousClock.now < deadline {
+        try await Task.sleep(for: poll)
+        if condition() { return true }
+    }
+    return condition()
 }
 
 @main
@@ -343,19 +373,18 @@ enum LocalOnlyStopSmokeMain {
 
         recog.start(until: ContinuousClock.now.advanced(by: .seconds(5)))
         await socket.waitForRunTask()
-        try await Task.sleep(for: .milliseconds(15))
 
         // Send 1 full 3200B packet (100 ms) so sentMS = 100, emit an open cloud interim,
         // then pause socket sends and queue 5600B so pending buffer holds unsent PCM bytes.
         try recog.append(Data(repeating: 1, count: 3200))
-        try await Task.sleep(for: .milliseconds(15))
+        try await waitUntil { socket.sentPCMBytes == 3200 }
         check(socket.sentPCMBytes == 3200, "Expected first 3200B packet sent, got \(socket.sentPCMBytes)")
 
         try socket.emitServer(event: "result-generated", sentence: [
             "sentence_id": 1, "begin_time": 0, "end_time": 100,
             "text": "云端未定稿片段", "sentence_end": false,
         ])
-        try await Task.sleep(for: .milliseconds(15))
+        try await waitUntil { changes.last?.type == "transcript.interim" }
         check(changes.last?.type == "transcript.interim", "Expected interim before cutover")
 
         socket.pauseDataSends = true
@@ -421,13 +450,13 @@ enum LocalOnlyStopSmokeMain {
         check(createdSockets.count == 1, "Expected 1 cloud socket on initial start")
         let socket = createdSockets[0]
         await socket.waitForRunTask()
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil { recog.isCloudTaskStartedForTesting }
 
         // Feed 10 chunks x 100ms = 1000ms of voiced speech to cloud.
         for _ in 0..<10 {
             recog.receive(makeSinePCM(amplitude: 0.18), voiced: true)
         }
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil { socket.sentPCMBytes >= 16_000 }
         let bytesBeforeStop = socket.sentPCMBytes
         check(bytesBeforeStop >= 16_000, "Expected cloud socket to have received initial audio")
 
@@ -440,7 +469,10 @@ enum LocalOnlyStopSmokeMain {
             "sentence_id": 2, "begin_time": 500, "end_time": 900,
             "text": "临时草稿三台", "sentence_end": false,
         ])
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil {
+            changes.contains(where: { $0.change.type == "transcript.final" })
+                && changes.contains(where: { $0.change.type == "transcript.interim" && $0.change.segmentID.hasSuffix("-ds2") })
+        }
 
         // Phase 1: Synchronous instant block (simulating click BEFORE HTTP round-trip).
         let syncBlock = LiveCaptureRecognition.blockCloudImmediately(meetingID: "mtg-hot-qwen", captureEpoch: "ep-hot-1")
@@ -579,6 +611,13 @@ enum LocalOnlyStopSmokeMain {
             try? FileManager.default.removeItem(at: dir)
         }
 
+        let outBox = LockedDataBuffer()
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            outBox.append(chunk)
+        }
+
         let startCmd: [String: Any] = [
             "command": "start",
             "meeting_id": "mtg-helper-1",
@@ -588,7 +627,8 @@ enum LocalOnlyStopSmokeMain {
         ]
         let startLine = String(data: try JSONSerialization.data(withJSONObject: startCmd), encoding: .utf8)!
         helperHost.dispatch(startLine)
-        try await Task.sleep(for: .milliseconds(40))
+        await helperHost.startTask?.value
+        try await waitUntil { helperHost.core.state == "running" }
 
         let switchCmd: [String: Any] = [
             "command": "switch_to_local_only",
@@ -599,15 +639,19 @@ enum LocalOnlyStopSmokeMain {
         ]
         let switchLine = String(data: try JSONSerialization.data(withJSONObject: switchCmd), encoding: .utf8)!
         helperHost.dispatch(switchLine)
-        try await Task.sleep(for: .milliseconds(60))
+        try await waitUntil {
+            outBox.utf8String().contains("speech.local_only_receipt")
+        }
         await helperHost.writer.flush()
         await helperHost.core.stop(graceful: false)
         await helperHost.writer.flush()
 
         fflush(stdout)
         dup2(savedStdout, STDOUT_FILENO)
+        outPipe.fileHandleForReading.readabilityHandler = nil
         try? outPipe.fileHandleForWriting.close()
-        let captured = outPipe.fileHandleForReading.readDataToEndOfFile()
+        outBox.append(outPipe.fileHandleForReading.readDataToEndOfFile())
+        let captured = outBox.snapshot()
         let lines = String(decoding: captured, as: UTF8.self).split(whereSeparator: \.isNewline)
         var matchedReceipt: [String: Any]?
         for line in lines {
@@ -679,14 +723,14 @@ enum LocalOnlyStopSmokeMain {
         let micSocket = micSockets[0]
         await sysSocket.waitForRunTask()
         await micSocket.waitForRunTask()
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil { sysRecog.isCloudTaskStartedForTesting && micRecog.isCloudTaskStartedForTesting }
 
         // Feed 14 chunks x 100ms = 1400ms to both tracks simultaneously.
         for _ in 0..<14 {
             sysRecog.receive(makeSinePCM(amplitude: 0.19), voiced: true)
             micRecog.receive(makeSinePCM(amplitude: 0.21), voiced: true)
         }
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { sysSocket.sentPCMBytes >= 16_000 && micSocket.sentPCMBytes >= 16_000 }
         let sysBytesBefore = sysSocket.sentPCMBytes
         let micBytesBefore = micSocket.sentPCMBytes
         check(sysBytesBefore >= 16_000 && micBytesBefore >= 16_000, "Both tracks must stream initial PCM to cloud")
@@ -710,7 +754,12 @@ enum LocalOnlyStopSmokeMain {
             "sentence_id": 2, "begin_time": 800, "end_time": 1150,
             "text": "麦克风未定稿草稿", "sentence_end": false,
         ])
-        try await Task.sleep(for: .milliseconds(25))
+        try await waitUntil {
+            sysChanges.contains(where: { $0.change.type == "transcript.final" })
+                && sysChanges.contains(where: { $0.change.type == "transcript.interim" && $0.change.segmentID.hasSuffix("-ds2") })
+                && micChanges.contains(where: { $0.change.type == "transcript.final" })
+                && micChanges.contains(where: { $0.change.type == "transcript.interim" && $0.change.segmentID.hasSuffix("-ds2") })
+        }
 
         // Phase 1: Synchronous dual-track instant cutover (0 await).
         let syncDual = LiveCaptureRecognition.blockCloudImmediately(meetingID: "mtg-dual-hot", captureEpoch: "ep-dual-1")
@@ -751,7 +800,7 @@ enum LocalOnlyStopSmokeMain {
                 releaseQwenLease: { _ in releasedLeases.increment() }
             )
         )
-        try await Task.sleep(for: .milliseconds(25))
+        try await waitUntil { acquiredLeases.value == 2 && warmupCalls.value == 1 }
         check(dualReceipt == LocalOnlySwitchReceipt(
             meetingID: "mtg-dual-hot",
             captureEpoch: "ep-dual-1",
@@ -767,7 +816,7 @@ enum LocalOnlyStopSmokeMain {
         // Microphone: [800..1600ms] = 800ms = 12,800 samples at 16 kHz.
         await sysRecog.finish(graceful: true, deadline: ContinuousClock.now.advanced(by: .seconds(2)))
         await micRecog.finish(graceful: true, deadline: ContinuousClock.now.advanced(by: .seconds(2)))
-        try await Task.sleep(for: .milliseconds(25))
+        try await waitUntil { sysQwenFrames == [17_600] && micQwenFrames == [12_800] && releasedLeases.value == 2 }
 
         check(sysQwenFrames == [17_600], "System track must replay exact [500..1600ms] (17,600 samples), got \(sysQwenFrames)")
         check(micQwenFrames == [12_800], "Microphone track must replay exact [800..1600ms] (12,800 samples), got \(micQwenFrames)")
@@ -895,7 +944,8 @@ extension DesktopController {
               && controller.localOnlySwitchState?["label"] as? String == "正在停止外部处理",
               "State before receipt must remain stopping_external, got \(String(describing: controller.localOnlySwitchState))")
 
-        // Even after yielding while backend HTTP is still parked and no receipt has arrived, state stays stopping_external:
+        // Even after backend HTTP /local-only arrives and parks while no receipt has arrived, state stays stopping_external:
+        try await waitUntil { SlowBackendURLProtocol.parkedCount == 1 }
         try await Task.sleep(for: .milliseconds(25))
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
               "State must stay stopping_external while awaiting native receipt")
@@ -938,13 +988,14 @@ extension DesktopController {
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
               && controller.localOnlySwitchState?["bufferCleared"] as? Bool == true,
               "Must remain stopping_external while awaiting backend receipt ACK, got \(String(describing: controller.localOnlySwitchState))")
+        try await waitUntil { SlowBackendURLProtocol.parkedCount == 1 }
         try await Task.sleep(for: .milliseconds(25))
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
               "Must STILL remain stopping_external before backend receipt HTTP returns")
 
         SlowBackendURLProtocol.holdLocalOnlyReceipt = false
         SlowBackendURLProtocol.releaseParkedResponses()
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil { controller.localOnlySwitchState?["state"] as? String == "local_only" }
         check(Set((controller.localOnlySwitchState ?? [:]).keys) == expectedKeys
               && controller.localOnlySwitchState?["state"] as? String == "local_only"
               && controller.localOnlySwitchState?["label"] as? String == "仅本机"
@@ -963,6 +1014,7 @@ extension DesktopController {
 
         // Backend /local-only/receipt HTTP 500 failure test (failReceiptAck = true):
         // MUST transition directly stopping_external -> pending_verification (receipt_ack_failed) with ZERO local_only flash!
+        SlowBackendURLProtocol.reset()
         SlowBackendURLProtocol.failReceiptAck = true
         controller.activeEpoch = "ep-fail-ack"
         let pipeFail = Pipe()
@@ -985,13 +1037,28 @@ extension DesktopController {
         controller.audioLine(failAckReceipt)
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
               "Must not flash local_only synchronously before HTTP 500 response")
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil {
+            controller.localOnlySwitchState?["state"] as? String == "pending_verification"
+                && controller.localOnlySwitchState?["reason"] as? String == "receipt_ack_failed"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "POST"
+                        && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only"
+                        && ($0.body["capture_epoch"] as? String == "ep-fail-ack")
+                })
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "POST"
+                        && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only/receipt"
+                        && ($0.body["capture_epoch"] as? String == "ep-fail-ack")
+                })
+        }
         check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
               && controller.localOnlySwitchState?["reason"] as? String == "receipt_ack_failed",
               "HTTP 500 on /local-only/receipt must transition directly to pending_verification (receipt_ack_failed), got \(String(describing: controller.localOnlySwitchState))")
         SlowBackendURLProtocol.failReceiptAck = false
 
         // Watchdog timeout test when AudioHelper hangs and never returns a receipt:
+        // Drain BOTH POST /local-only AND POST /local-only/verify-timeout (native_receipt_timeout) BEFORE resetting URLProtocol!
+        SlowBackendURLProtocol.reset()
         controller.localOnlyWatchdogTimeout = .milliseconds(50)
         controller.activeEpoch = "ep-desktop-timeout"
         let pipe2 = Pipe()
@@ -1002,10 +1069,29 @@ extension DesktopController {
         }
         controller.switchToLocalOnly(meetingID: "mtg-desktop-1")
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external", "Expected stopping_external on new epoch")
-        try await Task.sleep(for: .milliseconds(90))
+        try await waitUntil {
+            controller.localOnlySwitchState?["state"] as? String == "pending_verification"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "POST"
+                        && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only"
+                        && ($0.body["capture_epoch"] as? String == "ep-desktop-timeout")
+                })
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "POST"
+                        && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only/verify-timeout"
+                        && ($0.body["reason"] as? String == "native_receipt_timeout")
+                        && ($0.body["capture_epoch"] as? String == "ep-desktop-timeout")
+                })
+        }
         check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
               && controller.localOnlySwitchState?["label"] as? String == "停止状态待核实",
               "Watchdog timeout without native receipt must degrade to pending_verification, never local_only")
+        check(SlowBackendURLProtocol.requests.contains(where: {
+            $0.method == "POST"
+                && $0.path == "/live/v2/meetings/mtg-desktop-1/local-only/verify-timeout"
+                && ($0.body["reason"] as? String == "native_receipt_timeout")
+                && ($0.body["capture_epoch"] as? String == "ep-desktop-timeout")
+        }), "Watchdog timeout must deliver POST /local-only/verify-timeout (native_receipt_timeout) for ep-desktop-timeout")
 
         // Dead helper test with notifyBackend=true: fails closed immediately locally AND syncs verify-timeout to backend!
         SlowBackendURLProtocol.reset()
@@ -1016,7 +1102,7 @@ extension DesktopController {
         check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
               && controller.localOnlySwitchState?["reason"] as? String == "helper_unavailable",
               "Dead AudioHelper must immediately enter pending_verification (helper_unavailable)")
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { SlowBackendURLProtocol.requests.count >= 2 }
         let deadReqs = SlowBackendURLProtocol.requests
         check(deadReqs.count == 2
               && deadReqs[0].path == "/live/v2/meetings/mtg-desktop-1/local-only"
@@ -1098,7 +1184,10 @@ extension DesktopController {
             "fallback_provider": "qwen_local",
         ])
         controller.audioLine(receiptData)
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil {
+            controller.localOnlySwitchState?["state"] as? String == "pending_verification"
+                && controller.localOnlySwitchState?["reason"] as? String == "receipt_ack_failed"
+        }
         check(controller.localOnlySwitchState?["state"] as? String == "pending_verification"
               && controller.localOnlySwitchState?["reason"] as? String == "receipt_ack_failed",
               "Failed backend ACK during reverify must fall back to pending_verification, got \(String(describing: controller.localOnlySwitchState))")
@@ -1114,11 +1203,12 @@ extension DesktopController {
         }
         controller.reverifyLocalOnly(meetingID: "mtg-reverify-1")
         controller.audioLine(receiptData)
+        try await waitUntil { SlowBackendURLProtocol.parkedCount == 1 }
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
               "Must hold stopping_external before backend 200 ACK on reverify")
         SlowBackendURLProtocol.holdLocalOnlyReceipt = false
         SlowBackendURLProtocol.releaseParkedResponses()
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { controller.localOnlySwitchState?["state"] as? String == "local_only" }
         check(controller.localOnlySwitchState?["state"] as? String == "local_only"
               && controller.localOnlySwitchState?["label"] as? String == "仅本机"
               && controller.localOnlySwitchState?["fallbackProvider"] as? String == "qwen_local"
@@ -1181,20 +1271,26 @@ extension DesktopController {
         // 8a: Backend still has local_only active=true -> resumeFromLocalOnly MUST refuse to lift fence!
         SlowBackendURLProtocol.mockBackendLocalOnlyActive = true
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil {
+            SlowBackendURLProtocol.requests.contains(where: {
+                $0.method == "GET" && $0.path == "/live/v2/meetings/mtg-resume-1/local-only"
+            })
+        }
+        try await Task.sleep(for: .milliseconds(20))
         check(controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.localOnlySwitchState?["state"] as? String == "local_only",
               "Unapproved resumeFromLocalOnly must keep localOnlyMeetings fenced and state == local_only")
 
         // 8b: Backend approves text-only resume (active=false, cloud_audio_resumed=false):
         // Even if caller passes resumeCloudAudio=false (or true!), cloud-audio fence MUST stay locked!
+        SlowBackendURLProtocol.reset()
         SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
         SlowBackendURLProtocol.mockBackendCloudAudioResumed = false
         SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 0
         let pipeTextOnly = Pipe()
         controller.helperInput = pipeTextOnly.fileHandleForWriting
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { controller.localOnlySwitchState?["state"] as? String == "normal" }
         try pipeTextOnly.fileHandleForWriting.close()
         controller.helperInput = nil
         let textOnlyCmdRaw = String(decoding: pipeTextOnly.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -1265,13 +1361,22 @@ extension DesktopController {
               "Missing cloudConfig/lease must fail closed without starting DashScopeRecognition")
 
         // Backend /speech-session HTTP 409 failure -> DesktopController MUST fail closed (no false positive)!
+        SlowBackendURLProtocol.reset()
+        SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
         SlowBackendURLProtocol.mockBackendCloudAudioResumed = true
         SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 2
         SlowBackendURLProtocol.failSpeechSession = true
         let pipeFailedSession = Pipe()
         controller.helperInput = pipeFailedSession.fileHandleForWriting
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(45))
+        try await waitUntil {
+            controller.localOnlySwitchState?["reason"] as? String == "cloud_speech_session_failed"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "PUT"
+                        && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
+                        && ($0.body["revoke"] as? Bool == true)
+                })
+        }
         try pipeFailedSession.fileHandleForWriting.close()
         controller.helperInput = nil
         _ = pipeFailedSession.fileHandleForReading.readDataToEndOfFile()
@@ -1288,7 +1393,10 @@ extension DesktopController {
         //     DesktopController acquires fresh /speech-session -> updates activeLiveProvider -> sends speech + lease_expires_uptime to AudioHelper ->
         //     AudioHelper Host.dispatch purges pre-resume buffers (0 historical frames leaked!), updates AudioCore grant, AND restarts DashScopeRecognition
         //     even from `local_asr_unavailable` paused state -> new post-resume frames stream to the new cloud WebSocket!
-        SlowBackendURLProtocol.failSpeechSession = false
+        SlowBackendURLProtocol.reset()
+        SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
+        SlowBackendURLProtocol.mockBackendCloudAudioResumed = true
+        SlowBackendURLProtocol.mockBackendCloudAudioResumeGen = 2
         controller.activeLiveProvider = "qwen_local"
         let helperHost = Host()
         let startHelperLine = String(data: try JSONSerialization.data(withJSONObject: [
@@ -1299,14 +1407,15 @@ extension DesktopController {
             "recording_directory": dir.path,
         ]), encoding: .utf8)!
         helperHost.dispatch(startHelperLine)
-        try await Task.sleep(for: .milliseconds(35))
+        await helperHost.startTask?.value
+        try await waitUntil { helperHost.core.state == "running" }
         check(helperHost.currentLeaseForTesting == nil,
               "Expected nil initial helper lease when starting capture without cloud speech")
 
         let pipeCloudResume = Pipe()
         controller.helperInput = pipeCloudResume.fileHandleForWriting
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(45))
+        try await waitUntil { controller.pendingCloudResumeContext != nil }
         try pipeCloudResume.fileHandleForWriting.close()
         controller.helperInput = nil
         let cloudPipeRaw = String(decoding: pipeCloudResume.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -1315,8 +1424,14 @@ extension DesktopController {
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         check(!cloudCmdLines.isEmpty, "Expected resume_from_local_only JSONL command on helper pipe")
-        let cloudCmdLine = cloudCmdLines[0]
-        let parsedCloudCmd = try JSONSerialization.jsonObject(with: Data(cloudCmdLine.utf8)) as? [String: Any]
+        let parsedCloudObjs: [(raw: String, json: [String: Any])] = cloudCmdLines.compactMap { rawLine in
+            guard let d = rawLine.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+            return (rawLine, obj)
+        }
+        let matchedResumeCmd = parsedCloudObjs.first(where: { $0.json["command"] as? String == "resume_from_local_only" })
+        let cloudCmdLine = matchedResumeCmd?.raw ?? ""
+        let parsedCloudCmd = matchedResumeCmd?.json
         let issuedResumeReqID = parsedCloudCmd?["resume_request_id"] as? String ?? ""
         check(parsedCloudCmd?["command"] as? String == "resume_from_local_only"
               && !issuedResumeReqID.isEmpty
@@ -1364,14 +1479,14 @@ extension DesktopController {
         for line in cloudCmdLines {
             helperHost.dispatch(line)
         }
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { helperHost.currentLeaseForTesting?.isValid == true && resumedSockets.count == 2 }
         let resumedHelperLease = helperHost.currentLeaseForTesting
         check(resumedHelperLease != nil && resumedHelperLease?.isValid == true,
               "AudioHelper must install active freshLease upon task-started cloud resume")
         check(resumedSockets.count == 2, "Expected new DashScopeRecognition WebSocket opened on cloud resume, got \(resumedSockets.count)")
         let newCloudSocket = resumedSockets[1]
         await newCloudSocket.waitForRunTask()
-        try await Task.sleep(for: .milliseconds(25))
+        try await waitUntil { recog.isCloudActiveForTesting && recog.isCloudTaskStartedForTesting }
         check(!recog.localOnlyEnforced
               && recog.pausedCodeForTesting == nil
               && recog.currentProviderForTesting == "dashscope"
@@ -1392,7 +1507,13 @@ extension DesktopController {
             "buffer_cleared": true,
         ])
         controller.audioLine(helperConfirmEvent)
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil {
+            !controller.localOnlyMeetings.contains("mtg-resume-1")
+                && controller.activeLiveProvider == "dashscope"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.path == "/live/v2/meetings/mtg-resume-1/speech-session/lease"
+                })
+        }
         check(!controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.activeLiveProvider == "dashscope"
               && controller.localOnlySwitchState?["state"] as? String == "normal"
@@ -1404,7 +1525,7 @@ extension DesktopController {
         for _ in 0..<4 {
             recog.receive(makeSinePCM(amplitude: 0.22), voiced: true)
         }
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil { newCloudSocket.sentPCMBytes >= 6400 }
         check(newCloudSocket.sentPCMBytes >= 6400,
               "Post-resume frames must stream to newly resumed DashScopeRecognition socket, got \(newCloudSocket.sentPCMBytes) bytes")
 
@@ -1418,7 +1539,10 @@ extension DesktopController {
             prevOnRoute?(src, st, isCloud)
         }
         fixtureHelperSource.onRateChange?()
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil {
+            resumedHelperLease?.isValid == false
+                && observedRouteChanges.contains(where: { $0.source == .system && $0.status == "reconnecting" && $0.cloud == true })
+        }
         check(resumedHelperLease?.isValid == false,
               "Route change after cloud resume must synchronously revoke freshLease on AudioCore")
         check(observedRouteChanges.contains(where: { $0.source == .system && $0.status == "reconnecting" && $0.cloud == true }),
@@ -1449,7 +1573,8 @@ extension DesktopController {
             "recording_directory": dir.path,
         ]), encoding: .utf8)!
         ghostHost.dispatch(startGhostLine)
-        try await Task.sleep(for: .milliseconds(25))
+        await ghostHost.startTask?.value
+        try await waitUntil { ghostHost.core.state == "running" }
         // Note: smoke fixture replaces transcribe with `transcribe: false` on Host.core, so 0 LiveCaptureRecognition exist for ep-empty-host!
         let ghostResumeLine = String(data: try JSONSerialization.data(withJSONObject: [
             "command": "resume_from_local_only",
@@ -1623,11 +1748,12 @@ extension DesktopController {
         check(!controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.activeLiveProvider == "dashscope"
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == false
-              && SlowBackendURLProtocol.requests.isEmpty,
+              && !SlowBackendURLProtocol.requests.contains(where: { $0.path.contains("/speech-authorization") }),
               "M-R1: Late/replayed same-epoch cloud_audio_resumed=false with old/missing resume_request_id after valid resume must be completely ignored! state=\(String(describing: controller.localOnlySwitchState)), provider=\(String(describing: controller.activeLiveProvider)), reqs=\(SlowBackendURLProtocol.requests)")
 
-        // Now start a fresh in-flight cloud resume (`resuming_cloud`) and deliver a matching-`resume_request_id`
-        // `cloud_audio_resumed: false` -> MUST cleanly roll back!
+        // Now stop 8d's background lease loop, re-enter local_only, start a fresh in-flight cloud resume (`resuming_cloud`),
+        // and deliver a matching-`resume_request_id` `cloud_audio_resumed: false` -> MUST cleanly roll back!
+        controller.revokeSpeech()
         SlowBackendURLProtocol.reset()
         SlowBackendURLProtocol.mockBackendLocalOnlyActive = false
         SlowBackendURLProtocol.mockBackendCloudAudioResumed = true
@@ -1637,18 +1763,24 @@ extension DesktopController {
         let pipeRejectCmd = Pipe()
         controller.helperInput = pipeRejectCmd.fileHandleForWriting
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(45))
+        try await waitUntil { controller.pendingCloudResumeContext != nil }
         try? pipeRejectCmd.fileHandleForWriting.close()
         controller.helperInput = nil
         let rejectPipeRaw = String(decoding: pipeRejectCmd.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         try? pipeRejectCmd.fileHandleForReading.close()
-        let rejectCmdLine = rejectPipeRaw
+        let parsedRejectObjs: [(raw: String, json: [String: Any])] = rejectPipeRaw
             .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first ?? ""
-        let parsedRejectCmd = (try? JSONSerialization.jsonObject(with: Data(rejectCmdLine.utf8)) as? [String: Any]) ?? [:]
+            .compactMap { line in
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      let d = trimmed.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+                return (trimmed, obj)
+            }
+        let matchedRejectCmd = parsedRejectObjs.first(where: { $0.json["command"] as? String == "resume_from_local_only" })
+        let parsedRejectCmd = matchedRejectCmd?.json ?? [:]
         let activeRejectReqID = parsedRejectCmd["resume_request_id"] as? String ?? ""
-        check(!activeRejectReqID.isEmpty, "Expected fresh resume_request_id for active rejection test, got \(rejectCmdLine)")
+        check(!activeRejectReqID.isEmpty, "Expected fresh resume_request_id for active rejection test, got \(rejectPipeRaw)")
 
         SlowBackendURLProtocol.reset()
         let helperRejectEvent = try JSONSerialization.data(withJSONObject: [
@@ -1660,7 +1792,14 @@ extension DesktopController {
             "buffer_cleared": true,
         ])
         controller.audioLine(helperRejectEvent)
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil {
+            controller.localOnlySwitchState?["reason"] as? String == "helper_cloud_resume_rejected"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "PUT"
+                        && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
+                        && ($0.body["revoke"] as? Bool == true)
+                })
+        }
         check(controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
               && controller.localOnlySwitchState?["reason"] as? String == "helper_cloud_resume_rejected"
@@ -1684,7 +1823,14 @@ extension DesktopController {
             try? pipeWatchdog.fileHandleForReading.close()
         }
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(95))
+        try await waitUntil {
+            controller.localOnlySwitchState?["reason"] as? String == "cloud_resume_timeout"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "PUT"
+                        && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
+                        && ($0.body["revoke"] as? Bool == true)
+                })
+        }
         check(controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
               && controller.localOnlySwitchState?["reason"] as? String == "cloud_resume_timeout"
@@ -1701,7 +1847,14 @@ extension DesktopController {
         SlowBackendURLProtocol.reset()
         SlowBackendURLProtocol.failLocalOnlyStatusGet = true
         controller.resumeFromLocalOnly(meetingID: "mtg-resume-1", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(40))
+        try await waitUntil {
+            controller.localOnlySwitchState?["reason"] as? String == "local_only_status_check_failed"
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "PUT"
+                        && $0.path == "/live/v2/meetings/mtg-resume-1/speech-authorization"
+                        && ($0.body["revoke"] as? Bool == true)
+                })
+        }
         check(controller.localOnlyMeetings.contains("mtg-resume-1")
               && controller.localOnlySwitchState?["cloudStopped"] as? Bool == true
               && controller.localOnlySwitchState?["reason"] as? String == "local_only_status_check_failed"
@@ -1725,7 +1878,12 @@ extension DesktopController {
         controller.activeLiveProvider = "qwen_local"
         controller.localOnlyMeetings.insert("mtg-old")
         controller.resumeFromLocalOnly(meetingID: "mtg-old", resumeCloudAudio: true)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil {
+            SlowBackendURLProtocol.parkedCount == 1
+                && SlowBackendURLProtocol.requests.contains(where: {
+                    $0.method == "GET" && $0.path == "/live/v2/meetings/mtg-old/local-only"
+                })
+        }
         check(SlowBackendURLProtocol.requests.contains(where: {
             $0.method == "GET" && $0.path == "/live/v2/meetings/mtg-old/local-only"
         }), "M-R2: Expected mtg-old GET /local-only to be parked in SlowBackendURLProtocol")
@@ -1739,9 +1897,16 @@ extension DesktopController {
         controller.activeInput = "live"
         controller.activeLiveProvider = "dashscope"
 
-        // Release parked HTTP 500 for `mtg-old`'s `GET /local-only`!
+        // Release parked HTTP 500 for `mtg-old`'s `GET /local-only` and wait until mtg-old's backend revoke PUT finishes!
         SlowBackendURLProtocol.releaseParkedResponses()
-        try await Task.sleep(for: .milliseconds(45))
+        try await waitUntil {
+            SlowBackendURLProtocol.requests.contains(where: {
+                $0.method == "PUT"
+                    && $0.path == "/live/v2/meetings/mtg-old/speech-authorization"
+                    && ($0.body["revoke"] as? Bool == true)
+            })
+        }
+        try await Task.sleep(for: .milliseconds(25))
         try? pipeCrossMeeting.fileHandleForWriting.close()
         controller.helperInput = nil
         let crossPipeRaw = String(decoding: pipeCrossMeeting.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -1830,14 +1995,14 @@ extension DesktopController {
         try await Task.sleep(for: .milliseconds(5))
         b1Source.pushTimed(makeSinePCM(amplitude: 0.22), hostTime: mach_absolute_time())
         b1Source.pushTimed(makeSinePCM(amplitude: 0.22), hostTime: mach_absolute_time())
-        try await Task.sleep(for: .milliseconds(45))
+        try await waitUntil { b1Sockets[0].sentPCMBytes >= 3200 }
         check(b1Sockets[0].sentPCMBytes >= 3200,
               "Post-resume timestamped audio must stream to cloud WebSocket, got \(b1Sockets[0].sentPCMBytes) bytes")
         try b1Sockets[0].emitServer(
             event: "result-generated",
             sentence: ["sentence_id": 1, "begin_time": 0, "end_time": 180, "text": "恢复后新语句", "sentence_end": true]
         )
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntil { b1Events.contains(where: { $0.type == "transcript.final" }) }
         let postB2Transcript = b1Events.last(where: { $0.type == "transcript.final" })
         check(postB2Transcript?.authorizationGeneration == 3
               && (postB2Transcript?.captureStartedAt ?? 0) >= b1RestoredWall
@@ -2026,9 +2191,9 @@ extension DesktopController {
                 handshakeTimeout: .milliseconds(350)
             )
         }
-        // Wait until fast track sends `run-task` and receives `task-started`, while slow track is still waiting!
+        // Wait until fast track sends `run-task` and processes `task-started`, while slow track is still waiting!
         await dualFastSocket.waitForRunTask()
-        try await Task.sleep(for: .milliseconds(25))
+        try await waitUntil { dualFastSys.isCloudTaskStartedForTesting }
         // Feed 5 chunks (8,000 samples = 16,000 bytes PCM!) into fast track while slow track is mid-handshake!
         for _ in 0..<5 {
             dualFastSys.receive(makeSinePCM(amplitude: 0.3), voiced: true)
@@ -2158,7 +2323,11 @@ extension DesktopController {
         controller.audioLine(validNewReceipt)
         check(controller.localOnlySwitchState?["state"] as? String == "stopping_external",
               "Must stay stopping_external before backend receipt 200 ACK")
-        try await Task.sleep(for: .milliseconds(35))
+        try await waitUntil {
+            controller.localOnlySwitchState?["meetingId"] as? String == "mtg-new"
+                && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-new"
+                && controller.localOnlySwitchState?["state"] as? String == "local_only"
+        }
         check(controller.localOnlySwitchState?["meetingId"] as? String == "mtg-new"
               && controller.localOnlySwitchState?["captureEpoch"] as? String == "ep-new"
               && controller.localOnlySwitchState?["state"] as? String == "local_only",
