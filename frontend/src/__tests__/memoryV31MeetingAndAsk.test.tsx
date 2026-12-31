@@ -1822,4 +1822,213 @@ describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_share
       vi.useRealTimers()
     }
   })
+
+  it.each([
+    [
+      'capture_epoch changed',
+      {
+        provider: 'dashscope',
+        destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+        settings_revision: 5,
+        capture_epoch: 'ep-new-2',
+        sources: ['system', 'microphone'],
+      },
+    ],
+    [
+      'destination changed',
+      {
+        provider: 'dashscope',
+        destination: 'wss://dashscope-alt.example.invalid/api-ws/v1/inference',
+        settings_revision: 5,
+        capture_epoch: 'ep-1',
+        sources: ['system', 'microphone'],
+      },
+    ],
+    [
+      'settings_revision changed',
+      {
+        provider: 'dashscope',
+        destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+        settings_revision: 6,
+        capture_epoch: 'ep-1',
+        sources: ['system', 'microphone'],
+      },
+    ],
+    [
+      'sources changed',
+      {
+        provider: 'dashscope',
+        destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+        settings_revision: 5,
+        capture_epoch: 'ep-1',
+        sources: ['system'],
+      },
+    ],
+  ] as const)(
+    'B3-FE cross-target guard (%s): auto-unchecks cloud audio on background target mutation and blocks stale submission until re-confirmed',
+    async (_label, mutatedTarget) => {
+      const liveStar = makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' })
+      const onResume = vi.fn().mockResolvedValue(undefined)
+      const initialTarget = {
+        provider: 'dashscope',
+        destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+        settings_revision: 5,
+        capture_epoch: 'ep-1',
+        sources: ['system', 'microphone'],
+      }
+
+      const renderCapsule = (cloudTarget: NonNullable<LocalOnlyStatusResponse['cloud_speech_target']>) => (
+        <DataFlowCapsule
+          targetMeeting={liveStar}
+          isControllingBackgroundRecording={false}
+          effectiveTheme="light"
+          modelRecipientName="DeepSeek"
+          nativeSwitch={{
+            meetingId: 'm-star-7',
+            captureEpoch: cloudTarget.capture_epoch || 'ep-1',
+            state: 'local_only',
+            label: '仅本机',
+            cloudStopped: true,
+            bufferCleared: true,
+            fallbackProvider: 'qwen_local',
+            reason: null,
+          }}
+          backendStatus={{
+            active: true,
+            state: 'local_only',
+            verified: true,
+            cloud_speech_target: cloudTarget,
+          }}
+          pendingSwitchMeetingId={null}
+          onSwitchToLocalOnly={vi.fn()}
+          onReverifyLocalOnly={vi.fn()}
+          onResumeFromLocalOnly={onResume}
+        />
+      )
+
+      const view = render(renderCapsule(initialTarget))
+      fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+
+      // User explicitly checks cloud audio for initialTarget
+      let checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+      fireEvent.click(checkboxes[1])
+      expect(checkboxes[1].checked).toBe(true)
+
+      // Target mutates in the background while modal stays open -> MUST immediately uncheck & warn!
+      view.rerender(renderCapsule({ ...mutatedTarget, sources: [...mutatedTarget.sources] }))
+      checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+      expect(checkboxes[1].checked).toBe(false)
+      expect(screen.getByTestId('restore-cloud-target-changed-notice').textContent).toContain(
+        '已取消勾选',
+      )
+
+      // Clicking confirm without re-checking MUST NOT submit cloud audio for the new target!
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
+      })
+      expect(onResume).toHaveBeenCalledTimes(1)
+      expect(onResume).toHaveBeenLastCalledWith(liveStar, {
+        resumeTextModel: true,
+        resumeCloudAudio: false,
+        captureEpoch: mutatedTarget.capture_epoch,
+      })
+
+      // Re-open, review mutatedTarget, explicitly re-check cloud audio -> submits all 5 new binding fields!
+      fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+      checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+      expect(checkboxes[1].checked).toBe(false)
+      fireEvent.click(checkboxes[1])
+      expect(checkboxes[1].checked).toBe(true)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
+      })
+      expect(onResume).toHaveBeenCalledTimes(2)
+      expect(onResume).toHaveBeenLastCalledWith(liveStar, {
+        resumeTextModel: true,
+        resumeCloudAudio: true,
+        captureEpoch: mutatedTarget.capture_epoch,
+        speechProvider: mutatedTarget.provider,
+        speechDestination: mutatedTarget.destination,
+        speechSettingsRevision: mutatedTarget.settings_revision,
+        speechSources: [...mutatedTarget.sources],
+      })
+    },
+  )
+
+  it('B3-FE 5-field completeness guard: disables cloud audio when settings_revision or capture_epoch is missing', () => {
+    const liveStar = makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' })
+    const makeStatus = (target: LocalOnlyStatusResponse['cloud_speech_target']): LocalOnlyStatusResponse => ({
+      active: true,
+      state: 'local_only',
+      verified: true,
+      cloud_speech_target: target,
+    })
+
+    const view = render(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="light"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={makeStatus({
+          provider: 'dashscope',
+          destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+          capture_epoch: 'ep-1',
+          sources: ['system'],
+        })}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={vi.fn()}
+        onReverifyLocalOnly={vi.fn()}
+        onResumeFromLocalOnly={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+    let checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes[1].disabled).toBe(true)
+    expect(screen.getByText(/缺少云端语音配置版本信息/)).toBeVisible()
+
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="light"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={makeStatus({
+          provider: 'dashscope',
+          destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+          settings_revision: 5,
+          sources: ['system'],
+        })}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={vi.fn()}
+        onReverifyLocalOnly={vi.fn()}
+        onResumeFromLocalOnly={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes[1].disabled).toBe(true)
+    expect(screen.getByText(/缺少当前采音轮次标识/)).toBeVisible()
+  })
 })

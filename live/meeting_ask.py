@@ -2725,7 +2725,27 @@ class MeetingAsk:
 
         is_cross_project = bool(re.search(r"过去几个项目|多个项目|跨项目|哪些原因反复出现|反复出现|共性原因", q))
         is_multisource = bool(re.search(r"(?:pdf|配置清单|合同|文档|清单).*(?:一样|一致|不同|区别|差异)|(?:一样|一致|不同).*(?:pdf|配置清单|合同|文档)", q, re.IGNORECASE))
-        is_evolution = bool(re.search(r"之前[^，。？?\n]{0,10}定过|之前是不是定过|是不是提过|历次变更|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗", q))
+        is_evolution = bool(re.search(r"之前[^。？?\n]{0,12}定过|之前是不是定过|是不是提过|历次变更|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗", q))
+
+        _CONVERSATIONAL_OPENER_RE = re.compile(
+            r"^(?:[，,、：:\s]*("
+            r"你好|您好|嗨|对了|另外|顺便问一下|顺便问下|再问一下|再问下|请教一下|请教下|"
+            r"请问一下|请问下|请问|麻烦你|麻烦您|麻烦|劳驾|能不能|可不可以|可以不可以|能否|请帮我|请帮忙|"
+            r"(?:我)?想(?:问一下|问下|问问|问|知道|了解|确认一下|确认|查一下|查查|看一下|看看)|"
+            r"问一下|问下|"
+            r"(?:帮我|帮忙|给我|替我)(?:看看|看一下|看下|看一眼|看|查查|查一下|查下|查询一下|查询|查|核对一下|核对下|核对|对比一下|对比下|对比|确认一下|确认下|确认|找找|找一下|找下|理一下|捋一下)|"
+            r"看看|看一下|看下|查查|查一下|查下|查询一下|核对一下|核对下|对比一下|对比下|确认一下|确认下"
+            r"))+[，,、：:\s]*"
+        )
+
+        def _strip_conversational_openers(raw_s: str) -> str:
+            cur_s = str(raw_s or "").strip()
+            while cur_s:
+                m_op = _CONVERSATIONAL_OPENER_RE.match(cur_s)
+                if not m_op or m_op.end() == 0:
+                    break
+                cur_s = cur_s[m_op.end():].strip()
+            return cur_s
 
         with self.lock, self.store.transaction() as db:
             project = principal["project_id"]
@@ -2832,13 +2852,14 @@ class MeetingAsk:
                         if (a.get("subject") or "").strip()
                     ),
                 ]))
+                q_stripped_for_homo = _strip_conversational_openers(q)
                 q_fold = folded(q)
                 if known_init_names and not any(tok in q_fold for tok in exact_surface_tokens):
                     common_non_entities = {"清单", "配置", "情况", "进展", "信息", "星期", "申请", "轻易", "清楚"}
                     cjk_grams = {
                         run[i:i + len(name)]
                         for name in known_init_names if 2 <= len(name) <= 4
-                        for run in re.findall(r"[\u4e00-\u9fff]{2,16}", q)
+                        for run in re.findall(r"[\u4e00-\u9fff]{2,16}", q_stripped_for_homo)
                         for i in range(0, max(0, len(run) - len(name) + 1))
                     } - common_non_entities
                     q_pinyins = set()
@@ -3219,20 +3240,25 @@ class MeetingAsk:
                 _GENERIC_NON_ENTITY_WORDS = frozenset({
                     "之前", "以前", "上次", "上回", "当时", "目前", "当前", "现在", "今天", "昨天", "最近",
                     "本场", "本次", "这次", "那次", "会上", "会议", "我们", "咱们", "你们", "他们", "这个",
-                    "那个", "哪个", "什么", "多少", "是否", "关于", "请问", "核对", "对比", "查看", "检查",
-                    "确认", "这份", "那份", "本份", "该份", "某份", "最新", "新版", "旧版", "老版", "原版",
-                    "初版", "终版", "上述", "上面", "下面", "如下", "刚才", "刚刚", "纸质", "电子", "原始",
-                    "最终", "完整", "现有", "现行", "相关", "对应", "手头", "客户",
-                    "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "核心", "试点",
-                    "常规", "通用", "默认", "正式", "临时", "内部", "外部", "全量", "生产环境", "测试环境",
-                    "预发环境", "开发环境", "服务器", "应用", "数据库", "存储", "网络", "专线", "带宽",
-                    "网关", "集群", "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口", "模块",
-                    "组件", "版本", "配置", "清单", "合同", "文档", "文件", "附件", "材料", "单据", "报告",
-                    "方案", "项目", "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量", "窗口",
-                    "周期", "策略", "规则", "权限", "标准", "流程", "样机", "采集箱", "主机", "备机", "机柜",
-                    "交换机", "防火墙", "存储库", "核心网", "灾备站", "交付", "部署", "压测", "复测", "超时",
-                    "进度", "进展", "定案", "结论", "结果", "记录", "历史", "情况", "原因", "问题", "架构",
-                    "这批", "那批", "该批", "本批", "首批", "二期", "一期", "三期", "配置表", "规格书",
+                    "那个", "哪个", "什么", "多少", "是否", "关于", "针对", "对于", "至于", "有关", "请问",
+                    "核对", "对比", "查看", "检查", "确认", "这份", "那份", "本份", "该份", "某份", "最新",
+                    "新版", "旧版", "老版", "原版", "初版", "终版", "上述", "上面", "下面", "如下", "刚才",
+                    "刚刚", "纸质", "电子", "原始", "最终", "完整", "现有", "现行", "相关", "对应", "手头",
+                    "客户", "公司", "日常", "研发", "日常研发", "外部材料", "内部讨论", "技术", "需求",
+                    "这边", "那边", "这里", "那里", "方面", "部分",
+                    "环境", "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "核心",
+                    "试点", "沙箱", "仿真", "常规", "通用", "默认", "正式", "临时", "内部", "外部", "全量",
+                    "生产环境", "测试环境", "预发环境", "开发环境", "线上环境", "线下环境", "本地环境",
+                    "云端环境", "灾备环境", "正式环境", "试点环境", "沙箱环境", "仿真环境",
+                    "服务器", "云服务器", "云主机", "云平台", "应用", "数据库", "存储", "网络", "专线",
+                    "带宽", "网关", "集群", "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口",
+                    "模块", "组件", "版本", "配置", "清单", "合同", "文档", "文件", "附件", "材料", "单据",
+                    "报告", "方案", "项目", "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量",
+                    "窗口", "周期", "策略", "规则", "权限", "标准", "流程", "样机", "采集箱", "主机", "备机",
+                    "机柜", "交换机", "防火墙", "存储库", "核心网", "灾备站", "交付", "部署", "压测", "复测",
+                    "超时", "进度", "进展", "定案", "结论", "结果", "记录", "历史", "情况", "原因", "问题",
+                    "架构", "这批", "那批", "该批", "本批", "首批", "这套", "那套", "本套", "这项", "那项",
+                    "本项", "二期", "一期", "三期", "配置表", "规格书",
                 })
                 _GENERIC_ASCII_NON_ENTITY_WORDS = frozenset({
                     "pdf", "md", "doc", "docx", "txt", "csv", "xlsx", "xls", "ppt", "pptx", "json", "yaml",
@@ -3250,24 +3276,87 @@ class MeetingAsk:
                     "pb", "ms", "us", "ns", "hz", "kw", "mw", "gw", "wh", "kv", "ok", "vs", "pr", "mr",
                     "ai", "ml", "bi", "it", "hr", "oa", "pm", "rd", "fe", "be", "vp", "cn", "en", "zh",
                 })
-                _SORTED_GENERIC_AFFIXES = tuple(
-                    sorted(_GENERIC_NON_ENTITY_WORDS | {"的", "里", "中", "下", "上"}, key=len, reverse=True)
-                )
+                # Strictly multi-character (>=2 chars) unambiguous prefix modifiers & suffix domain nouns;
+                # NEVER strip single characters ("中"/"上"/"下"/"里"/"的") which would amputate proper names like 中海/上海/中铁/华中!
+                _GENERIC_PREFIX_MODIFIERS = tuple(sorted(
+                    {
+                        w for w in (
+                            "这份", "那份", "本份", "该份", "某份", "这批", "那批", "该批", "本批",
+                            "这个", "那个", "哪个", "这套", "那套", "本套", "这项", "那项", "本项",
+                            "本场", "本次", "这次", "那次", "最新", "当前", "目前", "现在", "现有",
+                            "现行", "相关", "对应", "手头", "上述", "上面", "下面", "如下",
+                            "关于", "针对", "对于", "至于", "有关", "核对", "对比", "查看", "检查",
+                            "确认", "请问", "之前", "以前", "上次", "上回", "当时", "最近", "今天",
+                            "昨天", "刚才", "刚刚", "我们", "咱们", "你们", "他们", "客户",
+                        )
+                        if len(w) >= 2
+                    },
+                    key=len,
+                    reverse=True,
+                ))
+                _GENERIC_SUFFIX_NOUNS = tuple(sorted(
+                    {
+                        w for w in (
+                            "生产环境", "测试环境", "预发环境", "开发环境", "线上环境", "线下环境",
+                            "本地环境", "云端环境", "灾备环境", "正式环境", "试点环境", "沙箱环境", "仿真环境",
+                            "生产", "测试", "预发", "开发", "线上", "线下", "本地", "云端", "灾备", "沙箱", "环境",
+                            "配置清单", "配置表", "规格书", "采集箱", "交换机", "防火墙", "存储库", "核心网", "灾备站",
+                            "服务器", "云服务器", "数据库", "项目", "配置", "清单", "合同", "文档", "文件", "附件",
+                            "材料", "单据", "报告", "方案", "应用", "存储", "网络", "专线", "带宽", "网关", "集群",
+                            "节点", "设备", "硬件", "软件", "系统", "平台", "服务", "接口", "模块", "组件", "版本",
+                            "采购", "订单", "退货", "结算", "预算", "数量", "台数", "容量", "窗口", "周期", "策略",
+                            "规则", "权限", "标准", "流程", "样机", "主机", "备机", "机柜", "交付", "部署", "压测",
+                            "复测", "超时", "进度", "进展", "定案", "结论", "结果", "记录", "历史", "情况", "原因",
+                            "问题", "架构", "一期", "二期", "三期", "首批", "这边", "那边", "方面", "部分",
+                        )
+                        if len(w) >= 2
+                    },
+                    key=len,
+                    reverse=True,
+                ))
 
-                def _strip_generic_cjk_affixes(raw_cjk: str) -> str:
+                def _is_pure_generic_cjk_tail(tail_cjk: str) -> bool:
+                    rem = folded(tail_cjk).strip()
+                    while rem:
+                        if rem in _GENERIC_NON_ENTITY_WORDS:
+                            return True
+                        hit_suf = next((sf for sf in _GENERIC_SUFFIX_NOUNS if rem.endswith(sf)), None)
+                        if not hit_suf:
+                            return False
+                        rem = rem[:-len(hit_suf)].strip()
+                    return True
+
+                def _strip_generic_cjk_affixes(raw_cjk: str, *, strip_openers: bool = True) -> str:
                     cur = folded(raw_cjk).strip()
+                    if strip_openers and cur:
+                        cur = folded(_strip_conversational_openers(cur)).strip()
                     changed = True
                     while changed and cur:
                         changed = False
                         if cur in _GENERIC_NON_ENTITY_WORDS:
                             return ""
-                        for aff in _SORTED_GENERIC_AFFIXES:
-                            if cur.startswith(aff):
-                                cur = cur[len(aff):].strip()
+                        if "的" in cur:
+                            left_de, right_de = cur.split("的", 1)
+                            if len(left_de) >= 2 and right_de and _is_pure_generic_cjk_tail(right_de):
+                                cur = left_de.strip()
+                                changed = True
+                                continue
+                        for pref in _GENERIC_PREFIX_MODIFIERS:
+                            if cur == pref:
+                                return ""
+                            if cur.startswith(pref) and len(cur) - len(pref) >= 2:
+                                cur = cur[len(pref):].strip()
+                                if strip_openers and cur:
+                                    cur = folded(_strip_conversational_openers(cur)).strip()
                                 changed = True
                                 break
-                            if cur.endswith(aff):
-                                cur = cur[:-len(aff)].strip()
+                        if changed:
+                            continue
+                        for suf in _GENERIC_SUFFIX_NOUNS:
+                            if cur == suf:
+                                return ""
+                            if cur.endswith(suf) and len(cur) - len(suf) >= 2:
+                                cur = cur[:-len(suf)].strip()
                                 changed = True
                                 break
                     return cur if 2 <= len(cur) <= 12 and cur not in _GENERIC_NON_ENTITY_WORDS else ""
@@ -3329,8 +3418,11 @@ class MeetingAsk:
                     | {e for e in workspace_other_entities if e and e not in _GENERIC_NON_ENTITY_WORDS and e not in _GENERIC_ASCII_NON_ENTITY_WORDS}
                 )
 
+                _SENTENCE_SPLIT_RE = re.compile(
+                    r"[。？！?!；;\n]+|(?:和|与|跟|同)(?=会议|会上|文档|合同|清单|配置|之前|上次)"
+                )
                 _CLAUSE_SPLIT_RE = re.compile(
-                    r"[，。？！?!；：、\s《》「」『』（）()\[\]]+|(?:和|与|跟|同)(?=会议|会上|文档|合同|清单|配置|之前|上次)"
+                    r"[，,。？！?!；;：:、\s《》「」『』“”\"'（）()\[\]]+|(?:和|与|跟|同)(?=会议|会上|文档|合同|清单|配置|之前|上次)"
                 )
                 _REL_CLAUSE_VERB_TAIL_RE = re.compile(
                     r"(?:说|定|讲|提|写|记|载|列|标|改|选|用|买|采|批|审|签|发|走|跑|定下|拍板|约定|决定|讨论|记录|记载|提到|规定|确认|批准|同意)$"
@@ -3345,13 +3437,30 @@ class MeetingAsk:
                     r"(?:项目|配置清单|配置表|配置|清单|合同|规格书|架构|方案|部署|样机|系统|网关|集群|专线|服务器|存储|采集箱|"
                     r"二期|一期|三期|之前|以前|上次|是不是|历次变更|历次|怎么演进|变化过程|为什么改|定过)"
                 )
+                _PAUSED_PREDICATE_HEAD_RE = re.compile(
+                    r"^(?:关于|针对|对于|至于|有关|核对|对比|查看|检查|确认)?"
+                    r"([\u4e00-\u9fff]{2,14}?)"
+                    r"[，,、：:\s—\-]+"
+                    r"(?:(?:这边|那边|这里|那里)?(?:的)?"
+                    r"(?:生产环境|测试环境|预发环境|开发环境|线上环境|线下环境|本地环境|正式环境|"
+                    r"项目|配置清单|配置表|配置|清单|合同|规格书|服务器|网关|集群|专线|存储|数据库|样机|二期|一期|三期)?"
+                    r"(?:之前|以前|上次|上回|是不是|定过|现在|目前|当前|最新|历次变更|历次|怎么演进|变化过程|为什么改|部署完成了吗|部署进展|复测通过了吗)"
+                    r"|(?:配置清单|配置表|清单|合同|规格书))"
+                )
 
                 def _extract_named_entities(raw_text: str, *, is_filename: bool = False) -> set[str]:
-                    """Extract explicit CJK (2..12 chars, incl. possessive `<实体>的...`) & ASCII (2..24 chars) project entities."""
+                    """Extract explicit CJK (2..12 chars, incl. possessive `<实体>的...` & comma pauses) & ASCII (2..24 chars) project entities."""
                     ents: set[str] = set()
                     if not raw_text:
                         return ents
-                    f_all = folded(raw_text)
+                    base_text = (
+                        re.sub(r"(?:\.[A-Za-z0-9]{1,6})+$", "", str(raw_text).strip())
+                        if is_filename
+                        else _strip_conversational_openers(str(raw_text))
+                    )
+                    if not base_text:
+                        return ents
+                    f_all = folded(base_text)
                     # 1. Exact known entity vocabulary match
                     for kv in all_known_vocab:
                         if kv.isascii():
@@ -3360,30 +3469,42 @@ class MeetingAsk:
                         elif len(kv) >= 2 and kv in f_all:
                             ents.add(kv)
                     # 2. ASCII proper/code names (2..24 chars, e.g. "AB", "X1", "Starbridge")
-                    ents.update(_extract_valid_ascii_entities(raw_text))
+                    ents.update(_extract_valid_ascii_entities(base_text))
                     # 3. Filename prefix extraction when `is_filename=True`
-                    cleaned_for_clauses = re.sub(r"(?:\.[A-Za-z0-9]{1,6})+$", "", str(raw_text).strip()) if is_filename else str(raw_text)
                     if is_filename:
-                        for fn_m in re.findall(r"^([\u4e00-\u9fff]{2,12}?)(?:项目|配置清单|配置表|配置|清单|合同|规格书|方案|文档|_|-|$)", cleaned_for_clauses):
-                            cl = _strip_generic_cjk_affixes(fn_m)
+                        for fn_m in re.findall(r"^([\u4e00-\u9fff]{2,12}?)(?:项目|配置清单|配置表|配置|清单|合同|规格书|方案|文档|_|-|$)", base_text):
+                            cl = _strip_generic_cjk_affixes(fn_m, strip_openers=False)
                             if cl:
                                 ents.add(cl)
-                    # 4. Structural CJK possessive (`<实体>的<主体>`) & predicate/noun-head (`<实体>之前/配置清单/服务器/...`) extraction
-                    for clause in _CLAUSE_SPLIT_RE.split(cleaned_for_clauses):
-                        if not clause:
+                    # 4a. Cross-pause entity head extraction (e.g. "蓝海，之前定过几台？" / "蓝海：目前部署完成了吗？")
+                    if not is_filename:
+                        unquoted = re.sub(r"[《》「」『』“”\"']", "", base_text)
+                        for sent_seg in _SENTENCE_SPLIT_RE.split(unquoted):
+                            sent_clean = _strip_conversational_openers(sent_seg)
+                            if not sent_clean:
+                                continue
+                            m_pause = _PAUSED_PREDICATE_HEAD_RE.match(sent_clean)
+                            if m_pause and not _REL_CLAUSE_VERB_TAIL_RE.search(m_pause.group(1)):
+                                cl = _strip_generic_cjk_affixes(m_pause.group(1), strip_openers=True)
+                                if cl and not _REL_CLAUSE_VERB_TAIL_RE.search(cl):
+                                    ents.add(cl)
+                    # 4b. Structural CJK possessive (`<实体>的<主体>`) & predicate/noun-head (`<实体>之前/配置清单/服务器/...`) extraction
+                    for clause in _CLAUSE_SPLIT_RE.split(base_text):
+                        clause_clean = clause if is_filename else _strip_conversational_openers(clause)
+                        if not clause_clean:
                             continue
-                        m_pos = _POSSESSIVE_HEAD_RE.match(clause)
+                        m_pos = _POSSESSIVE_HEAD_RE.match(clause_clean)
                         if (
                             m_pos
                             and not _REL_CLAUSE_VERB_TAIL_RE.search(m_pos.group(1))
                             and not _NON_SUBJECT_AFTER_DE_RE.match(m_pos.group(2))
                         ):
-                            cl = _strip_generic_cjk_affixes(m_pos.group(1))
+                            cl = _strip_generic_cjk_affixes(m_pos.group(1), strip_openers=(not is_filename))
                             if cl and not _REL_CLAUSE_VERB_TAIL_RE.search(cl):
                                 ents.add(cl)
-                        m_pred = _PREDICATE_HEAD_RE.match(clause)
+                        m_pred = _PREDICATE_HEAD_RE.match(clause_clean)
                         if m_pred and not _REL_CLAUSE_VERB_TAIL_RE.search(m_pred.group(1)):
-                            cl = _strip_generic_cjk_affixes(m_pred.group(1))
+                            cl = _strip_generic_cjk_affixes(m_pred.group(1), strip_openers=(not is_filename))
                             if cl and not _REL_CLAUSE_VERB_TAIL_RE.search(cl):
                                 ents.add(cl)
                     # Deduplicate superstrings if a shorter canonical root of the same entity is already present (e.g. "星桥" vs "星桥服务器")
@@ -3411,15 +3532,13 @@ class MeetingAsk:
                     sm = slot_meta[s_k]
                     return {e for e in (*sm["init_roots"], *sm["primary_init_tokens"], *sm["own_ascii_tokens"]) if e}
 
-                def _extract_doc_entities(dm: dict) -> set[str]:
+                def _extract_doc_entities(dm: dict, full_passage_text: str = "") -> set[str]:
+                    """Extract entities strictly from the document itself (`file_name`, doc `title`, `passage_text`) — NEVER host `meeting_title`!"""
                     ents = set()
                     ents.update(_extract_named_entities(dm.get("file_name", ""), is_filename=True))
-                    ents.update(_extract_named_entities(dm.get("quote", ""), is_filename=False))
-                    d_mid = dm.get("meeting_id") or ""
-                    if d_mid:
-                        d_m = bm._meeting(db, project, d_mid)
-                        if d_m and d_m.get("title"):
-                            ents.update(_extract_named_entities(d_m["title"], is_filename=True))
+                    if dm.get("title"):
+                        ents.update(_extract_named_entities(dm.get("title", ""), is_filename=True))
+                    ents.update(_extract_named_entities(full_passage_text or dm.get("quote", ""), is_filename=False))
                     return ents
 
                 def _run_evo_candidate_scan(text_to_scan):
@@ -3522,22 +3641,47 @@ class MeetingAsk:
                     # 2. Disambiguate issue/aspect/scope within the matched initiative
                     cue_fold = folded(combined_text)
                     known_slot_scopes = {s[2] for s in init_slots if s[2]}
-                    q_envs = (
-                        evo._detect_environments(primary_query)
-                        if evo is not None and hasattr(evo, "_detect_environments")
-                        else frozenset()
-                    )
-                    doc_envs = (
-                        evo._detect_environments(fallback_doc_text)
-                        if (not q_envs and fallback_doc_text and evo is not None and hasattr(evo, "_detect_environments"))
-                        else frozenset()
-                    )
+                    _ENV_CANONICAL_FAMILIES = {
+                        "production": frozenset({"production", "prod", "生产", "生产环境", "线上", "线上环境", "正式环境"}),
+                        "testing": frozenset({"testing", "test", "测试", "测试环境", "沙箱", "沙箱环境"}),
+                        "staging": frozenset({"staging", "preprod", "预发", "预发环境"}),
+                        "development": frozenset({"development", "dev", "开发", "开发环境"}),
+                        "local": frozenset({"local", "本地", "本地环境"}),
+                        "offline": frozenset({"offline", "线下", "线下环境"}),
+                    }
+
+                    def _detect_scope_families(src_text: str) -> set[str]:
+                        fams = set(
+                            evo._detect_environments(src_text)
+                            if evo is not None and hasattr(evo, "_detect_environments")
+                            else ()
+                        )
+                        st_fold = folded(src_text or "")
+                        if any(k in st_fold for k in ("线上环境", "正式环境", "生产环境")):
+                            fams.add("production")
+                        if "测试环境" in st_fold or "沙箱环境" in st_fold:
+                            fams.add("testing")
+                        if "预发环境" in st_fold:
+                            fams.add("staging")
+                        if "开发环境" in st_fold:
+                            fams.add("development")
+                        if "本地环境" in st_fold:
+                            fams.add("local")
+                        if "线下环境" in st_fold:
+                            fams.add("offline")
+                        return fams
+
+                    q_envs = _detect_scope_families(primary_query)
+                    doc_envs = _detect_scope_families(fallback_doc_text) if (not q_envs and fallback_doc_text) else set()
                     active_envs = q_envs or doc_envs
-                    q_scope = next(iter(active_envs)) if len(active_envs) == 1 else ""
-                    if not q_scope:
+                    q_scope_aliases: frozenset[str] = frozenset()
+                    if len(active_envs) == 1:
+                        env_key = next(iter(active_envs))
+                        q_scope_aliases = _ENV_CANONICAL_FAMILIES.get(env_key, frozenset({env_key}))
+                    if not q_scope_aliases:
                         hit_known_scopes = [ks for ks in known_slot_scopes if len(ks) >= 2 and folded(ks) in pq_fold]
                         if len(hit_known_scopes) == 1:
-                            q_scope = hit_known_scopes[0]
+                            q_scope_aliases = frozenset({hit_known_scopes[0], folded(hit_known_scopes[0])})
                     q_units = set()
                     if evo is not None and hasattr(evo, "_UNIT_SCAN_RE") and hasattr(evo, "normalize_unit"):
                         for uh in evo._UNIT_SCAN_RE.findall(combined_text):
@@ -3575,11 +3719,12 @@ class MeetingAsk:
                                 spec_hits += 1
                             else:
                                 sc -= 25.0
-                        if q_scope:
-                            if s[2] == q_scope:
+                        if q_scope_aliases:
+                            s_scp_fold = folded(s[2]).strip()
+                            if s[2] in q_scope_aliases or s_scp_fold in q_scope_aliases:
                                 sc += 4.0
                                 spec_hits += 1
-                            elif s[2] != "" and s[2] != q_scope:
+                            elif s_scp_fold != "":
                                 sc -= 25.0
                         if prefer_progress:
                             if sm["has_progress"]:
@@ -3606,7 +3751,16 @@ class MeetingAsk:
                             return [item[2] for item in spec_pos if item[0] >= top_sc - 5.0]
                         return [item[2] for item in pos]
                     # If only 1 slot exists for this initiative and it had no environment/sub-scope conflict, allow it for evolution queries
-                    if len(scored) == 1 and not fallback_doc_text and (not q_scope or scored[0][2][2] in {"", q_scope}):
+                    if (
+                        len(scored) == 1
+                        and not fallback_doc_text
+                        and (
+                            not q_scope_aliases
+                            or scored[0][2][2] == ""
+                            or scored[0][2][2] in q_scope_aliases
+                            or folded(scored[0][2][2]).strip() in q_scope_aliases
+                        )
+                    ):
                         return [scored[0][2]]
                     return []
 
@@ -3802,6 +3956,7 @@ class MeetingAsk:
                     return False
 
                 doc_matches = []
+                doc_full_texts = {}
                 had_raw_docs = False
                 if scope_mid:
                     raw_doc_rows = db.execute(
@@ -3814,6 +3969,7 @@ class MeetingAsk:
                     had_raw_docs = bool(raw_doc_rows)
                     if _doc_meeting_allowed(scope_mid):
                         for doc_id, file_name, chunk_id, passage_text in raw_doc_rows:
+                            doc_full_texts[(doc_id, chunk_id)] = passage_text or ""
                             doc_matches.append({
                                 "doc_id": doc_id,
                                 "meeting_id": scope_mid,
@@ -3838,6 +3994,7 @@ class MeetingAsk:
                             checked_doc_mids[d_mid] = _doc_meeting_allowed(d_mid)
                         if not checked_doc_mids[d_mid]:
                             continue
+                        doc_full_texts[(doc_id, chunk_id)] = passage_text or ""
                         doc_matches.append({
                             "doc_id": doc_id,
                             "meeting_id": d_mid,
@@ -3872,13 +4029,15 @@ class MeetingAsk:
                     q_fold_ms = folded(q)
                     query_entities_ms = _extract_named_entities(q, is_filename=False)
 
-                    # Strong three-set consistency (B5a): when `query_entities_ms` is non-empty, filter `doc_matches`
-                    # strictly to documents compatible with `query_entities_ms` — NEVER pair another project's PDF!
+                    # Strong three-set consistency (B5a/B5b): when `query_entities_ms` is non-empty, filter `doc_matches`
+                    # strictly to documents whose OWN entities (`file_name` / `passage_text`, NEVER host `meeting_title`!)
+                    # are compatible with `query_entities_ms` — NEVER pair another project's PDF!
                     eligible_docs = []
                     for dm in doc_matches:
-                        dm_ents = _extract_doc_entities(dm)
+                        dm_full_text = doc_full_texts.get((dm.get("doc_id"), dm.get("chunk_id")), dm.get("quote", ""))
+                        dm_ents = _extract_doc_entities(dm, dm_full_text)
                         if query_entities_ms:
-                            dm_fold_text = folded(f"{dm.get('file_name', '')} {dm.get('quote', '')}")
+                            dm_fold_text = folded(f"{dm.get('file_name', '')} {dm_full_text}")
                             if dm_ents:
                                 if not _entity_sets_compatible(query_entities_ms, dm_ents):
                                     continue

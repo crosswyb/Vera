@@ -150,6 +150,7 @@ final class DashScopeRecognition {
     private var inputFinished = false
     private var finishSent = false
     private var cloudBlocked = false
+    private var holdAudioUpload: Bool
     private var completion: Result<Void, CloudSpeechError>?
     private var completionWaiter: CheckedContinuation<Result<Void, CloudSpeechError>, Never>?
     private var startWaiters: [CheckedContinuation<Bool, Never>] = []
@@ -166,14 +167,24 @@ final class DashScopeRecognition {
     var onFailure: ((CloudSpeechError) -> Void)?
 
     init(config: SpeechSessionConfig, lease: SpeechLease?,
-         makeSocket: ((URLRequest) -> any DashScopeSocket)? = nil) throws {
+         makeSocket: ((URLRequest) -> any DashScopeSocket)? = nil,
+         holdAudioUpload: Bool = false) throws {
         try lease?.check()
         model = config.model
         let trimmedVocab = config.vocabularyID?.trimmingCharacters(in: .whitespacesAndNewlines)
         vocabularyID = (trimmedVocab?.isEmpty == false) ? trimmedVocab : nil
         self.lease = lease
+        self.holdAudioUpload = holdAudioUpload
         let request = try config.request(kind: "live")
         socket = makeSocket?(request) ?? NativeDashScopeSocket(request: request)
+    }
+
+    func releaseAudioUploadHold() {
+        guard holdAudioUpload else { return }
+        holdAudioUpload = false
+        guard started, !cloudBlocked, completion == nil else { return }
+        onStarted?()
+        sendPending()
     }
 
     func start(until deadline: ContinuousClock.Instant) {
@@ -323,8 +334,10 @@ final class DashScopeRecognition {
             let waiters = startWaiters
             startWaiters.removeAll()
             for waiter in waiters { waiter.resume(returning: true) }
-            onStarted?()
-            sendPending()
+            if !holdAudioUpload {
+                onStarted?()
+                sendPending()
+            }
         case "result-generated":
             guard started, let sentence = event.payload?.output?.sentence else { throw CloudSpeechError.invalidResponse }
             if let change = try sentences.apply(sentence, sentMS: offeredFrames * 1000 / Self.sampleRate) {
@@ -340,14 +353,14 @@ final class DashScopeRecognition {
     }
 
     private func sendPending() {
-        guard started, !cloudBlocked, completion == nil, pump == nil else { return }
+        guard started, !holdAudioUpload, !cloudBlocked, completion == nil, pump == nil else { return }
         pump = Task { [weak self] in
             guard let self else { return }
             defer { self.pump = nil }
             do {
-                while !self.cloudBlocked, self.completion == nil {
+                while !self.cloudBlocked, !self.holdAudioUpload, self.completion == nil {
                     try self.lease?.check()
-                    guard !self.cloudBlocked else { return }
+                    guard !self.cloudBlocked, !self.holdAudioUpload else { return }
                     if self.pending.count >= Self.packetBytes || (self.inputFinished && !self.pending.isEmpty) {
                         let packet = Data(self.pending.prefix(Self.packetBytes))
                         self.pending.removeFirst(packet.count)

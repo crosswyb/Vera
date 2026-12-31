@@ -954,8 +954,17 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         self.assertEqual(ctx_empty.exception.status, 400)
 
         # 2) Cycle 1 Resume via wb.speech.resume_local_only: ONLY cloud_audio=True, text_model=False!
+        target_r4 = self.wb.local_only_status(self.owner, mid)["cloud_speech_target"]
         res1 = self.wb.speech.resume_local_only(
-            mid, resume_text_model=False, resume_cloud_audio=True, actor=self.owner,
+            mid,
+            resume_text_model=False,
+            resume_cloud_audio=True,
+            actor=self.owner,
+            capture_epoch=target_r4["capture_epoch"],
+            speech_provider=target_r4["provider"],
+            speech_destination=target_r4["destination"],
+            speech_settings_revision=target_r4["settings_revision"],
+            speech_sources=target_r4["sources"],
         )
         self.assertFalse(res1["active"])
         self.assertEqual(res1["resume_gen"], 1)
@@ -1199,9 +1208,18 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         pre_sid = "ep-pre-b3:system-ep-pre-b3:seg-pre-switch"
 
         # Enter local_only, then resume ONLY cloud_audio (`resume_text_model=False, resume_cloud_audio=True`).
-        self.wb.switch_to_local_only(self.owner, mid, capture_epoch="ep-pre-b3")
+        sw_b3b = self.wb.switch_to_local_only(self.owner, mid, capture_epoch="ep-pre-b3")
+        tgt_b3b = sw_b3b["cloud_speech_target"]
         res_cloud_only = self.wb.speech.resume_local_only(
-            mid, resume_text_model=False, resume_cloud_audio=True, actor=self.owner,
+            mid,
+            resume_text_model=False,
+            resume_cloud_audio=True,
+            actor=self.owner,
+            capture_epoch=tgt_b3b["capture_epoch"],
+            speech_provider=tgt_b3b["provider"],
+            speech_destination=tgt_b3b["destination"],
+            speech_settings_revision=tgt_b3b["settings_revision"],
+            speech_sources=tgt_b3b["sources"],
         )
         self.assertFalse(res_cloud_only["text_model_resumed"])
         self.assertTrue(res_cloud_only["cloud_audio_resumed"])

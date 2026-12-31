@@ -197,7 +197,8 @@ public final class AudioCore {
         epoch expected: String,
         lease: SpeechLease?,
         provider: String?,
-        notBefore: UInt64? = nil
+        notBefore: UInt64? = nil,
+        clearQueueFenceWhenLocal: Bool = false
     ) -> Bool {
         guard expected == epoch, (state == "running" || state == "preparing") else { return false }
         if let lease, lease.isValid, let provider,
@@ -217,7 +218,9 @@ public final class AudioCore {
         }
         captureLease?.revoke()
         captureLease = nil
-        for stream in streams { stream.setCloudNotBefore(nil) }
+        if clearQueueFenceWhenLocal {
+            for stream in streams { stream.setCloudNotBefore(nil) }
+        }
         if let provider, !provider.isEmpty {
             activeSpeechProvider = provider
         } else if activeSpeechProvider != "qwen_local" && activeSpeechProvider != "apple_local" {

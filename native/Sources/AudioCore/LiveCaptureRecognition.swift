@@ -355,7 +355,8 @@ public final class LiveCaptureRecognition {
         lease: SpeechLease? = nil,
         authorizationGeneration: Int? = nil,
         restoredAt: Double = Date().timeIntervalSince1970,
-        handshakeTimeout: Duration = .seconds(5)
+        handshakeTimeout: Duration = .seconds(5),
+        onAllTracksHandshakeConfirmed: (() -> Void)? = nil
     ) async -> (matchedCount: Int, bufferCleared: Bool, cloudAudioResumed: Bool) {
         let matches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
         guard resumeCloudAudio else {
@@ -391,6 +392,8 @@ public final class LiveCaptureRecognition {
         unmarkEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
         var allCleared = true
         var allResumed = true
+        // Phase 1: Establish cloud WebSocket + `run-task` -> `task-started` across ALL tracks with
+        // `holdAudioUpload: true` so ZERO PCM bytes can leave ANY fast track before slow tracks confirm!
         await withTaskGroup(of: (Bool, Bool).self) { group in
             for rec in matches {
                 group.addTask { @MainActor in
@@ -399,7 +402,8 @@ public final class LiveCaptureRecognition {
                         lease: lease,
                         authorizationGeneration: authorizationGeneration,
                         restoredAt: restoredAt,
-                        handshakeTimeout: handshakeTimeout
+                        handshakeTimeout: handshakeTimeout,
+                        deferUploadRelease: true
                     )
                 }
             }
@@ -437,6 +441,16 @@ public final class LiveCaptureRecognition {
                 allCleared = allCleared && stopped.bufferCleared
             }
             return (matches.count, allCleared, false)
+        }
+        // Phase 2: ALL target tracks confirmed `task-started`! Advance capture-queue `cloudNotBefore` to now,
+        // purge any audio frames captured during the handshake wait window, and release upload hold across all tracks.
+        onAllTracksHandshakeConfirmed?()
+        let confirmedWall = max(restoredAt, Date().timeIntervalSince1970)
+        for rec in postMatches {
+            let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: true)
+            rec.updateAuthorizationGeneration(authorizationGeneration, boundaryWallTime: confirmedWall, localOnlyActive: false)
+            rec.releaseDeferredCloudUploadHold()
+            allCleared = allCleared && cleared
         }
         return (matches.count, allCleared, true)
     }
@@ -720,32 +734,42 @@ public final class LiveCaptureRecognition {
         accountedThroughMS = max(accountedThroughMS, origin)
     }
 
-    /// Advance timeline accounting after flushing silence during an extreme OS scheduler stall.
+    /// Advance timeline accounting after flushing silence or pre-resume fenced frames.
     func advanceTimelineWithoutSending(frames: Int) {
         guard frames > 0 else { return }
+        let wasAtAnchor = currentGenerationAnchorMS >= milliseconds(capturedFrames)
         capturedFrames += frames
         nextFrame = max(nextFrame, capturedFrames)
         nextTailIndex = seekTailIndex(forFrame: nextFrame)
         let origin = milliseconds(capturedFrames)
         accountedThroughMS = max(accountedThroughMS, origin)
+        if wasAtAnchor {
+            minimumReplayFrameFloor = max(minimumReplayFrameFloor, capturedFrames)
+            currentGenerationAnchorMS = max(currentGenerationAnchorMS, origin)
+        }
     }
 
-    private func startCloud(_ speech: SpeechSessionConfig, deadline: ContinuousClock.Instant) {
+    private func startCloud(_ speech: SpeechSessionConfig, deadline: ContinuousClock.Instant, holdAudioUpload: Bool = false) {
         guard !localOnlyEnforced else {
             pause(code: CloudSpeechError.authorizationEnded.code, detail: "本场已切换为仅本机，云端语音上传已阻断。")
             return
         }
         do {
             guard config.recordingDirectory != nil, let lease else { throw CloudSpeechError.invalidConfiguration }
-            let session = try DashScopeRecognition(config: speech, lease: lease, makeSocket: makeSocket)
+            let session = try DashScopeRecognition(
+                config: speech,
+                lease: lease,
+                makeSocket: makeSocket,
+                holdAudioUpload: holdAudioUpload
+            )
             let token = generation
             cloud = session
             cloudPCM = SpeechPCM()
             onEvent("asr.status", provider, "connecting", nil, nil, nil)
             session.onStarted = { [weak self] in
                 guard let self, self.generation == token else { return }
-                // Reserve a packet of headroom in the five-second send queue.
-                self.becomeReady(replaySeconds: 4.8, state: "running")
+                // When resuming from local_only (`holdAudioUpload` was gated), replaySeconds is bounded by `minimumReplayFrameFloor`.
+                self.becomeReady(replaySeconds: holdAudioUpload ? 0.0 : 4.8, state: "running")
             }
             session.onChange = { [weak self] change in
                 guard let self, self.generation == token else { return }
@@ -946,7 +970,8 @@ public final class LiveCaptureRecognition {
     public func purgePreResumeBuffers(liftLocalOnlyFence: Bool) -> Bool {
         minimumReplayFrameFloor = capturedFrames
         _ = try? cloudPCM?.drain()
-        cloudPCM = nil
+        let keepFreshCloudPCM = liftLocalOnlyFence && cloud != nil && !stopping
+        cloudPCM = keepFreshCloudPCM ? SpeechPCM() : nil
         let nowMS = milliseconds(capturedFrames)
         if liftLocalOnlyFence {
             clearTail()
@@ -955,7 +980,7 @@ public final class LiveCaptureRecognition {
             confirmedThroughMS = max(confirmedThroughMS, nowMS)
             accountedThroughMS = max(accountedThroughMS, nowMS)
             localOnlyEnforced = false
-            return activeTailBufferCountForTesting == 0 && cloudPCM == nil && nextFrame == capturedFrames
+            return activeTailBufferCountForTesting == 0 && (keepFreshCloudPCM ? cloudPCM != nil : cloudPCM == nil) && nextFrame == capturedFrames
         }
         if !ready || pausedCode != nil {
             clearTail()
@@ -975,7 +1000,8 @@ public final class LiveCaptureRecognition {
         lease newLease: SpeechLease,
         authorizationGeneration: Int? = nil,
         restoredAt: Double = Date().timeIntervalSince1970,
-        handshakeTimeout: Duration = .seconds(5)
+        handshakeTimeout: Duration = .seconds(5),
+        deferUploadRelease: Bool = false
     ) async -> (bufferCleared: Bool, cloudResumed: Bool) {
         guard !stopping,
               !awaitingDevice,
@@ -993,7 +1019,7 @@ public final class LiveCaptureRecognition {
         // 2. Purge all pre-resume/restricted frames and advance replay floor to `capturedFrames` (0 historical leak).
         let cleared = purgePreResumeBuffers(liftLocalOnlyFence: true)
         updateAuthorizationGeneration(authorizationGeneration, boundaryWallTime: restoredAt, localOnlyActive: false)
-        // 3. Install fresh cloud configuration & lease and await genuine `task-started` confirmation.
+        // 3. Install fresh cloud configuration & lease and await genuine `task-started` confirmation with `holdAudioUpload: true`.
         isQwenRequested = false
         qwenDegraded = false
         speech = fresh
@@ -1004,7 +1030,7 @@ public final class LiveCaptureRecognition {
         resumingCloudHandshake = true
         defer { resumingCloudHandshake = false }
 
-        startCloud(fresh, deadline: clock.now.advanced(by: handshakeTimeout))
+        startCloud(fresh, deadline: clock.now.advanced(by: handshakeTimeout), holdAudioUpload: true)
         guard let session = cloud,
               !localOnlyEnforced,
               !stopping,
@@ -1040,7 +1066,17 @@ public final class LiveCaptureRecognition {
             }
             return (cleared && rollback.bufferCleared, false)
         }
+        if !deferUploadRelease {
+            let postCleared = purgePreResumeBuffers(liftLocalOnlyFence: true)
+            releaseDeferredCloudUploadHold()
+            return (cleared && postCleared, true)
+        }
         return (cleared, true)
+    }
+
+    func releaseDeferredCloudUploadHold() {
+        guard !localOnlyEnforced, !stopping, !awaitingDevice, pausedCode == nil, lease?.isValid == true else { return }
+        cloud?.releaseAudioUploadHold()
     }
 
     /// Synchronously stop any active or connecting cloud stream and clear all unsent cloud PCM buffers.

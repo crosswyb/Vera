@@ -231,6 +231,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var localOnlyBackendSwitchTask: Task<Bool, Never>?
     private var localOnlyWatchdogTimeout: Duration = .seconds(3)
     private struct PendingCloudResumeContext {
+        let requestID: String
         let meetingID: String
         let captureEpoch: String
         let provider: String
@@ -4017,16 +4018,53 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let initialEpoch: String = {
+                if self.activeMeeting == meetingID, let ep = self.activeEpoch, !ep.isEmpty { return ep }
+                if self.localOnlySwitchState?["meetingId"] as? String == meetingID,
+                   let prev = self.localOnlySwitchState?["captureEpoch"] as? String, !prev.isEmpty {
+                    return prev
+                }
+                return "idle"
+            }()
+            let initialFallback = (self.localOnlySwitchState?["meetingId"] as? String == meetingID)
+                ? (self.localOnlySwitchState?["fallbackProvider"] as? String)
+                : nil
             let backendStatus: [String: Any]
             do {
                 let data = try await self.request("/live/v2/meetings/\(meetingID)/local-only", owner: true)
                 guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.localOnlyMeetings.insert(meetingID)
-                    return
+                    throw DesktopError(message: "无法解析仅本机状态响应。")
                 }
                 backendStatus = parsed
             } catch {
+                // M3: If GET /local-only fails after frontend POST /local-only/resume, fail closed completely:
+                // keep `localOnlyMeetings`, revoke backend `/speech-authorization` when `resumeCloudAudio == true`,
+                // and emit DOM receipt so UI & backend never stay out of sync!
                 self.localOnlyMeetings.insert(meetingID)
+                if resumeCloudAudio {
+                    self.failPendingCloudResume(
+                        meetingID: meetingID,
+                        captureEpoch: initialEpoch,
+                        fallbackProvider: initialFallback,
+                        bufferCleared: true,
+                        reason: "local_only_status_check_failed"
+                    )
+                } else {
+                    let fallback = initialFallback ?? self.resolvedLocalFallbackProvider(forFile: self.activeInput == "audio_file")
+                    let failedCheck = Self.makeLocalOnlySwitchState(
+                        meetingID: meetingID,
+                        captureEpoch: initialEpoch,
+                        state: "normal",
+                        label: "常规模式",
+                        cloudStopped: true,
+                        bufferCleared: true,
+                        fallbackProvider: fallback,
+                        reason: "local_only_status_check_failed"
+                    )
+                    self.localOnlySwitchState = failedCheck
+                    self.dispatchLocalOnlyReceiptDOMEvent(failedCheck)
+                    self.publishNativeState()
+                }
                 return
             }
 
@@ -4115,7 +4153,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                               providerName != "apple_local" else {
                             throw DesktopError(message: "云端转写会话状态已变更，保持本机保护。")
                         }
+                        let resumeRequestID = UUID().uuidString.lowercased()
                         self.pendingCloudResumeContext = PendingCloudResumeContext(
+                            requestID: resumeRequestID,
                             meetingID: meetingID,
                             captureEpoch: epoch,
                             provider: providerName,
@@ -4124,6 +4164,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                         )
                         var helperCmd: [String: Any] = [
                             "command": "resume_from_local_only",
+                            "resume_request_id": resumeRequestID,
                             "meeting_id": meetingID,
                             "capture_epoch": epoch,
                             "resume_cloud_audio": true,
@@ -4135,7 +4176,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                             helperCmd["authorization_generation"] = resumedAuthGen
                         }
                         self.sendHelper(helperCmd)
-                        self.armCloudResumeWatchdog(meetingID: meetingID, captureEpoch: epoch)
+                        self.armCloudResumeWatchdog(meetingID: meetingID, captureEpoch: epoch, requestID: resumeRequestID)
                         return
                     } catch {
                         var fallbackCmd: [String: Any] = [
@@ -4215,13 +4256,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
-    private func armCloudResumeWatchdog(meetingID: String, captureEpoch: String) {
+    private func armCloudResumeWatchdog(meetingID: String, captureEpoch: String, requestID: String) {
         cloudResumeWatchdog?.cancel()
         let timeout = cloudResumeWatchdogTimeout
         cloudResumeWatchdog = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
             guard let self,
                   let ctx = self.pendingCloudResumeContext,
+                  ctx.requestID == requestID,
                   ctx.meetingID == meetingID,
                   ctx.captureEpoch == captureEpoch else { return }
             self.failPendingCloudResume(
@@ -6203,10 +6245,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                mid == activeMeeting,
                epoch == activeEpoch {
                 let bufferCleared = (event["buffer_cleared"] as? Bool) ?? true
-                if helperCloudResumed {
-                    if let ctx = pendingCloudResumeContext,
-                       ctx.meetingID == mid,
-                       ctx.captureEpoch == epoch {
+                let eventReqID = event["resume_request_id"] as? String ?? ""
+                if let ctx = pendingCloudResumeContext,
+                   ctx.meetingID == mid,
+                   ctx.captureEpoch == epoch {
+                    // B4: Strictly correlate by non-empty `resume_request_id`!
+                    // Drop any stale/replayed `speech.local_only_resumed` lacking or mismatching `ctx.requestID`!
+                    guard !eventReqID.isEmpty, eventReqID == ctx.requestID else {
+                        return
+                    }
+                    if helperCloudResumed {
                         cloudResumeWatchdog?.cancel()
                         cloudResumeWatchdog = nil
                         pendingCloudResumeContext = nil
@@ -6230,19 +6278,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                         publishNativeState()
                         notifyWorkbenchMeetingDirty(mid)
                     } else {
-                        // Stale/unsolicited cloud resume confirmation after user already switched back or timed out: fail closed!
                         failPendingCloudResume(
                             meetingID: mid,
                             captureEpoch: epoch,
-                            fallbackProvider: nil,
+                            fallbackProvider: ctx.fallbackProvider,
                             bufferCleared: bufferCleared,
-                            reason: "stale_cloud_resume_ack"
+                            reason: "helper_cloud_resume_rejected"
                         )
                     }
-                } else if pendingCloudResumeContext != nil
-                    || (localOnlySwitchState?["meetingId"] as? String == mid
-                        && (localOnlySwitchState?["state"] as? String == "resuming_cloud"
-                            || localOnlySwitchState?["cloudStopped"] as? Bool == false)) {
+                } else if !helperCloudResumed,
+                          localOnlySwitchState?["meetingId"] as? String == mid,
+                          localOnlySwitchState?["cloudStopped"] as? Bool == false {
                     failPendingCloudResume(
                         meetingID: mid,
                         captureEpoch: epoch,

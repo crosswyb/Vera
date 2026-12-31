@@ -129,10 +129,13 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   const [restoreCloudAudio, setRestoreCloudAudio] = useState(false)
   const [restoreBusy, setRestoreBusy] = useState(false)
   const [restoreError, setRestoreError] = useState('')
+  const [cloudTargetChangedNotice, setCloudTargetChangedNotice] = useState('')
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const actionBtnRef = useRef<HTMLButtonElement | null>(null)
   const restoreCloseBtnRef = useRef<HTMLButtonElement | null>(null)
   const restoreWasOpenRef = useRef(false)
+  const prevCloudTargetFingerprintRef = useRef<string | null>(null)
+  const checkedCloudTargetFingerprintRef = useRef<string | null>(null)
 
   const targetId = targetMeeting?.id ?? null
   const effectiveState = resolveEffectiveLocalOnlyState({
@@ -209,20 +212,59 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   const cloudCaptureEpoch = (cloudSpeechTarget?.capture_epoch ?? '').trim() || undefined
   const isLocalCloudProvider =
     !cloudProvider || ['apple_local', 'qwen_local', 'local_asr_unavailable'].includes(cloudProvider)
-  const cloudSpeechTargetReady = Boolean(
-    cloudSpeechTarget && !isLocalCloudProvider && cloudDestination && cloudSources.length > 0,
+  const hasAllCloudBindingFields = Boolean(
+    cloudSpeechTarget &&
+      !isLocalCloudProvider &&
+      cloudDestination &&
+      cloudSettingsRevision !== undefined &&
+      cloudCaptureEpoch &&
+      cloudSources.length > 0,
   )
+  const cloudSpeechTargetReady = hasAllCloudBindingFields
   const cloudSpeechUnavailableReason = !cloudSpeechTarget || isLocalCloudProvider
     ? '当前未配置可用的云端语音转写服务，音频将继续留在本机'
     : !cloudDestination
       ? '缺少云端语音目标地址，请先刷新或保持音频在本机'
-      : '当前未检测到可授权的活跃采集音源，音频将继续留在本机'
+      : cloudSettingsRevision === undefined
+        ? '缺少云端语音配置版本信息，请先刷新核对后再授权云端音频'
+        : !cloudCaptureEpoch
+          ? '缺少当前采音轮次标识，请先刷新核对后再授权云端音频'
+          : '当前未检测到可授权的活跃采集音源，音频将继续留在本机'
   const cloudProviderLabel = formatCloudSpeechProvider(cloudProvider)
   const cloudSourcesLabel = Array.from(new Set(cloudSources.map(formatCloudSpeechSource))).join('、')
+  const normalizedCloudSources = Array.from(new Set(cloudSources)).sort()
+  const cloudTargetFingerprint = cloudSpeechTarget
+    ? JSON.stringify({
+        provider: cloudProvider,
+        destination: cloudDestination,
+        settings_revision: cloudSettingsRevision ?? null,
+        capture_epoch: cloudCaptureEpoch ?? null,
+        sources: normalizedCloudSources,
+      })
+    : ''
+
+  useEffect(() => {
+    if (!restoreOpen) {
+      prevCloudTargetFingerprintRef.current = null
+      checkedCloudTargetFingerprintRef.current = null
+      setCloudTargetChangedNotice('')
+      return
+    }
+    const prevFp = prevCloudTargetFingerprintRef.current
+    if (prevFp !== null && prevFp !== cloudTargetFingerprint) {
+      setRestoreCloudAudio(false)
+      checkedCloudTargetFingerprintRef.current = null
+      setCloudTargetChangedNotice(
+        '云转写目标、音源或采音轮次已变更，已取消勾选，请核对最新信息后重新确认。',
+      )
+    }
+    prevCloudTargetFingerprintRef.current = cloudTargetFingerprint
+  }, [restoreOpen, cloudTargetFingerprint])
 
   useEffect(() => {
     if (restoreOpen && !cloudSpeechTargetReady && restoreCloudAudio) {
       setRestoreCloudAudio(false)
+      checkedCloudTargetFingerprintRef.current = null
     }
   }, [restoreOpen, cloudSpeechTargetReady, restoreCloudAudio])
 
@@ -336,13 +378,32 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
       setRestoreText(true)
       setRestoreCloudAudio(false)
       setRestoreError('')
+      setCloudTargetChangedNotice('')
+      prevCloudTargetFingerprintRef.current = cloudTargetFingerprint
+      checkedCloudTargetFingerprintRef.current = null
       setRestoreOpen(true)
     }
   }
 
   const handleConfirmRestore = async () => {
     if (restoreBusy) return
-    const wantCloudAudio = restoreCloudAudio && cloudSpeechTargetReady
+    if (restoreCloudAudio) {
+      if (!hasAllCloudBindingFields) {
+        setRestoreCloudAudio(false)
+        checkedCloudTargetFingerprintRef.current = null
+        setRestoreError('云转写目标、配置版本、采音轮次或音源信息不完整，请刷新核对最新信息后再提交。')
+        return
+      }
+      if (checkedCloudTargetFingerprintRef.current !== cloudTargetFingerprint) {
+        setRestoreCloudAudio(false)
+        checkedCloudTargetFingerprintRef.current = null
+        setCloudTargetChangedNotice(
+          '云转写目标、音源或采音轮次已变更，已取消勾选，请核对最新信息后重新确认。',
+        )
+        return
+      }
+    }
+    const wantCloudAudio = restoreCloudAudio && hasAllCloudBindingFields
     if (!restoreText && !wantCloudAudio) {
       setRestoreError('请至少勾选一个需要恢复的外部通道，或点击保持仅本机。')
       return
@@ -358,9 +419,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
           ? {
               speechProvider: cloudProvider,
               speechDestination: cloudDestination,
-              ...(cloudSettingsRevision !== undefined
-                ? { speechSettingsRevision: cloudSettingsRevision }
-                : {}),
+              speechSettingsRevision: cloudSettingsRevision,
               speechSources: cloudSources,
             }
           : {}),
@@ -650,7 +709,12 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                     disabled={restoreBusy || !cloudSpeechTargetReady}
                     onChange={(e) => {
                       if (!cloudSpeechTargetReady) return
-                      setRestoreCloudAudio(e.target.checked)
+                      const nextChecked = e.target.checked
+                      setRestoreCloudAudio(nextChecked)
+                      checkedCloudTargetFingerprintRef.current = nextChecked
+                        ? cloudTargetFingerprint
+                        : null
+                      if (nextChecked) setCloudTargetChangedNotice('')
                       setRestoreError('')
                     }}
                   />
@@ -663,6 +727,15 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                         ? '默认关闭：勾选后本场新采集音频将发送至以下已核对的云端转写服务；不勾选则音频继续留在本机'
                         : cloudSpeechUnavailableReason}
                     </span>
+                    {cloudTargetChangedNotice && (
+                      <span
+                        role="status"
+                        data-testid="restore-cloud-target-changed-notice"
+                        className="mt-1 block rounded-[8px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2.5 py-1.5 text-[12px] text-[var(--warning)]"
+                      >
+                        {cloudTargetChangedNotice}
+                      </span>
+                    )}
                     {cloudSpeechTargetReady && restoreCloudAudio && (
                       <span
                         data-testid="restore-cloud-speech-disclosure"

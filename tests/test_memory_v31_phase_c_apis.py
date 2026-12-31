@@ -2634,6 +2634,241 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertEqual(r_prog_untrusted["timeline"][0]["status_badge"], "仅历史可核实")
         self.assertEqual(r_prog_untrusted["resolved_issues"][0]["untrusted_history_ids"], ["f-qs-untrusted-prog"])
 
+    def test_codex_astra_round2_b5a_affix_and_comma_b5b_host_meeting_title_and_n1_colloquial_scope_recall(self):
+        """Codex 6.3 Astra High Round 2 (#130) 7 exact adversarial counterexamples:
+        - B5-a (5 probes): Sole `青杉 99 台` DB, asking `中海项目之前定过几台？` / `上海项目之前定过几台？` /
+          `中铁之前定过几台？` / `华中项目之前定过几台？` / `蓝海，之前定过几台？` MUST NEVER strip `"中"`/`"上"`/`"下"`
+          or lose comma-paused entities and MUST NEVER fall back to `青杉 99 台`!
+        - N1 (colloquial prefix + pure environment scope): Sole `青杉` (`production` 99 台) DB, asking
+          `帮我看看生产环境之前定过几台？` (and `请问线上环境之前定过几台？` / `麻烦帮我看一下生产环境之前定过几台？`)
+          recalls `青杉 99 台`, while pure scope terms (`生产环境/测试环境/预发环境/开发环境/线上环境/本地环境`) filter by scope
+          rather than being treated as unknown project entities!
+        - B5-b (doc entity isolation from host `meeting_title`, single-project AND dual-project):
+          Attaching `《星桥配置清单.pdf.md》` directly under meeting titled `青杉采购评审会` and asking
+          `青杉配置清单 PDF 和会议定的一样吗？` (both global and meeting-scoped) MUST reject the `星桥` document
+          (`doc_entities={"星桥"}` vs `query_entities={"青杉"}`) in BOTH single-project and dual-project DBs!
+        """
+        import io
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # Seed sole project `青杉` (production = 99 台) under meeting titled "青杉采购评审会"
+        m_qs_host = self._create_ended_meeting(
+            "青杉采购评审会",
+            [("s1", "青杉生产环境服务器最终正式拍板定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_host,
+            [{
+                "id": "f-r2-qs-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "r2-qs-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # ------------------------------------------------------------------
+        # 1) B5-a: All 5 exact `"中"`/`"上"`/`"下"` & comma-pause entity probes MUST NOT fall back to `青杉 99 台`!
+        # ------------------------------------------------------------------
+        for b5a_q in (
+            "中海项目之前定过几台？",
+            "上海项目之前定过几台？",
+            "中铁之前定过几台？",
+            "华中项目之前定过几台？",
+            "蓝海，之前定过几台？",
+            "下沙项目之前定过几台？",
+        ):
+            r_b5a = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": b5a_q},
+            ).json
+            self.assertEqual(r_b5a["ask_kind"], "evolution", b5a_q)
+            self.assertEqual(r_b5a["timeline"], [], b5a_q)
+            self.assertEqual(r_b5a["resolved_issues"], [], b5a_q)
+            self.assertNotIn("青杉", json.dumps(r_b5a, ensure_ascii=False), b5a_q)
+            self.assertNotIn("99", r_b5a["answer"], b5a_q)
+            self.assertNotIn("99 台", json.dumps(r_b5a, ensure_ascii=False), b5a_q)
+
+        # ------------------------------------------------------------------
+        # 2) N1: Colloquial opener + pure environment scope recall ("帮我看看生产环境之前定过几台？" -> 青杉 99 台!)
+        # ------------------------------------------------------------------
+        for n1_q in (
+            "帮我看看生产环境之前定过几台？",
+            "麻烦帮我看一下线上环境之前定过几台？",
+            "请问生产环境之前定过几台？",
+            "我想问生产环境之前定过几台？",
+            "查一下生产环境之前定过几台？",
+        ):
+            r_n1 = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": n1_q},
+            ).json
+            self.assertEqual(r_n1["ask_kind"], "evolution", n1_q)
+            self.assertIn("99 台", r_n1["answer"], n1_q)
+            self.assertEqual(r_n1["resolved_issues"][0]["active_id"], "f-r2-qs-99", n1_q)
+
+        # Non-matching environment scopes (`测试环境`/`预发环境`/`开发环境`/`本地环境`) enter scope filtering
+        # (neither hijacking `production` 99 台 nor failing when matching scope records exist!)
+        for env_miss_q in (
+            "帮我看看测试环境之前定过几台？",
+            "帮我看看预发环境之前定过几台？",
+            "帮我看看开发环境之前定过几台？",
+            "帮我看看本地环境之前定过几台？",
+        ):
+            r_env_miss = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": env_miss_q},
+            ).json
+            self.assertEqual(r_env_miss["ask_kind"], "evolution", env_miss_q)
+            self.assertEqual(r_env_miss["timeline"], [], env_miss_q)
+            self.assertNotIn("99 台", json.dumps(r_env_miss, ensure_ascii=False), env_miss_q)
+
+        # Seed a `本地环境` decision (`2 台`) for sole project `青杉` and verify `帮我看看本地环境之前定过几台？` recalls `2 台` via scope filter!
+        m_qs_local_env = self._create_ended_meeting(
+            "青杉本地联调环境定案",
+            [("s1", "青杉本地环境调试服务器定为 2 台。")],
+            occurred_at="2026-11-21T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_local_env,
+            [{
+                "id": "f-r2-qs-local-2",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "r2-qs-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "本地环境",
+                "value": "2 台",
+                "numeric_value": 2,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-21T10:30:00+08:00",
+        )
+        r_n1_local = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "帮我看看本地环境之前定过几台？"},
+        ).json
+        self.assertEqual(r_n1_local["ask_kind"], "evolution")
+        self.assertIn("2 台", r_n1_local["answer"])
+        self.assertNotIn("99 台", r_n1_local["answer"])
+        self.assertEqual(r_n1_local["resolved_issues"][0]["active_id"], "f-r2-qs-local-2")
+
+        # ------------------------------------------------------------------
+        # 3) B5-b: Attach《星桥配置清单.pdf.md》directly under「青杉采购评审会」(`m_qs_host`)!
+        #    Test in BOTH single-project DB (`青杉` only) AND dual-project DB (`青杉` + `星桥`),
+        #    across BOTH global Ask and meeting-scoped Ask on `m_qs_host`!
+        # ------------------------------------------------------------------
+        r_att_star_on_qs = self.client.post(
+            f"/live/v2/meetings/{m_qs_host}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("星桥生产服务器配置清单：6 台服务器。".encode("utf-8")), "星桥配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_star_on_qs.status_code, 201)
+
+        qs_scoped_sid = self.client.post(
+            f"/live/v2/meetings/{m_qs_host}/ask/session",
+            headers=self.owner_h,
+            json={},
+        ).json["session_id"]
+
+        # (3a) Single-project DB (`青杉` only): global & meeting-scoped `青杉配置清单 PDF 和会议定的一样吗？`
+        for url_b5b, sid_b5b in (
+            ("/live/v2/ask", sid),
+            (f"/live/v2/meetings/{m_qs_host}/ask", qs_scoped_sid),
+        ):
+            r_b5b_single = self.client.post(
+                url_b5b,
+                headers=self.owner_h,
+                json={"session_id": sid_b5b, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_b5b_single["ask_kind"], "multisource_comparison", url_b5b)
+            self.assertIsNone(r_b5b_single["document_evidence"], url_b5b)
+            self.assertIsNone(r_b5b_single["meeting_evidence"], url_b5b)
+            self.assertEqual(r_b5b_single["meeting_resolution_status"], "no_matching_document", url_b5b)
+            self.assertNotIn("星桥", json.dumps(r_b5b_single, ensure_ascii=False), url_b5b)
+            self.assertNotIn("99", r_b5b_single["answer"], url_b5b)
+            self.assertNotIn("99 台", json.dumps(r_b5b_single, ensure_ascii=False), url_b5b)
+
+        # (3b) Dual-project DB (`青杉` 99 台 + `星桥` 3 台, still with《星桥配置清单.pdf.md》attached under「青杉采购评审会」):
+        m_star_dec = self._create_ended_meeting(
+            "星桥正式采购会",
+            [("s1", "星桥生产服务器正式定为 3 台。")],
+            occurred_at="2026-11-25T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_dec,
+            [{
+                "id": "f-r2-star-3",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "r2-star-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "3 台",
+                "numeric_value": 3,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-25T10:30:00+08:00",
+        )
+        for url_b5b, sid_b5b in (
+            ("/live/v2/ask", sid),
+            (f"/live/v2/meetings/{m_qs_host}/ask", qs_scoped_sid),
+        ):
+            r_b5b_dual = self.client.post(
+                url_b5b,
+                headers=self.owner_h,
+                json={"session_id": sid_b5b, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+            ).json
+            self.assertEqual(r_b5b_dual["ask_kind"], "multisource_comparison", url_b5b)
+            self.assertIsNone(r_b5b_dual["document_evidence"], url_b5b)
+            self.assertIsNone(r_b5b_dual["meeting_evidence"], url_b5b)
+            self.assertEqual(r_b5b_dual["meeting_resolution_status"], "no_matching_document", url_b5b)
+            self.assertNotIn("星桥", json.dumps(r_b5b_dual, ensure_ascii=False), url_b5b)
+            self.assertNotIn("99", r_b5b_dual["answer"], url_b5b)
+            self.assertNotIn("99 台", json.dumps(r_b5b_dual, ensure_ascii=False), url_b5b)
+            self.assertNotIn("3 台", json.dumps(r_b5b_dual, ensure_ascii=False), url_b5b)
+
 
 if __name__ == "__main__":
     unittest.main()

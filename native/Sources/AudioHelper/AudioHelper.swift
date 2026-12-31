@@ -34,6 +34,7 @@ private struct Command: Decodable {
     var speakerSessionID: String?
     var authorizationGeneration: Int?
     var restoredAt: Double?
+    var resumeRequestID: String?
     enum CodingKeys: String, CodingKey {
         case command, source, sources, locale, seconds, outbox, speech, kind, localProvider, hotwords
         case preferredLocalProvider = "preferred_local_provider"
@@ -51,6 +52,7 @@ private struct Command: Decodable {
         case speakerSessionID = "speaker_session_id"
         case authorizationGeneration = "authorization_generation"
         case restoredAt = "restored_at"
+        case resumeRequestID = "resume_request_id"
     }
 }
 
@@ -428,7 +430,7 @@ private final class Host {
                     )
                     lease?.revoke()
                     lease = nil
-                    _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil)
+                    _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil, clearQueueFenceWhenLocal: true)
                     let hooks = LocalHotTakeoverHooks(
                         preferredLocalProvider: command.preferredLocalProvider,
                         allowAppleFallback: command.fallbackToApple,
@@ -455,7 +457,8 @@ private final class Host {
                             _ = self.core.updateCloudResumeGrant(
                                 epoch: requestedEpoch,
                                 lease: nil,
-                                provider: receipt.fallbackProvider
+                                provider: receipt.fallbackProvider,
+                                clearQueueFenceWhenLocal: true
                             )
                         }
                         self.writer.write(receipt.eventDictionary())
@@ -477,9 +480,10 @@ private final class Host {
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
                 let wantCloudAudio = command.resumeCloudAudio ?? false
                 let resumeFenceUptime = DispatchTime.now().uptimeNanoseconds
-                if wantCloudAudio, !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
-                    // B1: Synchronously fence ALL capture streams BEFORE lifting local-only or awaiting startup/handshake,
-                    // discarding any pre-resume or untimed PCM packets still queued in CaptureStream!
+                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+                    // B1 + B2: Synchronously fence ALL capture streams on EVERY resume (including text-only resume!)
+                    // BEFORE lifting local-only or advancing recognizer generation, so pre-resume queued PCM is never
+                    // uploaded to cloud OR attributed to the new text-model authorization generation!
                     core.fencePreResumeCaptureQueue(epoch: requestedEpoch, notBefore: resumeFenceUptime)
                 }
                 pendingResumeLeaseUptime = wantCloudAudio
@@ -500,13 +504,17 @@ private final class Host {
                     }
                     guard self.resumeSequence == expectedSeq,
                           (requestedEpoch.isEmpty || self.currentEpoch == nil || self.currentEpoch == requestedEpoch) else {
-                        self.writer.write([
+                        var abortedReply: [String: Any] = [
                             "type": "speech.local_only_resumed",
                             "meeting_id": targetMeeting,
                             "capture_epoch": requestedEpoch,
                             "cloud_audio_resumed": false,
                             "buffer_cleared": false,
-                        ])
+                        ]
+                        if let reqID = command.resumeRequestID, !reqID.isEmpty {
+                            abortedReply["resume_request_id"] = reqID
+                        }
+                        self.writer.write(abortedReply)
                         return
                     }
                     await self.finishResumeFromLocalOnly(
@@ -603,7 +611,7 @@ private final class Host {
         overrideExpiresUptime: Double?
     ) async {
         let wantCloudAudio = command.resumeCloudAudio ?? false
-        if wantCloudAudio, !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+        if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
             core.fencePreResumeCaptureQueue(epoch: requestedEpoch, notBefore: resumeFenceUptime)
         }
         var freshLease: SpeechLease?
@@ -648,7 +656,14 @@ private final class Host {
             cloudConfig: validCloudSpeech,
             lease: freshLease,
             authorizationGeneration: command.authorizationGeneration,
-            restoredAt: command.restoredAt ?? Date().timeIntervalSince1970
+            restoredAt: command.restoredAt ?? Date().timeIntervalSince1970,
+            onAllTracksHandshakeConfirmed: { [weak self] in
+                guard let self, !requestedEpoch.isEmpty, self.currentEpoch == requestedEpoch else { return }
+                self.core.fencePreResumeCaptureQueue(
+                    epoch: requestedEpoch,
+                    notBefore: DispatchTime.now().uptimeNanoseconds
+                )
+            }
         )
         let confirmed = !closing
             && resumeSequence == expectedSeq
@@ -671,17 +686,26 @@ private final class Host {
                         meetingID: targetMeeting,
                         captureEpoch: requestedEpoch
                     )
-                    _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil)
+                    _ = core.updateCloudResumeGrant(
+                        epoch: requestedEpoch,
+                        lease: nil,
+                        provider: nil,
+                        clearQueueFenceWhenLocal: true
+                    )
                 }
             }
         }
-        writer.write([
+        var reply: [String: Any] = [
             "type": "speech.local_only_resumed",
             "meeting_id": targetMeeting,
             "capture_epoch": requestedEpoch,
             "cloud_audio_resumed": confirmed,
             "buffer_cleared": res.bufferCleared,
-        ])
+        ]
+        if let reqID = command.resumeRequestID, !reqID.isEmpty {
+            reply["resume_request_id"] = reqID
+        }
+        writer.write(reply)
     }
 
     private func finish() async {

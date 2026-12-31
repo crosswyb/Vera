@@ -331,14 +331,21 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         self.assertEqual(sess_blocked.status_code, 409, sess_blocked.get_json())
 
         # Re-enter local_only, then (a) Resume with `resume_cloud_audio=True` on the SAME active epoch `ep-same-1`!
-        self.assertEqual(
-            client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={"capture_epoch": "ep-same-1"}).status_code,
-            200,
-        )
+        sw_same = client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={"capture_epoch": "ep-same-1"})
+        self.assertEqual(sw_same.status_code, 200)
+        same_target = sw_same.get_json()["cloud_speech_target"]
         res_cloud = client.post(
             f"/live/v2/meetings/{mid}/local-only/resume",
             headers=owner_headers,
-            json={"resume_text_model": True, "resume_cloud_audio": True, "capture_epoch": "ep-same-1"},
+            json={
+                "resume_text_model": True,
+                "resume_cloud_audio": True,
+                "capture_epoch": same_target["capture_epoch"],
+                "speech_provider": same_target["provider"],
+                "speech_destination": same_target["destination"],
+                "speech_settings_revision": same_target["settings_revision"],
+                "speech_sources": same_target["sources"],
+            },
         )
         self.assertEqual(res_cloud.status_code, 200, res_cloud.get_json())
         body_cloud = res_cloud.get_json()
@@ -445,6 +452,7 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         sw = client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={"capture_epoch": "ep-b2"}).get_json()
         lo_gen = sw["authorization_generation"]
         lo_time = float(sw["switched_at"])
+        b2_target = sw["cloud_speech_target"]
 
         # Resume BOTH text_model=True AND cloud_audio=True (authorization_generation advances to lo_gen + 1).
         res = client.post(
@@ -453,7 +461,11 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
             json={
                 "resume_text_model": True,
                 "resume_cloud_audio": True,
-                "capture_epoch": "ep-b2",
+                "capture_epoch": b2_target["capture_epoch"],
+                "speech_provider": b2_target["provider"],
+                "speech_destination": b2_target["destination"],
+                "speech_settings_revision": b2_target["settings_revision"],
+                "speech_sources": b2_target["sources"],
                 "model_recipient": model_rec,
             },
         )
@@ -537,20 +549,9 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         )
         self.assertEqual(r_old_ts.status_code, 200, r_old_ts.get_json())
 
-        st_after_lates = wb.local_only_status(owner, mid)
-        for late_short in ("late-unproven-1", "late-oldgen-2", "late-oldts-3"):
-            full_sid = f"ep-b2:system-ep-b2:{late_short}"
-            self.assertIn(full_sid, st_after_lates["restricted_segment_ids"])
-            self.assertNotIn(full_sid, st_after_lates["text_model_sendable_segment_ids"])
-            self.assertNotIn(full_sid, st_after_lates["cloud_audio_sendable_segment_ids"])
-        self.assertEqual(st_after_lates["text_model_sendable_segment_ids"], [])
-        self.assertEqual(st_after_lates["cloud_audio_sendable_segment_ids"], [])
-        self.assertIsNone(wb.coordinator_work(agent))
-        self.assertIsNone(wb.refiner_work(agent))
-
-        # 4) Genuine post-resume segment (`authorization_generation == resumed_gen` & `capture_started_at >= restored_at`):
-        #    MUST enter both sendable sets AND `coordinator_work` WITHOUT leaking any of the 3 restricted late segments!
-        r_valid = client.post(
+        # 3b) Spoofed/corrupt future generation (`resumed_gen + 20`, Codex R2 B2 probe):
+        #     MUST ALSO be fail-closed isolated into `restricted_segment_ids` (strictly `== current_auth_gen`)!
+        r_future_gen = client.post(
             f"/internal/live/v2/meetings/{mid}/audio-events",
             headers=agent_headers,
             json={
@@ -561,7 +562,44 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
                 "seq": 4,
                 "occurred_at": post_iso,
                 "type": "transcript.final",
-                "segment_id": "post-resume-valid-4",
+                "segment_id": "late-futuregen-4",
+                "revision": 1,
+                "audio_start_ms": 3200,
+                "audio_end_ms": 3900,
+                "provider": "qwen_local",
+                "text": "伪造未来代次受限发言五十四万",
+                "authorization_generation": resumed_gen + 20,
+                "capture_started_at": restored_at + 0.2,
+                "capture_ended_at": restored_at + 0.9,
+            },
+        )
+        self.assertEqual(r_future_gen.status_code, 200, r_future_gen.get_json())
+
+        st_after_lates = wb.local_only_status(owner, mid)
+        for late_short in ("late-unproven-1", "late-oldgen-2", "late-oldts-3", "late-futuregen-4"):
+            full_sid = f"ep-b2:system-ep-b2:{late_short}"
+            self.assertIn(full_sid, st_after_lates["restricted_segment_ids"])
+            self.assertNotIn(full_sid, st_after_lates["text_model_sendable_segment_ids"])
+            self.assertNotIn(full_sid, st_after_lates["cloud_audio_sendable_segment_ids"])
+        self.assertEqual(st_after_lates["text_model_sendable_segment_ids"], [])
+        self.assertEqual(st_after_lates["cloud_audio_sendable_segment_ids"], [])
+        self.assertIsNone(wb.coordinator_work(agent))
+        self.assertIsNone(wb.refiner_work(agent))
+
+        # 4) Genuine post-resume segment (`authorization_generation == resumed_gen` & `capture_started_at >= restored_at`):
+        #    MUST enter both sendable sets AND `coordinator_work` WITHOUT leaking any of the 4 restricted segments!
+        r_valid = client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-b2",
+                "source": "system",
+                "stream_id": "system-ep-b2",
+                "seq": 5,
+                "occurred_at": post_iso,
+                "type": "transcript.final",
+                "segment_id": "post-resume-valid-5",
                 "revision": 1,
                 "audio_start_ms": 4000,
                 "audio_end_ms": 5200,
@@ -573,7 +611,7 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
             },
         )
         self.assertEqual(r_valid.status_code, 200, r_valid.get_json())
-        valid_sid = "ep-b2:system-ep-b2:post-resume-valid-4"
+        valid_sid = "ep-b2:system-ep-b2:post-resume-valid-5"
         st_valid = wb.local_only_status(owner, mid)
         self.assertEqual(st_valid["text_model_sendable_segment_ids"], [valid_sid])
         self.assertEqual(st_valid["cloud_audio_sendable_segment_ids"], [valid_sid])
@@ -581,7 +619,7 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         self.assertIsNotNone(coord)
         coord_blob = json.dumps(coord["segments"], ensure_ascii=False)
         self.assertIn("公开交付节点周五", coord_blob)
-        for secret in ("五十一万", "五十二万", "五十三万"):
+        for secret in ("五十一万", "五十二万", "五十三万", "五十四万"):
             self.assertNotIn(secret, coord_blob)
 
     def test_b3_stale_capture_epoch_and_speech_target_binding_409_guards(self):
@@ -646,6 +684,49 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         self.assertEqual(target["settings_revision"], rev)
         self.assertEqual(target["capture_epoch"], "ep-current")
         self.assertEqual(target["sources"], ["microphone", "system"])
+
+        # 0) Codex R2 B3 probe: Omitting ALL 5 binding fields OR omitting ANY single one of the 5 binding fields
+        #    when `resume_cloud_audio=True` MUST reject with HTTP 409 and `/speech-session` MUST remain 409!
+        r_omit_all = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={"resume_text_model": False, "resume_cloud_audio": True},
+        )
+        self.assertEqual(r_omit_all.status_code, 409, r_omit_all.get_json())
+        full_bound_payload = {
+            "resume_text_model": False,
+            "resume_cloud_audio": True,
+            "capture_epoch": target["capture_epoch"],
+            "speech_provider": target["provider"],
+            "speech_destination": target["destination"],
+            "speech_settings_revision": target["settings_revision"],
+            "speech_sources": ["system", "microphone"],
+        }
+        for required_key in (
+            "capture_epoch",
+            "speech_provider",
+            "speech_destination",
+            "speech_settings_revision",
+            "speech_sources",
+        ):
+            missing_one = dict(full_bound_payload)
+            missing_one.pop(required_key)
+            r_missing_one = client.post(
+                f"/live/v2/meetings/{mid}/local-only/resume",
+                headers=owner_headers,
+                json=missing_one,
+            )
+            self.assertEqual(
+                r_missing_one.status_code,
+                409,
+                f"Omitting required binding field '{required_key}' must return 409, got {r_missing_one.status_code}: {r_missing_one.get_json()}",
+            )
+        sess_still_blocked = client.post(
+            f"/live/v2/meetings/{mid}/speech-session",
+            headers=native_headers,
+            json={"kind": "live", "task_id": "ep-current", "sources": ["system", "microphone"]},
+        )
+        self.assertEqual(sess_still_blocked.status_code, 409, sess_still_blocked.get_json())
 
         # 1) Stale `capture_epoch='ep-old'` MUST reject with 409 (and NEVER authorize `ep-current`!).
         r_stale_ep = client.post(
