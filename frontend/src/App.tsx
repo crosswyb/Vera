@@ -119,6 +119,7 @@ import type {
   MaterialItem,
   MeetingPermissions,
   MeetingRecord,
+  PostMinutesChoice,
   TranscriptReading,
   MeetingSearchResult,
   MeetingSnapshot,
@@ -2738,6 +2739,7 @@ export function App() {
     allowSearch?: boolean
     allowResearch: boolean
     autoSummary?: boolean
+    postMinutes?: PostMinutesChoice
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     occurred_at?: string | null
@@ -2765,6 +2767,7 @@ export function App() {
             title: opts.title,
             data_scope: opts.dataScope,
             input_kind: 'live',
+            ...(opts.postMinutes ? { post_minutes: opts.postMinutes } : {}),
             ...(opts.occurred_at !== undefined ? { occurred_at: opts.occurred_at } : {}),
             ...(opts.time_source !== undefined ? { time_source: opts.time_source } : {}),
             ...(opts.time_trusted !== undefined ? { time_trusted: opts.time_trusted } : {}),
@@ -4933,7 +4936,7 @@ export function App() {
             Boolean(settingsDefaults?.search_recipient_changed) !== Boolean(homeDefaults?.search_recipient_changed) ||
             Boolean(settingsDefaults?.model) !== Boolean(homeDefaults?.model) ||
             Boolean(settingsDefaults?.search) !== Boolean(homeDefaults?.search))
-        const latestMeetingDefaults =
+        const latestMode =
           homeDefaults && settingsDefaults
             ? settingsUpdatedAt > homeUpdatedAt ||
               (settingsDefaults.configured && !homeDefaults.configured) ||
@@ -4941,6 +4944,12 @@ export function App() {
               ? settingsDefaults
               : homeDefaults
             : settingsDefaults ?? homeDefaults ?? null
+        const homePost = homeDefaults?.post_minutes
+        const settingsPost = settingsDefaults?.post_minutes
+        const latestPost = homeNewerByRev || !settingsPost ||
+          (homePost?.updated_at ?? 0) > (settingsPost.updated_at ?? 0)
+          ? homePost : settingsPost
+        const latestMeetingDefaults = latestMode && latestPost ? { ...latestMode, post_minutes: latestPost } : latestMode
         return (
           <>
       {newMeetingOpen && (
@@ -5059,6 +5068,7 @@ export function App() {
 
       {permissionsDialogOpen && activeSnapshot?.meeting.mode !== 'demo' && (
         <PermissionsDialog
+          postMinutes={activeSnapshot?.meeting.post_minutes_enabled}
           key={activeMeetingId}
           open={permissionsDialogOpen}
           recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
@@ -5082,6 +5092,7 @@ export function App() {
 
       {endDialogOpen && (
         <EndMeetingDialog
+          postMinutes={activeSnapshot?.meeting.post_minutes_enabled}
           open={endDialogOpen}
           effectiveTheme={effectiveTheme}
           onOpenChange={setEndDialogOpen}

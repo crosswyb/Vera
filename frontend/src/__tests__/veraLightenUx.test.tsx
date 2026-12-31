@@ -47,6 +47,57 @@ const synthSearch = {
 }
 
 describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease isolation', () => {
+  it('turns off future automatic minutes immediately without saving unrelated model changes', async () => {
+    const post = { configured: true, enabled: true, suggested: false, changed: false, version: 'saved',
+      recipient: synthModel.recipient_id, name: synthModel.name, base_url: synthModel.base_url }
+    const defaults = { configured: true, model: true, search: false, auto_search: false, post_minutes: post }
+    const updated = { ...defaults, post_minutes: { ...post, enabled: false, version: 'off' } }
+    const api = vi.fn().mockResolvedValue({ meeting_defaults: updated })
+    const onSettingsUpdated = vi.fn()
+    render(<AiSettingsTab api={api} settings={{ editable: true, revision: 1, meeting_defaults: defaults }}
+      isOwner onSettingsUpdated={onSettingsUpdated} onReload={vi.fn()} />)
+    const toggle = screen.getByLabelText('会后自动生成纪要')
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(api).toHaveBeenCalledWith('/live/v2/settings/post-minutes', {
+      method: 'PUT', body: { enabled: false, version: 'saved', recipient: null } })
+    await waitFor(() => expect(onSettingsUpdated).toHaveBeenCalledWith(expect.objectContaining({ meeting_defaults: updated })))
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the full transcript once and keeps the post-meeting choice independent of live text', () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    const pref = { configured: false, enabled: false, suggested: true, changed: false, version: 'initial',
+      recipient: synthModel.recipient_id, name: synthModel.name, base_url: synthModel.base_url }
+    const defaults = { configured: true, model: true, model_recipient: synthModel.recipient_id,
+      search: false, auto_search: false, post_minutes: pref }
+    const props = { open: true, onOpenChange: vi.fn(), settings: null, recipient: synthModel,
+      nativeAvailable: false, defaultAudioSource: 'system' as const, onCreate }
+    const { rerender } = render(<StartMeetingDialog {...props} meetingDefaults={defaults} />)
+    expect(screen.getByLabelText('会后自动生成纪要')).toBeChecked()
+    expect(screen.getByText(/全部转写.*会中仅本机/)).toHaveTextContent(synthModel.base_url)
+    fireEvent.click(screen.getByRole('button', { name: '会中仅本机' }))
+    expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ allowResearch: false, autoSummary: false,
+      postMinutes: { version: 'initial', enabled: true, recipient: synthModel.recipient_id } }))
+    rerender(<StartMeetingDialog {...props} meetingDefaults={{ ...defaults,
+      post_minutes: { ...pref, configured: true, enabled: true, version: 'saved' } }} />)
+    expect(screen.queryByLabelText('会后自动生成纪要')).toBeNull()
+    expect(screen.getByText(/会后自动整理全部转写/)).toBeVisible()
+  })
+
+  it('does not silently reuse a post-meeting grant after a model change', () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    const defaults = { configured: true, model: false, search: false, auto_search: false,
+      post_minutes: { configured: true, enabled: false, suggested: false, changed: true, version: 'changed',
+        recipient: synthModel.recipient_id, name: synthModel.name, base_url: synthModel.base_url } }
+    render(<StartMeetingDialog open onOpenChange={vi.fn()} settings={null} recipient={synthModel}
+      meetingDefaults={defaults} nativeAvailable={false} defaultAudioSource="system" onCreate={onCreate} />)
+    expect(screen.getByLabelText('会后自动生成纪要')).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
+    expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
+      postMinutes: { version: 'changed', enabled: false, recipient: null } }))
+  })
+
   it('renders 2-line minimal card from meeting_defaults, supports 仅本机 without overwriting defaults, and keeps cloud audio consent independent', async () => {
     const onCreate = vi.fn().mockResolvedValue(undefined)
     const defaults: MeetingDefaultsInfo = {

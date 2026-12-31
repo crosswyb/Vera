@@ -213,7 +213,7 @@ def register_workbench(app, store):
     def workbench_settings():
         settings_owner()
         with settings.lock:
-            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            defaults = ask.project_meeting_defaults(g.member["project_id"], g.member["id"])
             return jsonify(**settings.public(), meeting_defaults=defaults,
                            capabilities={**settings.current.capabilities(), "meeting_defaults": defaults})
 
@@ -255,9 +255,20 @@ def register_workbench(app, store):
             candidate = speech_tests.save(settings.current, body(SpeechSettingsUpdate), g.member['id'])
             settings.commit(candidate)
             caps.update(candidate.capabilities())
-            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            defaults = ask.project_meeting_defaults(g.member["project_id"], g.member["id"])
             return jsonify(**settings.public(), meeting_defaults=defaults,
                            capabilities={**candidate.capabilities(), "meeting_defaults": defaults})
+
+    @app.put("/live/v2/settings/post-minutes")
+    def workbench_save_post_minutes():
+        from live import post_minutes
+        from live.workbench_contracts import PostMinutesChoice
+        settings_owner()
+        choice = body(PostMinutesChoice)
+        with settings.lock:
+            with store.transaction() as db:
+                post_minutes.save(wb, db, g.member, choice)
+            return jsonify(meeting_defaults=ask.project_meeting_defaults(g.member["project_id"], g.member["id"]))
 
     @app.put("/live/v2/settings/meeting-defaults")
     def workbench_save_meeting_defaults():
@@ -300,7 +311,7 @@ def register_workbench(app, store):
             else:
                 caps.update(candidate.capabilities())
             ask.sync_recipient()
-            defaults = ask.project_meeting_defaults(g.member["project_id"])
+            defaults = ask.project_meeting_defaults(g.member["project_id"], g.member["id"])
             return jsonify(**settings.public(), meeting_defaults=defaults,
                            capabilities={**dict(caps), "meeting_defaults": defaults})
 
@@ -822,7 +833,8 @@ def register_workbench(app, store):
         value = body(NewMeeting)
         if value.permissions is None:
             value.permissions = MeetingPermissions()  # No implicit consent from older clients.
-        return jsonify(wb.create(g.member, value, require_recipient=True)), 201
+        created = wb.create(g.member, value, require_recipient=True)
+        return jsonify(wb._redact_meeting_for_role(created, g.member["role"])), 201
 
     @app.patch("/live/v2/meetings/<mid>")
     def workbench_rename(mid):
@@ -1331,7 +1343,8 @@ def register_workbench(app, store):
     @app.post("/live/v2/meetings/<mid>/permissions")
     def workbench_permissions(mid):
         value = body(MeetingPermissionsUpdate)
-        return jsonify(wb.permissions(g.member, mid, value, require_recipient=True, audio_digest=value.audio_digest))
+        updated = wb.permissions(g.member, mid, value, require_recipient=True, audio_digest=value.audio_digest)
+        return jsonify(wb._redact_meeting_for_role(updated, g.member["role"]))
 
     @app.post("/live/v2/meetings/<mid>/questions")
     def workbench_question(mid):

@@ -211,6 +211,25 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
   const canTestSearch = Boolean(selectedSearchOption && searchDestination && searchCredentialReady)
 
   const [saving, setSaving] = useState(false)
+  const post = settings?.meeting_defaults?.post_minutes
+  const [postError, setPostError] = useState('')
+  const changePost = async (enabled: boolean) => {
+    if (!post || !settings || saving || !isOwner) return
+    setSaving(true)
+    setPostError('')
+    try {
+      const { meeting_defaults } = await api<Pick<ServiceSettingsResponse, 'meeting_defaults'>>(
+        '/live/v2/settings/post-minutes', {
+          method: 'PUT',
+          body: { version: post.version, enabled, recipient: enabled ? post.recipient : null },
+        })
+      onSettingsUpdated({ ...settings, meeting_defaults, capabilities: { ...settings.capabilities, meeting_defaults } })
+    } catch (err) {
+      setPostError(err instanceof Error ? err.message : '会后纪要设置未保存，请重新载入。')
+    } finally {
+      setSaving(false)
+    }
+  }
   const [testingModel, setTestingModel] = useState(false)
   const [testingSearch, setTestingSearch] = useState(false)
   const [modelTestMsg, setModelTestMsg] = useState('')
@@ -471,6 +490,20 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
           />
           启用文字模型
         </label>}
+
+        {!onboarding && isOwner && post && (post.recipient || post.configured) && <div>
+          <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
+            <input type="checkbox" className="mac-checkbox" checked={post.enabled}
+              disabled={saving || !post.recipient} onChange={e => void changePost(e.target.checked)} />
+            会后自动生成纪要
+          </label>
+          <p className="mt-1 pl-6 text-[12px] leading-relaxed text-[var(--muted)] break-words">
+            {post.changed && '文字模型已变更，自动生成已暂停。'}
+            {post.recipient ? <>开启后，新会议结束时将全部转写（含会中仅本机的发言）发送给 {post.name} · {post.base_url}。
+              生成纪要不发送录音和个人手记。关闭立即生效，已发内容无法撤回。</> : '请先启用文字模型。'}
+          </p>
+          {postError && <p role="alert" className="pl-6 text-xs text-[var(--danger)]">{postError}</p>}
+        </div>}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           <div className="space-y-1">

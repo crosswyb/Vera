@@ -502,10 +502,14 @@ def runtime_identity(*, include_backend=False):
 
 def _grant_version(meeting):
     permissions = meeting.get("permissions", {})
-    return digest(encode([meeting["id"], meeting["project_id"], meeting["data_scope"],
-                          meeting.get("output_root"), meeting.get("directory"),
-                          permissions.get("model"), permissions.get("model_recipient"),
-                          permissions.get("model_granted_at", permissions.get("updated_at"))]))
+    fields = [meeting["id"], meeting["project_id"], meeting["data_scope"],
+              meeting.get("output_root"), meeting.get("directory"),
+              permissions.get("model"), permissions.get("model_recipient"),
+              permissions.get("model_granted_at", permissions.get("updated_at"))]
+    # Older workers must reject this queue entry even if live text was enabled.
+    if "post_minutes" in meeting:
+        fields.append(meeting["post_minutes"])
+    return digest(encode(fields))
 
 
 # Only suggest a single spelling change in a distinct term. Sentence edits,
@@ -624,7 +628,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                        visible_generation=summary.get("visible_generation"), runtime=runtime_identity())
         self._event(db, meeting, "summary.attempt", payload)
 
-    def _queue_summary(self, db, meeting, fingerprint, owner=None):
+    def _queue_summary(self, db, meeting, fingerprint, owner=None, *, grant=None):
         summary = meeting["summary"]
         summary.pop("draft_grant", None)
         if not owner and self.capabilities.get("minutes_v2"):
@@ -637,6 +641,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                            "dispatch": "not_dispatched", "file_state": "not_saved",
                            "accepted": False, "request_no": 0})
         summary.pop("finished_at", None)
+        if grant:
+            summary["draft_grant"] = grant
+            if not owner:
+                summary["requested_by"] = meeting["post_minutes"]["owner"]
+            if "recipient" in grant:
+                summary["attempt"]["draft_recipient"] = grant["recipient"]
         self._summary_event(db, meeting, "queued")
 
     def _grant_current(self, db, meeting, claimed=None, *, slot_key="summary"):
@@ -1194,7 +1204,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
     def _deferred_import_archive(self, meeting):
         return meeting.get("input_kind") == "audio_file" and self._deferred_transcript_archive(meeting)
 
-    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False, deferred_only=False):
+    def archive_meeting(self, mid, *, on_end=False, reading_refresh=False, deferred_only=False):
         if reading_refresh:
             # A reading-only refresh stays local. An interrupted End may
             # instead still have a full import archive to complete.
@@ -1258,17 +1268,26 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._archive_file(db, m, "summary", render_summary(m, segments, status=old["state"]),
                                        "03-会议纪要-状态")
             else:
-                can_start = (
-                    m["state"] == "ended"
-                    and segments
-                    and self._auto_summary_enabled(m)
-                    and self._summary_allowed(db, m)
-                )
+                grant = None
+                if "post_minutes" in m:
+                    # Only the initial End can spend this permission. A passive
+                    # archive, sync, edit or upgrade must never re-send old text.
+                    from live.minutes_scope import automatic_grant
+                    if on_end and m["state"] == "ended" and transcript_segments:
+                        grant = automatic_grant(self, db, m)
+                        if (not grant and m["post_minutes"].get("enabled") and not m.get("display_shared")
+                                and (m.get("local_only") or {}).get("state") == "stopping_external"):
+                            from live.post_minutes import stop_basis
+                            m["post_minutes_wait"] = stop_basis(self, m, transcript_segments)
+                    can_start = bool(grant)
+                else:
+                    can_start = (m["state"] == "ended" and segments
+                                 and self._auto_summary_enabled(m) and self._summary_allowed(db, m))
                 if can_start or old.get("fingerprint") != fingerprint or not self._saved_file_exists(m, summary_file):
                     m["summary"] = {"state": "local_only", "fingerprint": fingerprint,
                                     "generation": old.get("generation", 0) + 1}
                     if can_start:
-                        self._queue_summary(db, m, fingerprint)
+                        self._queue_summary(db, m, fingerprint, grant=grant)
                     status = render_summary(m, segments, status=m["summary"]["state"])
                     self._archive_file(db, m, "summary", status, "03-会议纪要-状态")
                     self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
@@ -1281,7 +1300,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 m.pop("transcript_archive_reading_refresh", None)
                 self._save(db, m)
             if m["state"] == "ended":
-                if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
+                if on_end and hasattr(self, "_maybe_queue_auto_claim_audit"):
                     if self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint):
                         self._save(db, m)
                 if self.store.sync_dirty_segment_fts(db):
@@ -1824,11 +1843,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 from live.minutes_service import head
                 require(not head(db, m), "新版纪要已启用，请从新版入口继续", 409)
             m["summary"] = old
-            self._queue_summary(db, m, fingerprint, principal["id"])
-            if grant:
-                old["draft_grant"] = grant
-                if "recipient" in grant:
-                    old["attempt"]["draft_recipient"] = grant["recipient"]
+            self._queue_summary(db, m, fingerprint, principal["id"], grant=grant)
             self._event(db, m, "summary.requested", {})
             self._save(db, m)
         self.publish_index(mid)

@@ -503,7 +503,7 @@ class MeetingAsk:
         self.recipient_key = bytes.fromhex(key)
         self._meeting_mode_lock = threading.Lock()
         self._meeting_mode_gen = 0
-        self._meeting_mode_cache: dict[str, dict | None] = {}
+        self._meeting_mode_cache: dict[str | tuple[str, str], tuple[dict | None, dict]] = {}
         self.store.add_invalidation_listener(lambda _external=False: self.invalidate_meeting_mode_cache())
 
     def invalidate_meeting_mode_cache(self):
@@ -645,10 +645,11 @@ class MeetingAsk:
         identity = json.dumps(identity_fields)
         return hmac.new(self.recipient_key, ("mode-search:" + identity).encode(), hashlib.sha256).hexdigest()
 
-    def _load_saved_meeting_mode(self, project_id):
+    def _load_saved_meeting_mode(self, project_id, owner=None):
+        key = (project_id, owner) if owner else project_id
         with self._meeting_mode_lock:
-            if project_id in self._meeting_mode_cache:
-                return self._meeting_mode_cache[project_id]
+            if key in self._meeting_mode_cache:
+                return self._meeting_mode_cache[key]
             gen_before = self._meeting_mode_gen
         ver_before = self.store.write_version
         with self.store.read_transaction() as db:
@@ -656,16 +657,23 @@ class MeetingAsk:
                 "SELECT data FROM records WHERE kind='wb_meeting_mode' AND id=?",
                 (project_id,),
             ).fetchone()
-        parsed = json.loads(row[0]) if row else None
+            from live import post_minutes
+            post = post_minutes.read(db, project_id, owner) if owner else {}
+        parsed = (json.loads(row[0]) if row else None, post)
         with self._meeting_mode_lock:
             if self._meeting_mode_gen == gen_before and self.store.write_version == ver_before:
-                self._meeting_mode_cache.setdefault(project_id, parsed)
+                self._meeting_mode_cache.setdefault(key, parsed)
         return parsed
 
-    def project_meeting_defaults(self, project_id):
-        raw = self._load_saved_meeting_mode(project_id)
+    def project_meeting_defaults(self, project_id, owner=None):
+        from live import post_minutes
+        raw, saved = self._load_saved_meeting_mode(project_id, owner)
+        extra = {}
+        if owner and self.wb.capabilities.get("minutes_v2"):
+            extra["post_minutes"] = post_minutes.preference(self.wb, saved, raw, owner)
         if not isinstance(raw, dict):
             return {
+                **extra,
                 "configured": False,
                 "audio_source": "both",
                 "model": False,
@@ -731,6 +739,7 @@ class MeetingAsk:
 
         audio_src = raw.get("audio_source")
         return {
+            **extra,
             "configured": True,
             "audio_source": audio_src if audio_src in {"system", "microphone", "both"} else "both",
             "model": eff_model,
@@ -796,7 +805,7 @@ class MeetingAsk:
                     audio_source=update.audio_source,
                     permissions=update,
                 )
-            return self.project_meeting_defaults(principal["project_id"])
+            return self.project_meeting_defaults(principal["project_id"], principal["id"])
 
     def _owned_meeting(self, db, principal, mid):
         m = self.evidence.check_meeting(db, principal, mid)

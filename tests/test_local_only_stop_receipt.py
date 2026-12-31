@@ -79,7 +79,7 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
     now = "2026-12-30T04:20:00Z"
 
     def setUp(self):
-        if "draft" in self._testMethodName:
+        if "draft" in self._testMethodName or "post_minutes" in self._testMethodName:
             self.enterContext(patch.dict(os.environ, {"VERA_MINUTES_V2": "1"}))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -240,8 +240,34 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         )
         self.assertEqual(sess.status_code, 200, sess.get_json())
 
-    def _ended_with_restricted_text(self, *, restore, before=False):
-        mid, recipient, _ = self._create_external_meeting()
+    def _post_choice(self, enabled=True):
+        defaults = self.client.get("/live/v2/settings", headers=self.owner_headers).json["meeting_defaults"]
+        pref = defaults["post_minutes"]
+        return {"enabled": enabled, "version": pref["version"], "recipient": pref["recipient"] if enabled else None}
+
+    def _new_post_meeting(self, *, model=True, enabled=True):
+        choice = self._post_choice(enabled)
+        result = self.client.post("/live/v2/meetings", headers=self.owner_headers, json={
+            "title": "合成自动整理", "post_minutes": choice,
+            "permissions": {"model": model, "model_recipient": self._recipients()[0] if model else None,
+                            "auto_summary": False},
+        })
+        self.assertEqual(result.status_code, 201, result.json)
+        self.assertNotIn("post_minutes", result.json)
+        return result.json["id"]
+
+    def _toggle_post(self, enabled):
+        response = self.client.put("/live/v2/settings/post-minutes", headers=self.owner_headers,
+                                   json=self._post_choice(enabled))
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["meeting_defaults"]["post_minutes"]["enabled"], enabled)
+
+    def _ended_with_restricted_text(self, *, restore, before=False, managed=None):
+        if managed is not None:
+            mid = self._new_post_meeting(enabled=managed)
+            recipient = self._recipients()[0]
+        else:
+            mid, recipient, _ = self._create_external_meeting()
         base = f"/live/v2/meetings/{mid}"
         if before:
             self.wb.utterance(self.owner, mid, Utterance(segment_id="before", text="合成前段。"))
@@ -260,6 +286,161 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
             self.wb.utterance(self.owner, mid, Utterance(segment_id="open", text="公开样例。"))
         self.wb.control(self.owner, mid, "end")
         return base
+
+    def test_post_minutes_full_transcript_on_end_and_no_second_run(self):
+        self.enterContext(patch.dict(os.environ, {"ZSJH_WB_MODEL_REQUEST_LIMIT": "unlimited"}))
+        runtime = WorkbenchRuntime.configured(self.wb)
+        self.addCleanup(runtime.close)
+        for mode in ("local", "plain", "stop", "resume"):
+            with self.subTest(mode=mode):
+                self.stub.recorded_requests.clear()
+                if mode in ("stop", "resume"):
+                    base = self._ended_with_restricted_text(restore=mode == "resume", before=True, managed=True)
+                    mid = base.split("/")[-1]
+                else:
+                    mid = self._new_post_meeting(model=mode == "plain")
+                    base = f"/live/v2/meetings/{mid}"
+                    self.wb.utterance(self.owner, mid, Utterance(segment_id="a", text="合成前段。"))
+                    self.wb.control(self.owner, mid, "end")
+                self.assertFalse(self.stub.recorded_requests)
+                def reply(data):
+                    if mode in ("plain", "local"):
+                        return {"markdown": "## 合成前段整理\n\n合成前段。"}
+                    if "items" in data:
+                        return {"overview": "合成前段整理。", "revisions": []}
+                    if "topics" in data:
+                        return {"checked": [1], "gaps": []}
+                    return {"topics": [{"title": "合成议题", "body": "合成前段和保密样例。",
+                                        "evidence_ids": [1, 2, 3] if mode == "resume" else [1, 2]}]}
+                self.stub.reply = reply
+                work = self.wb.summary_work(self.agent)
+                self.assertIsNotNone(work)
+                self.assertEqual(work["meeting"]["summary"]["attempt"]["trigger"], "automatic")
+                runtime._summarize(self.agent, work)
+                requests = [str(json.loads(v["body"])) for v in self.stub.recorded_requests]
+                self.assertTrue(requests)
+                self.assertIn("合成前段", requests[0])
+                if mode in ("stop", "resume"):
+                    self.assertIn("保密样例", requests[0])
+                if mode == "resume":
+                    self.assertIn("公开样例", requests[0])
+                page = self.client.get(base + "/minutes", headers=self.owner_headers).json
+                self.assertIn("合成前段整理", page.get("draft", {}).get("markdown", ""))
+                self.assertEqual(bool(page.get("private_draft")), mode != "plain")
+                self.wb.archive_meeting(mid)
+                self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_post_minutes_revoke_before_claim_no_resurrection_and_manual_retry(self):
+        base = self._ended_with_restricted_text(restore=False, managed=True)
+        stale = self._post_choice()
+        self._toggle_post(False)
+        self.assertEqual(self.client.put("/live/v2/settings/post-minutes", headers=self.owner_headers,
+                                         json=stale).status_code, 409)
+        self._toggle_post(True)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self._toggle_post(False)
+        page = self.client.get(base + "/minutes", headers=self.owner_headers).json
+        response = self.client.post(base + "/minutes/runs", headers=self.owner_headers, json={
+            "mode": "draft", "scope": "all", "scope_version": page["draft_scope"]["version"]})
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertTrue(self.wb.summary_work(self.agent)["draft_only"])
+
+    def test_post_minutes_revoke_after_claim_blocks_dispatch_and_late_write(self):
+        base = self._ended_with_restricted_text(restore=False, managed=True)
+        work = self.wb.summary_work(self.agent)
+        self.wb.check_summary_work(self.agent, work, dispatch="unknown")
+        self._toggle_post(False)
+        with self.assertRaises(LiveError):
+            self.wb.check_summary_work(self.agent, work, dispatch="unknown")
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, work, {"draft": "迟到的结果。"})
+        self.assertNotIn("draft", self.client.get(base + "/minutes", headers=self.owner_headers).json)
+
+    def test_post_minutes_changed_recipient_and_old_anonymous_clients(self):
+        mid = self._new_post_meeting(model=False)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="p", text="合成本机发言。"))
+        old = self._post_choice()
+        config = self.wb.provider_settings.current.model_dump()
+        config["model"]["api_key"] = "another-fixture-key"
+        response = self.client.put("/live/v2/settings", headers=self.owner_headers, json=config)
+        self.assertTrue(response.json["meeting_defaults"]["post_minutes"]["changed"])
+        self.assertEqual(self.client.put("/live/v2/settings/post-minutes", headers=self.owner_headers,
+                                         json=old).status_code, 409)
+        self.wb.control(self.owner, mid, "end")
+        self._toggle_post(True)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self._ended_with_restricted_text(restore=False)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertFalse(self.stub.recorded_requests)
+
+    def test_post_minutes_first_setup_respects_saved_off_and_owner_boundaries(self):
+        model = self._recipients()[0]
+        resp = self.client.put("/live/v2/settings/meeting-defaults", headers=self.owner_headers, json={
+            "model": True, "model_recipient": model, "auto_summary": False})
+        self.assertFalse(resp.json["meeting_defaults"]["post_minutes"]["suggested"])
+        choice = self._post_choice()
+        self.assertEqual(self.client.put("/live/v2/settings/post-minutes", headers=self.agent_headers,
+                                         json=choice).status_code, 403)
+        for extra in ({"input_kind": "audio_file"}, {"data_scope": "synthetic"}):
+            result = self.client.post("/live/v2/meetings", headers=self.owner_headers,
+                                      json={"title": "合成例外", "post_minutes": choice, **extra})
+            self.assertIn(result.status_code, (400, 409))
+        self.assertEqual(self._post_choice(), choice)
+
+    def _end_before_stop_receipt(self):
+        mid = self._new_post_meeting()
+        base = f"/live/v2/meetings/{mid}"
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="before", text="合成停发。"))
+        self.assertEqual(self.client.post(base + "/local-only", headers=self.owner_headers, json={}).status_code, 200)
+        self.wb.control(self.owner, mid, "end")
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertFalse(self.stub.recorded_requests)
+        return mid
+
+    def _post_receipt(self, mid):
+        response = self.client.post(f"/live/v2/meetings/{mid}/local-only/receipt",
+            headers=self.native_headers, json={"meeting_id": mid, "capture_epoch": "idle",
+                "cloud_stopped": True, "buffer_cleared": True, "fallback_provider": "qwen_local"})
+        self.assertEqual(response.status_code, 200, response.json)
+
+    def test_post_minutes_delayed_stop_receipt_consumed_once(self):
+        mid = self._end_before_stop_receipt()
+        self._post_receipt(mid)
+        work = self.wb.summary_work(self.agent)
+        self.assertIsNotNone(work)
+        self._post_receipt(mid)
+        self.wb.check_summary_work(self.agent, work)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_post_minutes_stop_timeout_or_restart_never_replays(self):
+        mid = self._end_before_stop_receipt()
+        self.wb.mark_local_only_unverified(self.agent, mid)
+        self._post_receipt(mid)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        mid = self._end_before_stop_receipt()
+        with patch.object(self.wb, "boot_id", "other-boot"):
+            self._post_receipt(mid)
+            self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertFalse(self.stub.recorded_requests)
+
+    def test_post_minutes_existing_document_fences_queued_job(self):
+        base = self._ended_with_restricted_text(restore=True, managed=True)
+        mid = base.split("/")[-1]
+        with self.wb.store.transaction() as db:
+            db.execute("INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual) VALUES(?,?,?,1,?,?,1)",
+                       (self.owner["project_id"], mid, self.owner["id"], "synthetic", "合成手改正文"))
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertFalse(self.stub.recorded_requests)
+        with self.wb.store.read_transaction(fenced=True) as db:
+            self.assertEqual(db.execute("SELECT body FROM wb_minutes_draft WHERE mid=?", (mid,)).fetchone()[0],
+                             "合成手改正文")
+
+    def test_post_minutes_off_survives_restore_and_passive_archive(self):
+        base = self._ended_with_restricted_text(restore=True, managed=False)
+        self._toggle_post(True)
+        self.wb.archive_meeting(base.split("/")[-1])
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertFalse(self.stub.recorded_requests)
 
     def test_draft_scope_wire_and_owner_only_descendants(self):
         base = self._ended_with_restricted_text(restore=False, before=True)

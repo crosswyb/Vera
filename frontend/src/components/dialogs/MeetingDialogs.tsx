@@ -22,6 +22,7 @@ import {
 import type {
   AudioSourceKind,
   MeetingDefaultsInfo,
+  PostMinutesChoice,
   MeetingPermissions,
   ModelConsent,
   MeetingRecord,
@@ -260,6 +261,7 @@ function StartMeetingDialogInner({
     allowSearch: boolean
     allowResearch: boolean
     autoSummary?: boolean
+    postMinutes?: PostMinutesChoice
     saveAsDefault?: boolean
     speechScope: SpeechUploadScope | null
     occurred_at?: string | null
@@ -297,6 +299,11 @@ function StartMeetingDialogInner({
 
   const [title, setTitle] = useState('')
   const [scope, setScope] = useState<'real' | 'synthetic'>('real')
+  const post = scope === 'real' ? effectiveDefaults?.post_minutes : undefined
+  const [postChoice, setPostChoice] = useState<PostMinutesChoice | null>(null)
+  const firstPost = Boolean(post?.recipient && (!post.configured || post.changed))
+  const postEnabled = Boolean(post?.recipient && (postChoice && postChoice.version === post.version &&
+    postChoice.recipient === post.recipient ? postChoice.enabled : post.enabled || post.suggested))
   const [speakerMode,setSpeakerMode]=useState<NewSpeakerMode>('off')
   const [audioSource, setAudioSource] = useState<AudioSourceKind>(() => resolveInitialAudioSource())
   const [approved, setApproved] = useState<string | undefined>(() => computeDefaultModel())
@@ -347,6 +354,7 @@ function StartMeetingDialogInner({
       setApproved(nextModel)
       setApprovedSearch(nextSearch)
       setAutoSummary(Boolean(nextModel) ? (effectiveDefaults?.auto_summary ?? true) : true)
+      setPostChoice(null)
       setSaveAsDefault(true)
       const needsFirstSetup = Boolean(!effectiveDefaults?.configured && recipient)
       const needsReconfirm = Boolean(
@@ -415,7 +423,7 @@ function StartMeetingDialogInner({
     setError('')
     const useModel = !localOnly && allowResearch
     const useSearch = !localOnly && allowResearch && allowSearch
-    const useAutoSummary = !localOnly && allowResearch && autoSummary
+    const useAutoSummary = !post && !localOnly && allowResearch && autoSummary
     try {
       await onCreate({
         title: title.trim(),
@@ -427,6 +435,8 @@ function StartMeetingDialogInner({
         searchRecipient: useSearch ? approvedSearch : undefined,
         allowSearch: useSearch,
         autoSummary: useAutoSummary,
+        ...(post?.recipient ? { postMinutes: { version: post.version, enabled: postEnabled,
+          recipient: postEnabled ? post.recipient : null } } : {}),
         saveAsDefault: !localOnly && scope === 'real' && !created && saveAsDefault,
         speechScope: needsConsent ? speechScope : null,
         ...(scope === 'real' && !created && trimmedDate
@@ -453,12 +463,12 @@ function StartMeetingDialogInner({
     ? [
         '智能辅助已选择',
         allowSearch ? '自动查证' : null,
-        autoSummary ? '会后纪要' : null,
+        !post && autoSummary ? '会后纪要' : null,
       ]
         .filter(Boolean)
         .join(' · ')
     : recipient
-      ? '仅本机记录 · 本场不发送文字到云端'
+      ? postEnabled ? '会中仅本机记录' : '仅本机记录 · 本场不发送文字到云端'
       : '纯本机记录 · 未启用文字模型'
 
   return (
@@ -551,6 +561,23 @@ function StartMeetingDialogInner({
 
               {scope === 'real' && !created && readinessAction?.(audioSource)}
 
+              {post && firstPost && !created ? (
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">
+                  <label className="flex items-center gap-2.5 text-[13px] font-medium cursor-pointer">
+                    <input type="checkbox" className="mac-checkbox" checked={postEnabled} disabled={busy}
+                      onChange={e => setPostChoice({ version: post.version, recipient: post.recipient, enabled: e.target.checked })} />
+                    会后自动生成纪要
+                  </label>
+                  <p className="mt-1 pl-6 text-[12px] leading-relaxed text-[var(--muted)] break-words">
+                    {post.changed && '文字模型已变更，原设置已暂停。'}
+                    开启后，会议结束时将全部转写（含会中仅本机的发言）发送给 {post.name} · {post.base_url}。
+                    生成纪要不发送录音和个人手记。此选择将用于后续会议，可在设置中更改。
+                  </p>
+                </div>
+              ) : postEnabled && !created && (
+                <p className="text-[12.5px] text-[var(--muted)]">会后自动整理全部转写，含会中仅本机的发言 · {post?.name}</p>
+              )}
+
               {(adjustOpen || scope === 'synthetic') && (
                 <div className="rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-3.5 space-y-3">
                   <div className="grid grid-cols-2 gap-3">
@@ -625,7 +652,7 @@ function StartMeetingDialogInner({
                     </label>
                     <ModelDestination recipient={recipient} />
 
-                    {scope === 'real' && (
+                    {scope === 'real' && !post && (
                       <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none pl-6">
                         <input
                           type="checkbox"
@@ -693,7 +720,7 @@ function StartMeetingDialogInner({
                     onClick={() => void submitMeeting(true)}
                     className="mac-btn-secondary !px-3.5"
                   >
-                    仅本机
+                    {postEnabled ? '会中仅本机' : '仅本机'}
                   </button>
                 )}
                 <button
@@ -1365,6 +1392,7 @@ export function SpeechConsentDialog(props: React.ComponentProps<typeof SpeechCon
 }
 
 function PermissionsDialogInner({
+  postMinutes,
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1379,6 +1407,7 @@ function PermissionsDialogInner({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   initial: MeetingPermissions
+  postMinutes?: boolean
   onSave: (perms: MeetingPermissions) => Promise<void>
 }) {
   const token = recipient?.recipient_id
@@ -1464,7 +1493,13 @@ function PermissionsDialogInner({
               </label>
               <ModelDestination recipient={recipient} />
               {initial.model_recipient_changed && <p className="text-xs text-[var(--warning)]">原授权不适用于当前接收方，请核对后重新勾选。</p>}
-              <label className="flex items-center gap-2.5 cursor-pointer select-none pl-6">
+              {postMinutes !== undefined ? (
+                <p className="pl-6 text-xs text-[var(--muted)]">
+                  {postMinutes && model ? '会后自动整理全部转写，可在文字模型设置中关闭。' :
+                    postMinutes && initial.model ? '撤销文字授权也会停止本场自动纪要。' :
+                    postMinutes ? '会后仍会自动整理全部转写，可在文字模型设置中关闭。' : '本场未启用会后自动纪要。'}
+                </p>
+              ) : <label className="flex items-center gap-2.5 cursor-pointer select-none pl-6">
                 <input
                   type="checkbox"
                   disabled={!model}
@@ -1476,7 +1511,7 @@ function PermissionsDialogInner({
                   className="mac-checkbox"
                 />
                 <span>会议结束后自动整理纪要</span>
-              </label>
+              </label>}
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1528,6 +1563,7 @@ export function PermissionsDialog(props: React.ComponentProps<typeof Permissions
 }
 
 function EndMeetingDialogInner({
+  postMinutes,
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1538,6 +1574,7 @@ function EndMeetingDialogInner({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   meetingTitle: string
+  postMinutes?: boolean
   onConfirmEnd: () => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
@@ -1577,7 +1614,9 @@ function EndMeetingDialogInner({
               icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} />}
               tone="danger"
               title={`结束「${meetingTitle}」？`}
-              description="将停止收听并封存会议文件；未完成的查证任务会暂停，会后仍可逐条重试或回看全部资料。"
+              description={postMinutes
+                ? '将停止收听、封存会议文件并暂停查证。会后将全部转写（含会中仅本机的发言）发送给已选文字模型生成纪要。'
+                : '将停止收听并封存会议文件；未完成的查证任务会暂停，会后仍可逐条重试或回看全部资料。'}
               onClose={() => onOpenChange(false)}
             />
 

@@ -62,7 +62,21 @@ export interface ModelConsent {
   base_url: string
 }
 
+export interface PostMinutesChoice {
+  enabled: boolean
+  version: string
+  recipient: string | null
+}
+
 export interface MeetingDefaultsInfo {
+  post_minutes?: PostMinutesChoice & {
+    configured: boolean
+    suggested: boolean
+    changed: boolean
+    name: string
+    base_url: string
+    updated_at?: number | null
+  }
   configured?: boolean
   audio_source?: AudioSourceKind
   model: boolean
@@ -361,6 +375,7 @@ export interface AuditPromoteContext {
 }
 
 export interface MeetingRecord {
+  post_minutes_enabled?: boolean
   mode?: string
   id: string
   title: string

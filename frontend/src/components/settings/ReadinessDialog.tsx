@@ -811,7 +811,7 @@ export default function ReadinessDialog(props: Props) {
                     checked={saveAsDefault}
                     onChange={(e) => setSaveAsDefault(e.target.checked)}
                   />
-                  <span>将当前声音与智能辅助设为常用会议模式（开会随时可一键切「仅本机」）</span>
+                  <span>将当前声音与智能辅助设为常用会议模式（会中可随时切换为仅本机，自动纪要在首次开会时单独设置）</span>
                 </label>
               )}
             </>

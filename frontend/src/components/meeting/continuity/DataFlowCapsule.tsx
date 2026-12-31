@@ -362,6 +362,15 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   }
 
   const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
+  const postMinutes = targetMeeting?.post_minutes_enabled
+  if (postMinutes) {
+    if (actionLabel === '切到仅本机') actionLabel = '切到会中仅本机'
+    if (effectiveState === 'local_only' || mediumSummary === '仅本机处理') {
+      fullSummary += ' · 会后自动整理全部转写'
+      mediumSummary = '会中仅本机 · 会后自动纪要'
+      compactSummary = '会中仅本机'
+    }
+  }
   const restrictedCount =
     backendStatus?.restricted_segment_count ??
     backendStatus?.restricted_segment_ids?.length ??
@@ -615,7 +624,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                     <Lock className="w-3.5 h-3.5 text-[var(--success)] shrink-0 mt-0.5" />
                     <span>
                       已确认停发并清理未发送缓冲（此前已发出的内容无法收回）。
-                      {restrictedCount > 0
+                      {postMinutes ? '会中仅本机的发言不会补发给实时服务。会后仍会用全部转写生成纪要，可在文字模型设置中关闭。' : restrictedCount > 0
                         ? `本场已隔离 ${restrictedCount} 段仅本机受限发言，恢复外发后绝不补发。`
                         : '仅本机期间产生的新发言将自动隔离，恢复外发后绝不补发。'}
                     </span>
@@ -767,7 +776,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
               </div>
 
               <div className="rounded-[10px] border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 text-[12px] text-[var(--muted)] leading-relaxed">
-                {restrictedCount > 0
+                {postMinutes ? '恢复仅影响会中新发言。会后纪要仍使用全部转写。' : restrictedCount > 0
                   ? `仅本机期间已隔离 ${restrictedCount} 段受限发言，恢复对外处理后绝不补发历史受限片段。`
                   : '仅本机期间记录的受限片段及切换前历史缓冲已隔离，恢复对外处理后绝不补发。'}
               </div>

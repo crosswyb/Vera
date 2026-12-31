@@ -184,7 +184,14 @@ def has_consent_receipt(meeting):
     )
 
 
+class PostMinutesChoice(Contract):
+    enabled: bool = Field(strict=True)
+    version: str = Field(pattern=r"^(initial|[a-f0-9]{32})$")
+    recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
 class NewMeeting(Contract):
+    post_minutes: PostMinutesChoice | None = Field(default=None, exclude=True)
     title: str = Field(min_length=1, max_length=120)
     data_scope: Literal["synthetic", "real"] = "real"
     input_kind: Literal["live", "audio_file"] = "live"

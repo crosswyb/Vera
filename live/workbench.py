@@ -694,6 +694,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # A scoped run and its recipient are only displayed by the owner's
         # local minutes endpoint. The general meeting feed is also shared.
         row.pop("private_draft", None)
+        post = row.pop("post_minutes", None)
+        row.pop("post_minutes_wait", None)
+        row.pop("started_without_live_text", None)
+        if post and role == "owner":
+            row["post_minutes_enabled"] = bool(post.get("enabled"))
         row.pop("private_suggestion", None)
         if isinstance(row.get("summary"), dict):
             summary = dict(row["summary"])
@@ -1064,7 +1069,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             topic_ask_on = bool(topics_on and self.capabilities.get("topic_ask_enabled", False))
             out = {**self.capabilities, "topics_enabled": topics_on, "topic_ask_enabled": topic_ask_on}
             if (ask := getattr(self, "meeting_ask", None)) is not None and principal.get("project_id"):
-                out["meeting_defaults"] = ask.project_meeting_defaults(principal["project_id"])
+                out["meeting_defaults"] = ask.project_meeting_defaults(principal["project_id"], principal["id"])
             return out
         return {k: v for k, v in self.capabilities.items()
                 if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features",
@@ -1134,6 +1139,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  "permissions": {**perm_dump, "updated_at": now, "actor_id": principal["id"]}}
             self._bind_model(db, m, permissions, require_recipient)
             self._bind_search(db, m, permissions, require_recipient)
+            if value.post_minutes is not None:
+                from live import post_minutes
+                require(value.data_scope == "real" and value.input_kind == "live" and ask is not None,
+                        "会后纪要设置仅适用于新建的正式会议", 400)
+                m["post_minutes"] = post_minutes.save(self, db, principal, value.post_minutes)
+                m["started_without_live_text"] = not permissions.model
+                m["permissions"]["auto_summary"] = False
             if value.save_as_default and ask is not None:
                 ask.save_meeting_defaults_in(
                     db,
@@ -1847,6 +1859,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         ])
 
     def _project_snapshot_access(self, db, m, actor, *, display_shared=False, bm_config=None):
+        if "post_minutes" in m and actor["role"] == "owner":
+            from live.post_minutes import authorized
+            m["post_minutes"] = {"enabled": authorized(self, db, m, actor["id"])}
         # Ordinary snapshots only use the public revision hints. The document
         # itself is read on the fenced, owner-only minutes route.
         summary = m.get("summary") or {}
@@ -4641,8 +4656,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "meeting." + action, {})
             self._save(db, m)
         if action == "end":
-            result = self.archive_meeting(mid, trigger_claim_audit=True)
-            self._notify_work("audio", "reading", "learning")
+            result = self.archive_meeting(mid, on_end=True)
+            self._notify_work()
             return self._redact_meeting_for_role(result, actor["role"])
         if action in {"resume_research", "retry_coordinator"}:
             self._notify_work()

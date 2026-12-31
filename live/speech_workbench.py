@@ -1191,6 +1191,9 @@ class SpeechWorkbench:
                         updated_at=now,
                     )
 
+            if meeting.get('post_minutes_wait'):
+                from live.post_minutes import consume_stop
+                consume_stop(self, db, meeting, verified)
             self._event(db, meeting, 'meeting.local_only_receipt', {
                 **receipt_record,
                 'state': info['state'],
@@ -1218,6 +1221,7 @@ class SpeechWorkbench:
                 info['state'] = 'pending_verification'
                 info['verified'] = False
                 info['verification_reason'] = (reason or 'native_receipt_timeout')[:120]
+                meeting.pop('post_minutes_wait', None)
                 self._event(db, meeting, 'meeting.local_only_unverified', {
                     'capture_epoch': capture_epoch or info.get('expected_capture_epoch'),
                     'reason': info['verification_reason'],
@@ -1586,7 +1590,7 @@ class SpeechWorkbench:
                 'model': bool(resume_text_model),
                 'search': False,
                 'auto_search': False,
-                'auto_summary': bool(resume_text_model),
+                'auto_summary': bool(resume_text_model) and 'post_minutes' not in meeting,
                 'authorization_generation': auth_gen,
                 'updated_at': now,
                 'actor_id': principal['id'],
@@ -1866,6 +1870,8 @@ class SpeechWorkbench:
                             return m
                         m['permissions']['model_granted_at'] = previous.get('model_granted_at', previous.get('updated_at'))
                     if changed:
+                        if 'post_minutes' in m:
+                            m['post_minutes']['enabled'] = False
                         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
                             db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?", (m['project_id'], mid))
                         self._stop_pending_summary(db, m)
@@ -2348,7 +2354,9 @@ class SpeechWorkbench:
                         actor = self.store._acl(db, principal, m['project_id'], {'owner', 'member', 'agent'})
                         if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
                             dirty = False
-                            if (m.get('summary') or {}).get('state') in {'pending', 'running'}:
+                            summary = m.get('summary') or {}
+                            if (summary.get('state') in {'pending', 'running'}
+                                    and not (summary.get('draft_grant') and self._grant_current(db, m))):
                                 self._stop_pending_summary(db, m)
                                 dirty = True
                             if (m.get('claim_audit') or {}).get('state') in {'pending', 'running'}:
