@@ -47,11 +47,14 @@ const synthSearch = {
 }
 
 describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease isolation', () => {
-  it('turns off future automatic minutes immediately without saving unrelated model changes', async () => {
-    const post = { configured: true, enabled: true, suggested: false, changed: false, version: 'saved',
+  it.each([
+    { configured: false, enabled: false, suggested: true, version: 'initial' },
+    { configured: true, enabled: true, suggested: false, version: 'saved' },
+  ])('turns off $version automatic minutes without saving unrelated model changes', async (state) => {
+    const post = { ...state, changed: false,
       recipient: synthModel.recipient_id, name: synthModel.name, base_url: synthModel.base_url }
     const defaults = { configured: true, model: true, search: false, auto_search: false, post_minutes: post }
-    const updated = { ...defaults, post_minutes: { ...post, enabled: false, version: 'off' } }
+    const updated = { ...defaults, post_minutes: { ...post, configured: true, enabled: false, suggested: false, version: 'off' } }
     const api = vi.fn().mockResolvedValue({ meeting_defaults: updated })
     const onSettingsUpdated = vi.fn()
     render(<AiSettingsTab api={api} settings={{ editable: true, revision: 1, meeting_defaults: defaults }}
@@ -60,9 +63,16 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
     expect(toggle).toBeChecked()
     fireEvent.click(toggle)
     expect(api).toHaveBeenCalledWith('/live/v2/settings/post-minutes', {
-      method: 'PUT', body: { enabled: false, version: 'saved', recipient: null } })
+      method: 'PUT', body: { enabled: false, version: post.version, recipient: null } })
     await waitFor(() => expect(onSettingsUpdated).toHaveBeenCalledWith(expect.objectContaining({ meeting_defaults: updated })))
     expect(api).toHaveBeenCalledTimes(1)
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    render(<StartMeetingDialog open onOpenChange={vi.fn()} settings={null} recipient={synthModel}
+      nativeAvailable={false} defaultAudioSource="system" onCreate={onCreate} meetingDefaults={updated} />)
+    fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
+    expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
+      postMinutes: { enabled: false, version: 'off', recipient: null },
+    }))
   })
 
   it('shows the full transcript once and keeps the post-meeting choice independent of live text', () => {
@@ -301,6 +311,8 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
       auto_search: false,
       auto_summary: true,
       model_recipient: oldModelConsent.recipient_id,
+      post_minutes: { configured: false, enabled: false, suggested: true, changed: false, version: 'initial',
+        recipient: oldModelConsent.recipient_id, name: oldModelConsent.name, base_url: oldModelConsent.base_url },
       search_recipient: null,
       model_recipient_changed: false,
       search_recipient_changed: false,
@@ -308,6 +320,8 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
     }
     const changedDefaults: MeetingDefaultsInfo = {
       ...initialDefaults,
+      post_minutes: { configured: false, enabled: false, suggested: false, changed: false, version: 'initial',
+        recipient: newModelConsent.recipient_id, name: newModelConsent.name, base_url: newModelConsent.base_url },
       model: false,
       auto_summary: false,
       model_recipient: null,
@@ -439,7 +453,9 @@ describe('Vera Lighten UX: StartMeeting minimal card, defaults & speech lease is
       fireEvent.click(screen.getByRole('button', { name: '开始会议' }))
       const dialog = await screen.findByRole('dialog')
       expect(within(dialog).getByText(/常用模式的模型或搜索服务商已变更，请核对接收方后重新勾选/)).toBeVisible()
-      expect(within(dialog).getByText(/合成新文字模型/)).toBeVisible()
+      expect(within(dialog).getByText(/全部转写.*会中仅本机/)).toHaveTextContent(newModelConsent.base_url)
+      expect(within(dialog).getByLabelText('会后自动生成纪要')).not.toBeChecked()
+      expect(within(dialog).queryByText(/合成旧文字模型/)).toBeNull()
       expect(within(dialog).getByLabelText('允许本场转写发送到文字模型，识别问题并查证')).not.toBeChecked()
     } finally {
       releaseSecondHome()

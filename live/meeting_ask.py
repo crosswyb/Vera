@@ -668,12 +668,14 @@ class MeetingAsk:
     def project_meeting_defaults(self, project_id, owner=None):
         from live import post_minutes
         raw, saved = self._load_saved_meeting_mode(project_id, owner)
-        extra = {}
+        defaults = self._effective_meeting_mode(raw)
         if owner and self.wb.capabilities.get("minutes_v2"):
-            extra["post_minutes"] = post_minutes.preference(self.wb, saved, raw, owner)
+            defaults["post_minutes"] = post_minutes.preference(self.wb, saved, defaults, owner)
+        return defaults
+
+    def _effective_meeting_mode(self, raw):
         if not isinstance(raw, dict):
             return {
-                **extra,
                 "configured": False,
                 "audio_source": "both",
                 "model": False,
@@ -739,7 +741,6 @@ class MeetingAsk:
 
         audio_src = raw.get("audio_source")
         return {
-            **extra,
             "configured": True,
             "audio_source": audio_src if audio_src in {"system", "microphone", "both"} else "both",
             "model": eff_model,

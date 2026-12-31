@@ -356,6 +356,36 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
             self.wb.finish_summary(self.agent, work, {"draft": "迟到的结果。"})
         self.assertNotIn("draft", self.client.get(base + "/minutes", headers=self.owner_headers).json)
 
+    def test_post_minutes_enable_live_text_for_same_recipient_preserves_both_segments(self):
+        mid = self._new_post_meeting(model=False)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="first", text="合成发言甲。"))
+        response = self.client.post(f"/live/v2/meetings/{mid}/permissions", headers=self.owner_headers,
+                                    json={"model": True, "model_recipient": self._recipients()[0],
+                                          "search": False, "auto_search": False, "auto_summary": False})
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertTrue(response.json["post_minutes_enabled"])
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="second", text="合成发言乙。"))
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+        self.assertEqual(work["meeting"]["summary"]["attempt"]["trigger"], "automatic")
+        self.assertEqual([s["text"] for s in work["segments"]], ["合成发言甲。", "合成发言乙。"])
+
+    def test_post_minutes_first_suggestion_uses_effective_legacy_mode_after_rotation(self):
+        response = self.client.put("/live/v2/settings/meeting-defaults", headers=self.owner_headers, json={
+            "model": True, "model_recipient": self._recipients()[0], "auto_summary": True})
+        self.assertTrue(response.json["meeting_defaults"]["post_minutes"]["suggested"])
+        config = self.wb.provider_settings.current.model_dump()
+        config["model"]["api_key"] = "another-fixture-key"
+        updated = self.client.put("/live/v2/settings", headers=self.owner_headers, json=config)
+        home = self.client.get("/live/v2/home", headers=self.owner_headers)
+        for source in (updated.json, home.json["capabilities"]):
+            defaults = source["meeting_defaults"]
+            self.assertTrue(defaults["model_recipient_changed"])
+            post = defaults["post_minutes"]
+            self.assertFalse(post["configured"])
+            self.assertFalse(post["suggested"])
+            self.assertFalse(post["enabled"])
+
     def test_post_minutes_changed_recipient_and_old_anonymous_clients(self):
         mid = self._new_post_meeting(model=False)
         self.wb.utterance(self.owner, mid, Utterance(segment_id="p", text="合成本机发言。"))

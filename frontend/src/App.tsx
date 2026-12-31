@@ -4946,9 +4946,12 @@ export function App() {
             : settingsDefaults ?? homeDefaults ?? null
         const homePost = homeDefaults?.post_minutes
         const settingsPost = settingsDefaults?.post_minutes
-        const latestPost = homeNewerByRev || !settingsPost ||
+        // Before the first save the suggestion belongs to the effective meeting mode.
+        const latestPost = homePost && settingsPost && !homePost.configured && !settingsPost.configured
+          ? latestMode?.post_minutes
+          : homeNewerByRev || !settingsPost ||
           (homePost?.updated_at ?? 0) > (settingsPost.updated_at ?? 0)
-          ? homePost : settingsPost
+            ? homePost : settingsPost
         const latestMeetingDefaults = latestMode && latestPost ? { ...latestMode, post_minutes: latestPost } : latestMode
         return (
           <>

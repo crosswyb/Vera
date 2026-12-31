@@ -493,12 +493,13 @@ export function AiSettingsTab(props: AiSettingsTabProps) {
 
         {!onboarding && isOwner && post && (post.recipient || post.configured) && <div>
           <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
-            <input type="checkbox" className="mac-checkbox" checked={post.enabled}
+            <input type="checkbox" className="mac-checkbox" checked={Boolean(post.recipient && (post.enabled || post.suggested))}
               disabled={saving || !post.recipient} onChange={e => void changePost(e.target.checked)} />
             会后自动生成纪要
           </label>
           <p className="mt-1 pl-6 text-[12px] leading-relaxed text-[var(--muted)] break-words">
             {post.changed && '文字模型已变更，自动生成已暂停。'}
+            {!post.configured && post.suggested && '首次开会时保存此选择。'}
             {post.recipient ? <>开启后，新会议结束时将全部转写（含会中仅本机的发言）发送给 {post.name} · {post.base_url}。
               生成纪要不发送录音和个人手记。关闭立即生效，已发内容无法撤回。</> : '请先启用文字模型。'}
           </p>

@@ -13,11 +13,11 @@ def read(db, project, owner):
     return json.loads(row[0]) if row else {}
 
 
-def preference(wb, saved, previous, owner):
+def preference(wb, saved, defaults, owner):
     target = wb.capabilities.get("model_consent") if wb.capabilities.get("model_enabled") else None
     recipient = target["recipient_id"] if target else None
-    # Never infer permission from an old live-mode switch. Its saved off
-    # value only changes the initial position of the visible checkbox.
+    # Only the effective mode, after account validation, may suggest a
+    # first checkbox value. A suggestion never grants permission.
     changed = bool(saved.get("enabled") and (
         saved.get("owner") != owner or saved.get("recipient") != recipient))
     return {
@@ -25,8 +25,7 @@ def preference(wb, saved, previous, owner):
         "configured": bool(saved),
         "changed": changed,
         "enabled": bool(saved.get("enabled") and not changed and recipient),
-        "suggested": not saved and (not previous or (bool(previous.get("model"))
-                                    and previous.get("auto_summary") is not False)),
+        "suggested": not saved and (not defaults["configured"] or defaults["auto_summary"]),
         "recipient": recipient, "name": target["name"] if target else "",
         "base_url": target["base_url"] if target else "",
         "updated_at": saved.get("updated_at"),

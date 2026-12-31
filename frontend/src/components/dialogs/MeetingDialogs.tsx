@@ -480,8 +480,8 @@ function StartMeetingDialogInner({
         optics={DIALOG_GLASS_OPTICS}
         className="max-w-[472px] !rounded-[22px] !p-6"
       >
-        <div ref={focusRef} tabIndex={-1} className="min-h-0 overflow-y-auto vera-scroll p-1 outline-none">
-          <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <div ref={focusRef} tabIndex={-1} className="flex min-h-0 flex-col p-1 outline-none">
+          <form id="meeting-form" onSubmit={handleSubmit} className="flex min-h-0 flex-col gap-4">
             <SheetHeader
               icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
               title={created ? '会议已创建' : '开始会议'}
@@ -491,7 +491,7 @@ function StartMeetingDialogInner({
               onClose={() => onOpenChange(false)}
             />
 
-            <fieldset disabled={busy} className="min-w-0 space-y-3.5 text-[13px]">
+            <fieldset disabled={busy} className="vera-scroll -m-1 min-h-0 min-w-0 space-y-3.5 overflow-y-auto p-1 text-[13px]">
               <div className="space-y-1.5">
                 <label htmlFor="meeting-title" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
                   会议名称
@@ -696,15 +696,14 @@ function StartMeetingDialogInner({
                   </div>
                 </div>
               )}
-
-              {error && (
-                <p role="alert" className="text-[12.5px] text-[var(--danger)]">
-                  {error}
-                </p>
-              )}
             </fieldset>
 
-            <div className="flex items-center justify-between gap-2.5 pt-3 border-t border-[var(--line)]">
+            {error && (
+              <p role="alert" className="max-h-24 overflow-y-auto text-[12.5px] text-[var(--danger)]">
+                {error}
+              </p>
+            )}
+            <div className="flex shrink-0 items-center justify-between gap-2.5 pt-3 border-t border-[var(--line)]">
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
