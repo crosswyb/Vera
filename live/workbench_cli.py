@@ -940,12 +940,20 @@ def _main():
         # Wait for the previous desktop service to drain before create_app
         # can touch this workspace. Maintenance stays strictly fail-fast.
         desktop_lock = FileLock(str(database) + ".workbench-runtime.lock")
-        try:
-            desktop_lock.acquire(timeout=0 if local_cleanup else 5)
-        except Timeout as exc:
-            if local_cleanup:
-                raise StateDirectoryError("请先退出占用同一隔离工作区的应用，再进入只清理模式。") from exc
-            raise
+        # Allow a slow in-flight save to finish, leaving the bulk of the
+        # native host's 45 s handshake deadline for normal initialization.
+        deadline = time.monotonic() + 12
+        while True:
+            try:
+                desktop_lock.acquire(timeout=0 if local_cleanup else 0.2)
+                break
+            except Timeout as exc:
+                if local_cleanup:
+                    raise StateDirectoryError("请先退出占用同一隔离工作区的应用，再进入只清理模式。") from exc
+                if os.getppid() != parent_pid:
+                    return
+                if time.monotonic() >= deadline:
+                    raise
     try:
         if parent_pid is None or os.getppid() == parent_pid:
             _run_workspace(args, selected_state_dir, local_cleanup, desktop_lock, parent_pid)
@@ -1034,7 +1042,10 @@ def _run_workspace(args, selected_state_dir, local_cleanup, desktop_lock, parent
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, stop)
-        server.serve_forever()
+        if parent_pid is None:
+            server.serve_forever()
+        else:
+            server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         pass
     finally:

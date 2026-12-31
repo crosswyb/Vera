@@ -77,7 +77,7 @@ class SpeakerBackendWakeTest(unittest.TestCase):
             f.sl = app.extensions.get("speaker_local")
             if f.sl is not None:
                 f.sl.now = lambda: f.clock
-            return Mock(server_port=port, serve_forever=lambda: serve(reader))
+            return Mock(server_port=port, serve_forever=lambda **kwargs: serve(reader))
 
         read_fd, write_fd = os.pipe()
         os.set_blocking(read_fd, False)

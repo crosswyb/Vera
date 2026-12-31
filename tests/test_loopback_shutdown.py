@@ -33,9 +33,15 @@ class DesktopWorkspaceTests(unittest.TestCase):
                     with patch.object(os, "getppid", side_effect=parents):
                         workbench_cli._main()
                     run.assert_not_called()
+
+                with lock, patch.object(os, "getppid", side_effect=[123, 1]):
+                    workbench_cli._main()
+                run.assert_not_called()
+
                 def observe_lock(*_):
                     with self.assertRaises(Timeout):
                         lock.acquire()
+
                 run.side_effect = observe_lock
                 with patch.object(os, "getppid", return_value=123):
                     workbench_cli._main()
