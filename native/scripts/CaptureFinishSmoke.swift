@@ -880,14 +880,22 @@ extension DesktopController {
         host.replaySavedCaptures()
         await host.replayTask?.value
         precondition(host.retiringHelpers.count == 1 && host.releaseEvidence(manifest, in: directory) == nil)
+        // Hold up the replay queue until another meeting submits a retry
+        // behind the one-shot exit event. Neither retry may displace the other.
+        let (gate, resume) = AsyncStream<Void>.makeStream()
+        host.replayTask = Task { for await _ in gate {} }
         helper.terminate()
         helper.waitUntilExit()
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while host.releaseEvidence(manifest, in: directory) == nil, ContinuousClock.now < deadline {
+        while !host.retiringHelpers.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
+        precondition(host.retiringHelpers.isEmpty && host.releaseEvidence(manifest, in: directory) == nil)
+        host.replaySavedCaptures(only: "other-meeting")
+        resume.finish()
         await host.replayTask?.value
-        precondition(host.retiringHelpers.isEmpty && host.releaseEvidence(manifest, in: directory) == "helper_exited")
+        precondition(host.releaseEvidence(manifest, in: directory) == "helper_exited",
+                     "another meeting cancelled the late helper exit")
         print("Late helper exit rechecked without another launch")
     }
 

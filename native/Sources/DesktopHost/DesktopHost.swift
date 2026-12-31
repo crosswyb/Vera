@@ -7101,10 +7101,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     private func replaySavedCaptures(only meeting: String? = nil, epoch: String? = nil) {
         guard !privateStateRejected else { return }
-        // Several helpers may exit together. Queue targeted retries after
-        // the current pass instead of cancelling recovery for another epoch.
+        // Only a full sweep can replace pending work. A single-meeting
+        // retry must preserve one-shot helper exits from other meetings.
         let preceding = replayTask
-        if epoch == nil { preceding?.cancel() }
+        if meeting == nil && epoch == nil { preceding?.cancel() }
         replayTask = Task {
             await preceding?.value
             guard !Task.isCancelled, !closing, !privateStateRejected else { return }
