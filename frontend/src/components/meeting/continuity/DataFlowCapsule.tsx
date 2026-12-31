@@ -1,9 +1,11 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { ChevronDown, Lock, ShieldAlert, X } from 'lucide-react'
+import { ApiError } from '../../../lib/api'
 import type {
   LocalOnlyStatusResponse,
   LocalOnlySwitchNativeState,
   MeetingRecord,
+  ResumeLocalOnlyOptions,
 } from '../../../lib/types'
 import { GlassCard, GlassLayer } from '../../liquid-glass'
 import { POPOVER_GLASS_OPTICS, TOPBAR_GLASS_OPTICS } from '../../../lib/glassOptics'
@@ -13,6 +15,7 @@ export type EffectiveLocalOnlyState =
   | 'stopping_external'
   | 'local_only'
   | 'pending_verification'
+  | 'resuming_cloud'
 
 export function resolveEffectiveLocalOnlyState(opts: {
   targetMeetingId: string | null
@@ -29,6 +32,7 @@ export function resolveEffectiveLocalOnlyState(opts: {
   if (hasMatchingNative && nativeSwitch) {
     if (nativeSwitch.state === 'stopping_external') return 'stopping_external'
     if (nativeSwitch.state === 'pending_verification') return 'pending_verification'
+    if (nativeSwitch.state === 'resuming_cloud') return 'resuming_cloud'
     if (nativeSwitch.state === 'local_only') {
       // Never flash local_only unless native receipt verified cloudStopped && bufferCleared
       // and backend is not reporting pending_verification.
@@ -49,6 +53,7 @@ export function resolveEffectiveLocalOnlyState(opts: {
 
   if (bState === 'stopping_external') return 'stopping_external'
   if (bState === 'pending_verification') return 'pending_verification'
+  if (bState === 'resuming_cloud') return 'resuming_cloud'
   if (bState === 'local_only') {
     return backendStatus?.verified === false ? 'pending_verification' : 'local_only'
   }
@@ -62,6 +67,22 @@ function providerAudioLabel(provider?: string | null): string {
   if (provider === 'local_asr_unavailable') return '本机转写暂不可用'
   if (provider === 'dashscope') return '云端转写'
   return provider
+}
+
+function formatCloudSpeechProvider(provider?: string | null): string {
+  const key = (provider ?? '').trim()
+  if (!key) return ''
+  if (key === 'dashscope') return '阿里云百炼（DashScope）'
+  if (key === 'deepseek') return 'DeepSeek 官方 ASR'
+  return key
+}
+
+function formatCloudSpeechSource(source: string): string {
+  const key = source.trim().toLowerCase()
+  if (key === 'system') return '系统音频'
+  if (key === 'microphone') return '麦克风'
+  if (key === 'both') return '系统音频、麦克风'
+  return source.trim()
 }
 
 export interface DataFlowCapsuleProps {
@@ -81,7 +102,7 @@ export interface DataFlowCapsuleProps {
   onReverifyLocalOnly: (meeting: MeetingRecord) => void
   onResumeFromLocalOnly: (
     meeting: MeetingRecord,
-    opts: { resumeTextModel: boolean; resumeCloudAudio: boolean },
+    opts: ResumeLocalOnlyOptions,
   ) => Promise<void>
 }
 
@@ -174,6 +195,37 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [restoreOpen, restoreBusy])
 
+  const cloudSpeechTarget = backendStatus?.cloud_speech_target ?? null
+  const cloudProvider = (cloudSpeechTarget?.provider ?? '').trim()
+  const cloudDestination = (cloudSpeechTarget?.destination ?? '').trim()
+  const cloudSources = Array.isArray(cloudSpeechTarget?.sources)
+    ? cloudSpeechTarget.sources.map((s) => String(s).trim()).filter(Boolean)
+    : []
+  const cloudSettingsRevision =
+    typeof cloudSpeechTarget?.settings_revision === 'number' &&
+    Number.isFinite(cloudSpeechTarget.settings_revision)
+      ? cloudSpeechTarget.settings_revision
+      : undefined
+  const cloudCaptureEpoch = (cloudSpeechTarget?.capture_epoch ?? '').trim() || undefined
+  const isLocalCloudProvider =
+    !cloudProvider || ['apple_local', 'qwen_local', 'local_asr_unavailable'].includes(cloudProvider)
+  const cloudSpeechTargetReady = Boolean(
+    cloudSpeechTarget && !isLocalCloudProvider && cloudDestination && cloudSources.length > 0,
+  )
+  const cloudSpeechUnavailableReason = !cloudSpeechTarget || isLocalCloudProvider
+    ? '当前未配置可用的云端语音转写服务，音频将继续留在本机'
+    : !cloudDestination
+      ? '缺少云端语音目标地址，请先刷新或保持音频在本机'
+      : '当前未检测到可授权的活跃采集音源，音频将继续留在本机'
+  const cloudProviderLabel = formatCloudSpeechProvider(cloudProvider)
+  const cloudSourcesLabel = Array.from(new Set(cloudSources.map(formatCloudSpeechSource))).join('、')
+
+  useEffect(() => {
+    if (restoreOpen && !cloudSpeechTargetReady && restoreCloudAudio) {
+      setRestoreCloudAudio(false)
+    }
+  }, [restoreOpen, cloudSpeechTargetReady, restoreCloudAudio])
+
   if (!targetMeeting) return null
 
   const speechAuth = targetMeeting.speech_authorization
@@ -181,7 +233,6 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
   const nativeCloudBlocked = Boolean(
     nativeSwitch &&
       nativeSwitch.meetingId === targetId &&
-      nativeSwitch.state === 'normal' &&
       nativeSwitch.cloudStopped === true,
   )
   const isCloudAudioActive =
@@ -194,7 +245,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
         Boolean(liveSpeechProvider && !['apple_local', 'qwen_local'].includes(liveSpeechProvider) && speechAuth?.authorized)))
 
   const isTextModelActive =
-    effectiveState === 'normal' &&
+    (effectiveState === 'normal' || effectiveState === 'resuming_cloud') &&
     (backendChannels?.text_model !== undefined
       ? Boolean(backendChannels.text_model)
       : Boolean(targetMeeting.permissions?.model))
@@ -240,6 +291,14 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
     actionDisabled = true
     dotColor = 'bg-[var(--accent)]'
     capsuleBorder = 'border-[var(--accent-ring)]'
+  } else if (effectiveState === 'resuming_cloud') {
+    fullSummary = '正在确认云转写恢复…'
+    mediumSummary = '正在确认云转写恢复…'
+    compactSummary = '确认云转写中'
+    actionLabel = '切到仅本机'
+    actionDisabled = busyAction
+    dotColor = 'bg-[var(--accent)]'
+    capsuleBorder = 'border-[var(--accent-ring)]'
   } else if (effectiveState === 'local_only') {
     fullSummary =
       nativeSwitch?.fallbackProvider === 'local_asr_unavailable'
@@ -269,7 +328,7 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   const handlePrimaryAction = () => {
     if (actionDisabled) return
-    if (effectiveState === 'normal') {
+    if (effectiveState === 'normal' || effectiveState === 'resuming_cloud') {
       onSwitchToLocalOnly(targetMeeting)
     } else if (effectiveState === 'pending_verification') {
       onReverifyLocalOnly(targetMeeting)
@@ -283,20 +342,44 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
 
   const handleConfirmRestore = async () => {
     if (restoreBusy) return
-    if (!restoreText && !restoreCloudAudio) {
+    const wantCloudAudio = restoreCloudAudio && cloudSpeechTargetReady
+    if (!restoreText && !wantCloudAudio) {
       setRestoreError('请至少勾选一个需要恢复的外部通道，或点击保持仅本机。')
       return
     }
     setRestoreBusy(true)
     setRestoreError('')
     try {
-      await onResumeFromLocalOnly(targetMeeting, {
+      const payload: ResumeLocalOnlyOptions = {
         resumeTextModel: restoreText,
-        resumeCloudAudio: restoreCloudAudio,
-      })
+        resumeCloudAudio: wantCloudAudio,
+        ...(cloudCaptureEpoch ? { captureEpoch: cloudCaptureEpoch } : {}),
+        ...(wantCloudAudio
+          ? {
+              speechProvider: cloudProvider,
+              speechDestination: cloudDestination,
+              ...(cloudSettingsRevision !== undefined
+                ? { speechSettingsRevision: cloudSettingsRevision }
+                : {}),
+              speechSources: cloudSources,
+            }
+          : {}),
+      }
+      await onResumeFromLocalOnly(targetMeeting, payload)
       setRestoreOpen(false)
     } catch (err) {
-      setRestoreError(err instanceof Error ? err.message : '恢复对外处理失败，请重试')
+      const isConflict =
+        (err instanceof ApiError && err.status === 409) ||
+        (typeof err === 'object' &&
+          err !== null &&
+          'status' in err &&
+          (err as { status?: unknown }).status === 409)
+      const msg = err instanceof Error ? err.message : '恢复对外处理失败，请重试'
+      setRestoreError(
+        isConflict
+          ? `${msg}（语音配置或采集轮次已变化，请刷新确认最新目标与音源后再重新提交）`
+          : msg,
+      )
     } finally {
       setRestoreBusy(false)
     }
@@ -396,17 +479,21 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                   <div className="min-w-0">
                     <div className="font-medium text-[var(--text)]">音频转写通道</div>
                     <div className="text-[11.5px] text-[var(--muted)] truncate">
-                      {isCloudAudioActive
-                        ? '已独立授权云端转写（仅本场生效）'
-                        : fallbackEngineLabel}
+                      {effectiveState === 'resuming_cloud'
+                        ? '正在等待云端转写会话确认，确认前不启用云端音频'
+                        : isCloudAudioActive
+                          ? '已独立授权云端转写（仅本场生效）'
+                          : fallbackEngineLabel}
                     </div>
                   </div>
                   <span className="text-[11.5px] font-medium text-[var(--body-ink)] shrink-0">
-                    {effectiveState === 'local_only'
-                      ? '已停流并清缓冲'
-                      : isCloudAudioActive
-                        ? '云端运行中'
-                        : '本机处理'}
+                    {effectiveState === 'resuming_cloud'
+                      ? '正在确认云转写恢复…'
+                      : effectiveState === 'local_only'
+                        ? '已停流并清缓冲'
+                        : isCloudAudioActive
+                          ? '云端运行中'
+                          : '本机处理'}
                   </span>
                 </div>
 
@@ -453,6 +540,12 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                       新发送已在本机强制关闭；部分外部通道停流回执尚未返回。此前已发出的内容无法收回。
                     </span>
                   </div>
+                </div>
+              )}
+
+              {effectiveState === 'resuming_cloud' && (
+                <div className="rounded-[10px] border border-[var(--accent-ring)] bg-[var(--panel)] px-3 py-2 text-[12px] text-[var(--body-ink)]">
+                  正在确认云转写恢复… 收到本机云端就绪回执前不会上传音频；若连接失败将自动保持仅本机保护。
                 </div>
               )}
 
@@ -545,24 +638,56 @@ export const DataFlowCapsule = memo(function DataFlowCapsule({
                   </span>
                 </label>
 
-                <label className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 flex items-start gap-2.5 cursor-pointer">
+                <label
+                  className={`rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3 flex items-start gap-2.5 ${
+                    cloudSpeechTargetReady ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'
+                  }`}
+                >
                   <input
                     type="checkbox"
                     className="mac-checkbox mt-0.5"
-                    checked={restoreCloudAudio}
-                    disabled={restoreBusy}
+                    checked={restoreCloudAudio && cloudSpeechTargetReady}
+                    disabled={restoreBusy || !cloudSpeechTargetReady}
                     onChange={(e) => {
+                      if (!cloudSpeechTargetReady) return
                       setRestoreCloudAudio(e.target.checked)
                       setRestoreError('')
                     }}
                   />
-                  <span className="min-w-0 flex-1 space-y-0.5">
+                  <span className="min-w-0 flex-1 space-y-1">
                     <span className="block font-medium text-[var(--text)]">
                       恢复云端音频转写（独立音频授权）
                     </span>
                     <span className="block text-[12px] text-[var(--muted)]">
-                      默认关闭：勾选后本场新采集音频将发送至云端转写服务；不勾选则音频继续留在本机
+                      {cloudSpeechTargetReady
+                        ? '默认关闭：勾选后本场新采集音频将发送至以下已核对的云端转写服务；不勾选则音频继续留在本机'
+                        : cloudSpeechUnavailableReason}
                     </span>
+                    {cloudSpeechTargetReady && restoreCloudAudio && (
+                      <span
+                        data-testid="restore-cloud-speech-disclosure"
+                        className="mt-1.5 block rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[12px] text-[var(--body-ink)] space-y-1"
+                      >
+                        <span className="flex items-start justify-between gap-2">
+                          <span className="text-[var(--muted)] shrink-0">采集音源</span>
+                          <span className="font-medium text-[var(--text)] text-right">
+                            {cloudSourcesLabel}
+                          </span>
+                        </span>
+                        <span className="flex items-start justify-between gap-2">
+                          <span className="text-[var(--muted)] shrink-0">云语音服务商</span>
+                          <span className="font-medium text-[var(--text)] text-right">
+                            {cloudProviderLabel}
+                          </span>
+                        </span>
+                        <span className="flex items-start justify-between gap-2">
+                          <span className="text-[var(--muted)] shrink-0">目标地址</span>
+                          <span className="font-medium text-[var(--text)] text-right break-all">
+                            {cloudDestination}
+                          </span>
+                        </span>
+                      </span>
+                    )}
                   </span>
                 </label>
               </div>

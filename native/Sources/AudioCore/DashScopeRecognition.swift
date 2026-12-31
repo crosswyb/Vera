@@ -152,10 +152,12 @@ final class DashScopeRecognition {
     private var cloudBlocked = false
     private var completion: Result<Void, CloudSpeechError>?
     private var completionWaiter: CheckedContinuation<Result<Void, CloudSpeechError>, Never>?
+    private var startWaiters: [CheckedContinuation<Bool, Never>] = []
     private(set) var retryAfterSeconds: Double?
 
     var isCloudStopped: Bool { (cloudBlocked || completion != nil) && reader == nil && pump == nil }
     var isBufferCleared: Bool { pending.isEmpty }
+    var hasTaskStarted: Bool { started && !cloudBlocked && completion == nil }
     var pendingByteCountForTesting: Int { pending.count }
     var isCloudBlockedForTesting: Bool { cloudBlocked }
 
@@ -229,8 +231,25 @@ final class DashScopeRecognition {
             pending.removeAll(keepingCapacity: false)
             lease?.removeHandler(leaseHandler)
             leaseHandler = nil
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for waiter in waiters { waiter.resume(returning: false) }
         }
         return (cloudStopped: isCloudStopped, bufferCleared: isBufferCleared)
+    }
+
+    func waitForTaskStarted() async -> Bool {
+        if started && !cloudBlocked && completion == nil { return true }
+        if cloudBlocked || completion != nil { return false }
+        return await withCheckedContinuation { continuation in
+            if started && !cloudBlocked && completion == nil {
+                continuation.resume(returning: true)
+            } else if cloudBlocked || completion != nil {
+                continuation.resume(returning: false)
+            } else {
+                startWaiters.append(continuation)
+            }
+        }
     }
 
     func finish(until deadline: ContinuousClock.Instant) async throws {
@@ -301,6 +320,9 @@ final class DashScopeRecognition {
             guard !started else { return }
             started = true
             if !inputFinished { timeout?.cancel() }
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for waiter in waiters { waiter.resume(returning: true) }
             onStarted?()
             sendPending()
         case "result-generated":
@@ -381,5 +403,8 @@ final class DashScopeRecognition {
         leaseHandler = nil
         completionWaiter?.resume(returning: result)
         completionWaiter = nil
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: false) }
     }
 }

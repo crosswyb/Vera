@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -385,6 +386,356 @@ class SpeechLocalOnlyCloudResumeTest(unittest.TestCase):
         st_after_revoke = wb.local_only_status(owner, mid)
         self.assertFalse(st_after_revoke["cloud_audio_resumed"])
         self.assertFalse(st_after_revoke["channels_enabled"]["cloud_audio"])
+
+    def test_b2_late_local_only_transcript_final_fail_closed_isolation(self):
+        """Blocker B2 regression:
+        A `transcript.final` captured during `local_only` that arrives at `/internal/live/v2/meetings/<mid>/audio-events`
+        for the FIRST time AFTER resuming BOTH `resume_text_model=True` and `resume_cloud_audio=True` (whether carrying
+        the local-only `authorization_generation`, pre-resume `capture_started_at`, or missing provenance fields)
+        MUST be fail-closed isolated into `restricted_segment_ids` and excluded from `text_model_sendable_segment_ids`,
+        `cloud_audio_sendable_segment_ids`, and `coordinator_work`.
+        """
+        verified = {
+            "text": "语音转写，完整识别",
+            "duration_ms": 1200,
+            "tested_at": 1.0,
+            "sample_version": TEST_SAMPLE_VERSION,
+        }
+        wb, client, owner, agent, owner_headers, agent_headers, native_headers, model_rec = self._boot_isolated_env(
+            speech_config={
+                "live_provider": "dashscope",
+                "file_provider": "deepseek",
+                "fallback_to_apple": True,
+                "providers": {
+                    "dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "fixture-dash-key"},
+                    "deepseek": {"api_key": "fixture-ds-key"},
+                },
+                "verification": {
+                    "dashscope": {"live": verified, "file": verified},
+                    "deepseek": {"file": verified},
+                },
+            }
+        )
+        create_resp = client.post("/live/v2/meetings", headers=owner_headers, json={
+            "title": "星桥B2迟到仅本机终稿隔离测试",
+            "data_scope": "real",
+            "permissions": {"model": True, "model_recipient": model_rec, "auto_summary": True},
+        })
+        self.assertEqual(create_resp.status_code, 201)
+        mid = create_resp.get_json()["id"]
+        rev = wb.provider_settings.current.revision
+        self.assertEqual(
+            client.put(
+                f"/live/v2/meetings/{mid}/speech-authorization",
+                headers=owner_headers,
+                json={"provider": "dashscope", "kind": "live", "sources": ["system"], "revision": rev, "source_revision": 1},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                f"/internal/live/v2/meetings/{mid}/recordings",
+                headers=native_headers,
+                json={"provider": "dashscope", "recording_id": "ep-b2", "sources": ["system"], "settings_revision": rev, "source_revision": 1},
+            ).status_code,
+            200,
+        )
+
+        # Enter `local_only` (say authorization_generation == 1).
+        sw = client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={"capture_epoch": "ep-b2"}).get_json()
+        lo_gen = sw["authorization_generation"]
+        lo_time = float(sw["switched_at"])
+
+        # Resume BOTH text_model=True AND cloud_audio=True (authorization_generation advances to lo_gen + 1).
+        res = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": True,
+                "resume_cloud_audio": True,
+                "capture_epoch": "ep-b2",
+                "model_recipient": model_rec,
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.get_json())
+        res_body = res.get_json()
+        resumed_gen = res_body["authorization_generation"]
+        restored_at = float(res_body["restored_at"])
+        self.assertGreater(resumed_gen, lo_gen)
+        post_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(restored_at + 2.0))
+
+        # 1) Late outbox event lacking provenance fields (`authorization_generation` / `capture_started_at` omitted):
+        r_unproven = client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-b2",
+                "source": "system",
+                "stream_id": "system-ep-b2",
+                "seq": 1,
+                "occurred_at": post_iso,
+                "type": "transcript.final",
+                "segment_id": "late-unproven-1",
+                "revision": 1,
+                "audio_start_ms": 200,
+                "audio_end_ms": 1100,
+                "provider": "qwen_local",
+                "text": "仅本机迟到未携带代次机密报价五十一万",
+            },
+        )
+        self.assertEqual(r_unproven.status_code, 200, r_unproven.get_json())
+
+        # 2) Late outbox event carrying `local_only` generation (`lo_gen < resumed_gen`):
+        r_old_gen = client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-b2",
+                "source": "system",
+                "stream_id": "system-ep-b2",
+                "seq": 2,
+                "occurred_at": post_iso,
+                "type": "transcript.final",
+                "segment_id": "late-oldgen-2",
+                "revision": 1,
+                "audio_start_ms": 1200,
+                "audio_end_ms": 2100,
+                "provider": "qwen_local",
+                "text": "仅本机迟到旧代次机密底价五十二万",
+                "authorization_generation": lo_gen,
+                "capture_started_at": lo_time + 0.1,
+                "capture_ended_at": lo_time + 0.9,
+            },
+        )
+        self.assertEqual(r_old_gen.status_code, 200, r_old_gen.get_json())
+
+        # 3) Late outbox event with `authorization_generation == resumed_gen` but `capture_started_at < restored_at`
+        #    (e.g., Qwen 2nd-pass finished after resume for audio spoken before `restored_at`!):
+        r_old_ts = client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-b2",
+                "source": "system",
+                "stream_id": "system-ep-b2",
+                "seq": 3,
+                "occurred_at": post_iso,
+                "type": "transcript.final",
+                "segment_id": "late-oldts-3",
+                "revision": 1,
+                "audio_start_ms": 2200,
+                "audio_end_ms": 3100,
+                "provider": "qwen_local",
+                "text": "仅本机跨边界精修机密折扣五十三万",
+                "authorization_generation": resumed_gen,
+                "capture_started_at": restored_at - 0.25,
+                "capture_ended_at": restored_at + 0.10,
+            },
+        )
+        self.assertEqual(r_old_ts.status_code, 200, r_old_ts.get_json())
+
+        st_after_lates = wb.local_only_status(owner, mid)
+        for late_short in ("late-unproven-1", "late-oldgen-2", "late-oldts-3"):
+            full_sid = f"ep-b2:system-ep-b2:{late_short}"
+            self.assertIn(full_sid, st_after_lates["restricted_segment_ids"])
+            self.assertNotIn(full_sid, st_after_lates["text_model_sendable_segment_ids"])
+            self.assertNotIn(full_sid, st_after_lates["cloud_audio_sendable_segment_ids"])
+        self.assertEqual(st_after_lates["text_model_sendable_segment_ids"], [])
+        self.assertEqual(st_after_lates["cloud_audio_sendable_segment_ids"], [])
+        self.assertIsNone(wb.coordinator_work(agent))
+        self.assertIsNone(wb.refiner_work(agent))
+
+        # 4) Genuine post-resume segment (`authorization_generation == resumed_gen` & `capture_started_at >= restored_at`):
+        #    MUST enter both sendable sets AND `coordinator_work` WITHOUT leaking any of the 3 restricted late segments!
+        r_valid = client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers=agent_headers,
+            json={
+                "meeting_id": mid,
+                "capture_epoch": "ep-b2",
+                "source": "system",
+                "stream_id": "system-ep-b2",
+                "seq": 4,
+                "occurred_at": post_iso,
+                "type": "transcript.final",
+                "segment_id": "post-resume-valid-4",
+                "revision": 1,
+                "audio_start_ms": 4000,
+                "audio_end_ms": 5200,
+                "provider": "dashscope",
+                "text": "恢复后新采集公开交付节点周五",
+                "authorization_generation": resumed_gen,
+                "capture_started_at": restored_at + 0.4,
+                "capture_ended_at": restored_at + 1.6,
+            },
+        )
+        self.assertEqual(r_valid.status_code, 200, r_valid.get_json())
+        valid_sid = "ep-b2:system-ep-b2:post-resume-valid-4"
+        st_valid = wb.local_only_status(owner, mid)
+        self.assertEqual(st_valid["text_model_sendable_segment_ids"], [valid_sid])
+        self.assertEqual(st_valid["cloud_audio_sendable_segment_ids"], [valid_sid])
+        coord = wb.coordinator_work(agent)
+        self.assertIsNotNone(coord)
+        coord_blob = json.dumps(coord["segments"], ensure_ascii=False)
+        self.assertIn("公开交付节点周五", coord_blob)
+        for secret in ("五十一万", "五十二万", "五十三万"):
+            self.assertNotIn(secret, coord_blob)
+
+    def test_b3_stale_capture_epoch_and_speech_target_binding_409_guards(self):
+        """Blocker B3 regression:
+        - Passing stale `capture_epoch='ep-old'` when `ep-current` (dual-track) is active MUST reject with HTTP 409!
+        - `_public_local_only_status` exposes `cloud_speech_target` (`provider`, `destination`, `settings_revision`, `capture_epoch`, `sources`).
+        - Mismatched `speech_provider`, `speech_destination`, `speech_settings_revision`, or `speech_sources` MUST reject with HTTP 409;
+          matching all bound parameters succeeds with HTTP 200.
+        """
+        verified = {
+            "text": "语音转写，完整识别",
+            "duration_ms": 1200,
+            "tested_at": 1.0,
+            "sample_version": TEST_SAMPLE_VERSION,
+        }
+        wb, client, owner, _agent, owner_headers, _agent_headers, native_headers, model_rec = self._boot_isolated_env(
+            speech_config={
+                "live_provider": "dashscope",
+                "file_provider": "deepseek",
+                "fallback_to_apple": True,
+                "providers": {
+                    "dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "fixture-dash-key"},
+                    "deepseek": {"api_key": "fixture-ds-key"},
+                },
+                "verification": {
+                    "dashscope": {"live": verified, "file": verified},
+                    "deepseek": {"file": verified},
+                },
+            }
+        )
+        create_resp = client.post("/live/v2/meetings", headers=owner_headers, json={
+            "title": "星桥B3轮次与目标绑定校验测试",
+            "data_scope": "real",
+            "permissions": {"model": True, "model_recipient": model_rec},
+        })
+        self.assertEqual(create_resp.status_code, 201)
+        mid = create_resp.get_json()["id"]
+        rev = wb.provider_settings.current.revision
+        self.assertEqual(
+            client.put(
+                f"/live/v2/meetings/{mid}/speech-authorization",
+                headers=owner_headers,
+                json={"provider": "dashscope", "kind": "live", "sources": ["system", "microphone"], "revision": rev, "source_revision": 3},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                f"/internal/live/v2/meetings/{mid}/recordings",
+                headers=native_headers,
+                json={"provider": "dashscope", "recording_id": "ep-current", "sources": ["system", "microphone"], "settings_revision": rev, "source_revision": 3},
+            ).status_code,
+            200,
+        )
+        sw_resp = client.post(f"/live/v2/meetings/{mid}/local-only", headers=owner_headers, json={"capture_epoch": "ep-current"})
+        self.assertEqual(sw_resp.status_code, 200)
+        sw_body = sw_resp.get_json()
+        target = sw_body["cloud_speech_target"]
+        self.assertIsNotNone(target)
+        self.assertEqual(target["provider"], "dashscope")
+        self.assertTrue(target["destination"].startswith("wss://"))
+        self.assertEqual(target["settings_revision"], rev)
+        self.assertEqual(target["capture_epoch"], "ep-current")
+        self.assertEqual(target["sources"], ["microphone", "system"])
+
+        # 1) Stale `capture_epoch='ep-old'` MUST reject with 409 (and NEVER authorize `ep-current`!).
+        r_stale_ep = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={"resume_text_model": False, "resume_cloud_audio": True, "capture_epoch": "ep-old"},
+        )
+        self.assertEqual(r_stale_ep.status_code, 409, r_stale_ep.get_json())
+
+        # 2) Mismatched `speech_provider` -> 409!
+        r_bad_prov = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "capture_epoch": "ep-current",
+                "speech_provider": "deepseek",
+            },
+        )
+        self.assertEqual(r_bad_prov.status_code, 409, r_bad_prov.get_json())
+
+        # 3) Mismatched `speech_destination` -> 409!
+        r_bad_dest = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "capture_epoch": "ep-current",
+                "speech_provider": target["provider"],
+                "speech_destination": "wss://unexpected-tenant.example.invalid/ws",
+            },
+        )
+        self.assertEqual(r_bad_dest.status_code, 409, r_bad_dest.get_json())
+
+        # 4) Mismatched `speech_settings_revision` -> 409!
+        r_bad_rev = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "capture_epoch": "ep-current",
+                "speech_provider": target["provider"],
+                "speech_destination": target["destination"],
+                "speech_settings_revision": rev + 99,
+            },
+        )
+        self.assertEqual(r_bad_rev.status_code, 409, r_bad_rev.get_json())
+
+        # 5) Mismatched `speech_sources` (e.g. confirming single-track `["system"]` while dual-track is active!) -> 409!
+        r_bad_srcs = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": False,
+                "resume_cloud_audio": True,
+                "capture_epoch": "ep-current",
+                "speech_provider": target["provider"],
+                "speech_destination": target["destination"],
+                "speech_settings_revision": rev,
+                "speech_sources": ["system"],
+            },
+        )
+        self.assertEqual(r_bad_srcs.status_code, 409, r_bad_srcs.get_json())
+        # Confirm meeting stayed locked in `local_only` after all 5 rejected attempts!
+        self.assertTrue(wb.local_only_status(owner, mid)["active"])
+        self.assertEqual(wb.snapshot(owner, mid)["meeting"]["speech_authorization"]["state"], "revoked")
+
+        # 6) Exact match on all bound fields -> 200 OK!
+        r_ok = client.post(
+            f"/live/v2/meetings/{mid}/local-only/resume",
+            headers=owner_headers,
+            json={
+                "resume_text_model": True,
+                "resume_cloud_audio": True,
+                "model_recipient": model_rec,
+                "capture_epoch": target["capture_epoch"],
+                "speech_provider": target["provider"],
+                "speech_destination": target["destination"],
+                "speech_settings_revision": target["settings_revision"],
+                "speech_sources": ["system", "microphone"],
+            },
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.get_json())
+        ok_body = r_ok.get_json()
+        self.assertFalse(ok_body["active"])
+        self.assertTrue(ok_body["cloud_audio_resumed"])
+        self.assertTrue(ok_body["text_model_resumed"])
 
 
 if __name__ == "__main__":

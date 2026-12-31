@@ -32,6 +32,8 @@ private struct Command: Decodable {
     var speakerTracks: [SpeakerLiveTrackTarget]?
     var speakerPrebufferEnabled: Bool?
     var speakerSessionID: String?
+    var authorizationGeneration: Int?
+    var restoredAt: Double?
     enum CodingKeys: String, CodingKey {
         case command, source, sources, locale, seconds, outbox, speech, kind, localProvider, hotwords
         case preferredLocalProvider = "preferred_local_provider"
@@ -47,6 +49,8 @@ private struct Command: Decodable {
         case speakerTracks = "speaker_tracks"
         case speakerPrebufferEnabled = "speaker_prebuffer_enabled"
         case speakerSessionID = "speaker_session_id"
+        case authorizationGeneration = "authorization_generation"
+        case restoredAt = "restored_at"
     }
 }
 
@@ -381,7 +385,8 @@ private final class Host {
                             captureEpoch: command.captureEpoch,
                             speakerLiveTargets: command.speakerTracks ?? [],
                             speakerPrebufferEnabled: command.speakerPrebufferEnabled ?? false,
-                            speakerSessionID: command.speakerSessionID), speech: command.speech, lease: lease)
+                            speakerSessionID: command.speakerSessionID,
+                            authorizationGeneration: command.authorizationGeneration), speech: command.speech, lease: lease)
                         if currentEpoch == command.captureEpoch, core.state == "running",
                            lease?.isValid == false, let first = sources.first {
                             // A route changed while waiting for permission or
@@ -470,42 +475,47 @@ private final class Host {
                 let expectedSeq = resumeSequence
                 let targetMeeting = command.meetingID ?? ""
                 let requestedEpoch = command.captureEpoch ?? currentEpoch ?? ""
-                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch, core.state == "preparing" {
-                    pendingResumeLeaseUptime = (epoch: requestedEpoch, expiresUptime: command.leaseExpiresUptime ?? 0)
-                    let startup = startTask
-                    Task { @MainActor [weak self] in
+                let wantCloudAudio = command.resumeCloudAudio ?? false
+                let resumeFenceUptime = DispatchTime.now().uptimeNanoseconds
+                if wantCloudAudio, !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+                    // B1: Synchronously fence ALL capture streams BEFORE lifting local-only or awaiting startup/handshake,
+                    // discarding any pre-resume or untimed PCM packets still queued in CaptureStream!
+                    core.fencePreResumeCaptureQueue(epoch: requestedEpoch, notBefore: resumeFenceUptime)
+                }
+                pendingResumeLeaseUptime = wantCloudAudio
+                    ? (epoch: requestedEpoch, expiresUptime: command.leaseExpiresUptime ?? 0)
+                    : nil
+                let startup = startTask
+                Task { @MainActor [weak self] in
+                    guard let self, !self.closing else { return }
+                    if !requestedEpoch.isEmpty, requestedEpoch == self.currentEpoch, self.core.state == "preparing" {
                         await startup?.value
-                        guard let self, !self.closing else { return }
-                        let overrideUptime = (self.pendingResumeLeaseUptime?.epoch == requestedEpoch)
-                            ? self.pendingResumeLeaseUptime?.expiresUptime
-                            : nil
-                        if self.resumeSequence == expectedSeq {
-                            self.pendingResumeLeaseUptime = nil
-                        }
-                        guard self.resumeSequence == expectedSeq, self.currentEpoch == requestedEpoch else {
-                            self.writer.write([
-                                "type": "speech.local_only_resumed",
-                                "meeting_id": targetMeeting,
-                                "capture_epoch": requestedEpoch,
-                                "cloud_audio_resumed": false,
-                                "buffer_cleared": false,
-                            ])
-                            return
-                        }
-                        self.finishResumeFromLocalOnly(
-                            command,
-                            targetMeeting: targetMeeting,
-                            requestedEpoch: requestedEpoch,
-                            overrideExpiresUptime: overrideUptime
-                        )
                     }
-                } else {
-                    pendingResumeLeaseUptime = nil
-                    finishResumeFromLocalOnly(
+                    guard !self.closing else { return }
+                    let overrideUptime = (self.pendingResumeLeaseUptime?.epoch == requestedEpoch)
+                        ? self.pendingResumeLeaseUptime?.expiresUptime
+                        : nil
+                    if self.resumeSequence == expectedSeq {
+                        self.pendingResumeLeaseUptime = nil
+                    }
+                    guard self.resumeSequence == expectedSeq,
+                          (requestedEpoch.isEmpty || self.currentEpoch == nil || self.currentEpoch == requestedEpoch) else {
+                        self.writer.write([
+                            "type": "speech.local_only_resumed",
+                            "meeting_id": targetMeeting,
+                            "capture_epoch": requestedEpoch,
+                            "cloud_audio_resumed": false,
+                            "buffer_cleared": false,
+                        ])
+                        return
+                    }
+                    await self.finishResumeFromLocalOnly(
                         command,
                         targetMeeting: targetMeeting,
                         requestedEpoch: requestedEpoch,
-                        overrideExpiresUptime: nil
+                        expectedSeq: expectedSeq,
+                        resumeFenceUptime: resumeFenceUptime,
+                        overrideExpiresUptime: overrideUptime
                     )
                 }
             case "speaker_arm":
@@ -588,9 +598,14 @@ private final class Host {
         _ command: Command,
         targetMeeting: String,
         requestedEpoch: String,
+        expectedSeq: UInt64,
+        resumeFenceUptime: UInt64,
         overrideExpiresUptime: Double?
-    ) {
+    ) async {
         let wantCloudAudio = command.resumeCloudAudio ?? false
+        if wantCloudAudio, !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+            core.fencePreResumeCaptureQueue(epoch: requestedEpoch, notBefore: resumeFenceUptime)
+        }
         var freshLease: SpeechLease?
         var validCloudSpeech: SpeechSessionConfig?
         if wantCloudAudio,
@@ -613,30 +628,49 @@ private final class Host {
                 if candidateLease.isValid {
                     freshLease = candidateLease
                     validCloudSpeech = sp
+                    // Bind candidateLease to Host & AudioCore before awaiting `task-started` so route changes,
+                    // `speech_revoke`, or `speech_lease` renewals during handshake take effect immediately!
+                    lease?.revoke()
+                    lease = candidateLease
+                    _ = core.updateCloudResumeGrant(
+                        epoch: requestedEpoch,
+                        lease: candidateLease,
+                        provider: sp.provider,
+                        notBefore: resumeFenceUptime
+                    )
                 }
             }
         }
-        let res = LiveCaptureRecognition.resumeEpochFromLocalOnly(
+        let res = await LiveCaptureRecognition.resumeEpochFromLocalOnly(
             meetingID: targetMeeting,
             captureEpoch: requestedEpoch,
             resumeCloudAudio: wantCloudAudio && validCloudSpeech != nil && freshLease != nil,
             cloudConfig: validCloudSpeech,
-            lease: freshLease
+            lease: freshLease,
+            authorizationGeneration: command.authorizationGeneration,
+            restoredAt: command.restoredAt ?? Date().timeIntervalSince1970
         )
-        if res.cloudAudioResumed, let freshLease, let validCloudSpeech {
-            lease?.revoke()
-            lease = freshLease
-            _ = core.updateCloudResumeGrant(
-                epoch: requestedEpoch,
-                lease: freshLease,
-                provider: validCloudSpeech.provider
-            )
-        } else {
+        let confirmed = !closing
+            && resumeSequence == expectedSeq
+            && (requestedEpoch.isEmpty || currentEpoch == requestedEpoch)
+            && res.cloudAudioResumed
+            && validCloudSpeech != nil
+            && (freshLease?.isValid == true)
+        if !confirmed {
             freshLease?.revoke()
-            if wantCloudAudio {
-                lease?.revoke()
+            if lease === freshLease {
                 lease = nil
-                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch {
+            }
+            if wantCloudAudio {
+                if resumeSequence == expectedSeq {
+                    lease?.revoke()
+                    lease = nil
+                }
+                if !requestedEpoch.isEmpty, requestedEpoch == currentEpoch, resumeSequence == expectedSeq {
+                    _ = LiveCaptureRecognition.blockCloudImmediately(
+                        meetingID: targetMeeting,
+                        captureEpoch: requestedEpoch
+                    )
                     _ = core.updateCloudResumeGrant(epoch: requestedEpoch, lease: nil, provider: nil)
                 }
             }
@@ -645,7 +679,7 @@ private final class Host {
             "type": "speech.local_only_resumed",
             "meeting_id": targetMeeting,
             "capture_epoch": requestedEpoch,
-            "cloud_audio_resumed": res.cloudAudioResumed,
+            "cloud_audio_resumed": confirmed,
             "buffer_cleared": res.bufferCleared,
         ])
     }

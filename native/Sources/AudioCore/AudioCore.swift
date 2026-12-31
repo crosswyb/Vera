@@ -178,8 +178,27 @@ public final class AudioCore {
         return true
     }
 
+    public func fencePreResumeCaptureQueue(epoch expected: String, notBefore: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        guard expected == epoch, (state == "running" || state == "preparing") else { return }
+        for stream in streams {
+            stream.setCloudNotBefore(notBefore)
+        }
+    }
+
+    public func clearCloudCaptureQueueFenceForLocalASR(epoch expected: String) {
+        guard expected == epoch, (state == "running" || state == "preparing") else { return }
+        for stream in streams {
+            stream.setCloudNotBefore(nil)
+        }
+    }
+
     @discardableResult
-    public func updateCloudResumeGrant(epoch expected: String, lease: SpeechLease?, provider: String?) -> Bool {
+    public func updateCloudResumeGrant(
+        epoch expected: String,
+        lease: SpeechLease?,
+        provider: String?,
+        notBefore: UInt64? = nil
+    ) -> Bool {
         guard expected == epoch, (state == "running" || state == "preparing") else { return false }
         if let lease, lease.isValid, let provider,
            !provider.isEmpty,
@@ -191,10 +210,14 @@ public final class AudioCore {
             }
             captureLease = lease
             activeSpeechProvider = provider
+            if let notBefore {
+                for stream in streams { stream.setCloudNotBefore(notBefore) }
+            }
             return true
         }
         captureLease?.revoke()
         captureLease = nil
+        for stream in streams { stream.setCloudNotBefore(nil) }
         if let provider, !provider.isEmpty {
             activeSpeechProvider = provider
         } else if activeSpeechProvider != "qwen_local" && activeSpeechProvider != "apple_local" {
@@ -647,6 +670,10 @@ private final class CaptureStream {
         recognition?.replaceCloudGrant(speech, lease: lease)
     }
 
+    func setCloudNotBefore(_ fence: UInt64?) {
+        cloudNotBefore = fence
+    }
+
     private func detachRoute() {
         _ = failureGate.claim("device_changed", "")
         failureGate = FailureGate()
@@ -987,6 +1014,13 @@ private final class CaptureStream {
         event.audioStartMS = change.startMS; event.audioEndMS = change.endMS
         event.text = change.text; event.provider = provider
         event.code = change.code
+        if let prov = recognition?.provenanceForSegment(startMS: change.startMS, endMS: change.endMS) {
+            event.authorizationGeneration = prov.authorizationGeneration
+            event.captureStartedAt = prov.captureStartedAt
+            event.captureEndedAt = prov.captureEndedAt
+        } else {
+            event.authorizationGeneration = config.authorizationGeneration
+        }
         onEvent(event)
     }
 

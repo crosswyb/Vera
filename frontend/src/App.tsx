@@ -115,6 +115,7 @@ import type {
   LayoutPreference,
   LocalOnlyStatusResponse,
   LocalOnlySwitchNativeState,
+  ResumeLocalOnlyOptions,
   MaterialItem,
   MeetingPermissions,
   MeetingRecord,
@@ -3199,14 +3200,22 @@ export function App() {
   const snapLocalOnlyRef = useRef<LocalOnlyStatusResponse | null>(null)
   snapLocalOnlyRef.current = activeSnapshot?.meeting.local_only ?? null
   const snapLocalOnlyMeetingId = activeSnapshot?.meeting.id ?? ''
+  const snapCloudTarget = activeSnapshot?.meeting.local_only?.cloud_speech_target
+  const snapCloudTargetSig = snapCloudTarget
+    ? `${snapCloudTarget.provider ?? ''}|${snapCloudTarget.destination ?? ''}|${snapCloudTarget.settings_revision ?? ''}|${snapCloudTarget.capture_epoch ?? ''}|${(snapCloudTarget.sources ?? []).join(',')}`
+    : ''
   const snapLocalOnlySig = activeSnapshot?.meeting.local_only
-    ? `${snapLocalOnlyMeetingId}|${activeSnapshot.meeting.local_only.active ? 1 : 0}|${activeSnapshot.meeting.local_only.state}|${activeSnapshot.meeting.local_only.verified ? 1 : 0}|${activeSnapshot.meeting.local_only.resume_gen ?? 0}|${activeSnapshot.meeting.local_only.restricted_segment_count ?? 0}|${activeSnapshot.meeting.local_only.text_model_sendable_segment_ids?.length ?? 0}|${activeSnapshot.meeting.local_only.cloud_audio_sendable_segment_ids?.length ?? 0}`
+    ? `${snapLocalOnlyMeetingId}|${activeSnapshot.meeting.local_only.active ? 1 : 0}|${activeSnapshot.meeting.local_only.state}|${activeSnapshot.meeting.local_only.verified ? 1 : 0}|${activeSnapshot.meeting.local_only.resume_gen ?? 0}|${activeSnapshot.meeting.local_only.restricted_segment_count ?? 0}|${activeSnapshot.meeting.local_only.text_model_sendable_segment_ids?.length ?? 0}|${activeSnapshot.meeting.local_only.cloud_audio_sendable_segment_ids?.length ?? 0}|${snapCloudTargetSig}`
     : ''
   useEffect(() => {
     const status = snapLocalOnlyRef.current
     if (!snapLocalOnlySig || !snapLocalOnlyMeetingId || !status) return
     setLocalOnlyStatusByMeeting((prev) => {
       const existing = prev[snapLocalOnlyMeetingId]
+      const existingTarget = existing?.cloud_speech_target
+      const existingTargetSig = existingTarget
+        ? `${existingTarget.provider ?? ''}|${existingTarget.destination ?? ''}|${existingTarget.settings_revision ?? ''}|${existingTarget.capture_epoch ?? ''}|${(existingTarget.sources ?? []).join(',')}`
+        : ''
       if (
         existing &&
         existing.active === status.active &&
@@ -3217,7 +3226,8 @@ export function App() {
         (existing.text_model_sendable_segment_ids?.length ?? 0) ===
           (status.text_model_sendable_segment_ids?.length ?? 0) &&
         (existing.cloud_audio_sendable_segment_ids?.length ?? 0) ===
-          (status.cloud_audio_sendable_segment_ids?.length ?? 0)
+          (status.cloud_audio_sendable_segment_ids?.length ?? 0) &&
+        existingTargetSig === snapCloudTargetSig
       ) {
         return prev
       }
@@ -3229,7 +3239,7 @@ export function App() {
     if (status.state === 'local_only' && status.verified === true) {
       setPendingLocalOnlySwitchMeetingId((prev) => (prev === snapLocalOnlyMeetingId ? null : prev))
     }
-  }, [snapLocalOnlyMeetingId, snapLocalOnlySig])
+  }, [snapLocalOnlyMeetingId, snapLocalOnlySig, snapCloudTargetSig])
 
   // Resolve flow target: ALWAYS prioritize active recording meeting (R3-B2) over historical browsing!
   const allKnownMeetings = home?.meetings ?? EMPTY_MEETINGS
@@ -3446,9 +3456,9 @@ export function App() {
   const handleResumeFromLocalOnly = useCallback(
     async (
       target: MeetingRecord,
-      opts: { resumeTextModel: boolean; resumeCloudAudio: boolean },
+      opts: ResumeLocalOnlyOptions,
     ) => {
-      const captureEpoch = resolveCaptureEpochForMeeting(target)
+      const captureEpoch = opts.captureEpoch || resolveCaptureEpochForMeeting(target)
       setLocalOnlyActionBusy(true)
       try {
         const res = await api<LocalOnlyStatusResponse>(
@@ -3459,12 +3469,37 @@ export function App() {
               resume_text_model: opts.resumeTextModel,
               resume_cloud_audio: opts.resumeCloudAudio,
               ...(captureEpoch ? { capture_epoch: captureEpoch } : {}),
+              ...(opts.speechProvider ? { speech_provider: opts.speechProvider } : {}),
+              ...(opts.speechDestination ? { speech_destination: opts.speechDestination } : {}),
+              ...(typeof opts.speechSettingsRevision === 'number'
+                ? { speech_settings_revision: opts.speechSettingsRevision }
+                : {}),
+              ...(Array.isArray(opts.speechSources) && opts.speechSources.length > 0
+                ? { speech_sources: opts.speechSources }
+                : {}),
             },
           },
         )
+        const awaitingNativeCloudConfirm = Boolean(
+          nativeAvailable && opts.resumeCloudAudio && res.cloud_audio_resumed,
+        )
         setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [target.id]: res }))
         setPendingLocalOnlySwitchMeetingId((prev) => (prev === target.id ? null : prev))
-        setLocalOnlyReceipt((prev) => (prev?.meetingId === target.id ? null : prev))
+        if (awaitingNativeCloudConfirm) {
+          // Keep explicit pending confirmation state until native AudioHelper verifies DashScope task-started.
+          setLocalOnlyReceipt((prev) => ({
+            meetingId: target.id,
+            captureEpoch: captureEpoch || res.expected_capture_epoch || prev?.captureEpoch || '',
+            state: 'resuming_cloud',
+            label: '正在确认云转写恢复…',
+            cloudStopped: true,
+            bufferCleared: true,
+            fallbackProvider: prev?.fallbackProvider ?? null,
+            reason: null,
+          }))
+        } else {
+          setLocalOnlyReceipt((prev) => (prev?.meetingId === target.id ? null : prev))
+        }
         // Only unlock native cloud audio fence AFTER backend 200 ACK!
         if (nativeAvailable) {
           postNative({
@@ -3473,15 +3508,33 @@ export function App() {
             resumeCloudAudio: Boolean(opts.resumeCloudAudio && res.cloud_audio_resumed),
           })
         }
-        const summary =
-          res.last_restored_outbound_summary ||
-          (opts.resumeTextModel && opts.resumeCloudAudio
-            ? '已恢复文字模型与云端音频转写，仅本机受限片段保持隔离'
-            : opts.resumeCloudAudio
-              ? '已仅恢复云端音频转写，文字模型保持关闭'
-              : '已仅恢复文字模型辅助，音频保持在本机')
-        notify(summary, '已按确认通道恢复处理')
+        const summary = awaitingNativeCloudConfirm
+          ? opts.resumeTextModel
+            ? '已恢复文字模型辅助；正在等待本机确认云端音频转写恢复…'
+            : '已提交云端音频转写恢复，正在等待本机确认连接就绪…'
+          : res.last_restored_outbound_summary ||
+            (opts.resumeTextModel && opts.resumeCloudAudio
+              ? '已恢复文字模型与云端音频转写，仅本机受限片段保持隔离'
+              : opts.resumeCloudAudio
+                ? '已仅恢复云端音频转写，文字模型保持关闭'
+                : '已仅恢复文字模型辅助，音频保持在本机')
+        notify(summary, awaitingNativeCloudConfirm ? '正在确认云转写恢复' : '已按确认通道恢复处理')
         if (target.id === activeMeetingIdRef.current) void loadSnapshot(target.id, true)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          // Refresh latest cloud_speech_target & capture_epoch so the user can inspect and re-confirm.
+          void api<LocalOnlyStatusResponse>(
+            `/live/v2/meetings/${encodeURIComponent(target.id)}/local-only`,
+            { fresh: true },
+          )
+            .then((fresh) => {
+              if (fresh) {
+                setLocalOnlyStatusByMeeting((prev) => ({ ...prev, [target.id]: fresh }))
+              }
+            })
+            .catch(() => {})
+        }
+        throw err
       } finally {
         setLocalOnlyActionBusy(false)
       }

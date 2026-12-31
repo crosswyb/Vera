@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -971,6 +972,8 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         # Because cloud_audio was resumed, starting a new cloud speech session succeeds!
         self._start_cloud_live_capture(mid, epoch="run-r4-gen1")
         # Speak S2 during gen=1 (cloud_audio ONLY; text_model is OFF!).
+        res1_ts = float(res1["restored_at"])
+        res1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(res1_ts + 1.0))
         self.client.post(
             f"/internal/live/v2/meetings/{mid}/audio-events",
             headers=self.agent_headers,
@@ -980,7 +983,7 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
                 "source": "system",
                 "stream_id": "system-run-r4-gen1",
                 "seq": 1,
-                "occurred_at": self.now,
+                "occurred_at": res1_iso,
                 "type": "transcript.final",
                 "segment_id": "s2-gen1-cloud-only",
                 "revision": 1,
@@ -988,6 +991,9 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
                 "audio_end_ms": 1800,
                 "provider": "dashscope",
                 "text": "第一轮仅恢复云音频期间的发言九十九万",
+                "authorization_generation": res1["authorization_generation"],
+                "capture_started_at": res1_ts + 0.5,
+                "capture_ended_at": res1_ts + 1.8,
             },
         )
         s2_sid = "run-r4-gen1:system-run-r4-gen1:s2-gen1-cloud-only"

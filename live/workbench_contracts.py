@@ -412,6 +412,9 @@ class AudioEvent(Contract):
     frames_received: int | None = Field(default=None, ge=0)
     non_silent_frames: int | None = Field(default=None, ge=0)
     sample_rate: float | None = Field(default=None, ge=0)
+    authorization_generation: int | None = Field(default=None, ge=0)
+    capture_started_at: float | None = Field(default=None, ge=0)
+    capture_ended_at: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def transcript(self):
@@ -702,6 +705,10 @@ class LocalOnlyResumeRequest(Contract):
     resume_cloud_audio: bool = False
     capture_epoch: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
     model_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    speech_provider: str | None = Field(default=None, min_length=1, max_length=64)
+    speech_destination: str | None = Field(default=None, min_length=1, max_length=500)
+    speech_settings_revision: int | None = Field(default=None, ge=0)
+    speech_sources: list[str] | None = Field(default=None, max_length=4)
 
 
 class BusinessMemoryCapabilitiesUpdate(Contract):

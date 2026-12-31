@@ -44,6 +44,9 @@ public struct AudioEvent: Codable, Sendable {
     public var framesReceived: UInt64?
     public var nonSilentFrames: UInt64?
     public var sampleRate: Double?
+    public var authorizationGeneration: Int?
+    public var captureStartedAt: Double?
+    public var captureEndedAt: Double?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", meetingID = "meeting_id"
@@ -52,6 +55,8 @@ public struct AudioEvent: Codable, Sendable {
         case audioStartMS = "audio_start_ms", audioEndMS = "audio_end_ms"
         case occurredAt = "occurred_at", framesReceived = "frames_received"
         case nonSilentFrames = "non_silent_frames", sampleRate = "sample_rate"
+        case authorizationGeneration = "authorization_generation"
+        case captureStartedAt = "capture_started_at", captureEndedAt = "capture_ended_at"
         case seq, type, source, revision, text, state, provider, code, detail, rms
     }
 
@@ -146,12 +151,14 @@ public struct AudioConfig: Equatable, Sendable {
     public let speakerLiveTargets: [SpeakerLiveTrackTarget]
     public let speakerPrebufferEnabled: Bool
     public let speakerSessionID: String?
+    public let authorizationGeneration: Int?
     public init(meetingID: String, sources: [AudioSourceKind] = [.system], locale: String = "zh-CN",
                 transcribe: Bool = true, includedProcessID: Int32? = nil,
                 recordingDirectory: URL? = nil, captureEpoch: String? = nil,
                 speakerLiveTargets: [SpeakerLiveTrackTarget] = [],
                 speakerPrebufferEnabled: Bool = false,
-                speakerSessionID: String? = nil) {
+                speakerSessionID: String? = nil,
+                authorizationGeneration: Int? = nil) {
         self.meetingID = meetingID
         self.sources = sources
         self.locale = locale
@@ -162,6 +169,7 @@ public struct AudioConfig: Equatable, Sendable {
         self.speakerLiveTargets = speakerLiveTargets
         self.speakerPrebufferEnabled = speakerPrebufferEnabled
         self.speakerSessionID = speakerSessionID
+        self.authorizationGeneration = authorizationGeneration
     }
 }
 

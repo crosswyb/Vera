@@ -9281,16 +9281,16 @@ class BusinessMemory:
             ):
                 incomplete_facts.append(f)
                 continue
+            if not self._fact_has_trusted_effective_window(f):
+                # F5 / M55 / M2: untrusted-date fact (confirmed, progress, or proposed) goes strictly to history_only first!
+                history_only.append(f)
+                continue
             mod = f.get("modality")
             if mod == "proposed":
                 proposals.append(f)
                 continue
             if mod == "progress":
                 progress.append(f)
-                continue
-            if not self._fact_has_trusted_effective_window(f):
-                # F5 / M55: untrusted-date fact goes strictly to history_only; never overrides or triggers conflict!
-                history_only.append(f)
                 continue
             f_eff = self._date_prefix(f.get("effective_from") or f.get("occurred_at"), eff_day)
             f_to = self._date_prefix(f.get("effective_to"), None)

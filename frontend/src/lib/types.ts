@@ -1,11 +1,44 @@
 export * from './memoryV31Types'
 import type {
   BusinessMemoryCapabilities,
-  LocalOnlyStatusResponse,
-  LocalOnlySwitchNativeState,
+  LocalOnlyStatusResponse as BaseLocalOnlyStatusResponse,
+  LocalOnlySwitchNativeState as BaseLocalOnlySwitchNativeState,
   MeetingContinuityPayload,
   RecipientIdentityInfo,
 } from './memoryV31Types'
+
+export interface CloudSpeechTargetInfo {
+  provider?: string
+  destination?: string
+  settings_revision?: number
+  capture_epoch?: string
+  sources?: string[]
+}
+
+export interface ResumeLocalOnlyOptions {
+  resumeTextModel: boolean
+  resumeCloudAudio: boolean
+  captureEpoch?: string
+  speechProvider?: string
+  speechDestination?: string
+  speechSettingsRevision?: number
+  speechSources?: string[]
+}
+
+export interface LocalOnlySwitchNativeState
+  extends Omit<BaseLocalOnlySwitchNativeState, 'state'> {
+  state:
+    | 'stopping_external'
+    | 'local_only'
+    | 'pending_verification'
+    | 'resuming_cloud'
+    | 'normal'
+    | string
+}
+
+export interface LocalOnlyStatusResponse extends BaseLocalOnlyStatusResponse {
+  cloud_speech_target?: CloudSpeechTargetInfo | null
+}
 
 export type RouteKind = 'meetings' | 'materials' | 'meeting' | 'vera' | 'guide' | 'settings'
 export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'speaker' | 'obsidian' | 'feishu' | 'general' | 'output'

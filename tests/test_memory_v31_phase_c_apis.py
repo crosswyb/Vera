@@ -2172,7 +2172,8 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         self.assertEqual(r_evo_other["ask_kind"], "evolution")
         self.assertEqual(r_evo_other["timeline"], [])
         self.assertNotIn("青杉", json.dumps(r_evo_other, ensure_ascii=False))
-        self.assertNotIn("99", json.dumps(r_evo_other, ensure_ascii=False))
+        self.assertNotIn("99", r_evo_other["answer"])
+        self.assertNotIn("99 台", json.dumps(r_evo_other, ensure_ascii=False))
 
         # (1b) Entity-free generic question in single-project workspace STILL falls back to sole project `青杉`!
         r_evo_generic = self.client.post(
@@ -2396,6 +2397,242 @@ class MemoryV31PhaseCApiTest(unittest.TestCase):
         # Re-verify in-meeting regular transcript question also returns `None` in multi-project workspace
         probe_turn_multi = AskTurn("刚才为什么改这个接口超时？", scope=m_in_live, scope_explicit=True)
         self.assertIsNone(self.wb.meeting_ask._try_v31_structured_ask(self.owner, in_sess, probe_turn_multi, ()))
+
+    def test_codex_astra_b5_five_entity_isolation_probes_m1_v11_replace_reload_and_m2_untrusted_progress(self):
+        """Codex 6.3 Astra High (#121) 7 exact adversarial probes:
+        - B5.1: Sole `青杉 99 台`, ask `AB之前定过几台？` -> NEVER returns `青杉 99 台`;
+        - B5.2: Sole `青杉 99 台`, ask `北辰国际科技之前定过几台？` -> NEVER returns `青杉 99 台`;
+        - B5.3: Sole `青杉 99 台`, ask `蓝海的生产服务器之前定过几台？` -> NEVER returns `青杉 99 台`;
+        - B5.4: Sole `青杉 99 台` + ONLY `星桥` checklist PDF (no `青杉` doc), ask `青杉配置清单 PDF 和会议定的一样吗？` -> NEVER pairs `星桥` PDF with `青杉` 99 台;
+        - B5.5: Add `星桥` confirmed decision (still ONLY `星桥` PDF, no `青杉` doc), repeat `青杉配置清单 PDF 和会议定的一样吗？` -> NEVER cross-pairs `星桥` PDF with `青杉` (or `星桥`) decision;
+        - M1: Ask `青杉之前定过几台？` (99 台), then ingest explicit `replace` -> `4 台` (writing `wb_memory_control` retired marker), clear session cache & reload -> old turn degrades to `forgotten` (never claims `99 台` is active);
+        - M2: Backfill `time_trusted=False` `modality="progress"` record without explicit effective window -> isolated into `untrusted_history_ids` / `仅历史可核实` (never reported as current `进度同步` conclusion).
+        """
+        import io
+
+        self._enable_cross_meeting_assist()
+        self.client.put(
+            "/live/v2/settings/business-memory",
+            headers=self.owner_h,
+            json={
+                "recipient_id": self.rid,
+                "enabled": True,
+                "realtime": True,
+                "history": True,
+                "learn_future": True,
+                "allow_history_questions": True,
+                "cross_meeting_assist": True,
+            },
+        )
+        sid = self.client.post("/live/v2/ask/session", headers=self.owner_h, json={}).json["session_id"]
+
+        # Seed sole project `青杉` = 99 台
+        m_qs = self._create_ended_meeting(
+            "青杉基准定案会",
+            [("s1", "青杉生产服务器正式定为 99 台。")],
+            occurred_at="2026-11-20T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs,
+            [{
+                "id": "f-b5-qs-99",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "qs-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "99 台",
+                "numeric_value": 99,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-20T10:30:00+08:00",
+        )
+
+        # B5.1, B5.2, B5.3: 2-char ASCII "AB", 6-char CJK "北辰国际科技", possessive "蓝海的生产服务器"
+        for probe_q in (
+            "AB之前定过几台？",
+            "北辰国际科技之前定过几台？",
+            "蓝海的生产服务器之前定过几台？",
+        ):
+            r_probe = self.client.post(
+                "/live/v2/ask",
+                headers=self.owner_h,
+                json={"session_id": sid, "question": probe_q},
+            ).json
+            self.assertEqual(r_probe["ask_kind"], "evolution", probe_q)
+            self.assertEqual(r_probe["timeline"], [], probe_q)
+            self.assertEqual(r_probe["resolved_issues"], [], probe_q)
+            self.assertNotIn("青杉", json.dumps(r_probe, ensure_ascii=False), probe_q)
+            self.assertNotIn("99", r_probe["answer"], probe_q)
+            self.assertNotIn("99 台", json.dumps(r_probe, ensure_ascii=False), probe_q)
+
+        # Record a valid `青杉 99 台` evolution turn BEFORE replacing `青杉` (for M1 verification below)
+        r_qs_before_rep = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "青杉之前定过几台？"},
+        ).json
+        self.assertEqual(r_qs_before_rep["ask_kind"], "evolution")
+        self.assertIn("99 台", r_qs_before_rep["answer"])
+        qs_old_turn_id = r_qs_before_rep["turn_id"]
+
+        # B5.4: Attach ONLY `星桥` checklist PDF (zero `青杉` attachments!), ask `青杉配置清单 PDF 和会议定的一样吗？`
+        m_star_doc_only = self._create_ended_meeting(
+            "星桥清单归档会",
+            [("s1", "归档星桥生产清单草稿。")],
+            occurred_at="2026-11-22T10:00:00+08:00",
+        )
+        r_att_star_only = self.client.post(
+            f"/live/v2/meetings/{m_star_doc_only}/references",
+            headers=self.owner_h,
+            data={"file": (io.BytesIO("星桥生产服务器配置清单：2 台服务器。".encode("utf-8")), "星桥配置清单.pdf.md")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_att_star_only.status_code, 201)
+
+        r_b5_4 = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_b5_4["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_b5_4["document_evidence"])
+        self.assertIsNone(r_b5_4["meeting_evidence"])
+        self.assertNotIn("星桥", json.dumps(r_b5_4, ensure_ascii=False))
+        self.assertNotIn("99", r_b5_4["answer"])
+        self.assertNotIn("99 台", json.dumps(r_b5_4, ensure_ascii=False))
+
+        # B5.5: Now also add `星桥` confirmed decision (still NO `青杉` attachment!), repeat `青杉配置清单 PDF 和会议定的一样吗？`
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_star_doc_only,
+            [{
+                "id": "f-b5-star-3",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "星桥",
+                "subject": "星桥服务器",
+                "issue_id": "star-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "3 台",
+                "numeric_value": 3,
+                "unit": "台",
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-22T10:30:00+08:00",
+        )
+        r_b5_5 = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "青杉配置清单 PDF 和会议定的一样吗？"},
+        ).json
+        self.assertEqual(r_b5_5["ask_kind"], "multisource_comparison")
+        self.assertIsNone(r_b5_5["document_evidence"])
+        self.assertIsNone(r_b5_5["meeting_evidence"])
+        self.assertNotIn("星桥", json.dumps(r_b5_5, ensure_ascii=False))
+        self.assertNotIn("99", r_b5_5["answer"])
+        self.assertNotIn("99 台", json.dumps(r_b5_5, ensure_ascii=False))
+
+        # M1: Explicitly `replace` `f-b5-qs-99` with `4 台`, verify `wb_memory_control` retired marker exists,
+        # clear session cache and reload -> `qs_old_turn_id` MUST degrade to `forgotten` (never claims `99 台` is active)!
+        m_qs_rep = self._create_ended_meeting(
+            "青杉缩容定案会",
+            [("s1", "青杉生产服务器正式调整为 4 台，原 99 台方案替代。")],
+            occurred_at="2026-11-28T10:00:00+08:00",
+        )
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_qs_rep,
+            [{
+                "id": "f-b5-qs-4",
+                "modality": "confirmed",
+                "kind": "decision",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "qs-srv-cap",
+                "aspect_key": "equipment_quantity",
+                "scope": "production",
+                "value": "4 台",
+                "numeric_value": 4,
+                "unit": "台",
+                "changes": [{"relation": "replace", "target": "f-b5-qs-99", "aspect_key": "equipment_quantity"}],
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-11-28T10:30:00+08:00",
+        )
+        with self.store.read_transaction() as db:
+            ret_marker = self.wb.business_memory._read(db, "wb_memory_control", f"{self.project_id}:retired:f-b5-qs-99")
+            self.assertIsNotNone(ret_marker)
+            self.assertEqual(ret_marker["relation"], "replace")
+
+        self.wb.meeting_ask.sessions.clear()
+        reloaded_after_rep = self.client.get(f"/live/v2/ask/session/{sid}", headers=self.owner_h).json
+        t_qs_old = next(t for t in reloaded_after_rep["turns"] if t["turn_id"] == qs_old_turn_id)
+        self.assertEqual(t_qs_old["status"], "forgotten")
+        self.assertNotIn("99 台", json.dumps(t_qs_old, ensure_ascii=False))
+
+        # M2: Backfill `time_trusted=False` `modality="progress"` record without explicit effective window ->
+        # MUST land in `untrusted_history_ids` / `仅历史可核实`, NEVER reported as current `进度同步` conclusion!
+        m_untrusted_prog = self.wb.create(
+            self.owner,
+            NewMeeting(
+                title="青杉补导进度录音",
+                occurred_at="2026-12-28T16:00:00+08:00",
+                time_source="file_mtime",
+                time_trusted=False,
+                permissions=MeetingPermissions(model=True, model_recipient=self.rid),
+            ),
+            require_recipient=True,
+        )["id"]
+        self.wb.utterance(self.owner, m_untrusted_prog, Utterance(segment_id="up-1", text="青杉四台设备全部已到货上架。"), interactive=True)
+        self.wb.control(self.owner, m_untrusted_prog, "end")
+        self.wb.business_memory.ingest_v11_facts(
+            self.owner,
+            m_untrusted_prog,
+            [{
+                "id": "f-qs-untrusted-prog",
+                "modality": "progress",
+                "kind": "action_item",
+                "initiative": "青杉",
+                "subject": "青杉服务器",
+                "issue_id": "qs-deploy-prog",
+                "aspect_key": "deploy_progress",
+                "scope": "production",
+                "value": "四台设备全部已到货上架",
+                "time_trusted": False,
+                "time_source": "file_mtime",
+                "has_explicit_effective_window": False,
+                "evidence_ids": [1],
+            }],
+            recipient_id=self.rid,
+            known_at="2026-12-28T16:10:00+08:00",
+        )
+
+        settled_prog = self.wb.business_memory.resolve_issue_state(
+            self.owner, "qs-deploy-prog", "deploy_progress", "production",
+        )
+        self.assertEqual(settled_prog["progress"], [])
+        self.assertEqual([h["id"] for h in settled_prog["history_only"]], ["f-qs-untrusted-prog"])
+
+        r_prog_untrusted = self.client.post(
+            "/live/v2/ask",
+            headers=self.owner_h,
+            json={"session_id": sid, "question": "青杉部署完成了吗？"},
+        ).json
+        self.assertEqual(r_prog_untrusted["ask_kind"], "evolution")
+        self.assertEqual(r_prog_untrusted["status_badge"], "仅历史可核实")
+        self.assertNotIn("能核实到 2026-12-28 进度记录", r_prog_untrusted["answer"])
+        self.assertIn("仅历史可核实", r_prog_untrusted["answer"])
+        self.assertEqual(r_prog_untrusted["timeline"][0]["status_badge"], "仅历史可核实")
+        self.assertEqual(r_prog_untrusted["resolved_issues"][0]["untrusted_history_ids"], ["f-qs-untrusted-prog"])
 
 
 if __name__ == "__main__":

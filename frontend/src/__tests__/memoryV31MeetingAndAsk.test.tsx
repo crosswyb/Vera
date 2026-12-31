@@ -113,6 +113,31 @@ describe('V3.1 Production Frontend: DataFlowCapsule, TopBar & Sidebar', () => {
       },
       'stopping_external',
     ],
+    [
+      'stays resuming_cloud while native awaits DashScope task-started even after backend 200 normal',
+      {
+        targetMeetingId: 'm-star-7',
+        nativeSwitch: {
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'resuming_cloud',
+          label: '正在确认云转写恢复…',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        } as LocalOnlySwitchNativeState,
+        backendStatus: {
+          active: false,
+          state: 'normal',
+          verified: true,
+          cloud_audio_resumed: true,
+          channels_enabled: { text_model: true, cloud_audio: true },
+        } as LocalOnlyStatusResponse,
+        pendingSwitchMeetingId: null,
+      },
+      'resuming_cloud',
+    ],
   ] as const)('resolveEffectiveLocalOnlyState: %s', (_label, input, expected) => {
     expect(resolveEffectiveLocalOnlyState(input)).toBe(expected)
   })
@@ -212,6 +237,13 @@ describe('V3.1 Production Frontend: DataFlowCapsule, TopBar & Sidebar', () => {
           state: 'local_only',
           verified: true,
           restricted_segment_count: 2,
+          cloud_speech_target: {
+            provider: 'dashscope',
+            destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+            settings_revision: 3,
+            capture_epoch: 'ep-1',
+            sources: ['system', 'microphone'],
+          },
         }}
         pendingSwitchMeetingId={null}
         onSwitchToLocalOnly={onSwitch}
@@ -227,16 +259,26 @@ describe('V3.1 Production Frontend: DataFlowCapsule, TopBar & Sidebar', () => {
     const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
     expect(checkboxes[0].checked).toBe(true) // text model checked by default
     expect(checkboxes[1].checked).toBe(false) // cloud audio unchecked by default!
+    expect(screen.queryByTestId('restore-cloud-speech-disclosure')).toBeNull()
 
-    // Restore cloud audio ONLY
+    // Restore cloud audio ONLY -> discloses localized sources, provider, destination & forwards binding fields
     fireEvent.click(checkboxes[0])
     fireEvent.click(checkboxes[1])
+    const disclosure = screen.getByTestId('restore-cloud-speech-disclosure')
+    expect(disclosure.textContent).toContain('系统音频、麦克风')
+    expect(disclosure.textContent).toContain('阿里云百炼（DashScope）')
+    expect(disclosure.textContent).toContain('wss://dashscope.aliyuncs.com/api-ws/v1/inference')
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
     })
     expect(onResume).toHaveBeenCalledWith(liveStar, {
       resumeTextModel: false,
       resumeCloudAudio: true,
+      captureEpoch: 'ep-1',
+      speechProvider: 'dashscope',
+      speechDestination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+      speechSettingsRevision: 3,
+      speechSources: ['system', 'microphone'],
     })
     expect(screen.queryByTestId('local-only-restore-modal')).toBeNull()
   })
@@ -1400,6 +1442,383 @@ describe('Stage 3 Interrogate Fixes: M1 (trigger_segment_id), B2c (display_share
       })
       expect(api).toHaveBeenCalledTimes(2)
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('B3/B4 contract: disables cloud audio when cloud_speech_target is missing, surfaces 409 re-confirm guidance, and never shows cloud running during resuming_cloud', async () => {
+    const liveStar = makeMeeting({
+      id: 'm-star-7',
+      title: '星桥生产部署同步',
+      state: 'active',
+      speech_authorization: {
+        authorized: true,
+        revoked: false,
+        provider: 'dashscope',
+      },
+    })
+    const onSwitch = vi.fn()
+    const onReverify = vi.fn()
+    const onResume = vi.fn().mockRejectedValueOnce(new ApiError('语音配置或采集轮次已变更', 409))
+
+    // 1. Missing cloud_speech_target -> cloud audio checkbox disabled with reason
+    const view = render(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="light"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-1',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={{
+          active: true,
+          state: 'local_only',
+          verified: true,
+          cloud_speech_target: null,
+        }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+    const disabledCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(disabledCheckboxes[1].disabled).toBe(true)
+    expect(disabledCheckboxes[1].checked).toBe(false)
+    expect(screen.getByText(/当前未配置可用的云端语音转写服务/)).toBeVisible()
+
+    // 2. Populated cloud_speech_target + 409 response -> stays open and asks user to re-confirm
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="light"
+        modelRecipientName="DeepSeek"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-2',
+          state: 'local_only',
+          label: '仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={{
+          active: true,
+          state: 'local_only',
+          verified: true,
+          cloud_speech_target: {
+            provider: 'dashscope',
+            destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+            settings_revision: 4,
+            capture_epoch: 'ep-2',
+            sources: ['system', 'microphone'],
+          },
+        }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    const readyCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(readyCheckboxes[1].disabled).toBe(false)
+    fireEvent.click(readyCheckboxes[1])
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
+    })
+    const restoreModal = screen.getByTestId('local-only-restore-modal')
+    expect(restoreModal).toBeVisible()
+    expect(restoreModal.querySelector('[role="alert"]')?.textContent).toContain('语音配置或采集轮次已变化')
+
+    // Close modal cleanly before verifying resuming_cloud capsule & detail popover
+    fireEvent.click(screen.getByRole('button', { name: '保持仅本机' }))
+
+    // 3. nativeSwitch.state === 'resuming_cloud' -> never claims cloud audio active or running even if backend returned normal
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="dark"
+        modelRecipientName="DeepSeek"
+        liveSpeechProvider="dashscope"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-2',
+          state: 'resuming_cloud',
+          label: '正在确认云转写恢复…',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={{
+          active: false,
+          state: 'normal',
+          verified: true,
+          cloud_audio_resumed: true,
+          channels_enabled: { text_model: true, cloud_audio: true },
+        }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    const capsule = document.getElementById('data-flow-capsule') as HTMLElement
+    expect(capsule.getAttribute('data-local-only-state')).toBe('resuming_cloud')
+    expect(capsule.textContent).toContain('正在确认云转写恢复…')
+    expect(capsule.textContent).not.toContain('音频用云端转写')
+
+    fireEvent.click(document.getElementById('flow-info-btn') as HTMLButtonElement)
+    const popover = screen.getByTestId('data-flow-popover')
+    expect(popover.textContent).toContain('正在确认云转写恢复…')
+    expect(popover.textContent).not.toContain('云端运行中')
+    expect(popover.textContent).not.toContain('音频用云端转写')
+
+    // 4. Native confirms normal with cloudStopped: false -> now honestly reflects active cloud audio
+    view.rerender(
+      <DataFlowCapsule
+        targetMeeting={liveStar}
+        isControllingBackgroundRecording={false}
+        effectiveTheme="dark"
+        modelRecipientName="DeepSeek"
+        liveSpeechProvider="dashscope"
+        nativeSwitch={{
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-2',
+          state: 'normal',
+          label: '正常',
+          cloudStopped: false,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        }}
+        backendStatus={{
+          active: false,
+          state: 'normal',
+          verified: true,
+          cloud_audio_resumed: true,
+          channels_enabled: { text_model: true, cloud_audio: true },
+        }}
+        pendingSwitchMeetingId={null}
+        onSwitchToLocalOnly={onSwitch}
+        onReverifyLocalOnly={onReverify}
+        onResumeFromLocalOnly={onResume}
+      />,
+    )
+
+    expect(capsule.getAttribute('data-local-only-state')).toBe('normal')
+    expect(capsule.textContent).toContain('音频用云端转写')
+    expect(screen.getByTestId('data-flow-popover').textContent).toContain('云端运行中')
+  })
+
+  it('B3/B4 App integration: forwards cloud_speech_target binding fields to POST /local-only/resume and keeps resuming_cloud until native receipt confirms', async () => {
+    vi.useFakeTimers()
+    const origFetch = globalThis.fetch
+    const origHash = window.location.hash
+    const origToken = window.sessionStorage.getItem('wb_access')
+    const origDesktopAccess = window.__ZSJH_WORKBENCH_ACCESS__
+    const origWebkit = window.webkit
+    const origNative = window.__ZSJH_NATIVE__
+
+    try {
+      clearApiEtagCache()
+      window.sessionStorage.setItem('wb_access', 'test-token')
+      window.__ZSJH_WORKBENCH_ACCESS__ = 'test-token'
+      window.location.hash = '#/meetings/m-star-7'
+
+      const nativeMessages: Array<Record<string, unknown>> = []
+      window.webkit = {
+        messageHandlers: {
+          workbench: {
+            postMessage: (msg: Record<string, unknown>) => {
+              nativeMessages.push(msg)
+            },
+          },
+        },
+      }
+      window.__ZSJH_NATIVE__ = {
+        captureState: 'listening',
+        meetingId: 'm-star-7',
+        localOnlySwitch: {
+          meetingId: 'm-star-7',
+          captureEpoch: 'ep-live-2',
+          state: 'local_only',
+          label: '已切到仅本机',
+          cloudStopped: true,
+          bufferCleared: true,
+          fallbackProvider: 'qwen_local',
+          reason: null,
+        },
+      }
+
+      const resumePosts: Array<Record<string, unknown>> = []
+      let resumedOnBackend = false
+      const jsonResponse = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })
+
+      const localOnlyStatusBefore = {
+        active: true,
+        state: 'local_only',
+        verified: true,
+        expected_capture_epoch: 'ep-live-2',
+        restricted_segment_count: 1,
+        cloud_speech_target: {
+          provider: 'dashscope',
+          destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+          settings_revision: 5,
+          capture_epoch: 'ep-live-2',
+          sources: ['system', 'microphone'],
+        },
+      }
+      const localOnlyStatusAfter = {
+        active: false,
+        state: 'normal',
+        verified: true,
+        expected_capture_epoch: 'ep-live-2',
+        text_model_resumed: true,
+        cloud_audio_resumed: true,
+        channels_enabled: { text_model: true, cloud_audio: true },
+        cloud_speech_target: localOnlyStatusBefore.cloud_speech_target,
+      }
+
+      globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (url === '/live/v2/home') {
+          return Promise.resolve(
+            jsonResponse({
+              member: { id: 'owner-1', name: '主持人', role: 'owner' },
+              meetings: [makeMeeting({ id: 'm-star-7', title: '星桥生产部署同步', state: 'active' })],
+              materials: [],
+              capabilities: { model_enabled: true, business_memory: true },
+            }),
+          )
+        }
+        if (url === '/live/v2/settings') {
+          return Promise.resolve(jsonResponse({ revision: 5, model: { enabled: true, name: 'DeepSeek' } }))
+        }
+        if (url === '/live/v2/meetings/m-star-7/local-only/resume' && method === 'POST') {
+          resumedOnBackend = true
+          resumePosts.push(init?.body ? JSON.parse(String(init.body)) : {})
+          return Promise.resolve(jsonResponse(localOnlyStatusAfter))
+        }
+        if (url.startsWith('/live/v2/meetings/m-star-7/local-only')) {
+          return Promise.resolve(jsonResponse(resumedOnBackend ? localOnlyStatusAfter : localOnlyStatusBefore))
+        }
+        if (url.startsWith('/live/v2/meetings/m-star-7/snapshot')) {
+          return Promise.resolve(
+            jsonResponse({
+              meeting: makeMeeting({
+                id: 'm-star-7',
+                title: '星桥生产部署同步',
+                state: 'active',
+                local_only: resumedOnBackend ? localOnlyStatusAfter : localOnlyStatusBefore,
+              }),
+              segments: [],
+              questions: [],
+              documents: [],
+              capabilities: { model_enabled: true, business_memory: true },
+            }),
+          )
+        }
+        return Promise.resolve(jsonResponse({}))
+      }) as unknown as typeof fetch
+
+      render(<App />)
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: '恢复对外处理' }))
+      const modalCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+      expect(modalCheckboxes[1].disabled).toBe(false)
+      fireEvent.click(modalCheckboxes[1])
+      expect(screen.getByTestId('restore-cloud-speech-disclosure').textContent).toContain('系统音频、麦克风')
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '确认按所选通道恢复' }))
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // B3: exact binding fields forwarded to POST /local-only/resume
+      expect(resumePosts).toHaveLength(1)
+      expect(resumePosts[0]).toEqual({
+        resume_text_model: true,
+        resume_cloud_audio: true,
+        capture_epoch: 'ep-live-2',
+        speech_provider: 'dashscope',
+        speech_destination: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+        speech_settings_revision: 5,
+        speech_sources: ['system', 'microphone'],
+      })
+
+      // B4: postNative fired AND capsule stays in resuming_cloud until native receipt confirms!
+      expect(nativeMessages).toContainEqual({
+        action: 'resumeFromLocalOnly',
+        meetingId: 'm-star-7',
+        resumeCloudAudio: true,
+      })
+      const capsule = document.getElementById('data-flow-capsule') as HTMLElement
+      expect(capsule.getAttribute('data-local-only-state')).toBe('resuming_cloud')
+      expect(capsule.textContent).toContain('正在确认云转写恢复…')
+      expect(capsule.textContent).not.toContain('音频用云端转写')
+
+      // Native confirms task-started via zsjh-local-only-receipt -> transitions to normal & active cloud audio
+      await act(async () => {
+        window.dispatchEvent(
+          new CustomEvent('zsjh-local-only-receipt', {
+            detail: {
+              meetingId: 'm-star-7',
+              captureEpoch: 'ep-live-2',
+              state: 'normal',
+              label: '已恢复云转写',
+              cloudStopped: false,
+              bufferCleared: true,
+              fallbackProvider: 'qwen_local',
+              reason: null,
+            },
+          }),
+        )
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(capsule.getAttribute('data-local-only-state')).toBe('normal')
+      expect(capsule.textContent).toContain('音频用云端转写')
+    } finally {
+      globalThis.fetch = origFetch
+      window.location.hash = origHash
+      window.webkit = origWebkit
+      window.__ZSJH_NATIVE__ = origNative
+      window.__ZSJH_WORKBENCH_ACCESS__ = origDesktopAccess
+      if (origToken === null) window.sessionStorage.removeItem('wb_access')
+      else window.sessionStorage.setItem('wb_access', origToken)
+      clearApiEtagCache()
       vi.useRealTimers()
     }
   })

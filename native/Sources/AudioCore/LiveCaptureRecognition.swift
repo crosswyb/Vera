@@ -341,19 +341,28 @@ public final class LiveCaptureRecognition {
     /// lifts the native cloud-audio fence and restarts live `DashScopeRecognition` from `minimumReplayFrameFloor`
     /// onward (even from `local_asr_unavailable` paused state). Fails closed (`cloudAudioResumed: false`)
     /// whenever `cloudConfig` or `lease` is missing/invalid.
+    /// M33 + F4 zero-replay native resume helper: purges all pre-resume / restricted audio tail buffers FIRST,
+    /// and when `resumeCloudAudio == true` with a valid cloud `SpeechSessionConfig` & `SpeechLease`,
+    /// awaits DashScope `task-started` across ALL target tracks before reporting `cloudAudioResumed: true`
+    /// (`awaitingDevice` NEVER counts as resumed!). Any track failure, disconnect, timeout, or route change
+    /// cancels retries, revokes `lease`, and rolls back ALL tracks into `localOnlyEnforced` protection.
     @discardableResult
     public static func resumeEpochFromLocalOnly(
         meetingID: String,
         captureEpoch: String,
         resumeCloudAudio: Bool,
         cloudConfig: SpeechSessionConfig? = nil,
-        lease: SpeechLease? = nil
-    ) -> (matchedCount: Int, bufferCleared: Bool, cloudAudioResumed: Bool) {
+        lease: SpeechLease? = nil,
+        authorizationGeneration: Int? = nil,
+        restoredAt: Double = Date().timeIntervalSince1970,
+        handshakeTimeout: Duration = .seconds(5)
+    ) async -> (matchedCount: Int, bufferCleared: Bool, cloudAudioResumed: Bool) {
         let matches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
         guard resumeCloudAudio else {
             var allCleared = true
             for rec in matches {
                 let cleared = rec.purgePreResumeBuffers(liftLocalOnlyFence: false)
+                rec.updateAuthorizationGeneration(authorizationGeneration, boundaryWallTime: restoredAt, localOnlyActive: false)
                 allCleared = allCleared && cleared
             }
             return (matches.count, allCleared, false)
@@ -365,7 +374,8 @@ public final class LiveCaptureRecognition {
               cloudConfig.provider != "apple_local",
               cloudConfig.provider != "local_asr_unavailable",
               let lease,
-              lease.isValid else {
+              lease.isValid,
+              !matches.contains(where: { $0.stopping || $0.awaitingDevice }) else {
             lease?.revoke()
             if !captureEpoch.isEmpty {
                 markEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
@@ -381,15 +391,39 @@ public final class LiveCaptureRecognition {
         unmarkEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
         var allCleared = true
         var allResumed = true
-        for rec in matches {
-            let outcome = rec.resumeCloudAfterLocalOnly(cloudConfig, lease: lease)
-            allCleared = allCleared && outcome.bufferCleared
-            if !outcome.cloudResumed {
-                allResumed = false
-                break
+        await withTaskGroup(of: (Bool, Bool).self) { group in
+            for rec in matches {
+                group.addTask { @MainActor in
+                    await rec.resumeCloudAfterLocalOnly(
+                        cloudConfig,
+                        lease: lease,
+                        authorizationGeneration: authorizationGeneration,
+                        restoredAt: restoredAt,
+                        handshakeTimeout: handshakeTimeout
+                    )
+                }
+            }
+            for await (cleared, resumed) in group {
+                allCleared = allCleared && cleared
+                if !resumed {
+                    allResumed = false
+                    // Immediately revoke lease so any sibling track still awaiting `task-started` aborts in 0ms.
+                    lease.revoke()
+                }
             }
         }
-        if !allResumed {
+        let postMatches = matchingRecognizers(meetingID: meetingID, captureEpoch: captureEpoch)
+        let verifiedAllStarted = allResumed
+            && lease.isValid
+            && postMatches.count == matches.count
+            && postMatches.allSatisfy {
+                !$0.localOnlyEnforced
+                    && !$0.stopping
+                    && !$0.awaitingDevice
+                    && $0.pausedCode == nil
+                    && $0.isCloudTaskStartedForTesting
+            }
+        if !verifiedAllStarted {
             markEpochLocalOnly(meetingID: meetingID, captureEpoch: captureEpoch)
             lease.revoke()
             for rec in matches {
@@ -511,6 +545,13 @@ public final class LiveCaptureRecognition {
     private var vadVoicedSamples = 0
     private var vadSilenceSamples = 0
     private var vadSegmentCounter = 0
+    private var resumingCloudHandshake = false
+    private var currentAuthGeneration: Int?
+    private var priorAuthGeneration: Int = 0
+    private var currentGenerationAnchorMS: Int = 0
+    private var currentGenerationAnchorWallTime: Double
+    private var priorGenerationAnchorWallTime: Double
+    private var transcriptRestrictedToLocalOnly = false
 
     init(config: AudioConfig, speech: SpeechSessionConfig?, lease: SpeechLease?,
          makeSocket: ((URLRequest) -> any DashScopeSocket)?,
@@ -528,6 +569,10 @@ public final class LiveCaptureRecognition {
         self.onModelStatus = onModelStatus
         self.onEvent = onEvent
         self.onChange = onChange
+        let initWall = Date().timeIntervalSince1970
+        self.currentAuthGeneration = config.authorizationGeneration
+        self.currentGenerationAnchorWallTime = initWall
+        self.priorGenerationAnchorWallTime = initWall
         self.isQwenRequested = speech?.provider == "qwen_local"
         if let sp = speech {
             if sp.provider == "qwen_local" {
@@ -543,6 +588,8 @@ public final class LiveCaptureRecognition {
         if let ep = config.captureEpoch,
            Self.enforcedEpochSet.contains(Self.epochKey(meetingID: config.meetingID, captureEpoch: ep)) {
             localOnlyEnforced = true
+            transcriptRestrictedToLocalOnly = true
+            currentAuthGeneration = 0
             if let sp = self.speech, sp.provider != "qwen_local" && sp.provider != "apple_local" {
                 self.speech = SpeechSessionConfig(provider: "apple_local", fallbackToApple: sp.fallbackToApple,
                                                   revision: sp.revision, hotwords: sp.hotwords)
@@ -554,9 +601,38 @@ public final class LiveCaptureRecognition {
 
     var currentProviderForTesting: String { provider }
     var isCloudActiveForTesting: Bool { cloud != nil || cloudPCM != nil }
+    var isCloudTaskStartedForTesting: Bool { cloud?.hasTaskStarted == true }
     var pausedCodeForTesting: String? { pausedCode }
     var hasPendingConnectForTesting: Bool { connecting != nil }
     var hasActiveLeaseForTesting: Bool { lease != nil }
+    var isAwaitingDeviceForTesting: Bool { awaitingDevice }
+
+    func updateAuthorizationGeneration(_ generation: Int?, boundaryWallTime: Double = Date().timeIntervalSince1970, localOnlyActive: Bool) {
+        if let cur = currentAuthGeneration, !transcriptRestrictedToLocalOnly {
+            priorAuthGeneration = cur
+        } else {
+            priorAuthGeneration = 0
+        }
+        priorGenerationAnchorWallTime = currentGenerationAnchorWallTime
+        currentGenerationAnchorMS = milliseconds(capturedFrames)
+        currentGenerationAnchorWallTime = max(boundaryWallTime, Date().timeIntervalSince1970)
+        transcriptRestrictedToLocalOnly = localOnlyActive
+        currentAuthGeneration = localOnlyActive ? 0 : generation
+    }
+
+    func provenanceForSegment(startMS: Int, endMS: Int) -> (authorizationGeneration: Int?, captureStartedAt: Double, captureEndedAt: Double) {
+        let safeStartMS = max(0, startMS)
+        let safeEndMS = max(safeStartMS, endMS)
+        if transcriptRestrictedToLocalOnly || safeStartMS < currentGenerationAnchorMS {
+            let maxPreBoundary = max(0, currentGenerationAnchorWallTime - 0.001)
+            let started = min(priorGenerationAnchorWallTime + Double(safeStartMS) / 1000.0, maxPreBoundary)
+            let ended = max(started, min(priorGenerationAnchorWallTime + Double(safeEndMS) / 1000.0, max(started, currentGenerationAnchorWallTime - 0.0005)))
+            return (0, started, ended)
+        }
+        let started = currentGenerationAnchorWallTime + Double(safeStartMS - currentGenerationAnchorMS) / 1000.0
+        let ended = max(started, currentGenerationAnchorWallTime + Double(safeEndMS - currentGenerationAnchorMS) / 1000.0)
+        return (currentAuthGeneration, started, ended)
+    }
 
     func start() {
         if localOnlyEnforced {
@@ -687,6 +763,13 @@ public final class LiveCaptureRecognition {
 
     private func cloudFailed(_ error: CloudSpeechError, retryAfter: Double?) {
         guard !localOnlyEnforced else {
+            invalidate()
+            return
+        }
+        if resumingCloudHandshake {
+            // Never schedule background reconnect sockets or Apple fallback during a cloud-resume handshake;
+            // fail closed immediately so `waitForTaskStarted()` resolves `false` with 0 retry sockets!
+            report(error)
             invalidate()
             return
         }
@@ -889,9 +972,13 @@ public final class LiveCaptureRecognition {
     @discardableResult
     public func resumeCloudAfterLocalOnly(
         _ fresh: SpeechSessionConfig,
-        lease newLease: SpeechLease
-    ) -> (bufferCleared: Bool, cloudResumed: Bool) {
+        lease newLease: SpeechLease,
+        authorizationGeneration: Int? = nil,
+        restoredAt: Double = Date().timeIntervalSince1970,
+        handshakeTimeout: Duration = .seconds(5)
+    ) async -> (bufferCleared: Bool, cloudResumed: Bool) {
         guard !stopping,
+              !awaitingDevice,
               newLease.isValid,
               !fresh.provider.isEmpty,
               fresh.provider != "qwen_local",
@@ -905,7 +992,8 @@ public final class LiveCaptureRecognition {
         invalidate()
         // 2. Purge all pre-resume/restricted frames and advance replay floor to `capturedFrames` (0 historical leak).
         let cleared = purgePreResumeBuffers(liftLocalOnlyFence: true)
-        // 3. Install fresh cloud configuration & lease and start live cloud recognition for post-resume frames only.
+        updateAuthorizationGeneration(authorizationGeneration, boundaryWallTime: restoredAt, localOnlyActive: false)
+        // 3. Install fresh cloud configuration & lease and await genuine `task-started` confirmation.
         isQwenRequested = false
         qwenDegraded = false
         speech = fresh
@@ -913,20 +1001,42 @@ public final class LiveCaptureRecognition {
         provider = fresh.provider
         pausedCode = nil
         retryAttempts = 0
-        if !awaitingDevice {
-            startCloud(fresh, deadline: clock.now.advanced(by: .seconds(5)))
-        }
-        let resumed = !localOnlyEnforced
-            && pausedCode == nil
-            && newLease.isValid
-            && (awaitingDevice || cloud != nil)
-        if !resumed {
+        resumingCloudHandshake = true
+        defer { resumingCloudHandshake = false }
+
+        startCloud(fresh, deadline: clock.now.advanced(by: handshakeTimeout))
+        guard let session = cloud,
+              !localOnlyEnforced,
+              !stopping,
+              !awaitingDevice,
+              pausedCode == nil,
+              newLease.isValid else {
             let rollback = blockCloudImmediately()
             invalidate()
             provider = "local_asr_unavailable"
             speech = nil
             if !stopping, pausedCode == nil {
                 pause(code: "local_asr_unavailable", detail: "云转写恢复失败，继续保持仅本机保护。")
+            }
+            return (cleared && rollback.bufferCleared, false)
+        }
+
+        let startedOK = await session.waitForTaskStarted()
+        let resumed = startedOK
+            && cloud === session
+            && session.hasTaskStarted
+            && !localOnlyEnforced
+            && !stopping
+            && !awaitingDevice
+            && pausedCode == nil
+            && newLease.isValid
+        if !resumed {
+            let rollback = blockCloudImmediately()
+            invalidate()
+            provider = "local_asr_unavailable"
+            speech = nil
+            if !stopping, pausedCode == nil {
+                pause(code: "local_asr_unavailable", detail: "云转写恢复握手未确认，继续保持仅本机保护。")
             }
             return (cleared && rollback.bufferCleared, false)
         }
@@ -937,6 +1047,8 @@ public final class LiveCaptureRecognition {
     @discardableResult
     public func blockCloudImmediately() -> (cloudStopped: Bool, bufferCleared: Bool) {
         localOnlyEnforced = true
+        transcriptRestrictedToLocalOnly = true
+        currentAuthGeneration = 0
         if let ep = config.captureEpoch {
             Self.markEpochLocalOnly(meetingID: config.meetingID, captureEpoch: ep)
         }

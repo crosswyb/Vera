@@ -1,8 +1,10 @@
 """Meeting audio upload scope, short-lived permissions, local-only switch, and capture completion."""
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import functools
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -32,6 +34,7 @@ LOCAL_ONLY_LABELS = {
     'stopping_external': '正在停止外部处理',
     'local_only': '仅本机',
     'pending_verification': '停止状态待核实',
+    'resuming_cloud': '正在确认云转写恢复…',
     'restored_external': '已恢复外部处理',
     'normal': '常规模式',
     'inactive': '常规模式',
@@ -725,8 +728,54 @@ class SpeechWorkbench:
             return imp['import_id']
         return None
 
-    @staticmethod
-    def _public_local_only_status(meeting, role: str = 'owner') -> dict | None:
+    def _compute_cloud_speech_target(self, meeting) -> dict | None:
+        if not isinstance(meeting, dict):
+            return None
+        if meeting.get('state') != 'active' or meeting.get('data_scope') != 'real' or meeting.get('mode') == 'demo':
+            return None
+        prov_mgr = getattr(self, 'provider_settings', None)
+        if prov_mgr is None:
+            return None
+        speech_settings = prov_mgr.current
+        speech_kind = 'file' if meeting.get('input_kind') == 'audio_file' else 'live'
+        configured_prov = (
+            speech_settings.speech.file_provider
+            if speech_kind == 'file'
+            else speech_settings.speech.live_provider
+        )
+        if (
+            configured_prov not in CLOUD_SPEECH_PROVIDERS
+            or speech_kind not in PROVIDER_KINDS.get(configured_prov, ())
+            or not speech_settings.speech.available(configured_prov, speech_kind)
+        ):
+            return None
+        if speech_kind == 'file':
+            existing_digest = (
+                (meeting.get('audio_import') or {}).get('audio_digest')
+                or (meeting.get('speech_authorization') or {}).get('audio_digest')
+            )
+            if not existing_digest:
+                return None
+        destination = speech_settings.speech.session(configured_prov, speech_kind)['endpoint']
+        active_ep_id = self._active_native_capture_epoch(meeting)
+        epochs = meeting.get('capture_epochs') or {}
+        active_ep = epochs.get(active_ep_id) if (speech_kind == 'live' and active_ep_id) else None
+        if isinstance(active_ep, dict):
+            sources = sorted(set(active_ep.get('sources') or ['system']))
+        elif speech_kind == 'file':
+            sources = ['file']
+        else:
+            prev_srcs = (meeting.get('speech_authorization') or {}).get('sources')
+            sources = sorted(set(prev_srcs)) if prev_srcs else ['system']
+        return {
+            'provider': configured_prov,
+            'destination': destination,
+            'settings_revision': int(speech_settings.revision),
+            'capture_epoch': active_ep_id,
+            'sources': sources,
+        }
+
+    def _public_local_only_status(self, meeting, role: str = 'owner') -> dict | None:
         info = (meeting or {}).get('local_only')
         if not isinstance(info, dict):
             return None
@@ -776,6 +825,7 @@ class SpeechWorkbench:
             'text_model_resumed': text_resumed,
             'cloud_audio_resumed': cloud_resumed,
             'channels_enabled': effective_channels,
+            'cloud_speech_target': self._compute_cloud_speech_target(meeting),
             'text_model_sendable_segment_ids': text_sendable,
             'cloud_audio_sendable_segment_ids': cloud_sendable,
             'last_restored_outbound_summary': info.get('last_restored_outbound_summary'),
@@ -786,6 +836,7 @@ class SpeechWorkbench:
         if role != 'owner':
             for private_key in (
                 'receipt',
+                'cloud_speech_target',
                 'restricted_segment_ids',
                 'text_model_sendable_segment_ids',
                 'cloud_audio_sendable_segment_ids',
@@ -1203,6 +1254,7 @@ class SpeechWorkbench:
                     'cloud_audio': bool((meeting.get('speech_authorization') or {}).get('state') == 'authorized'),
                     'search': bool((meeting.get('permissions') or {}).get('search')),
                 },
+                'cloud_speech_target': self._compute_cloud_speech_target(meeting) if actor['role'] == 'owner' else None,
                 'text_model_sendable_segment_ids': [],
                 'cloud_audio_sendable_segment_ids': [],
                 'last_restored_outbound_summary': None,
@@ -1253,6 +1305,10 @@ class SpeechWorkbench:
         actor=None,
         model_recipient: str | None = None,
         capture_epoch: str | None = None,
+        speech_provider: str | None = None,
+        speech_destination: str | None = None,
+        speech_settings_revision: int | None = None,
+        speech_sources: list[str] | None = None,
     ) -> dict:
         """Per-channel resume from `local_only` with monotonic `resume_gen` isolation (M33 + Codex R4-M1).
 
@@ -1286,6 +1342,23 @@ class SpeechWorkbench:
                 409,
             )
 
+            current_active_epoch = self._active_native_capture_epoch(meeting)
+            if capture_epoch is not None:
+                if current_active_epoch is not None:
+                    require(
+                        capture_epoch == current_active_epoch,
+                        '当前采音轮次已变更，请刷新后重新确认恢复范围',
+                        409,
+                    )
+                elif resume_cloud_audio:
+                    require(
+                        capture_epoch == 'idle',
+                        '指定采音轮次已结束或不存在，请刷新后重新确认云端音频恢复范围',
+                        409,
+                    )
+                elif capture_epoch != 'idle' and capture_epoch != info.get('expected_capture_epoch'):
+                    require(False, '当前采音轮次已变更，请刷新后重新确认恢复范围', 409)
+
             resolved_recipient_id = None
             if resume_text_model:
                 require(self.capabilities.get('model_enabled'), '请先在设置中配置并启用文字模型', 409)
@@ -1301,6 +1374,10 @@ class SpeechWorkbench:
 
             cloud_provider = None
             speech_settings = None
+            destination = None
+            auth_sources = None
+            source_rev = None
+            active_ep = None
             speech_kind = 'file' if meeting.get('input_kind') == 'audio_file' else 'live'
             if resume_cloud_audio:
                 require(meeting['state'] == 'active', '会议已结束，无法恢复实时云端音频转写', 409)
@@ -1331,6 +1408,50 @@ class SpeechWorkbench:
                     )
                     require(bool(existing_digest), '缺少已核实的导入音频摘要，请重新确认音频文件后再开启云端转写', 409)
                 cloud_provider = configured_prov
+                destination = speech_settings.speech.session(cloud_provider, speech_kind)['endpoint']
+                prev_speech = meeting.get('speech_authorization') or {}
+                epochs = meeting.get('capture_epochs') or {}
+                active_ep = epochs.get(current_active_epoch) if (speech_kind == 'live' and current_active_epoch) else None
+                if isinstance(active_ep, dict):
+                    auth_sources = sorted(set(active_ep.get('sources') or ['system']))
+                    source_rev = active_ep.get('source_revision', prev_speech.get('source_revision', 0))
+                else:
+                    default_srcs = ['file'] if speech_kind == 'file' else ['system']
+                    auth_sources = sorted(set(prev_speech.get('sources') or default_srcs))
+                    source_rev = prev_speech.get('source_revision', 0)
+
+                if speech_provider is not None:
+                    require(
+                        speech_provider == cloud_provider,
+                        '云端语音服务商已变更，请重新确认后再恢复',
+                        409,
+                    )
+                if speech_destination is not None:
+                    require(
+                        speech_destination == destination,
+                        '云端语音发送目标地址已变更，请重新确认后再恢复',
+                        409,
+                    )
+                if speech_settings_revision is not None:
+                    require(
+                        type(speech_settings_revision) is int
+                        and speech_settings_revision == int(speech_settings.revision),
+                        '语音转写设置版本已更新，请重新确认后再恢复',
+                        409,
+                    )
+                if speech_sources is not None:
+                    require(
+                        isinstance(speech_sources, list) and len(speech_sources) > 0,
+                        '请确认本次恢复的采音音源范围',
+                        409,
+                    )
+                    normalized_sources = sorted(set(speech_sources))
+                    require(
+                        len(normalized_sources) == len(speech_sources)
+                        and normalized_sources == auth_sources,
+                        '当前采音音源范围与确认内容不一致，请重新确认后再恢复',
+                        409,
+                    )
 
             auth_gen = int(meeting.get('authorization_generation', 0)) + 1
             meeting['authorization_generation'] = auth_gen
@@ -1341,25 +1462,11 @@ class SpeechWorkbench:
             if resume_cloud_audio and cloud_provider is not None and speech_settings is not None:
                 prev_speech = meeting.get('speech_authorization') or {}
                 speech_ver = int(prev_speech.get('version') or 0) + 1
-                destination = speech_settings.speech.session(cloud_provider, speech_kind)['endpoint']
                 custom_hotwords = speech_settings.speech.cloud_hotwords_for_scope(cloud_provider, speech_kind)
                 vocab_dest = self._cloud_vocabulary_destination_for_scope(
                     speech_settings, cloud_provider, speech_kind, custom_hotwords,
                 )
-                epochs = meeting.get('capture_epochs') or {}
-                target_ep_id = (
-                    capture_epoch
-                    if (capture_epoch and isinstance(epochs.get(capture_epoch), dict) and epochs[capture_epoch].get('state') == 'recording')
-                    else (self._active_native_capture_epoch(meeting) if speech_kind == 'live' else None)
-                )
-                active_ep = epochs.get(target_ep_id) if (speech_kind == 'live' and target_ep_id) else None
-                if isinstance(active_ep, dict):
-                    auth_sources = sorted(set(active_ep.get('sources') or ['system']))
-                    source_rev = active_ep.get('source_revision', prev_speech.get('source_revision', 0))
-                else:
-                    default_srcs = ['file'] if speech_kind == 'file' else ['system']
-                    auth_sources = sorted(set(prev_speech.get('sources') or default_srcs))
-                    source_rev = prev_speech.get('source_revision', 0)
+                target_ep_id = current_active_epoch if speech_kind == 'live' else None
 
                 speech_scope = {
                     'state': 'authorized',
@@ -1898,23 +2005,75 @@ class SpeechWorkbench:
                                 'allowed_for_cloud_audio': bool(prior_seg.get('allowed_for_cloud_audio', False)),
                             }
                         else:
-                            allow_text = bool(
-                                cur_gen > 0
-                                and text_gen == cur_gen
-                                and info.get('text_model_resumed') is True
-                            )
-                            allow_cloud = bool(
-                                cur_gen > 0
-                                and cloud_gen == cur_gen
-                                and info.get('cloud_audio_resumed') is True
-                            )
-                            stamp = {
-                                'local_only_restricted': False,
-                                'created_after_resume': cur_gen > 0,
-                                'resume_gen': cur_gen,
-                                'allowed_for_text_model': allow_text,
-                                'allowed_for_cloud_audio': allow_cloud,
-                            }
+                            # B2 Fail-Closed Provenance Check:
+                            # Interactive manual utterances (`manual=True`) occur synchronously at submission time.
+                            # Native audio events (`manual=False`) may arrive late out of CaptureEventOutbox after resume;
+                            # require BOTH capture-time `authorization_generation >= resumed_auth_gen` AND capture interval
+                            # `[capture_started_at, capture_ended_at]` strictly `>= restored_at` (plus `occurred_at` not
+                            # predating `floor(restored_at)`). Missing or earlier generation/timestamp defaults fail-closed
+                            # to restricted isolation!
+                            resumed_auth_gen = int(info.get('authorization_generation') or m.get('authorization_generation') or 1)
+                            restored_at = float(info.get('restored_at') or 0.0)
+                            proven_post_resume = False
+                            if manual:
+                                proven_post_resume = cur_gen > 0
+                            else:
+                                ev_auth_gen = getattr(value, 'authorization_generation', None)
+                                cap_start = getattr(value, 'capture_started_at', None)
+                                cap_end = getattr(value, 'capture_ended_at', None)
+                                occ_ok = True
+                                raw_occ = getattr(value, 'occurred_at', None)
+                                if isinstance(raw_occ, str) and raw_occ.strip() and restored_at > 0:
+                                    try:
+                                        norm_occ = raw_occ[:-1] + '+00:00' if raw_occ.endswith(('Z', 'z')) else raw_occ
+                                        occ_dt = datetime.fromisoformat(norm_occ)
+                                        if occ_dt.tzinfo is None:
+                                            occ_dt = occ_dt.replace(tzinfo=timezone.utc)
+                                        # ISO8601 UTC strings from AudioEvent have whole-second floor precision.
+                                        if occ_dt.timestamp() < math.floor(restored_at):
+                                            occ_ok = False
+                                    except ValueError:
+                                        occ_ok = False
+                                if (
+                                    cur_gen > 0
+                                    and ev_auth_gen is not None
+                                    and int(ev_auth_gen) >= resumed_auth_gen
+                                    and cap_start is not None
+                                    and cap_end is not None
+                                    and float(cap_end) >= float(cap_start) >= restored_at
+                                    and occ_ok
+                                ):
+                                    proven_post_resume = True
+
+                            if not proven_post_resume:
+                                r_sids = info.setdefault('restricted_segment_ids', [])
+                                if sid not in r_sids:
+                                    r_sids.append(sid)
+                                stamp = {
+                                    'local_only_restricted': True,
+                                    'created_after_resume': False,
+                                    'resume_gen': 0,
+                                    'allowed_for_text_model': False,
+                                    'allowed_for_cloud_audio': False,
+                                }
+                            else:
+                                allow_text = bool(
+                                    cur_gen > 0
+                                    and text_gen == cur_gen
+                                    and info.get('text_model_resumed') is True
+                                )
+                                allow_cloud = bool(
+                                    cur_gen > 0
+                                    and cloud_gen == cur_gen
+                                    and info.get('cloud_audio_resumed') is True
+                                )
+                                stamp = {
+                                    'local_only_restricted': False,
+                                    'created_after_resume': cur_gen > 0,
+                                    'resume_gen': cur_gen,
+                                    'allowed_for_text_model': allow_text,
+                                    'allowed_for_cloud_audio': allow_cloud,
+                                }
                         if sid in pending_interims and isinstance(pending_interims[sid], dict):
                             pending_interims[sid].update(stamp)
                         seg_row = db.execute(

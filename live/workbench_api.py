@@ -1180,10 +1180,17 @@ def register_workbench(app, store):
         }
         param_names = {p.name for p in params}
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-        if value.capture_epoch is not None and ("capture_epoch" in param_names or has_varkw):
-            kwargs["capture_epoch"] = value.capture_epoch
-        if value.model_recipient is not None and ("model_recipient" in param_names or has_varkw):
-            kwargs["model_recipient"] = value.model_recipient
+        for opt_field in (
+            "capture_epoch",
+            "model_recipient",
+            "speech_provider",
+            "speech_destination",
+            "speech_settings_revision",
+            "speech_sources",
+        ):
+            opt_val = getattr(value, opt_field, None)
+            if opt_val is not None and (opt_field in param_names or has_varkw):
+                kwargs[opt_field] = opt_val
         if params and params[0].name in {"principal", "actor", "member"}:
             result = fn(g.member, mid, **kwargs)
         else:
