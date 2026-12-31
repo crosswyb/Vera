@@ -165,6 +165,9 @@ final class CaptureRecordingTests: XCTestCase {
             XCTAssertThrowsError(try writer.append(packet)) { error in
                 guard case AudioCoreError.inputOverflow = error else { return XCTFail("Unexpected error: \(error)") }
             }
+            // Once a command was refused, even a zero-PCM command must not
+            // splice new samples onto the end of the continuous prefix.
+            XCTAssertThrowsError(try writer.appendSilence(frames: 1, format: format))
             samples.update(repeating: 0, count: 480)
         }
         let receipt = await writer.finish()
@@ -429,6 +432,32 @@ final class LifecycleTests: XCTestCase {
         system.onAudio?(packet)
         await core.stop()
         XCTAssertEqual(events.last { $0.type == "audio.recording" }?.framesReceived, 128)
+    }
+
+    @MainActor
+    func testWriteFailureDuringOverflowDrainIsReportedOnce() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = Input()
+        let core = AudioCore(makeSource: { _, _ in source })
+        var events: [AudioEvent] = []
+        core.onEvent = { events.append($0) }
+        try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                   recordingDirectory: dir, captureEpoch: "full"))
+        let url = try CaptureRecording.fileURL(directory: dir, epoch: "full", source: .system)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let packet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        packet.frameLength = 480
+        packet.floatChannelData![0].initialize(repeating: 0.25, count: 480)
+        for _ in 0..<301 { source.onAudio?(packet) }
+        await core.stop()
+        XCTAssertEqual(events.filter { $0.code == "capture_overflow" }.count, 1)
+        XCTAssertEqual(events.filter { $0.type == "audio.error" && $0.code == "recording_failed" }.count, 1)
+        let receipts = events.filter { $0.type == "audio.recording" }
+        XCTAssertEqual(receipts.map(\.state), ["failed"])
+        XCTAssertEqual(receipts.first?.code, "recording_failed")
     }
 
     @MainActor

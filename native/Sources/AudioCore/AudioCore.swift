@@ -431,7 +431,8 @@ private final class CaptureStream {
     private var seq = 0
     private var inputTask: Task<Void, Never>?
     private var silenceWatchdog: Task<Void, Never>?
-    private var input: AsyncStream<ConsentGatedSpeakerRelay.CapturePacket>.Continuation?
+    private typealias QueuedInput = (packet: ConsentGatedSpeakerRelay.CapturePacket, cost: CaptureBacklog.Cost)
+    private var input: AsyncStream<QueuedInput>.Continuation?
     private var failureGate = FailureGate()
     private let overflowGate: FailureGate
     private var consumedInputFrames: UInt64 = 0
@@ -468,7 +469,7 @@ private final class CaptureStream {
 
     func start() throws {
         let backlog = CaptureBacklog()
-        let (buffers, continuation) = AsyncStream.makeStream(of: ConsentGatedSpeakerRelay.CapturePacket.self,
+        let (buffers, continuation) = AsyncStream.makeStream(of: QueuedInput.self,
                                                            bufferingPolicy: .bufferingOldest(CaptureBacklog.maxPackets))
         input = continuation
         let gate = failureGate
@@ -491,7 +492,7 @@ private final class CaptureStream {
             }
             let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: timing.firstSampleNs,
                                                         usesDeviceClock: usesDeviceClock, callbackNs: timing.callbackNs)
-            switch continuation.yield(packet) {
+            switch continuation.yield((packet, cost)) {
             case .enqueued: break
             case .terminated: backlog.release(cost)
             default:
@@ -508,8 +509,8 @@ private final class CaptureStream {
         source.onRateChange = { fail("device_changed", "Input route changed.") }
         inputTask = Task { [weak self] in
             guard let self else { return }
-            for await packet in buffers {
-                backlog.release(.init(packet.buffer))
+            for await (packet, cost) in buffers {
+                backlog.release(cost)
                 guard !Task.isCancelled, self.failureGate === gate else { break }
                 guard packet.buffer.frameLength > 0 else { continue }
                 if let current = self.routeFormat, current != packet.buffer.format {
@@ -867,6 +868,9 @@ private final class CaptureStream {
     func finish(graceful: Bool, deadline: ContinuousClock.Instant, epochStopNs: UInt64 = DispatchTime.now().uptimeNanoseconds) async {
         halt(discardBuffered: !graceful)
         await inputTask?.value
+        // A user stop can win the race with the scheduled failure stop.
+        // Neither track may pad or claim a complete capture after overflow.
+        let graceful = graceful && !recordingOnly
         async let finishSpeaker: Void = liveSpeakerRelay.finish()
         let routeStillDown = isReconnecting
         finishRouteGap(endMS: epochStopNs > epochStartNs ? Int((epochStopNs - epochStartNs) / 1_000_000) : 0)
@@ -883,8 +887,9 @@ private final class CaptureStream {
         }
         // Close the file even if the recognition service never returns its tail.
         if let recording = await recording?.finish() {
+            if recording.writeFailed { reportWriteFailure() }
             var event = makeEvent(type: "audio.recording")
-            if recordingWriteFailed || recording.writeFailed {
+            if recordingWriteFailed {
                 event.state = "failed"
                 event.code = "recording_failed"
                 event.detail = "录音写入失败，无法确认保存。"
@@ -915,8 +920,23 @@ private final class CaptureStream {
         if case AudioCoreError.inputOverflow = error {
             fail(code: "capture_overflow", detail: AudioCoreError.inputOverflow.localizedDescription)
         } else {
-            recordingWriteFailed = true
-            fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
+            reportWriteFailure()
+        }
+    }
+
+    private func reportWriteFailure() {
+        guard !recordingWriteFailed else { return }
+        recordingWriteFailed = true
+        let detail = "Local recording could not be written; capture stopped."
+        if failed {
+            // The earlier interruption already stopped the devices, but
+            // cannot mask a later failure while writing the accepted prefix.
+            var event = makeEvent(type: "audio.error")
+            event.code = "recording_failed"
+            event.detail = detail
+            onEvent(event)
+        } else {
+            fail(code: "recording_failed", detail: detail)
         }
     }
 
@@ -1135,6 +1155,7 @@ final class RecordingWriter {
     private let queue: DispatchQueue
     private let sink: Sink
     private let backlog = CaptureBacklog()
+    private var overflowed = false
     var onError: ((Error) -> Void)?
 
     init(directory: URL, epoch: String, source: AudioSourceKind, target: DispatchQueue? = nil) throws {
@@ -1142,9 +1163,18 @@ final class RecordingWriter {
         sink = try Sink(CaptureRecording(directory: directory, epoch: epoch, source: source))
     }
 
+    private func reserve(_ cost: CaptureBacklog.Cost) throws {
+        // Never resume writing after skipping a command, even if the disk
+        // catches up while the input queue is being drained.
+        guard !overflowed, backlog.reserve(cost) else {
+            overflowed = true
+            throw AudioCoreError.inputOverflow
+        }
+    }
+
     func append(_ buffer: AVAudioPCMBuffer) throws {
         let cost = CaptureBacklog.Cost(buffer)
-        guard backlog.reserve(cost) else { throw AudioCoreError.inputOverflow }
+        try reserve(cost)
         guard let snapshot = buffer.copy() as? AVAudioPCMBuffer else {
             backlog.release(cost)
             throw AudioCoreError.conversionFailed
@@ -1154,7 +1184,7 @@ final class RecordingWriter {
 
     func appendSilence(frames: UInt64, format: AVAudioFormat) throws {
         let cost = CaptureBacklog.Cost()
-        guard backlog.reserve(cost) else { throw AudioCoreError.inputOverflow }
+        try reserve(cost)
         enqueue(cost) { try $0.appendSilence(frames: frames, format: format) }
     }
 
