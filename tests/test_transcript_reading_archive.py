@@ -746,7 +746,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.end(mid)
         occupied = self.folder(mid) / '02-转写阅读版.html'
         occupied.write_bytes('用户已经有的文件'.encode())
-        with patch('live.transcript_reading_archive._publish_no_clobber', side_effect=OSError):
+        with patch('live.transcript_reading_archive.PreparedFile.publish', side_effect=OSError):
             self.assertTrue(self.make_due(mid))
         self.assertEqual(self.meeting(mid)['transcript_reading'], {'state':'save_failed','failure':'html'})
         self.assertIn("本条是合成文字补充。", self.get(self.base(mid) + '/files/transcript')['content'])

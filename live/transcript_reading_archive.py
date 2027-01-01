@@ -270,8 +270,16 @@ def prepare_file(writer, directory, name, stage_name, content, wanted):
                 pass
 
 
-def _publish_no_clobber(staged):
-    staged.publish()
+def _publish_no_clobber(writer, directory, name, stage_name, content, wanted):
+    """Synchronous callers already hold their publication fence."""
+    try:
+        with prepare_file(writer, directory, name, stage_name, content, wanted) as staged:
+            try:
+                staged.publish()
+            except FileExistsError:
+                _verified_version(directory, name, wanted)
+    except StageBusy as exc:
+        raise LiveError("文件正在保存，请稍后重试", 409) from exc
 
 
 def _original_name(writer, directory, archived):
@@ -523,7 +531,7 @@ class TranscriptReadingArchive:
                         if not fresh or fresh != current or publisher is not self.background_archives:
                             return
                         require(_entry_version(folder, original) == version, "原始转写已变化", 409)
-                        _publish_no_clobber(staged)
+                        staged.publish()
                 _sync_directory(folder)
                 published = _verified_version(folder, name, planned["hash"])
         except (OSError, LiveError, ValueError, KeyError):
