@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
@@ -1080,8 +1081,9 @@ class AskIntegration(unittest.TestCase):
         self.assertTrue({self.old, self.current}.issubset({c["meeting_id"] for c in shown["coverage"]}))
         self.assertIn("部分会议没有可核对的引文", shown["uncertainty"][-1])
 
-    def test_global_named_compact_date_meeting_targets_single_meeting_and_passes_metadata(self):
-        from datetime import datetime
+    @patch("live.meeting_ask_evidence.date", wraps=date)
+    def test_global_named_compact_date_meeting_targets_single_meeting_and_passes_metadata(self, calendar):
+        calendar.today.return_value = date(2026, 12, 3)
         m1121 = self.meeting("1121会议", days=12, quote="知识体由知识库、图谱、工作流和数据实例共同构成。")
         m1130 = self.meeting("1130 知识体构建", days=3, quote="我们先构建本体，然后用模板把本体弄清楚。")
         with self.store.transaction() as db:
@@ -1101,8 +1103,9 @@ class AskIntegration(unittest.TestCase):
         self.assertTrue(all(u.get("meeting_title") == "1121会议" for u in utterances))
         self.assertTrue(all(u.get("meeting_date") == "2026-11-21" for u in utterances))
 
-    def test_single_meeting_overview_includes_v10_memory_anchors_when_summary_absent(self):
-        from datetime import datetime
+    @patch("live.meeting_ask_evidence.date", wraps=date)
+    def test_single_meeting_overview_includes_v10_memory_anchors_when_summary_absent(self, calendar):
+        calendar.today.return_value = date(2026, 12, 3)
         quote = "本次明确了红线指标统一以半开态失败率为准，不计历史累计。"
         mid, _ = self._seed_v10_memory_meeting(
             "1121会议",

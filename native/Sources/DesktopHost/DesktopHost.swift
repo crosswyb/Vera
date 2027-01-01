@@ -278,6 +278,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var privateStateRejected = false
     private var activeMeeting: String? {
         didSet {
+            if activeMeeting != oldValue { window?.subtitle = "" }
             if let active = activeMeeting,
                let tracked = localOnlySwitchState?["meetingId"] as? String,
                tracked != active {
@@ -335,6 +336,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var beginningCapture = false {
         didSet {
             if beginningCapture { interruptRelisten() }
+            if !beginningCapture && activeMeeting == nil { window?.subtitle = "" }
             publishNativeState()
         }
     }
@@ -1991,7 +1993,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var canPrepareSpeech: Bool {
-        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
+        speakerQA == nil && hostReady && pageLoaded && !quitting && activeMeeting == nil && !beginningCapture && !updates.installing
             && !qwenVerifyRunning && !qwenMutatingModel && readinessToken == nil
     }
 
@@ -2405,7 +2407,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                   originalSaveTask == nil else { return }
             originalSaveTask = Task { [weak self] in
                 guard let self else { return }
-                defer { originalSaveTask = nil }
+                defer {
+                    originalSaveTask = nil
+                    if window?.subtitle == Self.originalSaveNotice { window?.subtitle = "" }
+                }
                 await saveDeletedOriginal(meeting: meeting)
             }
         case "importAudioFile":
@@ -5432,11 +5437,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         return try JSONSerialization.data(withJSONObject: body)
     }
 
+    private func liveStartIsCurrent(_ generation: Int) -> Bool {
+        hostReady && !closing && !quitting && activeMeeting == nil && captureGeneration == generation
+    }
+
     private func beginCapture(expectedMeeting: String?, input: LiveAudioInput? = nil,
                               expectedSpeech: ExpectedSpeech? = nil) {
         guard canStart || (expectedSpeech != nil && canPrepareSpeech) else { publishNativeState(); return }
         cancelAudioSelectionWork()
         let requestedInput = input ?? liveInput.input
+        let startingGeneration = captureGeneration
         beginningCapture = true
         status = "正在准备会议…"
         pendingSpeakerIntent = nil
@@ -5452,7 +5462,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 }
                 try await validateCaptureMeeting(meeting)
                 try await refreshSpeechConfiguration()
-                guard hostReady, !quitting, try await selectedMeeting() == meeting else {
+                guard liveStartIsCurrent(startingGeneration), try await selectedMeeting() == meeting,
+                      liveStartIsCurrent(startingGeneration) else {
                     throw DesktopError(message: "会议或语音服务未就绪。")
                 }
                 let provider = speechLiveProvider
@@ -5509,7 +5520,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                     command["speech"] = speech
                 }
                 await QwenASRClient.shared.shutdown()
-                guard hostReady, !quitting, try await selectedMeeting() == meeting, activeMeeting == nil else {
+                // Quit may have been cancelled while selection was in flight.
+                // Recheck after the final suspension, before sending Start.
+                guard liveStartIsCurrent(startingGeneration), try await selectedMeeting() == meeting,
+                      liveStartIsCurrent(startingGeneration) else {
                     throw DesktopError(message: "会议已变化，未开始收听。")
                 }
                 try verifySpeechSelection(expectedSpeech, provider: speechLiveProvider)
@@ -7213,15 +7227,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Invalidate a pending Start even if AppKit must cancel this quit.
+        if beginningCapture && activeMeeting == nil { captureGeneration += 1 }
         if let originalSaveTask {
             // A normal quit must not strand an in-progress temporary copy.
             // A visible picker can be canceled with its ordinary Cancel button.
             if window?.attachedSheet == nil { originalSaveTask.cancel() }
+            restoreQuitWindow(Self.originalSaveNotice)
             return .terminateCancel
         }
         guard activeMeeting != nil || beginningCapture else { return .terminateNow }
         guard !quitting else { return .terminateLater }
-        if activeCaptureHasConfirmedFailure && !hasDurableEndHandoff {
+        // A confirmed failure already rules out a durable handoff.
+        if activeCaptureHasConfirmedFailure {
             cancelUnconfirmedQuit()
             return .terminateCancel
         }
@@ -7248,7 +7266,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             if activeCaptureHasConfirmedFailure { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        if beginningCapture {
+        if beginningCapture || fileTask != nil || (activeMeeting != nil && activeInput == "audio_file") {
             cancelUnconfirmedQuit()
             return false
         }
@@ -7279,7 +7297,31 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
 
     private func cancelUnconfirmedQuit() {
         quitting = false
-        status = "已取消退出：录音收尾尚未确认。请保留应用，待保存完成后再退出；保存失败时可重试。"
+        if activeInput == "live", !captureInputsStopped, captureState == "listening" || captureState == "starting" {
+            stopWithStatus("正在停止收听…")
+        }
+        if fileTask != nil || (activeMeeting != nil && activeInput == "audio_file") {
+            restoreQuitWindow("未能退出，请查看音频导入进度")
+        } else if activeMeeting != nil {
+            restoreQuitWindow("未能退出，录音收尾尚未确认，请查看会议状态")
+        } else {
+            restoreQuitWindow("未能退出，正在取消准备，请稍后再退出")
+        }
+    }
+
+    private static let originalSaveNotice = "未能退出，请先完成或取消录音另存"
+
+    private func restoreQuitWindow(_ notice: String) {
+        // The last window may have been closed while the capture continued.
+        // Keep the recording error and its retry action intact, even if the
+        // web view is unavailable or displaying another meeting.
+        if let window {
+            window.subtitle = notice
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        publishNativeState()
     }
 
     private var activeCaptureJournal: (CaptureEventOutbox.Manifest, CaptureEventOutbox.Seal)? {
@@ -7294,6 +7336,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var activeCaptureHasConfirmedFailure: Bool {
         guard activeInput == "live", activeMeeting != nil else { return false }
         if activeRecordingFailed || activeCaptureFinishRejected { return true }
+        if captureProblemCode == "outbox_seal_failed", captureFinish == "failed" { return true }
         guard let (manifest, seal) = activeCaptureJournal else { return false }
         return seal.reportsRecordingFailure(for: manifest)
     }

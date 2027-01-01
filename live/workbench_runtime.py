@@ -2182,6 +2182,8 @@ class WorkbenchRuntime:
             from live.reference_index_maintenance import maintain_reference_index_at_startup
 
             maintain_reference_index_at_startup(self.wb.store.path, self.lock)
+        # Identity also fences a publisher returning after shutdown/restart.
+        self.wb.background_archives = object()
         self.wb.recover()
         from live.obsidian_retry import start_if_enabled
         self._local_vault_worker=start_if_enabled(self)
@@ -2194,6 +2196,7 @@ class WorkbenchRuntime:
         self.wake_event.set()
         if self.thread:
             self.thread.join(timeout=2)
+        self.wb.background_archives = False
         if local_worker:=getattr(self,"_local_vault_worker",None):
             local_worker.join(timeout=2)
         self.wb.recover(publish=False)

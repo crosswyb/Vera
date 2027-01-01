@@ -1,11 +1,14 @@
 """Cross-PR synthetic tests for deferred originals and managed reading versions."""
 
 import os
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 
-from live.transcript_reading_archive import invalidate_reading
+from live.transcript_reading_archive import invalidate_reading, prepare_file
 from tests import test_meeting_archive as archives
 from tests import test_speaker_attribution as speakers
 from tests import test_transcript_reading_archive as readings
@@ -95,6 +98,65 @@ class DeferredArchiveTests(unittest.TestCase):
                     result = self.qa.get(self.qa.base(mid) + "/transcript-reading")
                 self.assertIn("截止时的最后一句。", (folder / result["filename"]).read_text())
                 self.assertEqual(len(list(folder.glob("02-全量转录*.md"))), 2)
+
+    def test_open_during_import_sync_does_not_invalidate_the_writer(self):
+        self.check_import_publication(peer_first=False)
+
+    def test_import_writer_starting_after_peer_probe_does_not_skip_a_version(self):
+        self.check_import_publication(peer_first=True)
+
+    def check_import_publication(self, peer_first):
+        mid, folder = self.imported()
+        original, = folder.glob("*.html")
+        before = original.read_bytes()
+        self.qa.manual(mid, "新增的合成补记。")
+        planned, start, staged, release = (threading.Event() for _ in range(4))
+        prepare = self.wb._prepare_in_folder
+
+        @contextmanager
+        def hold_first(*args, **kwargs):
+            first = not planned.is_set()
+            if first:
+                planned.set()
+                self.assertTrue(start.wait(5))
+            with prepare_file(*args, **kwargs) as file:
+                if first:
+                    staged.set()
+                    self.assertTrue(release.wait(5))
+                yield file
+
+        def after_probe(*args, **kwargs):
+            # A worker can claim the file between the peer's initial cleanup
+            # check and its decision to reuse the persisted plan.
+            if planned.is_set():
+                start.set()
+                self.assertTrue(staged.wait(5))
+            return prepare(*args, **kwargs)
+
+        with (self.qa.no_new_dispatch(), patch("time.time", return_value=time.time() + 10),
+              patch("live.transcript_reading_archive.prepare_file", side_effect=hold_first),
+              patch.object(self.wb, "_prepare_in_folder", side_effect=after_probe),
+              ThreadPoolExecutor(1) as pool):
+            job = pool.submit(self.wb.publish_due_transcript_readings)
+            try:
+                self.assertTrue(planned.wait(5))
+                if not peer_first:
+                    start.set()
+                    self.assertTrue(staged.wait(5))
+                self.qa.meeting(mid)  # Owner HTTP snapshot forces an import flush.
+            finally:
+                start.set()
+                release.set()
+                self.assertTrue(job.result(timeout=6))
+        # Inspect before any other HTTP read or worker tick can repair the state.
+        with self.wb.store.read_transaction() as db:
+            reading = self.wb._read_reading_meeting(db, mid)["transcript_reading"]
+        self.assertEqual(reading["state"], "ready")
+        self.assertEqual(reading["last_saved"]["version"], 2)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(len(list(folder.glob("*.html"))), 2)
+        self.assertIn("新增的合成补记。", (folder / reading["last_saved"]["filename"]).read_text())
+        self.assertFalse(list(folder.glob(".zsjh-reading-*.tmp")))
 
     def test_due_worker_does_not_publish_through_a_newer_debounce_window(self):
         mid, folder = self.imported()

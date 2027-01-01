@@ -472,6 +472,45 @@ class LocalOnlyStopReceiptTest(unittest.TestCase):
         self.assertIsNone(self.wb.summary_work(self.agent))
         self.assertFalse(self.stub.recorded_requests)
 
+    def test_deferred_post_minutes_end_revoke_and_delayed_stop(self):
+        self.wb.background_archives = object()
+        mid = self._new_post_meeting(model=False)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="d1", text="延迟归档合成发言。"))
+        self.wb.control(self.owner, mid, "end")
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.wb.archive_meeting(mid, pending="reading")
+        work = self.wb.summary_work(self.agent)
+        self.assertIsNotNone(work)
+        self.assertEqual(work["meeting"]["summary"]["attempt"]["trigger"], "automatic")
+        self.wb.archive_meeting(mid)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+        mid2 = self._new_post_meeting(model=False)
+        self.wb.utterance(self.owner, mid2, Utterance(segment_id="d2", text="撤权前合成发言。"))
+        self.wb.control(self.owner, mid2, "end")
+        self._toggle_post(False)
+        self.wb.archive_meeting(mid2, pending="reading")
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self._toggle_post(True)
+
+        mid3 = self._new_post_meeting()
+        self.wb.utterance(self.owner, mid3, Utterance(segment_id="d3", text="停发后归档。"))
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{mid3}/local-only", headers=self.owner_headers, json={}).status_code, 200)
+        self.wb.control(self.owner, mid3, "end")
+        self.wb.archive_meeting(mid3, pending="reading")
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self._post_receipt(mid3)
+        self.assertIsNotNone(self.wb.summary_work(self.agent))
+
+        mid4 = self._new_post_meeting()
+        self.wb.utterance(self.owner, mid4, Utterance(segment_id="d4", text="先收执后归档。"))
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{mid4}/local-only", headers=self.owner_headers, json={}).status_code, 200)
+        self.wb.control(self.owner, mid4, "end")
+        self._post_receipt(mid4)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.wb.archive_meeting(mid4, pending="reading")
+        self.assertIsNotNone(self.wb.summary_work(self.agent))
+
     def test_draft_scope_wire_and_owner_only_descendants(self):
         base = self._ended_with_restricted_text(restore=False, before=True)
         def view(suffix=""):

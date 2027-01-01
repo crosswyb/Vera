@@ -19,7 +19,7 @@ import unicodedata
 from datetime import datetime
 from urllib.parse import urlencode
 from collections import Counter, OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import count
 from pathlib import Path
 
@@ -38,7 +38,7 @@ from live.claim_audit import (
 from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _grant_version, _summary_refs_current, distinct_utterances, final_segments, transcript_fingerprint
 from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
-from live.recording_archive import transcript_playback
+from live.recording_archive import same_persisted_dir_inode, transcript_playback
 from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
@@ -49,9 +49,9 @@ from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import SpeechWorkbench, capture_released
-from live.transcript_reading_archive import (IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
+from live.transcript_reading_archive import (
     LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
-    enroll_reading, invalidate_reading, public_reading)
+    StageBusy, archive_slot, enroll_reading, invalidate_reading, prepare_file, public_reading)
 from live.store import (
     LiveError,
     WB_MEETING_AUDIT_ACTIVE_WHERE,
@@ -266,6 +266,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.capabilities.setdefault("topics_enabled", False)
         self.capabilities.setdefault("topic_ask_enabled", False)
         self.on_work_available = None
+        # Embedded callers without a running publisher still need inline files.
+        self.background_archives = False
+        self._reading_after = (0, "")
+        self._pause_offset = 0
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
         self._ephemeral_levels = {}
@@ -3942,38 +3946,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 )
                 refresh_index = bool(staled) or value.type != "transcript.retracted"
             effects["meeting_dirty"] = True
-        reading_import = bool(
-            m.get("transcript_reading")
-            and m.get("input_kind") == "audio_file"
-            and m.get("audio_import", {}).get("state") == "completed"
-        )
-        defer_transcript_archive = bool(
-            is_transcript
-            and value.type != "transcript.interim"
-            and (m["state"] == "ended" or reading_import)
-            and m.get("transcript_reading")
-        )
-        if defer_transcript_archive:
-            m["transcript_archive_pending"] = True
-            is_active_import_refresh = bool(reading_import and m["state"] == "active")
-            m["transcript_archive_reading_refresh"] = is_active_import_refresh
-            if transcript := m.get("base_files", {}).get("transcript"):
-                transcript["state"] = "stale"
-            if m.get("audio_import", {}).get("transcript_path"):
-                m["audio_import"]["transcript_state"] = "stale"
-            if m["transcript_reading"].get("state") != "pending":
-                invalidate_reading(m)
-            if is_active_import_refresh:
-                m["transcript_reading"]["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
+        stopped = value.type == "audio.status" and value.state == "stopped"
+        revised = is_transcript and value.type != "transcript.interim"
+        if ((stopped and self.background_archives and m.get("input_kind", "live") == "live")
+                or (revised and self._reading_is_eligible(m))):
+            self._defer_transcript_archive(m)
             effects["meeting_dirty"] = True
+        elif stopped or (revised and m["state"] == "ended"):
+            effects["archive_meeting"] = True
         effects["refresh_index"] = bool(refresh_index or value.type == "audio.recording")
-        if not defer_transcript_archive:
-            if (is_transcript and value.type != "transcript.interim" and m["state"] == "ended") or (
-                    value.type == "audio.status" and value.state == "stopped"):
-                effects["archive_meeting"] = True
         if is_transcript:
             effects["notify_work"] = ()
-        elif value.type == "audio.status" and value.state == "stopped":
+        elif stopped:
             effects["notify_work"] = ("audio",)
         elif value.type == "audio.recording" and m["state"] == "ended":
             effects["notify_work"] = ("audio", "reading") if m.get("transcript_reading") else ("audio",)
@@ -4621,6 +4605,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="ended", ended_at=ended_at, capture={"status": "stopped"})
                 self.store.notify_after_commit(db, lambda: self._retire_ephemeral_interims_on_end(mid, ended_at))
                 enroll_reading(m, "live")
+                deferred = self.background_archives and m.get("input_kind", "live") == "live"
+                if deferred:
+                    self._defer_transcript_archive(m)
+                    # End freezes the maximum authority. Publication also checks
+                    # current permissions and the current recipient under lock.
+                    if "post_minutes" in m:
+                        from live.minutes_scope import automatic_grant
+                        post_ready = bool(automatic_grant(self, db, m))
+                        post_waiting = (
+                            not post_ready and m["post_minutes"].get("enabled")
+                            and not m.get("display_shared")
+                            and (m.get("local_only") or {}).get("state") == "stopping_external"
+                        )
+                        m["transcript_reading"]["end_grant"] = (
+                            _grant_version(m) if (post_ready or post_waiting) else None
+                        )
+                    else:
+                        m["transcript_reading"]["end_grant"] = (
+                            _grant_version(m) if self._auto_summary_enabled(m) and self._summary_allowed(db, m) else None
+                        )
                 self._schedule_merged_audio_if_needed(m)
             else:
                 paused = action == "pause_research"
@@ -4656,10 +4660,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "meeting." + action, {})
             self._save(db, m)
         if action == "end":
-            result = self.archive_meeting(mid, on_end=True)
-            self._notify_work()
-            return self._redact_meeting_for_role(result, actor["role"])
-        if action in {"resume_research", "retry_coordinator"}:
+            if not deferred:
+                m = self.archive_meeting(mid, on_end=True, trigger_claim_audit=True)
+            self._notify_work("audio", "reading", "learning")
+        elif action in {"resume_research", "retry_coordinator"}:
             self._notify_work()
         return self._redact_meeting_for_role(m, actor["role"])
 
@@ -5533,95 +5537,153 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.publish_index(doc["meeting_id"])
         return doc
 
+    def _index_snapshot(self, db, mid, reading_refresh, document_refresh, *, optional=False):
+        if reading_refresh:
+            # The derivative must not create an archive directory or
+            # write an index in a no-longer-current meeting folder.
+            m = self._read_reading_meeting(db, mid)
+            if not m or not self._reading_folder_ready(db, m):
+                return
+        else:
+            try:
+                m = self.store._get(db, "wb_meeting", mid)
+            except LiveError as exc:
+                if optional and exc.status == 404:
+                    return
+                raise
+            if document_refresh and (m["state"] != "ended" or not self._reading_folder_ready(db, m)):
+                return
+        if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
+            return
+        doc_rows = db.execute(
+            """SELECT dm.path, dm.question_version, dm.state, dm.basis_stale, qm.title
+               FROM wb_document_meta AS dm
+               LEFT JOIN wb_question_meta AS qm ON qm.id = dm.question_id
+               WHERE dm.meeting_id=?
+               ORDER BY dm.created_at ASC, dm.id ASC""",
+            (mid,),
+        ).fetchall()
+        lines = [f"# {m['title']}", "", f"会议 ID：{mid}", "", "本目录中的材料用于会议参考，最终判断由人确认。", ""]
+        from urllib.parse import quote
+        merged = m.get("merged_audio") or {}
+        if merged.get("state") == "saved" and merged.get("path"):
+            lines += [f"- [完整会议音频 M4A]({quote(Path(merged['path']).name)}) · saved"]
+        for recording in m.get("recordings", []):
+            label = '会议录音 M4A' if recording.get('archive_state') in {'cleanup', 'cleanup_failed', 'saved'} else '原始音频'
+            lines += [f"- [{label} · {recording['source']}]({quote(recording['path'].split('/')[-1])}) · {recording['state']}"]
+            if recording.get('raw_path') and recording.get('keep_original_caf'):
+                lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
+        for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
+            base = m.get("base_files", {}).get(kind)
+            if kind == "summary" and m.get("summary", {}).get("document_revision"):
+                base = m.get("base_files", {}).get("minutes_document")
+                if base and base.get("state") == "outdated":
+                    lines.append("- 会议已改名，最新纪要请在 Vera 中查看。")
+                    continue
+                if not base or base.get("state") != "saved":
+                    lines.append("- 最新会议纪要保存在 Vera 中。")
+                    continue
+                if m["summary"].get("document_epoch") != m.get("transcript_revision_epoch", 0):
+                    label = "会议纪要（转写已更新）"
+            elif kind == "summary" and m.get("summary", {}).get("minutes_v2_revision"):
+                base = m.get("base_files", {}).get("minutes_v2")
+                if not base or base.get("state") != "saved":
+                    lines.append("- 最新会议纪要保存在 Vera 中。")
+                    continue
+            if (kind == "summary" and base and base["state"] == "save_failed"
+                    and db.execute("SELECT 1 FROM records WHERE kind='wb_summary_revision_export' AND id=?", (mid,)).fetchone()):
+                lines += ["- 会议纪要修订已保存在应用内，正式文件待写入。"]
+                continue
+            if base and base["state"] != "stale":
+                lines += [f"- [{label}]({quote(base['path'].split('/')[-1])}) · {base['state']}"]
+        lines += [""]
+        if m.get("audio_import", {}).get("transcript_state") == "saved":
+            lines += ["- [会议转写](" + m["audio_import"]["transcript_path"].split("/")[-1] + ")", ""]
+        for d_path, d_qver, d_state, d_stale, q_title in doc_rows:
+            require(q_title is not None, "对象不存在", 404)
+            label = q_title.replace("[", "（").replace("]", "）").replace("\n", " ")
+            lines.append(
+                f"- [{label}]({quote(d_path.split('/')[-1])}) · v{d_qver} · {d_state}"
+                + (" · 依据已更正" if d_stale else "")
+            )
+        content = "\n".join(lines) + "\n"
+        return m, content
+
+    def _publish_archive_index(self, mid, publisher, directory_id, *, expected):
+        with ExitStack() as stack:
+            with self.store.read_transaction() as db:
+                snapshot = self._index_snapshot(db, mid, False, False, optional=True)
+                if not snapshot:
+                    return
+                m, content = snapshot
+                if m != expected:
+                    return
+                paused = m["state"] == "active"
+                already_saved = False
+                try:
+                    already_saved = self._index_current(m, digest(content))
+                    if already_saved and not paused:
+                        return m["index_state"]
+                    writer = self.writer_for(m)
+                    directory = stack.enter_context(self._bound_reading_directory(db, m, writer))
+                    require(same_persisted_dir_inode(directory_id, directory.identity()), "会议目录已变化", 409)
+                except (OSError, LiveError):
+                    directory = None
+            staged = None
+            if directory and not already_saved:
+                try:
+                    staged = stack.enter_context(prepare_file(
+                        writer, directory, f"index-{m['seq']:08d}.md", archive_slot(mid, "index"),
+                        content, digest(content)))
+                except StageBusy:
+                    return
+                except (OSError, LiveError):
+                    pass
+            with self.store.transaction() as db:
+                current = self._index_snapshot(db, mid, False, False, optional=True)
+                if current != snapshot or self.background_archives is not publisher:
+                    return
+                if paused:
+                    m.pop("transcript_archive_pending", None)
+                    m.pop("transcript_archive_reading_refresh", None)
+                    if already_saved and directory and directory.still_named() and self._index_current(m, digest(content)):
+                        self._save(db, m)
+                        return m["index_state"]
+                if not self._reading_folder_ready(db, m):
+                    staged = None
+                return self._save_index(db, m, content, staged=staged, background=True)
+
     def publish_index(self, mid, *, reading_refresh=False, document_refresh=False):
         with self.store.transaction() as db:
-            if reading_refresh:
-                # The derivative must not create an archive directory or
-                # write an index in a no-longer-current meeting folder.
-                m = self._read_reading_meeting(db, mid)
-                if not m or not self._reading_folder_ready(db, m):
-                    return
-            else:
-                m = self.store._get(db, "wb_meeting", mid)
-                if document_refresh and (m["state"] != "ended" or not self._reading_folder_ready(db, m)):
-                    return
-            if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
-                return
-            doc_rows = db.execute(
-                """SELECT dm.path, dm.question_version, dm.state, dm.basis_stale, qm.title
-                   FROM wb_document_meta AS dm
-                   LEFT JOIN wb_question_meta AS qm ON qm.id = dm.question_id
-                   WHERE dm.meeting_id=?
-                   ORDER BY dm.created_at ASC, dm.id ASC""",
-                (mid,),
-            ).fetchall()
-            lines = [f"# {m['title']}", "", f"会议 ID：{mid}", "", "本目录中的材料用于会议参考，最终判断由人确认。", ""]
-            from urllib.parse import quote
-            merged = m.get("merged_audio") or {}
-            if merged.get("state") == "saved" and merged.get("path"):
-                lines += [f"- [完整会议音频 M4A]({quote(Path(merged['path']).name)}) · saved"]
-            for recording in m.get("recordings", []):
-                label = '会议录音 M4A' if recording.get('archive_state') in {'cleanup', 'cleanup_failed', 'saved'} else '原始音频'
-                lines += [f"- [{label} · {recording['source']}]({quote(recording['path'].split('/')[-1])}) · {recording['state']}"]
-                if recording.get('raw_path') and recording.get('keep_original_caf'):
-                    lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
-            for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
-                base = m.get("base_files", {}).get(kind)
-                if kind == "summary" and m.get("summary", {}).get("document_revision"):
-                    base = m.get("base_files", {}).get("minutes_document")
-                    if base and base.get("state") == "outdated":
-                        lines.append("- 会议已改名，最新纪要请在 Vera 中查看。")
-                        continue
-                    if not base or base.get("state") != "saved":
-                        lines.append("- 最新会议纪要保存在 Vera 中。")
-                        continue
-                    if m["summary"].get("document_epoch") != m.get("transcript_revision_epoch", 0):
-                        label = "会议纪要（转写已更新）"
-                elif kind == "summary" and m.get("summary", {}).get("minutes_v2_revision"):
-                    base = m.get("base_files", {}).get("minutes_v2")
-                    if not base or base.get("state") != "saved":
-                        lines.append("- 最新会议纪要保存在 Vera 中。")
-                        continue
-                if (kind == "summary" and base and base["state"] == "save_failed"
-                        and db.execute("SELECT 1 FROM records WHERE kind='wb_summary_revision_export' AND id=?", (mid,)).fetchone()):
-                    lines += ["- 会议纪要修订已保存在应用内，正式文件待写入。"]
-                    continue
-                if base and base["state"] != "stale":
-                    lines += [f"- [{label}]({quote(base['path'].split('/')[-1])}) · {base['state']}"]
-            lines += [""]
-            if m.get("audio_import", {}).get("transcript_state") == "saved":
-                lines += ["- [会议转写](" + m["audio_import"]["transcript_path"].split("/")[-1] + ")", ""]
-            for d_path, d_qver, d_state, d_stale, q_title in doc_rows:
-                require(q_title is not None, "对象不存在", 404)
-                label = q_title.replace("[", "（").replace("]", "）").replace("\n", " ")
-                lines.append(
-                    f"- [{label}]({quote(d_path.split('/')[-1])}) · v{d_qver} · {d_state}"
-                    + (" · 依据已更正" if d_stale else "")
-                )
-            content = "\n".join(lines) + "\n"
-            content_hash = digest(content)
-            existing_path = m.get("index_path")
-            keep = 1 if m.get("state") == "ended" else MAX_ACTIVE_INDEX_SNAPSHOTS
-            if (
-                m.get("index_state") == "saved"
-                and m.get("index_hash") == content_hash
-                and existing_path
-                and self.writer_for(m).path(existing_path).is_file()
-            ):
-                if self._prune_meeting_index_snapshots(m, keep=keep):
-                    self._save(db, m)
-                return m["index_state"]
-            try:
-                index_path = m["directory"] + f"/index-{m['seq']:08d}.md"
-                m["index_hash"] = self.writer_for(m).write(index_path, content)
-                m["index_path"] = index_path
-                m["index_paths"] = list(dict.fromkeys(m.get("index_paths", []) + [index_path]))
-                m["index_state"] = "saved"
-                self._prune_meeting_index_snapshots(m, keep=keep)
-            except (OSError, LiveError):
-                m["index_state"] = "save_failed"
-            self._save(db, m)
+            snapshot = self._index_snapshot(db, mid, reading_refresh, document_refresh)
+            if snapshot:
+                return self._save_index(db, *snapshot)
+
+    def _index_current(self, m, content_hash):
+        return (m.get("index_state") == "saved" and m.get("index_hash") == content_hash
+                and m.get("index_path") and self.writer_for(m).path(m["index_path"]).is_file())
+
+    def _save_index(self, db, m, content, *, staged=None, background=False):
+        keep = 1 if m.get("state") == "ended" else MAX_ACTIVE_INDEX_SNAPSHOTS
+        if not background and self._index_current(m, digest(content)):
+            if self._prune_meeting_index_snapshots(m, keep=keep):
+                self._save(db, m)
             return m["index_state"]
+        try:
+            index_path = m["directory"] + f"/index-{m['seq']:08d}.md"
+            if background:
+                require(staged is not None, "索引暂存失败", 409)
+                m["index_hash"] = staged.publish()
+            else:
+                m["index_hash"] = self.writer_for(m).write(index_path, content)
+            m["index_path"] = index_path
+            m["index_paths"] = list(dict.fromkeys(m.get("index_paths", []) + [index_path]))
+            m["index_state"] = "saved"
+            self._prune_meeting_index_snapshots(m, keep=keep)
+        except (OSError, LiveError):
+            m["index_state"] = "save_failed"
+        self._save(db, m)
+        return m["index_state"]
 
     def artifact(self, principal, did):
         with self.store.read_transaction() as db:
@@ -5738,12 +5800,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     continue
                 reading = m.get("transcript_reading", {})
                 if m["state"] in RESEARCH_MEETING_STATES:
-                    if publish and reading:
-                        self._recover_reading_stages(db, m)
                     if m.get("transcript_archive_pending"):
                         if m.get("transcript_archive_reading_refresh"):
                             reading_interrupted_mids.add(m["id"])
-                        else:
+                        elif not self._background_live_archive(m):
                             interrupted.append(m["id"])
                     elif reading.get("state") == "pending" and reading.get("needs_original_pass"):
                         reading_interrupted_mids.add(m["id"])
@@ -5839,6 +5899,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if dirty:
                     self._save(db, m)
         if publish:
+            self._recover_archive_slots()
             for mid in set(interrupted):
                 self.archive_meeting(mid)
             for mid in reading_interrupted_mids.difference(interrupted):

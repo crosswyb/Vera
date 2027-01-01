@@ -108,10 +108,42 @@ class ArtifactWriter:
             db = self._conn()
             db.execute("INSERT INTO temporary_files VALUES(?,?,?)", (str(Path(path).relative_to(self.root)), stat.st_dev, stat.st_ino))
 
-    def clean_temporaries(self, directory, only=None, *, durable_unlink=False, directory_fd=None):
+    def _clean_bound_temporary(self, relative, directory_fd, durable, expected_identity):
+        # Keep the receipt until the unlink is durable, without preventing a
+        # different meeting from registering its own file during directory sync.
+        removed = 0
+        with self._registry_lock:
+            row = self._conn().execute(
+                "SELECT rowid,device,inode FROM temporary_files WHERE path=?", (relative,)
+            ).fetchone()
+            if not row or (expected_identity is not None and row[1:] != expected_identity):
+                return 0
+            name = Path(relative).name
+            try:
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if (info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_dev == os.fstat(directory_fd).st_dev
+                    and type(row[2]) is int and info.st_ino == row[2]):
+                os.unlink(name, dir_fd=directory_fd)
+                removed = 1
+        if durable:
+            os.fsync(directory_fd)
+        with self._registry_lock:
+            db = self._conn()
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("DELETE FROM temporary_files WHERE path=? AND rowid=? AND device=? AND inode=?",
+                       (relative, *row))
+        return removed
+
+    def clean_temporaries(self, directory, only=None, *, durable_unlink=False, directory_fd=None,
+                          expected_identity=None):
         if directory_fd is not None:
             require(only is not None and str(Path(only).parent) == directory,
                     "已核定的目录只接受确切暂存文件", 409)
+            return self._clean_bound_temporary(only, directory_fd, durable_unlink, expected_identity)
+        require(expected_identity is None, "核对暂存文件需要已打开的目录", 409)
         removed = 0
         with self._registry_lock:
             if self._registry_db is None:
@@ -132,27 +164,6 @@ class ArtifactWriter:
                     if str(Path(relative).parent) != directory:
                         continue
                     if only is not None and relative != only:
-                        continue
-                    if directory_fd is not None:
-                        name = Path(relative).name
-                        dir_info = os.fstat(directory_fd)
-                        try:
-                            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            info = None
-                        if (
-                            info is not None
-                            and stat.S_ISREG(info.st_mode)
-                            and info.st_uid == os.getuid()
-                            and info.st_dev == dir_info.st_dev
-                            and type(inode) is int
-                            and info.st_ino == inode
-                        ):
-                            os.unlink(name, dir_fd=directory_fd)
-                            removed += 1
-                        if durable_unlink:
-                            os.fsync(directory_fd)
-                        db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
                         continue
                     try:
                         path = self.path(relative)

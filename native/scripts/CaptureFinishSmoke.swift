@@ -1,5 +1,5 @@
-// Appended to the real DesktopHost source by test-capture-finish.sh. No window,
-// recording device, backend, or real meeting is started by this executable.
+// Appended to the real DesktopHost source by test-capture-finish.sh. Uses
+// offscreen AppKit windows and synthetic inputs, never a real meeting.
 private final class FixtureTranscriptPlayer: AVAudioPlayer {
     var starts = 0
     var stops = 0
@@ -1047,6 +1047,47 @@ extension DesktopController {
                     "Dock reopen did not restore the retained window")
         lifecycle.fileTask?.cancel()
         lifecycle.window.close()
+        let cancelled = DesktopController()
+        cancelled.window = lifecycle.window
+        cancelled.activeEpoch = UUID().uuidString
+        cancelled.activeMeeting = "synthetic-cancelled-quit"
+        cancelled.captureState = "error"
+        cancelled.captureFinish = "failed"
+        cancelled.status = "请检查磁盘空间"
+        cancelled.activeCaptureFinishRejected = true
+        cancelled.captureInputsStopped = true
+        try require(cancelled.applicationShouldTerminate(NSApp) == .terminateCancel,
+                    "rejected capture allowed quit")
+        try require(cancelled.window.isVisible && !cancelled.window.subtitle.isEmpty,
+                    "cancelled quit left the user with no window or explanation")
+        try require(cancelled.captureFinish == "failed" && cancelled.captureState == "error" &&
+                    cancelled.status == "请检查磁盘空间",
+                    "quit obscured the rejected receipt")
+        cancelled.window.close()
+        cancelled.activeCaptureFinishRejected = false
+        cancelled.captureInputsStopped = false
+        cancelled.captureState = "stopping"
+        cancelled.quitting = true
+        let allowed = await cancelled.finishRequestedQuit(meeting: cancelled.activeMeeting, deadline: .now)
+        try require(!allowed && cancelled.window.isVisible && !cancelled.quitting &&
+                    !cancelled.captureInputsStopped && !cancelled.window.subtitle.isEmpty,
+                    "deferred quit lost the window or fabricated input release")
+        cancelled.activeMeeting = nil
+        try require(cancelled.window.subtitle.isEmpty && cancelled.applicationShouldTerminate(NSApp) == .terminateNow,
+                    "cancelled quit leaked into the next meeting")
+        cancelled.window.close()
+        let importing = DesktopController()
+        importing.window = lifecycle.window
+        importing.activeInput = "audio_file"
+        importing.activeMeeting = "synthetic-import"
+        importing.fileTask = Task {}
+        importing.quitting = true
+        let importAllowed = await importing.finishRequestedQuit(meeting: importing.activeMeeting, deadline: .now)
+        try require(!importAllowed && !importing.quitting && importing.window.isVisible &&
+                    importing.window.subtitle.contains("导入"), "unconfirmed import allowed quit")
+        importing.fileTask = nil
+        importing.activeMeeting = nil
+        importing.window.close()
         let core = AudioCore()
         var stopAcknowledgements = 0
         core.onEvent = { event in
@@ -1094,6 +1135,57 @@ extension DesktopController {
                 return command?["command"] as? String == "stop"
             }.count
         }
+
+        do {
+            let (controller, child, dir) = try fixture()
+            controller.window = lifecycle.window
+            defer {
+                controller.stopWatchdog?.cancel()
+                controller.activeMeeting = nil
+                controller.window.close()
+                try? controller.helperInput?.close()
+                child.waitUntilExit()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            controller.originalSaveTask = Task {}
+            try require(controller.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                        controller.captureState == "listening" && controller.window.subtitle.contains("另存"),
+                        "cancelled original copy changed unrelated capture")
+            controller.originalSaveTask = nil
+            try sealFailure(controller)
+            let error = controller.status
+            try require(controller.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                        controller.captureState == "error" && controller.status == error &&
+                        controller.captureFinish == "failed", "quit restarted a failed seal")
+            try controller.helperInput?.close()
+            child.waitUntilExit()
+            try require(try stopCommands(in: dir) == 0, "quit sent an unsolicited Stop")
+        }
+        // A recording failure can arrive before the helper confirms input
+        // release. A refused quit must still issue Stop, exactly once.
+        do {
+            let (controller, child, dir) = try fixture()
+            defer {
+                controller.stopWatchdog?.cancel()
+                controller.activeMeeting = nil
+                try? controller.helperInput?.close()
+                child.waitUntilExit()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            controller.audioLine(try JSONSerialization.data(withJSONObject: [
+                "type": "audio.recording", "state": "failed", "source": "system",
+                "meeting_id": "meeting", "capture_epoch": "epoch-1",
+            ]))
+            for _ in 0..<2 {
+                try require(controller.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                            controller.captureState == "stopping" && !controller.captureInputsStopped,
+                            "failed recording concealed a still-running input")
+            }
+            try controller.helperInput?.close()
+            child.waitUntilExit()
+            try require(try stopCommands(in: dir) == 1, "refused quit lost or duplicated Stop")
+        }
+        print("Cancelled quit restores the window, preserves failure and requests input release.")
 
         // EOF can arrive after the backend has already cleared the epoch.
         // A replacement should then receive the next start, not a dead pipe.
@@ -1168,6 +1260,17 @@ extension DesktopController {
         models.fileModelState = "installed"
         try require(models.canStart && models.canImport && !models.installItem.isEnabled,
                     "installed models did not enable live capture and file import")
+        let pendingStart = models.captureGeneration
+        models.beginningCapture = true
+        try require(models.liveStartIsCurrent(pendingStart), "valid pending start was refused")
+        models.originalSaveTask = Task {}
+        try require(models.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                    models.originalSaveTask?.isCancelled == true && !models.quitting &&
+                    !models.liveStartIsCurrent(pendingStart), "late startup could open inputs after cancelled quit")
+        models.originalSaveTask = nil
+        models.beginningCapture = false
+        try require(models.canStart && models.liveStartIsCurrent(models.captureGeneration),
+                    "fresh start stayed disabled after cancelled quit")
         models.activeMeeting = "meeting"
         models.captureState = "listening"
         core.onEvent = { event in
@@ -1745,6 +1848,56 @@ private func speakerPCM(_ value: Float, frames: Int, rate: Double = 16_000,
 }
 
 @MainActor private let fixtureHelperSource = FixtureQuitAudioSource()
+
+// Exercise the next recording after an interrupted round with the same core.
+// A nonempty file on one channel cannot stand in for the other channel.
+@MainActor
+private func verifyReopenedTracks() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let mic = FixtureQuitAudioSource(), system = FixtureQuitAudioSource()
+    let core = AudioCore(makeSource: { kind, _ in kind == .microphone ? mic : system },
+                         requestMicrophoneAccess: { true })
+    let tracks: [(AudioSourceKind, FixtureQuitAudioSource, Float)] = [
+        (.system, system, 0.25), (.microphone, mic, -0.5)
+    ]
+    var receipts = [AudioEvent]()
+    core.onEvent = { if $0.type == "audio.recording" { receipts.append($0) } }
+    let missingTracks: [AudioSourceKind?] = [.system, nil, .microphone, nil]
+    for missing in missingTracks {
+        let epoch = UUID().uuidString
+        receipts.removeAll()
+        try await core.start(.init(meetingID: "fixture-" + epoch, sources: [.system, .microphone],
+                                   transcribe: false, recordingDirectory: root, captureEpoch: epoch))
+        for (kind, source, marker) in tracks where kind != missing {
+            for value in [marker, 0, -marker] {
+                source.onAudio?(speakerPCM(value, frames: 320))
+            }
+        }
+        await core.stop()
+        precondition(receipts.count == tracks.count)
+        for (kind, _, marker) in tracks {
+            let event = receipts.first { $0.source == kind && $0.captureEpoch == epoch }
+            let url = try CaptureRecording.fileURL(directory: root, epoch: epoch, source: kind)
+            if kind == missing {
+                precondition(event?.state == "missing" && event?.framesReceived == 0 &&
+                             !FileManager.default.fileExists(atPath: url.path))
+                continue
+            }
+            precondition(event?.state == "saved" && event?.framesReceived == 960)
+            let file = try AVAudioFile(forReading: url)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 960)!
+            try file.read(into: buffer)
+            precondition(file.length == 960 && buffer.frameLength == 960)
+            let samples = buffer.floatChannelData![0]
+            for i in 0..<960 {
+                precondition(samples[i] == (i < 320 ? marker : i < 640 ? 0 : -marker))
+            }
+        }
+    }
+    print("Both tracks verified independently after each single-source gap, including normal silence.")
+}
 
 @MainActor
 private func verifyCaptureBoundaries() async throws {
@@ -3114,6 +3267,7 @@ struct CaptureFinishSmokeMain {
         try await DesktopController.verifyAudioSelectionIsolation()
         try await DesktopController.verifyHostAuditContracts()
         try await DesktopController.verifyTranscriptAudio()
+        try await verifyReopenedTracks()
         try await DesktopController.verifySpeakerReceipts()
         try await verifyCaptureBoundaries()
         try verifyConsentGatedSpeakerRelay()
