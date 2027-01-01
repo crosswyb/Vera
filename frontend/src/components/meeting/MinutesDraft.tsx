@@ -63,13 +63,25 @@ function Body({
   onStartAtLine?: (lineIndex: number) => void
 }) {
   const [open, setOpen] = useState<number | null>(null)
+  const hadSelectionOnMouseDownRef = useRef(false)
   const sources = useMemo(() => exactSources(facts ?? []), [facts])
   const blocks: ReactNode[] = []
   let list: ReactNode[] = []
   function handleBlockClick(e: MouseEvent, lineIndex: number) {
     if (!onStartAtLine) return
+    if (hadSelectionOnMouseDownRef.current) {
+      hadSelectionOnMouseDownRef.current = false
+      return
+    }
+    if (e.detail > 1) return
     const target = e.target as HTMLElement | null
-    if (target?.closest('button, a, summary, details, input, textarea, select')) return
+    if (
+      target?.closest(
+        'button, a, summary, details, input, textarea, select, [data-minutes-quote-card]',
+      )
+    ) {
+      return
+    }
     const selection = typeof window !== 'undefined' ? window.getSelection?.() : null
     if (selection && selection.toString().length > 0) return
     onStartAtLine(lineIndex)
@@ -105,9 +117,19 @@ function Body({
       <button className="ml-1.5 text-[12px] tabular-nums text-[var(--accent-ink)] hover:underline"
         aria-expanded={open === index} aria-label={'查看原话 · ' + audioTime(ref.start_ms!)}
         onClick={() => setOpen(open === index ? null : index)}>{audioTime(ref.start_ms!)}</button>
-      {open === index && <span className="block my-2 rounded-lg border border-[var(--line)] bg-[var(--panel)] px-4 py-2.5 text-[13px]">
-        {ref.quote} <button type="button" className={link} onClick={() => onLocate(ref.segment_id, ref.revision)}>定位原话</button>
-      </span>}
+      {open === index && (
+        <span
+          data-minutes-quote-card=""
+          onMouseDown={e => e.stopPropagation()}
+          onClick={e => e.stopPropagation()}
+          className="block my-2 rounded-lg border border-[var(--line)] bg-[var(--panel)] px-4 py-2.5 text-[13px] cursor-default"
+        >
+          {ref.quote}{' '}
+          <button type="button" className={link} onClick={() => onLocate(ref.segment_id, ref.revision)}>
+            定位原话
+          </button>
+        </span>
+      )}
     </>}</>
     if (point) {
       list.push(
@@ -134,7 +156,18 @@ function Body({
     }
   }
   finishList()
-  return <div className="text-[15px] leading-[1.9] text-[var(--body-ink)] [overflow-wrap:anywhere]">{blocks}</div>
+  return (
+    <div
+      onMouseDownCapture={() => {
+        hadSelectionOnMouseDownRef.current = Boolean(
+          typeof window !== 'undefined' && window.getSelection?.()?.toString().length,
+        )
+      }}
+      className="text-[15px] leading-[1.9] text-[var(--body-ink)] [overflow-wrap:anywhere]"
+    >
+      {blocks}
+    </div>
+  )
 }
 
 interface Props {
@@ -245,19 +278,19 @@ export function MinutesDraft({
   }
 
   const handleAutoWriteResult = useCallback(
-    (outcome: { ok: boolean; vaultName: string; vaultId: string; error?: string; needsConfirm?: boolean }) => {
+    (outcome: { ok: boolean; revision: number; vaultName: string; vaultId: string; error?: string }) => {
       if (outcome.ok) {
-        setPendingVaultRetry(null)
+        setPendingVaultRetry(prev => (prev && prev.revision !== outcome.revision ? prev : null))
       } else {
         setPendingVaultRetry({
-          revision,
+          revision: outcome.revision,
           vaultId: outcome.vaultId,
           vaultName: outcome.vaultName,
           error: outcome.error || '未能写入笔记库',
         })
       }
     },
-    [revision],
+    [],
   )
 
   async function save(update: Edit | 'dismiss', targetVault?: Vault | null) {

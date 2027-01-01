@@ -263,11 +263,12 @@ export const Sidebar = memo(function Sidebar({
 
       {/* Primary action (40px Tier M) + quick entries (32px Tier S) */}
       <div className="px-3 pb-2 space-y-1 shrink-0">
-        <div className={collapsed ? 'flex justify-center pb-1.5' : 'space-y-1 pb-1.5'}>
+        <div className={collapsed ? 'flex flex-col items-center gap-1 pb-1.5' : 'space-y-1 pb-1.5'}>
           <div className={collapsed ? 'flex justify-center' : 'flex items-center gap-1.5'}>
             <button
               type="button"
               aria-label="开始会议"
+              title={directStartSummary ? `开始会议（${directStartSummary}）` : '开始会议'}
               disabled={directStartBusy}
               onClick={onOpenNewMeeting}
               className={`mac-btn-primary mac-btn-lg ${
@@ -290,6 +291,18 @@ export const Sidebar = memo(function Sidebar({
               </button>
             )}
           </div>
+          {collapsed && directStartSummary && onCustomizeNewMeeting && (
+            <button
+              type="button"
+              aria-label="开录前调整"
+              title={`开录前调整（当前常用：${directStartSummary}）`}
+              disabled={directStartBusy}
+              onClick={onCustomizeNewMeeting}
+              className="mac-btn-secondary !h-7 !w-10 !p-0 shrink-0 flex items-center justify-center"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.7} />
+            </button>
+          )}
           {!collapsed && directStartSummary && (
             <p className="px-1 text-[11.5px] leading-snug text-[var(--muted)] truncate" title={directStartSummary}>
               {directStartSummary}

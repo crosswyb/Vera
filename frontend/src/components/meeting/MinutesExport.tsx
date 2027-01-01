@@ -35,10 +35,10 @@ interface Props {
   autoWriteRequest?: { seq: number; revision: number; vaultId: string } | null
   onAutoWriteResult?: (outcome: {
     ok: boolean
+    revision: number
     vaultName: string
     vaultId: string
     error?: string
-    needsConfirm?: boolean
   }) => void
 }
 
@@ -137,6 +137,7 @@ export function MinutesExport({
   const [error, setError] = useState('')
   const active = useRef<AbortController | null>(null)
   const handledAutoSeq = useRef(0)
+  const pendingAutoComboRef = useRef<{ revision: number; vaultId: string; vaultName: string } | null>(null)
   const url = base + '/exports'
   const sole = targets.length === 1 ? targets[0] : undefined
   const current = canOpen(sole?.document, revision, draft)
@@ -152,10 +153,26 @@ export function MinutesExport({
     setError('')
   }
 
+  function cancelSheet() {
+    const pending = pendingAutoComboRef.current
+    pendingAutoComboRef.current = null
+    close()
+    if (pending) {
+      onAutoWriteResult?.({
+        ok: false,
+        revision: pending.revision,
+        vaultName: pending.vaultName,
+        vaultId: pending.vaultId,
+        error: '尚未确认写入，本机修改已保存',
+      })
+    }
+  }
+
   function reportSolePrivate(list: Target[]) {
     if (!onSolePrivateVaultChange) return
     const only = list.length === 1 ? list[0] : undefined
-    if (only && !shared(only.vault) && !isDocBlocked(only.document)) {
+    const isUpdating = Boolean(only?.document?.id) || only?.document?.state === 'outdated'
+    if (only && !shared(only.vault) && !isUpdating && !isDocBlocked(only.document)) {
       onSolePrivateVaultChange(only.vault)
     } else {
       onSolePrivateVaultChange(null)
@@ -179,7 +196,7 @@ export function MinutesExport({
 
   async function act(
     work: (signal: AbortSignal) => Promise<void>,
-    onFailed?: (errMessage: string) => void,
+    opts?: { onFailed?: (errMessage: string) => void; suppressInlineError?: boolean },
   ) {
     if (active.current || disabled) return
     const ctrl = new AbortController()
@@ -195,9 +212,9 @@ export function MinutesExport({
         reportSolePrivate([])
         setPreview(null)
         setSheet(null)
-        setError(errText)
+        if (!opts?.suppressInlineError) setError(errText)
         onHint('')
-        onFailed?.(errText)
+        opts?.onFailed?.(errText)
       }
     } finally {
       if (active.current === ctrl) {
@@ -248,7 +265,7 @@ export function MinutesExport({
     else throw Error('已提交写入，尚未确认当前版本。请先查看会议文件中的记录。')
   }
 
-  function begin(vaultId?: string, forcePreview = false, fromAutoCombo = false) {
+  function begin(vaultId?: string, forcePreview = false, fromAutoCombo = false, reqRevision = revision) {
     let resolvedVaultName = targets.find(t => t.vault.id === vaultId)?.vault.name || ''
     void act(
       async signal => {
@@ -273,9 +290,10 @@ export function MinutesExport({
           throw Error('未能确认当前稿件和目标笔记库，请刷新后重试。')
         }
         if (canOpen(doc, revision, draft)) {
+          pendingAutoComboRef.current = null
           close()
           if (fromAutoCombo) {
-            onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+            onAutoWriteResult?.({ ok: true, revision: reqRevision, vaultName: vault.name, vaultId: vault.id })
             return
           }
           if (!postNative({ action: 'openObsidianArtifact', vaultId: vault.id, fileId: doc!.id! })) {
@@ -291,9 +309,12 @@ export function MinutesExport({
         if (signal.aborted) return
         check(result, vault, kinds, false)
         if (result.items.every(item => item.state === 'unchanged')) {
+          pendingAutoComboRef.current = null
           close()
           await readTargets(signal)
-          if (fromAutoCombo) onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+          if (fromAutoCombo) {
+            onAutoWriteResult?.({ ok: true, revision: reqRevision, vaultName: vault.name, vaultId: vault.id })
+          }
           return
         }
         if (!result.receipt || result.items.some(item => item.state === 'preview' && (!item.content || !item.path))) {
@@ -304,44 +325,78 @@ export function MinutesExport({
         const existingPathUpdate = Boolean(doc.id) || doc.state === 'outdated' ||
           result.items.some(item => Boolean(item.previous_path))
         const requiresSeparateConfirm =
-          forcePreview || list.length > 1 || shared(vault) || editedConflict || (!fromAutoCombo && existingPathUpdate)
+          forcePreview || list.length > 1 || shared(vault) || editedConflict || existingPathUpdate
         if (!requiresSeparateConfirm) {
           await publishInAct(nextPreview, signal)
           if (!signal.aborted && fromAutoCombo) {
-            onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+            pendingAutoComboRef.current = null
+            onAutoWriteResult?.({ ok: true, revision: reqRevision, vaultName: vault.name, vaultId: vault.id })
           }
           return
+        }
+        if (fromAutoCombo) {
+          pendingAutoComboRef.current = { revision: reqRevision, vaultId: vault.id, vaultName: vault.name }
         }
         setShareConfirmed(false)
         setPreview(nextPreview)
         setSheet('preview')
-        if (fromAutoCombo) {
-          onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id, needsConfirm: true })
-        }
       },
       fromAutoCombo && vaultId
-        ? errText => {
-            onAutoWriteResult?.({
-              ok: false,
-              vaultName: resolvedVaultName || 'Obsidian',
-              vaultId,
-              error: errText,
-            })
+        ? {
+            suppressInlineError: true,
+            onFailed: errText => {
+              pendingAutoComboRef.current = null
+              onAutoWriteResult?.({
+                ok: false,
+                revision: reqRevision,
+                vaultName: resolvedVaultName || 'Obsidian',
+                vaultId,
+                error: errText,
+              })
+            },
           }
         : undefined,
     )
   }
 
   function publish(value: Preview) {
-    void act(async signal => {
-      await publishInAct(value, signal)
-    })
+    const pending = pendingAutoComboRef.current
+    void act(
+      async signal => {
+        await publishInAct(value, signal)
+        if (!signal.aborted && pending) {
+          pendingAutoComboRef.current = null
+          onAutoWriteResult?.({
+            ok: true,
+            revision: pending.revision,
+            vaultName: pending.vaultName,
+            vaultId: pending.vaultId,
+          })
+        }
+      },
+      pending
+        ? {
+            suppressInlineError: true,
+            onFailed: errText => {
+              pendingAutoComboRef.current = null
+              onAutoWriteResult?.({
+                ok: false,
+                revision: pending.revision,
+                vaultName: pending.vaultName,
+                vaultId: pending.vaultId,
+                error: errText,
+              })
+            },
+          }
+        : undefined,
+    )
   }
 
   useLayoutEffect(() => {
     const reset = () => {
       active.current?.abort()
       active.current = null
+      pendingAutoComboRef.current = null
       setBusy(false)
       setPreview(null)
       setShareConfirmed(false)
@@ -354,7 +409,7 @@ export function MinutesExport({
         if (autoWriteRequest && autoWriteRequest.revision === revision &&
             handledAutoSeq.current !== autoWriteRequest.seq) {
           handledAutoSeq.current = autoWriteRequest.seq
-          begin(autoWriteRequest.vaultId, false, true)
+          begin(autoWriteRequest.vaultId, false, true, autoWriteRequest.revision)
         } else {
           void act(async signal => { await readTargets(signal) })
         }
@@ -415,11 +470,11 @@ export function MinutesExport({
       </label>
     </MinutesSheet>}
     {sheet === 'preview' && preview && <MinutesSheet wide busy={busy}
-      title={edited ? '笔记库中已有修改' : update ? '更新笔记' : '存入 Obsidian'} onClose={close} actions={<>
+      title={edited ? '笔记库中已有修改' : update ? '更新笔记' : '存入 Obsidian'} onClose={cancelSheet} actions={<>
         <p className="mr-auto text-[12.5px] leading-5 text-[var(--muted)]">
           {preview.kinds.includes('transcript') ? '包含完整定稿转写' : '仅含当前纪要'}，不含录音和个人手记。笔记以明文保存，插件也可能读取。
         </p>
-        <button className="mac-btn-secondary" disabled={busy} onClick={close}>取消</button>
+        <button className="mac-btn-secondary" disabled={busy} onClick={cancelSheet}>取消</button>
         <button className="mac-btn-primary" disabled={busy || (!!confirmShare && !shareConfirmed)} onClick={() => publish(preview)}>
           {busy ? '正在写入…' : edited ? '另存新版' : update ? '确认更新' : '确认存入'}
         </button>

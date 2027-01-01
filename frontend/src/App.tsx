@@ -953,6 +953,20 @@ export function App() {
   const [directStartBusy, setDirectStartBusy] = useState(false)
   const directStartBusyRef = useRef(false)
   const directEndBusyRef = useRef(false)
+  const endPreemptAutoJumpRef = useRef(false)
+  const sampleEndPreemptFocusOrSelection = () => {
+    const hasSel =
+      typeof window !== 'undefined' && Boolean(window.getSelection?.()?.toString().trim())
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+    const isEditing = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'INPUT' ||
+          activeEl.isContentEditable),
+    )
+    return hasSel || isEditing
+  }
   const [switchPendingId, setSwitchPendingId] = useState<string | null>(null)
   const [switchPendingVaultSource, setSwitchPendingVaultSource] = useState<{
     meetingId: string
@@ -4075,10 +4089,13 @@ export function App() {
     openMeetingInfoDialog: () => setMeetingInfoOpen(true),
     openActivityDialog: () => setActivityOpen(true),
     openEndMeetingDialog: () => {
+      endPreemptAutoJumpRef.current = sampleEndPreemptFocusOrSelection()
       const snapMeeting = activeSnapshot?.meeting
       const localOnlyHasRestricted = Boolean(
         viewedMeetingLocalOnlyActive ||
           snapMeeting?.local_only?.has_resumed_from_local_only ||
+          snapMeeting?.local_only?.post_meeting_restricted_locked ||
+          (snapMeeting?.local_only?.restricted_segment_count ?? 0) > 0 ||
           (snapMeeting?.local_only?.restricted_segment_ids?.length ?? 0) > 0,
       )
       const isCompletedAudioImport =
@@ -4594,9 +4611,13 @@ export function App() {
       !home ||
       !serviceSettings ||
       handoff ||
-      wizard ||
+      showWelcome ||
+      Boolean(preparation) ||
       newMeetingOpen
     ) {
+      return null
+    }
+    if (nativeAvailable && (!nativeState?.ready || !setup || readiness.failed)) {
       return null
     }
     if (knownMeetings.some((m) => m.state === 'active' && m.input_kind !== 'audio_file')) {
@@ -4719,15 +4740,9 @@ export function App() {
   async function executeConfirmEndMeeting() {
     if (!activeMeetingId) return
     const targetMid = activeMeetingId
-    const hasSelection =
-      typeof window !== 'undefined' && Boolean(window.getSelection?.()?.toString().trim())
-    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
-    const isEditingField = Boolean(
-      activeEl &&
-        (activeEl.tagName === 'TEXTAREA' ||
-          activeEl.tagName === 'INPUT' ||
-          activeEl.isContentEditable),
-    )
+    const preemptedByFocusOrSelection =
+      endPreemptAutoJumpRef.current || sampleEndPreemptFocusOrSelection()
+    endPreemptAutoJumpRef.current = false
     const snapMeeting = activeSnapshot?.meeting
     const summaryCapable = Boolean(
       snapMeeting?.post_minutes_enabled ||
@@ -4743,8 +4758,7 @@ export function App() {
         !focusedSegmentId &&
         !fullSearchOpen &&
         !searchQuery.trim() &&
-        !hasSelection &&
-        !isEditingField &&
+        !preemptedByFocusOrSelection &&
         summaryCapable,
     )
 
@@ -5364,7 +5378,10 @@ export function App() {
           postMinutes={activeSnapshot?.meeting.post_minutes_enabled}
           open={endDialogOpen}
           effectiveTheme={effectiveTheme}
-          onOpenChange={setEndDialogOpen}
+          onOpenChange={(o) => {
+            if (!o) endPreemptAutoJumpRef.current = false
+            setEndDialogOpen(o)
+          }}
           meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
           onConfirmEnd={executeConfirmEndMeeting}
         />
