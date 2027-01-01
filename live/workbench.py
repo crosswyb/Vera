@@ -269,6 +269,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # Embedded callers without a running publisher still need inline files.
         self.background_archives = False
         self._reading_after = (0, "")
+        self._pause_offset = 0
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
         self._ephemeral_levels = {}

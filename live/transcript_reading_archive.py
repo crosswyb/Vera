@@ -172,7 +172,26 @@ class StageBusy(Exception):
     """Another publisher owns the slot. Leave the persisted intent alone."""
 
 
+@contextmanager
+def _stage_slot(directory):
+    # O_EXCL creates a visible name before flock can protect its inode.
+    # Coordinate only slot changes in this one meeting, never wait for a peer.
+    try:
+        fcntl.flock(directory.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise StageBusy from exc
+    try:
+        yield
+    finally:
+        fcntl.flock(directory.fd, fcntl.LOCK_UN)
+
+
 def _discard_stage(writer, directory, filename):
+    with _stage_slot(directory):
+        _discard_locked_stage(writer, directory, filename)
+
+
+def _discard_locked_stage(writer, directory, filename):
     require(type(filename) is str and _STAGED_FILENAME.fullmatch(filename), "阅读版暂存无效", 409)
     relative_directory = str(directory.path.relative_to(writer.root))
     # Unlink only this recorded inode inside the same opened meeting directory.
@@ -233,20 +252,27 @@ def prepare_file(writer, directory, name, stage_name, content, wanted):
     require(Path(name).name == name and _STAGED_FILENAME.fullmatch(stage_name), "归档路径无效", 409)
     # A deterministic slot is reusable after a crash. Never steal a live
     # publisher's file, and only unlink an inode owned by the registry.
-    _discard_stage(writer, directory, stage_name)
-    if directory.contains_entry(name):
+    fd = None
+    with _stage_slot(directory):
+        _discard_locked_stage(writer, directory, stage_name)
+        if not directory.contains_entry(name):
+            try:
+                fd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory.fd)
+            except FileExistsError as exc:
+                raise LiveError("暂存位置已有其他文件，已保留原件", 409) from exc
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                os.close(fd)
+                raise
+    if fd is None:
         yield PreparedFile(directory, name, None, _verified_version(directory, name, wanted), wanted)
         return
-    try:
-        fd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory.fd)
-    except FileExistsError as exc:
-        raise LiveError("暂存位置已有其他文件，已保留原件", 409) from exc
     registered = False
     temporary_id = None
     try:
         with os.fdopen(fd, "wb", closefd=False) as stream:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             created = os.fstat(stream.fileno())
             temporary_id = (created.st_dev, created.st_ino)
             writer._register_temporary(directory.path / stage_name, stream.fileno())
@@ -487,6 +513,14 @@ class TranscriptReadingArchive:
         return None
 
     def publish_transcript_reading(self, mid):
+        try:
+            return self._publish_transcript_reading(mid)
+        except StageBusy:
+            # An explicit open/retry can race the automatic publisher. Its
+            # durable pending state belongs to the winner, including on import.
+            return
+
+    def _publish_transcript_reading(self, mid):
         """Plan on a read snapshot, reserve before writing, confirm after sync."""
         publisher = self.background_archives
         with self.store.read_transaction() as db:
@@ -586,9 +620,13 @@ class TranscriptReadingArchive:
                     f"""SELECT data FROM records INDEXED BY idx_wb_m_recover_extra
                     WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}
                     AND json_extract(data,'$.state')='active'
-                    AND json_extract(data,'$.transcript_archive_pending')=1"""
+                    AND json_extract(data,'$.transcript_archive_pending')=1 ORDER BY id"""
                 )
                 paused = [m["id"] for (raw,) in rows if self._paused_archive_due(m := json.loads(raw))]
+                if len(paused) > 4:
+                    start = self._pause_offset % len(paused)
+                    paused = (paused[start:] + paused[:start])[:4]
+                    self._pause_offset = start + 4
             # Rotate over the due index so four repeatedly conflicted drafts
             # cannot crowd out the next meeting. The cursor is never durable.
             due_sql = """SELECT id, json_extract(data,'$.transcript_archive_pending')
@@ -606,7 +644,7 @@ class TranscriptReadingArchive:
                 due_rows = db.execute(due_sql, (now, 0, "")).fetchall()
             self._reading_after = (due_rows[3][2], due_rows[3][0]) if len(due_rows) > 4 else (0, "")
         publisher = self.background_archives
-        jobs = [(key, "pause") for key in paused[:4]]
+        jobs = [(key, "pause") for key in paused]
         jobs.extend((mid, "archive" if pending else "reading") for mid, pending, _ in due_rows[:4])
         for mid, task in jobs:
             if self.background_archives is not publisher:

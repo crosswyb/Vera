@@ -258,6 +258,56 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
                 self.assertIn('合成文字补充', self.current(mid).read_text())
                 self.make_due(other)
 
+    def test_existing_index_at_end_sequence_cannot_hide_the_new_transcript(self):
+        from live import minutes_service
+        self.wb.background_archives = True
+        mid = self.new()
+        self.recording(mid, tracked=False)
+        self.event(mid, 1)
+        self.end(mid)
+        self.event(mid, 8, 'audio.recording', state='saved', frames_received=32000, audio_end_ms=2000)
+        with self.wb.store.transaction() as db:
+            minutes_service.init(db)
+            m = self.wb.store._get(db, 'wb_meeting', mid)
+            db.execute("""INSERT INTO wb_minutes_draft(project,mid,owner,rev,input,body,manual)
+                          VALUES(?,?,?,1,?,?,1)""", (m['project_id'], mid, 'synthetic', 'input', '手动稿'))
+        self.wb.publish_index(mid)
+        self.assertEqual(self.index(mid).name, f"index-{self.meeting(mid)['seq']:08d}.md")
+        self.assertNotIn('全量转录', self.index(mid).read_text())
+        self.make_due(mid)
+        with self.wb.store.read_transaction(fenced=True) as db:
+            row = db.execute('SELECT rev,body,manual FROM wb_minutes_draft WHERE mid=?', (mid,)).fetchone()
+            self.assertEqual(tuple(row), (1, '手动稿', 1))
+        self.assertIn('全量转录', self.index(mid).read_text())
+        self.assertFalse(list(self.folder(mid).glob('03-*')))
+
+    def test_competing_publisher_cannot_claim_an_unlocked_new_slot(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        opened, release = threading.Event(), threading.Event()
+        real_open = os.open
+
+        def between_create_and_lock(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL and str(path).startswith('.zsjh-reading-') and not opened.is_set():
+                opened.set()
+                if not release.wait(6):
+                    raise AssertionError('concurrent publisher did not return')
+            return fd
+
+        with patch('os.open', side_effect=between_create_and_lock), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.make_due, mid)
+            try:
+                self.assertTrue(opened.wait(4))
+                self.wb.publish_due_transcript_readings()
+                self.assertTrue(self.meeting(mid).get('transcript_archive_pending'))
+            finally:
+                release.set()
+                first.result(timeout=5)
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+
     def test_staged_archive_cannot_restore_old_title_or_overwrite_manual_file(self):
         self.wb.background_archives = True
         mid = self.new()
@@ -361,6 +411,30 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.wb.recover()
         self.assertTrue(self.make_due(mid))
         self.assertIn('合成文字补充', self.current(mid).read_text())
+
+    def test_busy_paused_meetings_do_not_starve_a_later_pause(self):
+        from live.transcript_reading_archive import StageBusy
+        self.wb.background_archives = True
+        meetings = []
+        for _ in range(5):
+            mid = self.new()
+            self.recording(mid)
+            self.event(mid, 1)
+            self.seal(mid)
+            meetings.append(mid)
+        blocked = set(sorted(meetings)[:4])
+        archive = self.wb.archive_meeting
+
+        def occupy_four(key, **kwargs):
+            if key in blocked:
+                raise StageBusy
+            return archive(key, **kwargs)
+
+        with patch.object(self.wb, 'archive_meeting', side_effect=occupy_four), \
+                patch('live.transcript_reading_archive.time.time', return_value=self.meeting(mid)['created_at']+60):
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+            self.assertFalse(self.meeting(max(meetings)).get('transcript_archive_pending'))
 
     def test_busy_publishers_do_not_starve_the_next_due_meeting(self):
         from live.transcript_reading_archive import StageBusy
@@ -495,6 +569,22 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertFalse(slot.exists())
         self.assertEqual(index.read_bytes(), contents)
         self.assertEqual(other.read_text(), '未登记的同名文件')
+
+    def test_restart_opens_a_cold_custom_root_registry_for_recovery(self):
+        from live.transcript_reading_archive import archive_slot
+        root = (self.root / 'custom').resolve()
+        response = self.client.put('/live/v2/storage', headers=self.owner, json={'output_root': str(root)})
+        self.assertEqual(response.status_code, 200)
+        mid = self.new()
+        writer = self.wb.writer_for(self.meeting(mid))
+        self.assertEqual(writer.root, root)
+        slot = root / self.meeting(mid)['directory'] / archive_slot(mid, 'transcript')
+        with slot.open('xb') as stream:
+            writer._register_temporary(slot, stream.fileno())
+            stream.write(b'synthetic')
+        self.wb._writers.pop(str(root)).close()
+        self.wb.recover()
+        self.assertFalse(slot.exists())
 
     def test_concurrent_publisher_does_not_clean_an_inflight_slot(self):
         self.wb.background_archives = True

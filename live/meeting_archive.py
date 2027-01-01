@@ -1228,27 +1228,32 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             return self._hydrate_meeting_summary(db, m)
 
     def _archive_status(self, db, m, segments, fingerprint):
-        """Only a first, authorized End can auto-queue. Never overwrite an existing draft."""
+        """Return (status file to write, existing draft revision to retain).
+
+        A previous attempt keeps its own failure receipt, separate from the
+        draft. Only an unattempted End can use the automatic generation grant.
+        """
         from live.minutes_document import document_revision
         old = m.get("summary", {})
         state = old.get("state")
         if old.get("result") or old.get("has_result"):
-            return None
+            return None, None
         if state in {"pending", "running"} and old.get("target", old.get("fingerprint")) != fingerprint:
-            return "failed"
+            return "failed", None
         summary = m.get("base_files", {}).get("summary", {})
         if state not in {None, "local_only"}:
-            return state if old.get("error") == "context_changed" or not self._saved_file_exists(m, summary) else None
-        if document_revision(db, m):
-            return None
+            needs_status = old.get("error") == "context_changed" or not self._saved_file_exists(m, summary)
+            return (state if needs_status else None), None
+        if revision := document_revision(db, m):
+            return None, revision
         reading = m.get("transcript_reading") or {}
         if (m["state"] == "ended" and segments and self._auto_summary_enabled(m)
                 and ("end_grant" not in reading or reading["end_grant"] == _grant_version(m))
                 and self._summary_allowed(db, m)):
-            return "pending"
+            return "pending", None
         if old.get("fingerprint") != fingerprint or not self._saved_file_exists(m, summary):
-            return "local_only"
-        return None
+            return "local_only", None
+        return None, None
 
     @contextmanager
     def _archive_transaction(self, mid, pending, publisher):
@@ -1264,7 +1269,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     rows = final_segments(self, db, before, include_disputed=True)
                     segments = [s for s in rows if not s.get("transcript_disputed")]
                     fingerprint = transcript_fingerprint(segments)
-                    status = self._archive_status(db, before, segments, fingerprint)
+                    plan = self._archive_status(db, before, segments, fingerprint)
         with ExitStack() as stack:
             files = None
             folder = None
@@ -1276,6 +1281,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     pass  # Both receipts will record a recoverable failure.
                 files = {"transcript": self._prepare_base_file(
                     before, "transcript", render_transcript(before, rows), "02-全量转录", stack, folder)}
+                status, _ = plan
                 if status:
                     preview = before
                     if before.get("summary", {}).get("state") in {None, "local_only"}:
@@ -1291,13 +1297,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if pending and publisher and (m != before or publisher is not self.background_archives):
                     m = None
                 if m and files is not None and (rows != final_segments(self, db, m, include_disputed=True)
-                                               or status != self._archive_status(db, m, segments, fingerprint)):
+                                               or plan != self._archive_status(db, m, segments, fingerprint)):
                     m = None
                 if m and files is not None and not self._reading_folder_ready(db, m):
                     for kind, (record, _) in files.items():
                         record.update(state="save_failed", error="会议文件夹已变化")
                         files[kind] = record, None
-                yield db, m, files, status if files is not None else None, folder.identity() if folder else None
+                yield db, m, files, plan if files is not None else None, folder.identity() if folder else None
 
     def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False, pending=None):
         if reading_refresh:
@@ -1305,7 +1311,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             # instead still have a full import archive to complete.
             return self._refresh_original_for_reading(mid)
         publisher = self.background_archives
-        with self._archive_transaction(mid, pending, publisher) as (db, m, files, status, directory_id):
+        with self._archive_transaction(mid, pending, publisher) as (db, m, files, plan, directory_id):
             if not m:
                 return None
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
@@ -1323,8 +1329,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             fingerprint = transcript_fingerprint(segments)
             old = m.get("summary", {})
             transcript = m.get("base_files", {}).get("transcript", {})
-            if files is None:
-                status = self._archive_status(db, m, segments, fingerprint)
+            status, revision = plan or self._archive_status(db, m, segments, fingerprint)
             reading = m.get("transcript_reading")
             if reading and "end_grant" in reading:
                 trigger_claim_audit = reading["end_grant"] == _grant_version(m)
@@ -1347,7 +1352,6 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     return m
 
             # A passive archive is not consent to regenerate a delivered or attempted summary.
-            from live.minutes_document import document_revision
             if old.get("state") in {"pending", "running"} and old.get("target", old.get("fingerprint")) != fingerprint:
                 self._invalidate_summary(db, m)
             if old.get("result") or old.get("has_result"):
@@ -1356,7 +1360,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if not old.get("result"):
                     old["incomplete"] = True
                 old["latest_fingerprint"] = fingerprint
-            elif old.get("state") in {None, "local_only"} and (revision := document_revision(db, m)):
+            elif revision:
                 m["summary"] = {**old, "latest_fingerprint": fingerprint, "document_revision": revision}
             elif old.get("state") not in {None, "local_only"}:
                 old["latest_fingerprint"] = fingerprint
@@ -1371,6 +1375,11 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 self._archive_file(db, m, "summary", content, "03-会议纪要-状态", prepared=files)
             if refresh:
                 transcript = m["base_files"]["transcript"]
+                # A late audio receipt may already have indexed this sequence
+                # while the transcript was stale. Give the completed archive
+                # its own snapshot rather than clobbering the existing name.
+                if files is not None and m.get("index_path") == m["directory"] + f"/index-{m['seq']:08d}.md":
+                    self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
                 if job := m.get("audio_import"):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                 m.pop("transcript_archive_pending", None)
