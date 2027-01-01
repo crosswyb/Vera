@@ -2832,11 +2832,21 @@ class BusinessMemory:
         self._clear_v31_lookup_cache()
         return source
 
+    def _meeting_local_only_blocked(self, meeting) -> bool:
+        active_fn = getattr(self.wb, "_is_meeting_local_only_active", None)
+        restricted_fn = getattr(self.wb, "_has_unapproved_local_only_segments", None)
+        if active_fn is None or restricted_fn is None:
+            from live.workbench import Workbench
+
+            active_fn = active_fn or Workbench._is_meeting_local_only_active
+            restricted_fn = restricted_fn or Workbench._has_unapproved_local_only_segments
+        return bool(active_fn(meeting) or restricted_fn(meeting))
+
     def schedule(self, db, meeting, *, history_backfill=False):
         """Called after archiving finalized speech, inside the same transaction."""
         if meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return
-        if self.wb._is_meeting_local_only_active(meeting) or self.wb._has_unapproved_local_only_segments(meeting):
+        if self._meeting_local_only_blocked(meeting):
             return
         project, mid = meeting["project_id"], meeting["id"]
         key = project + ":" + mid
@@ -4401,14 +4411,7 @@ class BusinessMemory:
         mid = job["meeting_id"]
         meeting = self._meeting(db, project, mid)
         source = self._read(db, _SOURCE, project + ":" + mid)
-        if (
-            meeting
-            and not job.get("explicit")
-            and (
-                self.wb._is_meeting_local_only_active(meeting)
-                or self.wb._has_unapproved_local_only_segments(meeting)
-            )
-        ):
+        if meeting and not job.get("explicit") and self._meeting_local_only_blocked(meeting):
             return False
         if (job["recipient_id"] != config["recipient_id"] or job["epoch"] != config["epoch"]
                 or not self._source_allowed(source, config, meeting) or job.get("grant_id") != source["grant_id"]):
