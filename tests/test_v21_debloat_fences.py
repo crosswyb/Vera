@@ -25,7 +25,12 @@ class TestV21DebloatFences(unittest.TestCase):
                 {
                     "TESTING": True,
                     "WORKBENCH_ROOT": self.root / "meetings",
-                    "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "claim_audit_enabled": True},
+                    "WORKBENCH_CAPABILITIES": {
+                        "audio_enabled": True,
+                        "claim_audit_enabled": True,
+                        "live_asr_refinement": True,
+                        "debounce_seconds": 0.0,
+                    },
                     "WORKBENCH_SETTINGS_PATH": self.root / "providers.json",
                 },
             )
@@ -125,6 +130,63 @@ class TestV21DebloatFences(unittest.TestCase):
             after1 = self.wb._hydrate_meeting_summary(db, self.wb._meeting(db, self.owner, m1))
             self.assertNotEqual(after1.get("summary", {}).get("state"), "pending")
             self.assertNotEqual(after1.get("summary", {}).get("state"), "running")
+
+    def test_coordinator_and_refiner_work_skip_restricted_without_nested_tx_or_starvation(self):
+        m1 = self._create_meeting("合成受限恢复会")
+        m2 = self._create_meeting("合成就绪工作会")
+        self.wb.switch_to_local_only(self.owner, m1, reason="manual")
+        self.wb.utterance(self.owner, m1, Utterance(text="仅本机期间受限发言不外发。", segment_id="seg-r1", revision=1))
+        self.wb.resume_local_only(
+            self.owner,
+            m1,
+            resume_text_model=True,
+            resume_cloud_audio=False,
+            model_recipient=self.model_recipient,
+        )
+        # Rewind cursors on m1 to simulate unread restricted-only segments sitting ahead of m2
+        with self.wb.store.transaction() as db:
+            raw1 = self.wb._meeting(db, self.owner, m1, True)
+            raw1["coordinator_cursor"] = 0
+            raw1["coordinator_state"] = "pending"
+            raw1["refiner_cursor"] = 0
+            self.wb._save(db, raw1)
+
+        self.wb.utterance(self.owner, m2, Utterance(text="三号线换热器压差需要核对设计标准上限。", segment_id="seg-c2", revision=1))
+
+        active_tx_depth = 0
+        max_tx_depth = 0
+        orig_tx = self.wb.store.transaction
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracked_tx():
+            nonlocal active_tx_depth, max_tx_depth
+            active_tx_depth += 1
+            max_tx_depth = max(max_tx_depth, active_tx_depth)
+            try:
+                with orig_tx() as db:
+                    yield db
+            finally:
+                active_tx_depth -= 1
+
+        with patch.object(self.wb.store, "transaction", side_effect=tracked_tx):
+            c_work = self.wb.coordinator_work(self.agent)
+            self.assertIsNotNone(c_work)
+            self.assertEqual(c_work["meeting"]["id"], m2)
+            # Release m2 coordinator_state so refiner_work can also inspect m1 -> m2
+            with orig_tx() as db:
+                raw2 = self.wb._meeting(db, self.owner, m2, True)
+                raw2["coordinator_state"] = "idle"
+                self.wb._save(db, raw2)
+                raw1 = self.wb._meeting(db, self.owner, m1, True)
+                self.assertGreater(raw1["coordinator_cursor"], 0)
+                self.assertEqual(raw1["coordinator_state"], "idle")
+            r_work = self.wb.refiner_work(self.agent)
+            self.assertIsNotNone(r_work)
+            self.assertEqual(r_work["meeting"]["id"], m2)
+
+        self.assertEqual(max_tx_depth, 1, "coordinator_work/refiner_work must not open nested write transactions")
 
 
 if __name__ == "__main__":

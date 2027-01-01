@@ -2122,35 +2122,3 @@ class SpeechWorkbench:
             m['coordinator_state'] = 'idle'
             effects['meeting_dirty'] = True
         return event, effects
-
-    def _filter_coordinator_work_for_local_only(self, principal, work):
-        if not work or not self._has_unapproved_local_only_segments(work.get('meeting')):
-            return work
-        m = work['meeting']
-        allowed_segs = [s for s in work.get('segments', ()) if not self._is_local_only_restricted_segment(m, s)]
-        cursor_seq = int(m.get('coordinator_cursor', 0))
-        has_allowed_unread = any(int(s.get('event_seq', 0)) > cursor_seq for s in allowed_segs)
-        if not has_allowed_unread:
-            with self.store.transaction() as db:
-                fresh = self._meeting(db, principal, m['id'], True)
-                next_cur = max(int(fresh.get('coordinator_cursor', 0)), int(work.get('cursor', 0)))
-                fresh['coordinator_cursor'] = next_cur
-                fresh['coordinator_state'] = 'pending' if int(fresh.get('semantic_seq', 0)) > next_cur else 'idle'
-                self._save(db, fresh)
-            return None
-        return {**work, 'segments': allowed_segs}
-
-    def _filter_refiner_work_for_local_only(self, principal, work):
-        if not work or not self._has_unapproved_local_only_segments(work.get('meeting')):
-            return work
-        m = work['meeting']
-        allowed = [s for s in work.get('segments', ()) if not self._is_local_only_restricted_segment(m, s)]
-        if 'context' in work and isinstance(work['context'], list):
-            work = {**work, 'context': [s for s in work['context'] if not self._is_local_only_restricted_segment(m, s)]}
-        if not allowed:
-            with self.store.transaction() as db:
-                fresh = self._meeting(db, principal, m['id'], True)
-                fresh['refiner_cursor'] = max(int(fresh.get('refiner_cursor', 0)), int(work.get('cursor', 0)))
-                self._save(db, fresh)
-            return None
-        return {**work, 'segments': allowed}

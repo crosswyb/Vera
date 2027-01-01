@@ -809,6 +809,92 @@ describe('V2.1 用户操作减半与安全门禁对抗矩阵', () => {
         screen.getAllByRole('alert').filter((el) => el.textContent?.includes('尚未确认写入')),
       ).toHaveLength(1)
       expect(screen.getByRole('button', { name: '仅补写笔记库' })).toBeVisible()
+
+      // 4) Entering edit mode and clicking 取消 must NOT replay autoWriteReq or reopen conflict sheet
+      const apiCallCountBeforeEditCancel = api.mock.calls.filter(
+        (c) => String(c[0]).endsWith('/exports') && c[1]?.method === 'POST',
+      ).length
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+      })
+      expect(screen.getByLabelText('编辑纪要正文')).toBeVisible()
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '取消' }))
+      })
+      const apiCallCountAfterEditCancel = api.mock.calls.filter(
+        (c) => String(c[0]).endsWith('/exports') && c[1]?.method === 'POST',
+      ).length
+      expect(apiCallCountAfterEditCancel).toBe(apiCallCountBeforeEditCancel)
+      expect(screen.queryByText('笔记库中已有修改')).toBeNull()
+      expect(screen.getByText(/已保存到本机，尚未存入「私人库」/)).toBeVisible()
+
+      // 5) Manually clicking top-bar 存入 Obsidian -> 另存新版 syncs the current revision AND clears the stale recovery banner
+      let vaultSyncedRev = 0
+      api.mockImplementation(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+        if (path.includes('/minutes?') || (path.endsWith('/minutes') && !opts?.method)) {
+          return {
+            enabled: true,
+            complete: true,
+            revision: currentRev,
+            state: 'ready',
+            total: 1,
+            items: [],
+            draft: { revision: currentRev, markdown: currentMarkdown, manual: true, stale: false },
+          }
+        }
+        if (path === '/live/v2/vaults') return { vaults: [privateVault], templates: [] }
+        if (path.endsWith('/exports') && !opts?.method) {
+          return {
+            items: [],
+            documents: [
+              vaultSyncedRev === currentRev
+                ? {
+                    vault_id: privateVault.id,
+                    id: `art-${currentRev}`,
+                    state: 'current',
+                    draft: true,
+                    source_revision: currentRev,
+                  }
+                : { vault_id: privateVault.id, state: 'not_saved' },
+            ],
+          }
+        }
+        if (path.endsWith('/exports') && opts?.method === 'POST') {
+          if (opts.body?.mode === 'preview') {
+            return {
+              receipt: `rcpt-manual-${currentRev}`,
+              items: [
+                {
+                  kind: 'minutes',
+                  state: 'preview',
+                  edited: true,
+                  previous_path: '会议纪要/旧版手改.md',
+                  path: '会议纪要/合成例会-2.md',
+                  source_revision: currentRev,
+                  content: currentMarkdown,
+                },
+              ],
+            }
+          }
+          vaultSyncedRev = currentRev
+          return {
+            complete: true,
+            items: [{ kind: 'minutes', state: 'written', id: `art-${currentRev}`, path: '会议纪要/合成例会-2.md' }],
+          }
+        }
+        return { items: [], notes: [], actions: [] }
+      })
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '存入 Obsidian' }))
+      })
+      expect(screen.getByText('笔记库中已有修改')).toBeVisible()
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '另存新版' }))
+      })
+      expect(screen.getByRole('button', { name: '在 Obsidian 打开' })).toBeVisible()
+      expect(screen.queryByText(/尚未存入「私人库」/)).toBeNull()
+      expect(screen.queryByRole('button', { name: '仅补写笔记库' })).toBeNull()
     } finally {
       vi.useRealTimers()
     }

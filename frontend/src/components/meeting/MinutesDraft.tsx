@@ -208,6 +208,7 @@ export function MinutesDraft({
   const [error, setError] = useState('')
   const [hint, setHint] = useState('')
   const [busy, setBusy] = useState(false)
+  const [exportBusy, setExportBusy] = useState(false)
   const [solePrivateVault, setSolePrivateVault] = useState<Vault | null>(null)
   const [autoWriteReq, setAutoWriteReq] = useState<{ seq: number; revision: number; vaultId: string } | null>(null)
   const [pendingVaultRetry, setPendingVaultRetry] = useState<{
@@ -217,6 +218,8 @@ export function MinutesDraft({
     error: string
   } | null>(null)
   const autoWriteSeq = useRef(0)
+  const consumedAutoSeqRef = useRef(0)
+  const anyBusy = busy || exportBusy
   const pendingCaretOffset = useRef<number | null>(null)
   const active = useRef<AbortController | null>(null)
   const editing = !!edit
@@ -267,18 +270,26 @@ export function MinutesDraft({
     setSolePrivateVault(null)
     setAutoWriteReq(null)
     setPendingVaultRetry(null)
+    setExportBusy(false)
+    consumedAutoSeqRef.current = 0
   }, [base])
 
   function start(value: string, fromSuggestion = false, caretOffset?: number) {
-    if (!draft || readOnly || busy) return
+    if (!draft || readOnly || anyBusy) return
     setSuggestion(null)
     setError('')
     pendingCaretOffset.current = typeof caretOffset === 'number' ? caretOffset : null
     setEdit({ value, revision: draft.revision, fromSuggestion })
   }
 
+  const isAutoWriteConsumed = useCallback((seq: number) => consumedAutoSeqRef.current >= seq, [])
+  const markAutoWriteConsumed = useCallback((seq: number) => {
+    if (seq > consumedAutoSeqRef.current) consumedAutoSeqRef.current = seq
+  }, [])
+
   const handleAutoWriteResult = useCallback(
     (outcome: { ok: boolean; revision: number; vaultName: string; vaultId: string; error?: string }) => {
+      setAutoWriteReq(null)
       if (outcome.ok) {
         setPendingVaultRetry(prev => (prev && prev.revision !== outcome.revision ? prev : null))
       } else {
@@ -292,6 +303,12 @@ export function MinutesDraft({
     },
     [],
   )
+
+  const handleVaultSynced = useCallback((info: { revision: number; vaultId: string }) => {
+    setPendingVaultRetry(prev =>
+      prev && prev.revision === info.revision && prev.vaultId === info.vaultId ? null : prev,
+    )
+  }, [])
 
   async function save(update: Edit | 'dismiss', targetVault?: Vault | null) {
     if (!draft || readOnly || active.current) return
@@ -374,13 +391,17 @@ export function MinutesDraft({
             </button>
           )}
         </> : <>
-          {draft && !readOnly && <button className={button} disabled={busy} onClick={() => start(draft.markdown)}>编辑</button>}
+          {draft && !readOnly && <button className={button} disabled={anyBusy} onClick={() => start(draft.markdown)}>编辑</button>}
           {native && !readOnly && <MinutesExport key={JSON.stringify([base, !!draft, revision])} api={api} base={base}
             revision={revision} draft={!!draft} disabled={busy || exportDisabled || !!draft?.stale}
             renderBody={value => <Body value={value} />} onHint={setHint}
             onSolePrivateVaultChange={setSolePrivateVault}
+            onBusyChange={setExportBusy}
             autoWriteRequest={autoWriteReq}
-            onAutoWriteResult={handleAutoWriteResult} />}
+            isAutoWriteConsumed={isAutoWriteConsumed}
+            onConsumeAutoWrite={markAutoWriteConsumed}
+            onAutoWriteResult={handleAutoWriteResult}
+            onVaultSynced={handleVaultSynced} />}
           {menu}
         </>}
       </div>
@@ -396,7 +417,7 @@ export function MinutesDraft({
           </span>
           <button
             type="button"
-            disabled={busy || exportDisabled}
+            disabled={anyBusy || exportDisabled}
             className="mac-btn-primary !h-[28px] !px-3 !text-[12px] shrink-0"
             onClick={() => {
               autoWriteSeq.current += 1
@@ -445,7 +466,7 @@ export function MinutesDraft({
               value={draft.markdown}
               facts={draft.stale ? undefined : facts}
               onLocate={onLocate}
-              onStartAtLine={!readOnly && !busy ? idx => start(draft.markdown, false, lineCharOffset(draft.markdown, idx)) : undefined}
+              onStartAtLine={!readOnly && !anyBusy ? idx => start(draft.markdown, false, lineCharOffset(draft.markdown, idx)) : undefined}
             />
           ) : children}
         </div>

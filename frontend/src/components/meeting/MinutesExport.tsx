@@ -32,7 +32,10 @@ interface Props {
   renderBody: (markdown: string) => ReactNode
   onHint: (text: string) => void
   onSolePrivateVaultChange?: (vault: Vault | null) => void
+  onBusyChange?: (busy: boolean) => void
   autoWriteRequest?: { seq: number; revision: number; vaultId: string } | null
+  isAutoWriteConsumed?: (seq: number) => boolean
+  onConsumeAutoWrite?: (seq: number) => void
   onAutoWriteResult?: (outcome: {
     ok: boolean
     revision: number
@@ -40,6 +43,7 @@ interface Props {
     vaultId: string
     error?: string
   }) => void
+  onVaultSynced?: (info: { revision: number; vaultId: string }) => void
 }
 
 function canOpen(doc: VaultDocument | undefined, revision: number, draft: boolean) {
@@ -125,8 +129,12 @@ export function MinutesExport({
   renderBody,
   onHint,
   onSolePrivateVaultChange,
+  onBusyChange,
   autoWriteRequest,
+  isAutoWriteConsumed,
+  onConsumeAutoWrite,
   onAutoWriteResult,
+  onVaultSynced,
 }: Props) {
   const [targets, setTargets] = useState<Target[]>([])
   const [selected, setSelected] = useState('')
@@ -136,8 +144,8 @@ export function MinutesExport({
   const [shareConfirmed, setShareConfirmed] = useState(false)
   const [error, setError] = useState('')
   const active = useRef<AbortController | null>(null)
-  const handledAutoSeq = useRef(0)
   const pendingAutoComboRef = useRef<{ revision: number; vaultId: string; vaultName: string } | null>(null)
+  const inFlightAutoComboRef = useRef<{ revision: number; vaultId: string; vaultName: string } | null>(null)
   const url = base + '/exports'
   const sole = targets.length === 1 ? targets[0] : undefined
   const current = canOpen(sole?.document, revision, draft)
@@ -190,6 +198,11 @@ export function MinutesExport({
       .map(vault => ({ vault, document: history.documents?.find(row => row.vault_id === vault.id) }))
     setTargets(list)
     reportSolePrivate(list)
+    for (const row of list) {
+      if (canOpen(row.document, revision, draft)) {
+        onVaultSynced?.({ revision, vaultId: row.vault.id })
+      }
+    }
     onHint(list.length > 1 ? '可选择目标笔记库' : targetHint(list[0], revision, draft))
     return list
   }
@@ -267,12 +280,22 @@ export function MinutesExport({
 
   function begin(vaultId?: string, forcePreview = false, fromAutoCombo = false, reqRevision = revision) {
     let resolvedVaultName = targets.find(t => t.vault.id === vaultId)?.vault.name || ''
+    if (fromAutoCombo && vaultId) {
+      inFlightAutoComboRef.current = {
+        revision: reqRevision,
+        vaultId,
+        vaultName: resolvedVaultName || 'Obsidian',
+      }
+    }
     void act(
       async signal => {
         const list = await readTargets(signal)
         if (signal.aborted) return
         if (vaultId) {
           resolvedVaultName = list.find(t => t.vault.id === vaultId)?.vault.name || resolvedVaultName
+          if (fromAutoCombo && inFlightAutoComboRef.current?.vaultId === vaultId) {
+            inFlightAutoComboRef.current.vaultName = resolvedVaultName || 'Obsidian'
+          }
         }
         if (list.length === 0 && !vaultId) {
           setSheet('connect')
@@ -286,10 +309,14 @@ export function MinutesExport({
         if (!target) throw Error('所选笔记库已不可用，请重新选择。')
         const { vault, document: doc } = target
         resolvedVaultName = vault.name
+        if (fromAutoCombo && inFlightAutoComboRef.current?.vaultId === vault.id) {
+          inFlightAutoComboRef.current.vaultName = vault.name
+        }
         if (!doc || (doc.draft !== undefined && doc.draft !== draft) || (shared(vault) && doc.draft !== false)) {
           throw Error('未能确认当前稿件和目标笔记库，请刷新后重试。')
         }
         if (canOpen(doc, revision, draft)) {
+          inFlightAutoComboRef.current = null
           pendingAutoComboRef.current = null
           close()
           if (fromAutoCombo) {
@@ -309,6 +336,7 @@ export function MinutesExport({
         if (signal.aborted) return
         check(result, vault, kinds, false)
         if (result.items.every(item => item.state === 'unchanged')) {
+          inFlightAutoComboRef.current = null
           pendingAutoComboRef.current = null
           close()
           await readTargets(signal)
@@ -329,12 +357,14 @@ export function MinutesExport({
         if (!requiresSeparateConfirm) {
           await publishInAct(nextPreview, signal)
           if (!signal.aborted && fromAutoCombo) {
+            inFlightAutoComboRef.current = null
             pendingAutoComboRef.current = null
             onAutoWriteResult?.({ ok: true, revision: reqRevision, vaultName: vault.name, vaultId: vault.id })
           }
           return
         }
         if (fromAutoCombo) {
+          inFlightAutoComboRef.current = null
           pendingAutoComboRef.current = { revision: reqRevision, vaultId: vault.id, vaultName: vault.name }
         }
         setShareConfirmed(false)
@@ -345,6 +375,7 @@ export function MinutesExport({
         ? {
             suppressInlineError: true,
             onFailed: errText => {
+              inFlightAutoComboRef.current = null
               pendingAutoComboRef.current = null
               onAutoWriteResult?.({
                 ok: false,
@@ -393,22 +424,47 @@ export function MinutesExport({
   }
 
   useLayoutEffect(() => {
+    onBusyChange?.(busy)
+    return () => onBusyChange?.(false)
+  }, [busy, onBusyChange])
+
+  function abortUnfinishedAutoCombo() {
+    const unfinished = inFlightAutoComboRef.current || pendingAutoComboRef.current
+    inFlightAutoComboRef.current = null
+    pendingAutoComboRef.current = null
+    if (unfinished) {
+      onAutoWriteResult?.({
+        ok: false,
+        revision: unfinished.revision,
+        vaultName: unfinished.vaultName || 'Obsidian',
+        vaultId: unfinished.vaultId,
+        error: '写入已中断，尚未确认存入',
+      })
+    }
+  }
+
+  useLayoutEffect(() => {
     const reset = () => {
       active.current?.abort()
       active.current = null
-      pendingAutoComboRef.current = null
+      abortUnfinishedAutoCombo()
       setBusy(false)
       setPreview(null)
       setShareConfirmed(false)
       setSelected('')
       setSheet(previous => previous === 'connect' && !disabled ? previous : null)
       setTargets([])
+      reportSolePrivate([])
       setError('')
       onHint('')
       if (!disabled) {
-        if (autoWriteRequest && autoWriteRequest.revision === revision &&
-            handledAutoSeq.current !== autoWriteRequest.seq) {
-          handledAutoSeq.current = autoWriteRequest.seq
+        const shouldAutoRun = Boolean(
+          autoWriteRequest &&
+            autoWriteRequest.revision === revision &&
+            !(isAutoWriteConsumed?.(autoWriteRequest.seq)),
+        )
+        if (shouldAutoRun && autoWriteRequest) {
+          onConsumeAutoWrite?.(autoWriteRequest.seq)
           begin(autoWriteRequest.vaultId, false, true, autoWriteRequest.revision)
         } else {
           void act(async signal => { await readTargets(signal) })
@@ -421,10 +477,26 @@ export function MinutesExport({
       window.removeEventListener('vera-vaults-changed', reset)
       active.current?.abort()
       active.current = null
+      abortUnfinishedAutoCombo()
       onHint('')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, base, revision, draft, disabled, onHint, autoWriteRequest])
+  }, [api, base, revision, draft, disabled, onHint])
+
+  useLayoutEffect(() => {
+    if (
+      !disabled &&
+      autoWriteRequest &&
+      autoWriteRequest.revision === revision &&
+      !(isAutoWriteConsumed?.(autoWriteRequest.seq))
+    ) {
+      active.current?.abort()
+      active.current = null
+      onConsumeAutoWrite?.(autoWriteRequest.seq)
+      begin(autoWriteRequest.vaultId, false, true, autoWriteRequest.revision)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoWriteRequest, disabled, revision])
 
   const edited = preview ? hasEditedConflict(preview.items) : false
   const update = preview?.items.some(item => item.previous_path)

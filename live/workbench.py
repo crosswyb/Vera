@@ -6229,31 +6229,46 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         continue
                     work_segments = sliced
                     listen_delegation_only = True
+                allowed_batch = batch
+                if self._has_unapproved_local_only_segments(m):
+                    prev_cursor = int(m.get("coordinator_cursor", 0))
+                    work_segments = [s for s in work_segments if not self._is_local_only_restricted_segment(m, s)]
+                    allowed_batch = [s for s in batch if not self._is_local_only_restricted_segment(m, s)]
+                    if not any(int(s.get("event_seq", 0)) > prev_cursor for s in work_segments):
+                        next_cur = max(prev_cursor, int(cursor))
+                        m.update(
+                            coordinator_cursor=next_cur,
+                            coordinator_state="pending" if int(m.get("semantic_seq", 0)) > next_cur else "idle",
+                            coordinator_error=None,
+                            coordinator_error_details=None,
+                            coordinator_error_message=None,
+                            coordinator_continuations=0,
+                        )
+                        m.pop("coordinator_retry", None)
+                        self._save(db, m)
+                        continue
                 if m["coordinator_state"] == "retry_wait":
                     self._event(db, m, "coordinator.retrying", {"attempt": retry["attempts"], "max_attempts": len(COORDINATOR_RETRY_DELAYS)})
                     retry["state"] = "running"
                 m["coordinator_state"] = "running"
                 m["last_coordinator_claim_at"] = time.time()
                 self._save(db, m)
-                batch_text = " ".join(s["text"] for s in batch)
+                batch_text = " ".join(s["text"] for s in allowed_batch)
                 dense_discussion = (
                     len(batch_text) >= 260
                     or (len(_DENSE_DISCUSSION_RE.findall(batch_text)) >= 2 and len(batch_text) >= 80)
                 )
-                action_limit = 12 if (importing or len(batch) > live_batch_cap or (dual_pass_live and len(batch) > COORDINATOR_BATCH_SEGMENTS and len(batch_text) >= 260)) else (8 if dense_discussion else 4)
-                return self._filter_coordinator_work_for_local_only(
-                    principal,
-                    {
-                        "meeting": m,
-                        "cursor": cursor,
-                        "segments": work_segments,
-                        "lane": coordinator_lane(m),
-                        "action_limit": action_limit,
-                        "needs_scene_gate": needs_scene_gate,
-                        "listen_delegation_only": listen_delegation_only,
-                        "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"]),
-                    },
-                )
+                action_limit = 12 if (importing or len(allowed_batch) > live_batch_cap or (dual_pass_live and len(allowed_batch) > COORDINATOR_BATCH_SEGMENTS and len(batch_text) >= 260)) else (8 if dense_discussion else 4)
+                return {
+                    "meeting": m,
+                    "cursor": cursor,
+                    "segments": work_segments,
+                    "lane": coordinator_lane(m),
+                    "action_limit": action_limit,
+                    "needs_scene_gate": needs_scene_gate,
+                    "listen_delegation_only": listen_delegation_only,
+                    "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"]),
+                }
         return None
 
     def refiner_work(self, principal):
@@ -6402,20 +6417,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         (m["id"], batch[0]["event_seq"]),
                     )
                 ][::-1]
-                glossary = extract_glossary_terms(self, db, m)
                 max_seq = max(s["event_seq"] for s in batch)
+                if self._has_unapproved_local_only_segments(m):
+                    batch = [s for s in batch if not self._is_local_only_restricted_segment(m, s)]
+                    context = [s for s in context if not self._is_local_only_restricted_segment(m, s)]
+                    if not batch:
+                        m["refiner_cursor"] = max(int(m.get("refiner_cursor", 0)), int(max_seq))
+                        self._save(db, m)
+                        continue
+                glossary = extract_glossary_terms(self, db, m)
                 m["last_refiner_at"] = time.time()
                 self._save(db, m)
-                return self._filter_refiner_work_for_local_only(
-                    principal,
-                    {
-                        "meeting": m,
-                        "cursor": max_seq,
-                        "context": context,
-                        "segments": batch,
-                        "glossary": glossary,
-                    },
-                )
+                return {
+                    "meeting": m,
+                    "cursor": max_seq,
+                    "context": context,
+                    "segments": batch,
+                    "glossary": glossary,
+                }
         return None
 
     def apply_transcript_refinements(self, principal, work, edits):
