@@ -64,37 +64,56 @@ def _scan_rows(db_path: Path) -> dict[str, list[str]]:
     top_ids: list[str] = []
     pending_archive_ids: list[str] = []
     pending_non_reading: list[str] = []
+    undrained_summary_status_ids: list[str] = []
     unconsumed_top: list[str] = []
+    unconsumed_reading: list[str] = []
     risky_auto_summary: list[str] = []
     for mid, raw in rows:
         m = json.loads(raw)
-        if "end_grant" not in m:
-            continue
-        top_ids.append(mid)
         reading = m.get("transcript_reading")
         has_reading = isinstance(reading, dict)
-        reading_lacks_end_grant = not (has_reading and "end_grant" in reading)
+        has_top = "end_grant" in m
+        if has_top:
+            top_ids.append(mid)
         if m.get("transcript_archive_pending"):
             pending_archive_ids.append(mid)
             if not has_reading:
                 pending_non_reading.append(mid)
-        if m.get("end_grant") is not None:
-            unconsumed_top.append(mid)
         summary_state = (m.get("summary") or {}).get("state")
+        summary_file_state = ((m.get("base_files") or {}).get("summary") or {}).get("state")
+        if summary_file_state in {"stale", "save_failed"}:
+            undrained_summary_status_ids.append(mid)
+        if has_top and m.get("end_grant") is not None:
+            unconsumed_top.append(mid)
+        if has_reading and "end_grant" in reading and reading.get("end_grant") is not None:
+            unconsumed_reading.append(mid)
+        reading_lacks_end_grant = not (has_reading and "end_grant" in reading)
         if (
-            reading_lacks_end_grant
+            has_top
+            and reading_lacks_end_grant
             and m.get("state") == "ended"
             and summary_state in {None, "local_only"}
-            and Workbench._auto_summary_enabled(m)
+            and (not isinstance(m.get("permissions"), dict) or Workbench._auto_summary_enabled(m))
         ):
             risky_auto_summary.append(mid)
     return {
         "top_level_end_grant_ids": top_ids,
         "pending_archive_ids": pending_archive_ids,
         "pending_non_reading_archive_ids": pending_non_reading,
+        "undrained_summary_status_ids": undrained_summary_status_ids,
         "unconsumed_top_level_end_grant_ids": unconsumed_top,
+        "unconsumed_reading_end_grant_ids": unconsumed_reading,
         "risky_auto_summary_ids": risky_auto_summary,
     }
+
+
+def _is_compatible(scan: dict[str, list[str]]) -> bool:
+    return not (
+        scan["top_level_end_grant_ids"]
+        or scan["pending_archive_ids"]
+        or scan["undrained_summary_status_ids"]
+        or scan["unconsumed_reading_end_grant_ids"]
+    )
 
 
 def run_prepare(
@@ -114,7 +133,7 @@ def run_prepare(
         return {
             "ok": True,
             "mode": "preview",
-            "compatible_for_direct_rollback": len(scan["top_level_end_grant_ids"]) == 0,
+            "compatible_for_direct_rollback": _is_compatible(scan),
             **scan,
         }
 
@@ -139,20 +158,30 @@ def run_prepare(
     # Step 1: Drain pending archives under V2.1 semantics with background publishing off.
     wb.background_archives = False
     wb.recover()
+    mid_drain = _scan_rows(resolved_db)
+    for mid in sorted(
+        set(mid_drain["undrained_summary_status_ids"])
+        | set(mid_drain["unconsumed_reading_end_grant_ids"])
+    ):
+        wb.archive_meeting(mid)
 
-    # Step 2: Fail-closed verification — never drop unconsumed grants or pending archives.
+    # Step 2: Fail-closed verification — never drop unconsumed grants, pending archives, or stale status files.
     after_drain = _scan_rows(resolved_db)
     blockers: list[str] = []
     if after_drain["pending_archive_ids"]:
         blockers.append("pending_archive_ids")
+    if after_drain["undrained_summary_status_ids"]:
+        blockers.append("undrained_summary_status_ids")
     if after_drain["unconsumed_top_level_end_grant_ids"]:
         blockers.append("unconsumed_top_level_end_grant_ids")
+    if after_drain["unconsumed_reading_end_grant_ids"]:
+        blockers.append("unconsumed_reading_end_grant_ids")
     if blockers:
         return {
             "ok": False,
             "mode": "apply",
             "compatible_for_direct_rollback": False,
-            "error": "Rollback blocked: unconsumed top-level end_grant or pending archive remains",
+            "error": "Rollback blocked: unconsumed grant, pending archive, or stale/failed summary file remains",
             "blockers": blockers,
             **after_drain,
         }
@@ -168,13 +197,18 @@ def run_prepare(
             rows = db.execute("SELECT id, data FROM records WHERE kind='wb_meeting' ORDER BY id").fetchall()
             for mid, raw in rows:
                 m = json.loads(raw)
-                if "end_grant" not in m:
-                    continue
-                if m.get("transcript_archive_pending") or m.get("end_grant") is not None:
-                    # Concurrent mutation raced between drain scan and transaction.
-                    raise RuntimeError(f"Meeting {mid} changed during rollback preparation")
                 reading = m.get("transcript_reading")
                 has_reading = isinstance(reading, dict)
+                summary_file_state = ((m.get("base_files") or {}).get("summary") or {}).get("state")
+                if (
+                    m.get("transcript_archive_pending")
+                    or summary_file_state in {"stale", "save_failed"}
+                    or (has_reading and "end_grant" in reading and reading.get("end_grant") is not None)
+                    or ("end_grant" in m and m.get("end_grant") is not None)
+                ):
+                    raise RuntimeError(f"Meeting {mid} changed during rollback preparation")
+                if "end_grant" not in m:
+                    continue
                 reading_lacks_end_grant = not (has_reading and "end_grant" in reading)
                 backfilled_none = False
                 if has_reading and "end_grant" not in reading:
@@ -187,12 +221,15 @@ def run_prepare(
                     reading_lacks_end_grant
                     and m.get("state") == "ended"
                     and summary_state in {None, "local_only"}
-                    and isinstance(m.get("permissions"), dict)
-                    and Workbench._auto_summary_enabled(m)
                 ):
-                    m["permissions"]["auto_summary"] = False
-                    disabled = True
-                    disabled_auto_summary_ids.append(mid)
+                    if not isinstance(m.get("permissions"), dict):
+                        m["permissions"] = {"auto_summary": False}
+                        disabled = True
+                        disabled_auto_summary_ids.append(mid)
+                    elif Workbench._auto_summary_enabled(m):
+                        m["permissions"]["auto_summary"] = False
+                        disabled = True
+                        disabled_auto_summary_ids.append(mid)
                 m.pop("end_grant", None)
                 wb._event(
                     db,
@@ -222,7 +259,7 @@ def run_prepare(
     return {
         "ok": True,
         "mode": "apply",
-        "compatible_for_direct_rollback": len(final_scan["top_level_end_grant_ids"]) == 0,
+        "compatible_for_direct_rollback": _is_compatible(final_scan),
         "prepared_meeting_ids": prepared_ids,
         "disabled_auto_summary_ids": disabled_auto_summary_ids,
         "backfilled_reading_none_ids": backfilled_reading_none_ids,

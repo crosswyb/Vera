@@ -7289,14 +7289,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         var endRequestMatchesEpoch = false
         var release: String?
         if let directory, let manifest {
+            // Reverse causal read order: check end.request and release first,
+            // then inspect/decode seal.json so any seal written before release
+            // becomes visible is guaranteed to be observed in this snapshot.
+            endRequestMatchesEpoch =
+                (try? Data(contentsOf: directory.appendingPathComponent("end.request"))) == Data(manifest.epoch.utf8)
+            release = releaseEvidence(manifest, in: directory)
             let sealURL = directory.appendingPathComponent("seal.json")
             sealFileExists = (try? FileManager.default.attributesOfItem(atPath: sealURL.path)) != nil
             if sealFileExists {
                 decodedSeal = try? CaptureEventOutbox.Seal.read(from: directory)
             }
-            endRequestMatchesEpoch =
-                (try? Data(contentsOf: directory.appendingPathComponent("end.request"))) == Data(manifest.epoch.utf8)
-            release = releaseEvidence(manifest, in: directory)
         }
         var confirmedFailure = false
         if liveActive {
@@ -7344,7 +7347,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 return false
             }
             if finalSnapshot.hasDurableEndHandoff(inputsStopped: captureInputsStopped) {
-                if finalSnapshot.decodedSeal == nil, helper?.isRunning == true {
+                if finalSnapshot.decodedSeal == nil {
+                    // Recheck even if helper is no longer running: it may have
+                    // written a failing/corrupt seal.json right before exiting.
                     let recheck = readActiveCaptureQuitSnapshot()
                     if recheck.confirmedFailure || !recheck.hasDurableEndHandoff(inputsStopped: captureInputsStopped) {
                         cancelUnconfirmedQuit()

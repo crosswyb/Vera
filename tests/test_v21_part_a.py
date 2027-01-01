@@ -231,8 +231,22 @@ class V21PartARegressionTest(unittest.TestCase):
             self.wb.archive_meeting(mid_dup)
             q_sum.assert_not_called()
         after_dup = self._raw_meeting(mid_dup)
-        self.assertIsNone(after_dup["end_grant"])
+        self.assertNotIn("end_grant", after_dup)
         self.assertIsNone(after_dup["transcript_reading"]["end_grant"])
+        with self.wb.store.read_transaction() as db:
+            invalid_events_1 = db.execute(
+                "SELECT COUNT(*) FROM events WHERE meeting=? AND json_extract(data,'$.type')='summary.end_grant_invalid'",
+                (mid_dup,),
+            ).fetchone()[0]
+        with patch.object(self.wb, "_queue_summary", wraps=self.wb._queue_summary) as q_sum:
+            self.wb.archive_meeting(mid_dup)
+            q_sum.assert_not_called()
+        with self.wb.store.read_transaction() as db:
+            invalid_events_2 = db.execute(
+                "SELECT COUNT(*) FROM events WHERE meeting=? AND json_extract(data,'$.type')='summary.end_grant_invalid'",
+                (mid_dup,),
+            ).fetchone()[0]
+        self.assertEqual(invalid_events_2, invalid_events_1)
 
     def test_a2_claim_audit_disabled_and_restricted_memory_blocked(self):
         self.wb.capabilities["claim_audit_enabled"] = False
@@ -536,6 +550,70 @@ class V21PartARegressionTest(unittest.TestCase):
         self.assertFalse(raw_recovered.get("transcript_archive_pending"))
         self.assertEqual(raw_recovered["base_files"]["summary"]["state"], "saved")
         self.assertIn("授权已关闭", self.wb.meeting_file(self.owner, mid_rev_live, "summary")["content"])
+
+    def test_carbon_recheck_regressions_recipient_change_and_live_stale_rollback(self):
+        from tools.prepare_v21_rollback import run_prepare
+
+        # Finding 4.3: changing model_recipient A -> B -> A while keeping auto_summary=True
+        # via the wrapped SpeechWorkbench.permissions route must revoke unconsumed end_grant.
+        self.wb.background_archives = True
+        mid_rcpt = self._new_real_meeting(auto_summary=True, model=True)
+        self.wb.utterance(self.owner, mid_rcpt, Utterance(segment_id="u-rcpt", text="更换接收方撤权合成句。"))
+        self.wb.control(self.owner, mid_rcpt, "end")
+        self.assertEqual(_inspect_end_grant(self._raw_meeting(mid_rcpt))[0], "present")
+
+        draft_b = self.app.extensions["workbench_settings"].current.model_dump()
+        draft_b["model"]["name"] = "synthetic-chat-v2"
+        self.assertEqual(self.client.put("/live/v2/settings", headers=self.owner_h, json=draft_b).status_code, 200)
+        rcpt_b = self.client.get("/live/v2/home", headers=self.owner_h).get_json()["capabilities"]["model_consent"]["recipient_id"]
+        self.assertNotEqual(rcpt_b, self.model_recipient)
+        r_switch = self.client.post(
+            f"/live/v2/meetings/{mid_rcpt}/permissions",
+            json={"model": True, "model_recipient": rcpt_b, "search": False, "auto_search": False, "auto_summary": True},
+            headers=self.owner_h,
+        )
+        self.assertEqual(r_switch.status_code, 200, r_switch.get_json())
+        self.assertEqual(_inspect_end_grant(self._raw_meeting(mid_rcpt))[0], "none")
+        with patch.object(self.wb, "_queue_summary", wraps=self.wb._queue_summary) as q_sum, \
+                patch.object(self.wb, "_queue_claim_audit", wraps=self.wb._queue_claim_audit) as q_audit:
+            self.wb.archive_meeting(mid_rcpt, pending="reading")
+            q_sum.assert_not_called()
+            q_audit.assert_not_called()
+
+        # Finding 2.1: live meeting WITHOUT top-level end_grant but WITH stale summary status file
+        # must mark compatible_for_direct_rollback=False until drained.
+        mid_stale = self._new_real_meeting(auto_summary=False, model=False)
+        self.wb.utterance(self.owner, mid_stale, Utterance(segment_id="u-stale", text="无顶层键但状态文件过期的合成会。"))
+        with self.wb.store.transaction() as db:
+            ms = self.wb._meeting(db, self.owner, mid_stale, True)
+            ms.update(
+                state="ended",
+                ended_at=1000.0,
+                transcript_archive_pending=True,
+                transcript_archive_reading_refresh=False,
+                transcript_reading={"state": "pending", "generation": 1, "not_before": 0.0},
+                base_files={"summary": {"path": ms["directory"] + "/03-会议纪要-状态.md", "state": "stale", "hash": "0" * 64}},
+            )
+            self.wb._save(db, ms)
+        prev_stale = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=False)
+        self.assertFalse(prev_stale["compatible_for_direct_rollback"])
+        self.assertIn(mid_stale, prev_stale["undrained_summary_status_ids"])
+        self.assertIn(mid_stale, prev_stale["pending_archive_ids"])
+
+        # Finding 2.2: non-dict permissions with top-level end_grant=None still initializes auto_summary=False.
+        mid_noperm = self._new_real_meeting(kind="audio_file", auto_summary=False, model=False)
+        with self.wb.store.transaction() as db:
+            mn = self.wb._meeting(db, self.owner, mid_noperm, True)
+            mn.pop("transcript_reading", None)
+            mn["permissions"] = None
+            mn.update(state="ended", ended_at=1000.0, end_grant=None, transcript_archive_pending=False)
+            self.wb._save(db, mn)
+        app_stale = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=True, wb_override=self.wb)
+        self.assertTrue(app_stale["ok"], app_stale)
+        self.assertTrue(app_stale["compatible_for_direct_rollback"])
+        self.assertIn(mid_noperm, app_stale["disabled_auto_summary_ids"])
+        self.assertEqual(self._raw_meeting(mid_noperm)["permissions"], {"auto_summary": False})
+        self.assertEqual(self._raw_meeting(mid_stale)["base_files"]["summary"]["state"], "saved")
 
 
 if __name__ == "__main__":

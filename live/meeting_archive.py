@@ -540,18 +540,21 @@ def _has_valid_end_grant(meeting):
 
 def _consume_end_grant(meeting):
     reading = meeting.get("transcript_reading")
-    if "end_grant" in meeting:
-        meeting["end_grant"] = None
     if isinstance(reading, dict) and "end_grant" in reading:
         reading["end_grant"] = None
+        meeting.pop("end_grant", None)
+    elif "end_grant" in meeting:
+        meeting["end_grant"] = None
 
 
 def _revoke_unconsumed_end_grant(meeting):
     reading = meeting.get("transcript_reading")
-    if "end_grant" in meeting and meeting["end_grant"] is not None:
+    if isinstance(reading, dict) and "end_grant" in reading:
+        if reading["end_grant"] is not None:
+            reading["end_grant"] = None
+        meeting.pop("end_grant", None)
+    elif "end_grant" in meeting and meeting["end_grant"] is not None:
         meeting["end_grant"] = None
-    if isinstance(reading, dict) and "end_grant" in reading and reading["end_grant"] is not None:
-        reading["end_grant"] = None
 
 
 def _has_existing_archive_footprint(meeting):

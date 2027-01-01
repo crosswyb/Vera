@@ -911,6 +911,35 @@ extension DesktopController {
         precondition(host.replayableActiveRecordings == nil && !host.hasDurableEndHandoff)
         host.activeEpoch = savedEpoch
 
+        // Exited helper (helper == nil) writing a failing seal.json right after
+        // exposing release must still be caught by the unconditional recheck.
+        let (exitedFailManifest, exitedFailDir, exitedFailJournal) = try begin()
+        _ = try readyTrack(.system, for: exitedFailManifest, to: exitedFailJournal)
+        host.captureInputsStopped = true
+        host.helper = nil
+        try Data(exitedFailManifest.epoch.utf8).write(to: exitedFailDir.appendingPathComponent("end.request"))
+        try Data("\(exitedFailManifest.epoch) inputs_stopped".utf8).write(
+            to: exitedFailDir.appendingPathComponent("released"), options: .atomic)
+        var injectedAfterFirstSnapshot = false
+        host.testOnQuitSnapshotEvaluated = { _ in
+            if !injectedAfterFirstSnapshot {
+                injectedAfterFirstSnapshot = true
+                var bad = AudioEvent(meetingID: exitedFailManifest.meetingID, captureEpoch: exitedFailManifest.epoch,
+                                     streamID: "microphone", seq: 1, type: "audio.recording", source: .microphone)
+                bad.state = "failed"; bad.code = "recording_failed"
+                exitedFailJournal.submit(bad)
+                exitedFailJournal.seal()
+                let waitEnd = ContinuousClock.now.advanced(by: .seconds(1))
+                while !FileManager.default.fileExists(atPath: exitedFailDir.appendingPathComponent("seal.json").path)
+                        && ContinuousClock.now < waitEnd {
+                    usleep(2000)
+                }
+            }
+        }
+        let exitedHelperFailQuit = await quitIsAllowed()
+        host.testOnQuitSnapshotEvaluated = nil
+        precondition(injectedAfterFirstSnapshot && !exitedHelperFailQuit && !host.quitting)
+
         // Late succeeding seal allows quit cleanly.
         let (lateOkManifest, lateOkDir, lateOkJournal) = try begin()
         _ = try readyTrack(.system, for: lateOkManifest, to: lateOkJournal)

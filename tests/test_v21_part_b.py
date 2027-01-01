@@ -99,6 +99,17 @@ class V21PartBRegressionTest(unittest.TestCase):
             )
         )
 
+    def test_business_memory_guard_holds_for_standalone_speech_workbench(self):
+        from live.business_memory import BusinessMemory
+
+        stub_speech_wb = SpeechWorkbench.__new__(SpeechWorkbench)
+        mem = object.__new__(BusinessMemory)
+        mem.wb = stub_speech_wb
+        pending_m = {"state": "ended", "local_only": {"state": "pending_verification"}}
+        self.assertFalse(SpeechWorkbench._is_meeting_local_only_active(pending_m))
+        self.assertTrue(Workbench._is_meeting_local_only_active(pending_m))
+        self.assertTrue(mem._meeting_local_only_blocked(pending_m))
+
 
 if __name__ == "__main__":
     unittest.main()

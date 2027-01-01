@@ -2833,14 +2833,13 @@ class BusinessMemory:
         return source
 
     def _meeting_local_only_blocked(self, meeting) -> bool:
+        from live.workbench import Workbench
+
+        if Workbench._is_meeting_local_only_active(meeting) or Workbench._has_unapproved_local_only_segments(meeting):
+            return True
         active_fn = getattr(self.wb, "_is_meeting_local_only_active", None)
         restricted_fn = getattr(self.wb, "_has_unapproved_local_only_segments", None)
-        if active_fn is None or restricted_fn is None:
-            from live.workbench import Workbench
-
-            active_fn = active_fn or Workbench._is_meeting_local_only_active
-            restricted_fn = restricted_fn or Workbench._has_unapproved_local_only_segments
-        return bool(active_fn(meeting) or restricted_fn(meeting))
+        return bool((active_fn and active_fn(meeting)) or (restricted_fn and restricted_fn(meeting)))
 
     def schedule(self, db, meeting, *, history_backfill=False):
         """Called after archiving finalized speech, inside the same transaction."""
@@ -6957,7 +6956,7 @@ class BusinessMemory:
                               purpose="post_meeting_fact_extract", force_retry_unknown=False):
         if not self._memory_evolution_enabled() or not meeting or meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return None
-        if self.wb._is_meeting_local_only_active(meeting) or self.wb._has_unapproved_local_only_segments(meeting):
+        if self._meeting_local_only_blocked(meeting):
             return None
         project, mid = meeting["project_id"], meeting["id"]
         config = self._config(db, project)

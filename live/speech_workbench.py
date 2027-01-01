@@ -1780,6 +1780,8 @@ class SpeechWorkbench:
                         from live.meeting_archive import _revoke_unconsumed_end_grant
                         _revoke_unconsumed_end_grant(m)
                     if changed:
+                        from live.meeting_archive import _revoke_unconsumed_end_grant
+                        _revoke_unconsumed_end_grant(m)
                         if 'post_minutes' in m:
                             m['post_minutes']['enabled'] = False
                         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
