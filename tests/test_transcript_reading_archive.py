@@ -244,7 +244,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
 
     def test_stalled_archive_files_allow_a_second_meeting_to_finish(self):
         self.wb.background_archives = True
-        # Original, minutes status, reading HTML, local index, directory sync.
+        # Original, minutes status, local index, reading HTML, directory sync.
         for number in (1, 2, 3, 4, 0):
             with self.subTest(number=number):
                 mid = self.new()
@@ -427,6 +427,45 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertFalse(list(old.glob('.zsjh-*.tmp')))
         self.assertFalse(list(old.glob('02-全量转录*.md')))
         self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'save_failed')
+
+    def test_interrupted_index_or_reading_resumes_the_whole_local_archive(self):
+        from live.meeting_archive import digest
+        self.wb.background_archives = True
+        for method in ('_publish_archive_index', '_prepare_reading'):
+            with self.subTest(method=method):
+                mid = self.new()
+                self.manual(mid)
+                self.end(mid)
+                with patch.object(self.wb, method, side_effect=InterruptedPublication):
+                    with self.assertRaises(InterruptedPublication):
+                        self.make_due(mid)
+                with patch.object(self.wb, '_queue_summary') as queue:
+                    self.wb.recover()
+                    self.make_due(mid)
+                    self.assertFalse(self.make_due(mid))
+                    queue.assert_not_called()
+                self.assertIn('合成文字补充', self.current(mid).read_text())
+                with self.wb.store.read_transaction() as db:
+                    meeting, content = self.wb._index_snapshot(db, mid, False, False)
+                self.assertTrue(self.wb._index_current(meeting, digest(content)))
+                self.assertEqual(self.index(mid).read_text(), content)
+
+    def test_replaced_directory_before_index_recovery_is_not_written(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        with patch.object(self.wb, '_publish_archive_index', side_effect=InterruptedPublication):
+            with self.assertRaises(InterruptedPublication):
+                self.make_due(mid)
+        folder = self.folder(mid)
+        folder.rename(folder.with_name('合成归档原目录'))
+        folder.mkdir()
+        self.wb.recover()
+        self.make_due(mid)
+        self.assertFalse(self.make_due(mid))
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(self.meeting(mid)['index_state'], 'save_failed')
 
     def test_restart_reclaims_a_registered_slot_after_the_archive_commit(self):
         from live.transcript_reading_archive import archive_slot, _discard_stage

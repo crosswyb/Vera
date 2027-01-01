@@ -1375,6 +1375,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                 m.pop("transcript_archive_pending", None)
                 m.pop("transcript_archive_reading_refresh", None)
+                if files is not None and reading and directory_id and transcript["state"] == "saved":
+                    # The reading stays pending until its local index has a receipt.
+                    # A restart must not need to replay the End or queue a model.
+                    reading["index_directory"] = directory_id
             self._save(db, m)
             if m["state"] == "ended":
                 if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
@@ -1392,7 +1396,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     m = self._hydrate_meeting_summary(db, fresh)
         if files is None:
             self.publish_index(mid, reading_refresh=deferred_import)
-        elif directory_id and files["transcript"][0]["state"] == "saved":
+        elif not reading and directory_id and files["transcript"][0]["state"] == "saved":
             self._publish_archive_index(mid, publisher, directory_id)
         if named := getattr(self, "speaker_named_reading", None):
             named.sweep(mid)

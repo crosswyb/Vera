@@ -38,7 +38,7 @@ from live.claim_audit import (
 from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _grant_version, _summary_refs_current, distinct_utterances, final_segments, transcript_fingerprint
 from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
-from live.recording_archive import transcript_playback
+from live.recording_archive import same_persisted_dir_inode, transcript_playback
 from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
@@ -5569,20 +5569,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         content = "\n".join(lines) + "\n"
         return m, content
 
-    def _publish_archive_index(self, mid, publisher, directory_id):
+    def _publish_archive_index(self, mid, publisher, directory_id, *, expected=None):
         with ExitStack() as stack:
             with self.store.read_transaction() as db:
                 snapshot = self._index_snapshot(db, mid, False, False, optional=True)
                 if not snapshot:
                     return
                 m, content = snapshot
+                if expected is not None and m != expected:
+                    return
                 try:
                     if self._index_current(m, digest(content)):
                         return m["index_state"]
                     writer = self.writer_for(m)
                     directory = stack.enter_context(self._bound_reading_directory(db, m, writer))
-                    if directory.identity() != directory_id:
-                        return
+                    require(same_persisted_dir_inode(directory_id, directory.identity()), "会议目录已变化", 409)
                 except (OSError, LiveError):
                     directory = None
             staged = None
@@ -5597,9 +5598,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     pass
             with self.store.transaction() as db:
                 current = self._index_snapshot(db, mid, False, False, optional=True)
-                if (current != snapshot or self.background_archives is not publisher
-                        or not self._reading_folder_ready(db, m)):
+                if current != snapshot or self.background_archives is not publisher:
                     return
+                if not self._reading_folder_ready(db, m):
+                    staged = None
                 return self._save_index(db, m, content, staged=staged, background=True)
 
     def publish_index(self, mid, *, reading_refresh=False, document_refresh=False):

@@ -490,10 +490,20 @@ class TranscriptReadingArchive:
         """Plan on a read snapshot, reserve before writing, confirm after sync."""
         publisher = self.background_archives
         with self.store.read_transaction() as db:
+            pending = self._read_reading_meeting(db, mid)
+            if not pending or self._deferred_transcript_archive(pending):
+                return
+            index_directory = pending["transcript_reading"].get("index_directory")
+        if index_directory and not self._publish_archive_index(mid, publisher, index_directory, expected=pending):
+            return  # Contention or shutdown. The same pending job owns the retry.
+        with self.store.read_transaction() as db:
             meeting = self._read_reading_meeting(db, mid)
-            if not meeting:
+            if not meeting or self._deferred_transcript_archive(meeting):
                 return
             before = dict(meeting["transcript_reading"])
+            if before != pending["transcript_reading"]:
+                return
+            meeting["transcript_reading"].pop("index_directory", None)
             prepared = self._prepare_reading(db, meeting)
         reading = meeting["transcript_reading"]
         if before != reading:
