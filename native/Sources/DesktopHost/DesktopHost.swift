@@ -2409,7 +2409,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
                 guard let self else { return }
                 defer {
                     originalSaveTask = nil
-                    if activeMeeting == nil && !beginningCapture { window?.subtitle = "" }
+                    if window?.subtitle == Self.originalSaveNotice { window?.subtitle = "" }
                 }
                 await saveDeletedOriginal(meeting: meeting)
             }
@@ -7233,7 +7233,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             // A normal quit must not strand an in-progress temporary copy.
             // A visible picker can be canceled with its ordinary Cancel button.
             if window?.attachedSheet == nil { originalSaveTask.cancel() }
-            cancelUnconfirmedQuit()
+            restoreQuitWindow(Self.originalSaveNotice)
             return .terminateCancel
         }
         guard activeMeeting != nil || beginningCapture else { return .terminateNow }
@@ -7266,7 +7266,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             if activeCaptureHasConfirmedFailure { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        if beginningCapture {
+        if beginningCapture || fileTask != nil || (activeMeeting != nil && activeInput == "audio_file") {
             cancelUnconfirmedQuit()
             return false
         }
@@ -7300,19 +7300,23 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         if activeInput == "live", !captureInputsStopped, captureState == "listening" || captureState == "starting" {
             stopWithStatus("正在停止收听…")
         }
+        if fileTask != nil || (activeMeeting != nil && activeInput == "audio_file") {
+            restoreQuitWindow("未能退出，请查看音频导入进度")
+        } else if activeMeeting != nil {
+            restoreQuitWindow("未能退出，录音收尾尚未确认，请查看会议状态")
+        } else {
+            restoreQuitWindow("未能退出，正在取消准备，请稍后再退出")
+        }
+    }
+
+    private static let originalSaveNotice = "未能退出，请先完成或取消录音另存"
+
+    private func restoreQuitWindow(_ notice: String) {
         // The last window may have been closed while the capture continued.
         // Keep the recording error and its retry action intact, even if the
         // web view is unavailable or displaying another meeting.
         if let window {
-            if fileTask != nil {
-                window.subtitle = "未能退出，请查看音频导入进度"
-            } else if activeMeeting != nil {
-                window.subtitle = "未能退出，录音收尾尚未确认，请查看会议状态"
-            } else if beginningCapture {
-                window.subtitle = "未能退出，正在取消准备，请稍后再退出"
-            } else {
-                window.subtitle = "未能退出，请先完成或取消录音另存"
-            }
+            window.subtitle = notice
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -7332,6 +7336,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     private var activeCaptureHasConfirmedFailure: Bool {
         guard activeInput == "live", activeMeeting != nil else { return false }
         if activeRecordingFailed || activeCaptureFinishRejected { return true }
+        if captureProblemCode == "outbox_seal_failed", captureFinish == "failed" { return true }
         guard let (manifest, seal) = activeCaptureJournal else { return false }
         return seal.reportsRecordingFailure(for: manifest)
     }

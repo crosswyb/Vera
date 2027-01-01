@@ -1076,6 +1076,18 @@ extension DesktopController {
         try require(cancelled.window.subtitle.isEmpty && cancelled.applicationShouldTerminate(NSApp) == .terminateNow,
                     "cancelled quit leaked into the next meeting")
         cancelled.window.close()
+        let importing = DesktopController()
+        importing.window = lifecycle.window
+        importing.activeInput = "audio_file"
+        importing.activeMeeting = "synthetic-import"
+        importing.fileTask = Task {}
+        importing.quitting = true
+        let importAllowed = await importing.finishRequestedQuit(meeting: importing.activeMeeting, deadline: .now)
+        try require(!importAllowed && !importing.quitting && importing.window.isVisible &&
+                    importing.window.subtitle.contains("导入"), "unconfirmed import allowed quit")
+        importing.fileTask = nil
+        importing.activeMeeting = nil
+        importing.window.close()
         let core = AudioCore()
         var stopAcknowledgements = 0
         core.onEvent = { event in
@@ -1124,6 +1136,31 @@ extension DesktopController {
             }.count
         }
 
+        do {
+            let (controller, child, dir) = try fixture()
+            controller.window = lifecycle.window
+            defer {
+                controller.stopWatchdog?.cancel()
+                controller.activeMeeting = nil
+                controller.window.close()
+                try? controller.helperInput?.close()
+                child.waitUntilExit()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            controller.originalSaveTask = Task {}
+            try require(controller.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                        controller.captureState == "listening" && controller.window.subtitle.contains("另存"),
+                        "cancelled original copy changed unrelated capture")
+            controller.originalSaveTask = nil
+            try sealFailure(controller)
+            let error = controller.status
+            try require(controller.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                        controller.captureState == "error" && controller.status == error &&
+                        controller.captureFinish == "failed", "quit restarted a failed seal")
+            try controller.helperInput?.close()
+            child.waitUntilExit()
+            try require(try stopCommands(in: dir) == 0, "quit sent an unsolicited Stop")
+        }
         // A recording failure can arrive before the helper confirms input
         // release. A refused quit must still issue Stop, exactly once.
         do {
