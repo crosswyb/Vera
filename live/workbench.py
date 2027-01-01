@@ -3374,6 +3374,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     m["permissions"] = previous
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
+            if not dumped.get("auto_summary"):
+                _revoke_unconsumed_end_grant(m)
             if changed:
                 _revoke_unconsumed_end_grant(m)
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
@@ -4722,6 +4724,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if not deferred:
                 try:
                     archived = self.archive_meeting(mid)
+                except InterruptedError:
+                    raise
                 except (sqlite3.OperationalError, OSError, LiveError, StageBusy):
                     archived = None
                 if archived is not None:
@@ -5975,7 +5979,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             for mid in set(interrupted):
                 self.archive_meeting(mid)
             for mid in reading_interrupted_mids.difference(interrupted):
-                self.archive_meeting(mid, reading_refresh=True)
+                self._refresh_original_for_reading(mid)
         if publish:
             for mid in merged_indices:
                 self.finalize_merged_audio(mid)
@@ -6533,7 +6537,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         if changed_ids:
             if m.get("transcript_reading"):
-                self.archive_meeting(mid, reading_refresh=True)
+                self._refresh_original_for_reading(mid)
             else:
                 self.publish_index(mid)
             self._notify_work()

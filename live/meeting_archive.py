@@ -1420,11 +1420,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         files[kind] = record, None
                 yield db, m, files, plan if files is not None else None, folder.identity() if folder else None
 
-    def archive_meeting(self, mid, *, reading_refresh=False, pending=None):
-        if reading_refresh:
-            # A reading-only refresh stays local. An interrupted End may
-            # instead still have a full import archive to complete.
-            return self._refresh_original_for_reading(mid)
+    def archive_meeting(self, mid, *, pending=None):
         publisher = self.background_archives
         pause_snapshot = None
         index_due = False

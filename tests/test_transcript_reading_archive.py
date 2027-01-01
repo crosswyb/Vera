@@ -402,7 +402,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
                 patch.object(self.wb, '_queue_summary', wraps=self.wb._queue_summary) as summary:
             self.end(mid)
             with self.stall_archive_file(mid, 1):
-                self.wb.archive_meeting(mid, reading_refresh=True)
+                self.wb._refresh_original_for_reading(mid)
                 self.assertTrue(self.meeting(mid).get('transcript_archive_pending'))
                 summary.assert_not_called()
             summary.assert_called_once()

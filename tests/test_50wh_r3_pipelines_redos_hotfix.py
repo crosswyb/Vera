@@ -300,8 +300,9 @@ class P1EndedImportArchiveHotfixTests(unittest.TestCase):
         self.assertIn("结束后尾修订补记一条关键决定", tr["content"])
         self.assertEqual(1, spy_archive.call_count)
         ended_meeting = self.wb.snapshot(self.owner, mid_ended, flush_archive=False)["meeting"]
-        self.assertEqual("pending", ended_meeting["summary"]["state"])
+        self.assertEqual("local_only", ended_meeting["summary"]["state"])
         self.assertEqual("ready", ended_meeting["transcript_reading"]["state"])
+        self.assertEqual("saved", ended_meeting["base_files"]["summary"]["state"])
 
         # Part B: Active completed audio import still uses lightweight reading refresh (NO archive_meeting).
         mid_active = self._create_completed_import("活跃导入会轻量刷新")
@@ -379,7 +380,8 @@ class P1EndedImportArchiveHotfixTests(unittest.TestCase):
         with self.wb.store.read_transaction() as db:
             meeting = self.wb.store._get(db, "wb_meeting", mid)
             self.assertEqual("ended", meeting["state"])
-            self.assertTrue(meeting["transcript_archive_reading_refresh"])
+            self.assertTrue(meeting["transcript_archive_pending"])
+            self.assertIs(meeting["transcript_archive_reading_refresh"], False)
         with patch("time.time", return_value=time.time() + 120):
             self.wb.recover()
         self._assert_archive_recovered(mid, self.root / "meetings" / meeting["directory"])

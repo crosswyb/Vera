@@ -280,6 +280,30 @@ class V21PartARegressionTest(unittest.TestCase):
             q_sum.assert_not_called()
             q_audit.assert_not_called()
 
+    def test_a2_toggle_auto_summary_off_then_on_blocks_resurrection(self):
+        self.wb.background_archives = True
+        mid = self._new_real_meeting(auto_summary=True, model=True)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="u-auto", text="仅切换自动纪要开关的合成会议。"))
+        self.wb.control(self.owner, mid, "end")
+        off_resp = self.client.post(
+            f"/live/v2/meetings/{mid}/permissions",
+            json={"model": True, "model_recipient": self.model_recipient, "search": False, "auto_search": False, "auto_summary": False},
+            headers=self.owner_h,
+        )
+        self.assertEqual(off_resp.status_code, 200, off_resp.get_json())
+        self.assertEqual(_inspect_end_grant(self._raw_meeting(mid))[0], "none")
+        on_resp = self.client.post(
+            f"/live/v2/meetings/{mid}/permissions",
+            json={"model": True, "model_recipient": self.model_recipient, "search": False, "auto_search": False, "auto_summary": True},
+            headers=self.owner_h,
+        )
+        self.assertEqual(on_resp.status_code, 200, on_resp.get_json())
+        with patch.object(self.wb, "_queue_summary", wraps=self.wb._queue_summary) as q_sum, \
+                patch.object(self.wb, "_queue_claim_audit", wraps=self.wb._queue_claim_audit) as q_audit:
+            self.wb.archive_meeting(mid, pending="reading")
+            q_sum.assert_not_called()
+            q_audit.assert_not_called()
+
     def test_a3_status_file_failure_keeps_backfill_without_requeue(self):
         self.wb.background_archives = True
         mid = self._new_real_meeting(auto_summary=True, model=True)

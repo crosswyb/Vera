@@ -1776,6 +1776,9 @@ class SpeechWorkbench:
                             m['permissions'] = previous
                             return m
                         m['permissions']['model_granted_at'] = previous.get('model_granted_at', previous.get('updated_at'))
+                    if not dumped.get('auto_summary'):
+                        from live.meeting_archive import _revoke_unconsumed_end_grant
+                        _revoke_unconsumed_end_grant(m)
                     if changed:
                         if 'post_minutes' in m:
                             m['post_minutes']['enabled'] = False
