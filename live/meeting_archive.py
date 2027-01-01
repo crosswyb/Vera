@@ -2097,20 +2097,17 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             imported_reading = force_reading and self._pending_import_reading(meeting)
             if not deferred and not imported_reading:
                 return False
-            if deferred and not reading_refresh:
-                if force_reading and meeting.get("input_kind") == "audio_file":
-                    reading["not_before"] = 0.0
-                    self._save(db, meeting)
-            elif deferred:
-                if force_reading:
-                    reading["not_before"] = 0.0
+            # An explicit open can shorten an import's debounce, but changing
+            # an expired deadline would invalidate the publisher's snapshot.
+            expedite = (force_reading and meeting.get("input_kind") == "audio_file"
+                        and time.time() <= reading["not_before"])
+            if expedite:
+                reading["not_before"] = 0.0
+            if deferred and reading_refresh:
                 saved = self._refresh_original_in(db, meeting)
                 if saved is None:
                     return False
-            else:
-                if force_reading:
-                    reading["not_before"] = 0.0
-                # End or recovery may already have saved the original.
+            elif expedite:
                 self._save(db, meeting)
         if deferred and not reading_refresh:
             try:

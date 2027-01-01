@@ -189,6 +189,9 @@ def _stage_slot(directory):
 def _discard_stage(writer, directory, filename):
     with _stage_slot(directory):
         _discard_locked_stage(writer, directory, filename)
+        # Only an unowned file left under the slot lock rules out reuse.
+        # A peer can start writing the same plan as soon as we unlock.
+        return not directory.contains_entry(filename)
 
 
 def _clean_registered_stage(writer, directory, filename, expected_identity=None):
@@ -431,14 +434,14 @@ class TranscriptReadingArchive:
                     _discard_stage(writer, directory, discarded["stage"])
                     reading.pop("discard_stage")
                 planned = reading.get("planned") or {}
-                if same_persisted_dir_inode(planned.get("directory_id"), directory.identity()):
-                    _discard_stage(writer, directory, planned["stage"])
-                return self._prepare_in_folder(db, meeting, reading, writer, directory)
+                reuse_slot = (same_persisted_dir_inode(planned.get("directory_id"), directory.identity())
+                              and _discard_stage(writer, directory, planned["stage"]))
+                return self._prepare_in_folder(db, meeting, reading, writer, directory, reuse_slot)
         except (OSError, LiveError, ValueError):
             reading.update(state="save_failed", failure="html")
             return None
 
-    def _prepare_in_folder(self, db, meeting, reading, writer, directory):
+    def _prepare_in_folder(self, db, meeting, reading, writer, directory, reuse_slot):
         from live.meeting_archive import final_segments
 
         original_order = final_segments(self, db, meeting, include_disputed=True)
@@ -478,15 +481,12 @@ class TranscriptReadingArchive:
                     except (OSError, LiveError):
                         pass
             previous_plan = reading.get("planned")
-            if (previous_plan and previous_plan["generation"] == reading["generation"]
-                    and same_persisted_dir_inode(previous_plan.get("directory_id"), directory.identity())):
+            if reuse_slot and previous_plan["generation"] == reading["generation"]:
                 content = render_reading_html(meeting, segments, version=previous_plan["version"], **options)
                 if digest(content) == previous_plan["hash"] and previous_plan["original_source"] == source:
                     try:
                         candidate = _exact_name(previous_plan["filename"])
-                        stage = previous_plan.get("stage")
-                        available = type(stage) is str and _STAGED_FILENAME.fullmatch(stage)
-                        if (available and not directory.contains_entry(stage) and directory.still_named()
+                        if (directory.still_named()
                                 and (not directory.contains_entry(candidate) or
                                      _fingerprint(directory, candidate) == previous_plan["hash"])):
                             return previous_plan, content
