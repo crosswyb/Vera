@@ -1311,6 +1311,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             # instead still have a full import archive to complete.
             return self._refresh_original_for_reading(mid)
         publisher = self.background_archives
+        pause_snapshot = None
+        index_due = False
         with self._archive_transaction(mid, pending, publisher) as (db, m, files, plan, directory_id):
             if not m:
                 return None
@@ -1382,13 +1384,19 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
                 if job := m.get("audio_import"):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
-                m.pop("transcript_archive_pending", None)
-                m.pop("transcript_archive_reading_refresh", None)
-                if files is not None and reading and directory_id and transcript["state"] == "saved":
+                index_due = files is not None and directory_id is not None and transcript["state"] == "saved"
+                if not index_due or reading:
+                    m.pop("transcript_archive_pending", None)
+                    m.pop("transcript_archive_reading_refresh", None)
+                if index_due and reading:
                     # The reading stays pending until its local index has a receipt.
                     # A restart must not need to replay the End or queue a model.
                     reading["index_directory"] = directory_id
             self._save(db, m)
+            if index_due and not reading:
+                # A pause has no reading job. Keep its original intent until
+                # the index receipt commits against this exact saved snapshot.
+                pause_snapshot = self.store._get(db, "wb_meeting", mid)
             if m["state"] == "ended":
                 if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
                     if self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint):
@@ -1405,8 +1413,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     m = self._hydrate_meeting_summary(db, fresh)
         if files is None:
             self.publish_index(mid, reading_refresh=deferred_import)
-        elif not reading and directory_id and files["transcript"][0]["state"] == "saved":
-            self._publish_archive_index(mid, publisher, directory_id)
+        elif pause_snapshot:
+            self._publish_archive_index(mid, publisher, directory_id, expected=pause_snapshot)
         if named := getattr(self, "speaker_named_reading", None):
             named.sweep(mid)
         notify_scopes = []

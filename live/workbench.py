@@ -5570,17 +5570,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         content = "\n".join(lines) + "\n"
         return m, content
 
-    def _publish_archive_index(self, mid, publisher, directory_id, *, expected=None):
+    def _publish_archive_index(self, mid, publisher, directory_id, *, expected):
         with ExitStack() as stack:
             with self.store.read_transaction() as db:
                 snapshot = self._index_snapshot(db, mid, False, False, optional=True)
                 if not snapshot:
                     return
                 m, content = snapshot
-                if expected is not None and m != expected:
+                if m != expected:
                     return
+                paused = m["state"] == "active"
+                already_saved = False
                 try:
-                    if self._index_current(m, digest(content)):
+                    already_saved = self._index_current(m, digest(content))
+                    if already_saved and not paused:
                         return m["index_state"]
                     writer = self.writer_for(m)
                     directory = stack.enter_context(self._bound_reading_directory(db, m, writer))
@@ -5588,7 +5591,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 except (OSError, LiveError):
                     directory = None
             staged = None
-            if directory:
+            if directory and not already_saved:
                 try:
                     staged = stack.enter_context(prepare_file(
                         writer, directory, f"index-{m['seq']:08d}.md", archive_slot(mid, "index"),
@@ -5601,6 +5604,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 current = self._index_snapshot(db, mid, False, False, optional=True)
                 if current != snapshot or self.background_archives is not publisher:
                     return
+                if paused:
+                    m.pop("transcript_archive_pending", None)
+                    m.pop("transcript_archive_reading_refresh", None)
+                    if already_saved and directory and directory.still_named() and self._index_current(m, digest(content)):
+                        self._save(db, m)
+                        return m["index_state"]
                 if not self._reading_folder_ready(db, m):
                     staged = None
                 return self._save_index(db, m, content, staged=staged, background=True)

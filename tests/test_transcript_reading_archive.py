@@ -192,6 +192,44 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertNotIn('transcript_reading', m)
         self.assertEqual(m['base_files']['transcript']['state'], 'saved')
 
+    def test_paused_index_contention_preserves_pending_until_retry_or_end(self):
+        from live.transcript_reading_archive import _stage_slot
+        self.wb.background_archives = True
+        publish = self.wb._publish_archive_index
+        for end_first in (False, True):
+            mid = self.new()
+            self.recording(mid)
+            self.event(mid, 1)
+            self.seal(mid)
+
+            def contend(*args, **kwargs):
+                with ExitStack() as stack:
+                    with self.wb.store.read_transaction() as db:
+                        row = self.wb.store._get(db, 'wb_meeting', mid)
+                        peer = stack.enter_context(self.wb._bound_reading_directory(db, row, self.wb.writer_for(row)))
+                    with _stage_slot(peer):
+                        return publish(*args, **kwargs)
+
+            clock = self.meeting(mid)['created_at'] + 60
+            with patch('live.transcript_reading_archive.time.time', return_value=clock):
+                with patch.object(self.wb, '_publish_archive_index', side_effect=contend) as blocked:
+                    self.assertTrue(self.wb.publish_due_transcript_readings())
+                    blocked.assert_called_once()
+                self.assertTrue(self.meeting(mid).get('transcript_archive_pending'))
+                if end_first:
+                    self.manual(mid, '暂停后补充')
+                    self.end(mid)
+                else:
+                    self.wb.recover()
+                    self.assertTrue(self.wb.publish_due_transcript_readings())
+                    self.assertFalse(self.wb.publish_due_transcript_readings())
+                    self.assertIn('全量转录', self.index(mid).read_text())
+                    self.end(mid)
+            self.assertTrue(self.make_due(mid))
+            self.assertFalse(self.make_due(mid))
+            self.assertEqual('暂停后补充' in self.current(mid).read_text(), end_first)
+            self.assertFalse(self.meeting(mid).get('transcript_archive_pending'))
+
     @contextmanager
     def stall_archive_file(self, mid, number):
         folder = self.folder(mid).resolve()
