@@ -225,6 +225,23 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
                 release.set()
                 job.result(timeout=6)
 
+    def test_reopened_desktop_with_minutes_storage_publishes_a_pending_end(self):
+        from live import minutes_service
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.wb.archive_meeting(mid)
+        self.end(mid)
+        # The desktop also initializes the protected drafts table, even
+        # when this particular meeting has never used a model.
+        with self.wb.store.transaction() as db:
+            minutes_service.init(db)
+        self.wb.recover()
+        self.assertTrue(self.make_due(mid))
+        self.assertFalse(self.make_due(mid))
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'ready')
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+
     def test_stalled_archive_files_allow_a_second_meeting_to_finish(self):
         self.wb.background_archives = True
         # Original, minutes status, reading HTML, local index, directory sync.

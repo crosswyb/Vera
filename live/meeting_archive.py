@@ -1256,7 +1256,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         # the retry intent if a different capture, edit or deletion wins.
         before = None
         if pending and publisher:
-            with self.store.read_transaction() as db:
+            # _archive_status checks for an existing owner draft. Use the
+            # same restore fence as the minutes reader, including after boot.
+            with self.store.read_transaction(fenced=True) as db:
                 before = self._pending_archive(db, mid, pending)
                 if before and before.get("input_kind", "live") == "live":
                     rows = final_segments(self, db, before, include_disputed=True)
