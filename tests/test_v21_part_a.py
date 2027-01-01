@@ -360,6 +360,82 @@ class V21PartARegressionTest(unittest.TestCase):
         self.assertNotIn("claim_audit", member_snap)
         self.assertEqual(member_snap["title"], "当前会议（共享展示）")
 
+    def test_rollback_prepare_tool_preview_fail_closed_and_apply(self):
+        from tools.prepare_v21_rollback import run_prepare
+
+        # 1. Valid pending top-level end_grant drains once and prepares cleanly.
+        mid_ok = self._new_real_meeting(kind="audio_file", auto_summary=True, model=True)
+        self.wb.utterance(self.owner, mid_ok, Utterance(segment_id="u-rb-ok", text="回退前应完成一次派发的合成会议。"))
+        with self.wb.store.transaction() as db:
+            m_ok = self.wb._meeting(db, self.owner, mid_ok, True)
+            m_ok.pop("transcript_reading", None)
+            m_ok.update(
+                state="ended",
+                ended_at=1000.0,
+                transcript_archive_pending=True,
+                transcript_archive_reading_refresh=False,
+            )
+            _write_end_grant(m_ok, _grant_version(m_ok))
+            self.wb._save(db, m_ok)
+
+        # 2. Restricted / revoked non-reading ended meeting with auto_summary=True must flip auto_summary off.
+        mid_rev = self._new_real_meeting(kind="audio_file", auto_summary=True, model=True)
+        self.wb.utterance(self.owner, mid_rev, Utterance(segment_id="u-rb-rev", text="回退前已撤权不可误发的合成会议。"))
+        with self.wb.store.transaction() as db:
+            m_rev = self.wb._meeting(db, self.owner, mid_rev, True)
+            m_rev.pop("transcript_reading", None)
+            m_rev.update(
+                state="ended",
+                ended_at=1000.0,
+                summary={"state": "local_only", "fingerprint": "", "generation": 1},
+                transcript_archive_pending=False,
+                transcript_archive_reading_refresh=False,
+            )
+            _write_end_grant(m_rev, None)
+            self.wb._save(db, m_rev)
+
+        # Read-only preview mutates nothing and flags both IDs.
+        preview = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=False)
+        self.assertTrue(preview["ok"])
+        self.assertFalse(preview["compatible_for_direct_rollback"])
+        self.assertEqual(set(preview["top_level_end_grant_ids"]), {mid_ok, mid_rev})
+        self.assertEqual(preview["pending_non_reading_archive_ids"], [mid_ok])
+        self.assertEqual(set(preview["risky_auto_summary_ids"]), {mid_ok, mid_rev})
+        self.assertIn("end_grant", self._raw_meeting(mid_ok))
+        self.assertTrue(self._raw_meeting(mid_rev)["permissions"]["auto_summary"])
+
+        # Fail-closed when write fails during drain: preserves pending bit and end_grant.
+        with patch.object(self.wb.writer, "write", side_effect=OSError("disk full")):
+            blocked = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=True, wb_override=self.wb)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("unconsumed_top_level_end_grant_ids", blocked["blockers"])
+        self.assertIn("end_grant", self._raw_meeting(mid_ok))
+        self.assertTrue(self._raw_meeting(mid_rev)["permissions"]["auto_summary"])
+
+        # Successful apply drains mid_ok once, blocks mid_rev auto_summary resurrection, pops keys, logs events.
+        with patch.object(self.wb, "_queue_summary", wraps=self.wb._queue_summary) as q_sum, \
+                patch.object(self.wb, "_queue_claim_audit", wraps=self.wb._queue_claim_audit) as q_audit:
+            applied = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=True, wb_override=self.wb)
+            self.assertEqual(q_sum.call_count, 1)
+            self.assertEqual(q_audit.call_count, 1)
+        self.assertTrue(applied["ok"])
+        self.assertTrue(applied["compatible_for_direct_rollback"])
+        self.assertEqual(applied["top_level_end_grant_ids"], [])
+        self.assertEqual(set(applied["prepared_meeting_ids"]), {mid_ok, mid_rev})
+        self.assertEqual(applied["disabled_auto_summary_ids"], [mid_rev])
+
+        raw_ok = self._raw_meeting(mid_ok)
+        raw_rev = self._raw_meeting(mid_rev)
+        self.assertNotIn("end_grant", raw_ok)
+        self.assertNotIn("end_grant", raw_rev)
+        self.assertFalse(raw_rev["permissions"]["auto_summary"])
+        with self.wb.store.read_transaction() as db:
+            ev_count = db.execute(
+                "SELECT COUNT(*) FROM events WHERE json_extract(data, '$.type')='meeting.rollback_prepared' AND meeting IN (?, ?)",
+                (mid_ok, mid_rev),
+            ).fetchone()[0]
+        self.assertEqual(ev_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
