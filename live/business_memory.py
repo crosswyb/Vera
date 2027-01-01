@@ -2836,6 +2836,8 @@ class BusinessMemory:
         """Called after archiving finalized speech, inside the same transaction."""
         if meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return
+        if self.wb._is_meeting_local_only_active(meeting) or self.wb._has_unapproved_local_only_segments(meeting):
+            return
         project, mid = meeting["project_id"], meeting["id"]
         key = project + ":" + mid
         # Read the live settings and this meeting's source grant together.
@@ -4399,6 +4401,15 @@ class BusinessMemory:
         mid = job["meeting_id"]
         meeting = self._meeting(db, project, mid)
         source = self._read(db, _SOURCE, project + ":" + mid)
+        if (
+            meeting
+            and not job.get("explicit")
+            and (
+                self.wb._is_meeting_local_only_active(meeting)
+                or self.wb._has_unapproved_local_only_segments(meeting)
+            )
+        ):
+            return False
         if (job["recipient_id"] != config["recipient_id"] or job["epoch"] != config["epoch"]
                 or not self._source_allowed(source, config, meeting) or job.get("grant_id") != source["grant_id"]):
             return False

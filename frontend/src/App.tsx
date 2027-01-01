@@ -5106,14 +5106,48 @@ export function App() {
             const endEpoch = current?.meetingId === activeMeetingId && current.inputKind === 'live'
               ? current.captureEpoch ?? undefined : undefined
             await stopNativeCaptureAndWait(activeMeetingId, endEpoch)
-            await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
-              method: 'POST',
-              body: { action: 'end', capture_epoch: endEpoch },
-            })
-            notify(nativeStateRef.current?.captureFinish === 'pending_review' &&
-              nativeStateRef.current.captureFinishMeetingId === activeMeetingId
-              ? '会议已结束，部分录音待核验' : '会议已结束并开始整理归档')
-            await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
+            let endedMeeting: Partial<MeetingRecord> | null = null
+            try {
+              endedMeeting = await api<MeetingRecord>(
+                `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`,
+                {
+                  method: 'POST',
+                  body: { action: 'end', capture_epoch: endEpoch },
+                },
+              )
+            } catch (err) {
+              const unknownOutcome =
+                !(err instanceof ApiError) || err.status === 0 || err.status === 408
+              if (!unknownOutcome) throw err
+              let verifiedEnded: Partial<MeetingRecord> | null = null
+              try {
+                const snap = await api<{ meeting?: Partial<MeetingRecord> }>(
+                  `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/snapshot`,
+                  { fresh: true },
+                )
+                if (snap?.meeting?.state === 'ended') verifiedEnded = snap.meeting
+              } catch {
+                throw err
+              }
+              if (!verifiedEnded) throw err
+              endedMeeting = verifiedEnded
+            }
+            const archiveFailed =
+              endedMeeting?.base_files?.transcript?.state === 'save_failed' ||
+              endedMeeting?.base_files?.summary?.state === 'save_failed'
+            notify(
+              archiveFailed
+                ? '会议已结束，本地归档文件待补写'
+                : nativeStateRef.current?.captureFinish === 'pending_review' &&
+                    nativeStateRef.current.captureFinishMeetingId === activeMeetingId
+                  ? '会议已结束，部分录音待核验'
+                  : '会议已结束并开始整理归档',
+            )
+            try {
+              await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
+            } catch {
+              notify('会议已结束；列表刷新稍后自动恢复')
+            }
           }}
         />
       )}

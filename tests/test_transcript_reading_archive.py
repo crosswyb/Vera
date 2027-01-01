@@ -1155,8 +1155,18 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('shutdown never publishes')):
             self.wb.recover(publish=False)
         self.assertEqual(list(self.folder(mid).glob('02-*')), [])
-        with self.no_new_dispatch():
+        with patch.object(self.wb, '_queue_summary') as q_sum, \
+                patch.object(self.wb, '_summary_allowed') as s_allow, \
+                patch.object(self.wb, '_maybe_queue_auto_claim_audit') as q_audit:
             self.wb.recover()
+        q_sum.assert_not_called()
+        s_allow.assert_not_called()
+        q_audit.assert_not_called()
+        with self.wb.store.read_transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_business_memory_job'").fetchone()[0],
+                0,
+            )
         self.assertTrue((self.folder(mid) / '02-全量转录.md').is_file())
         self.assertTrue(self.make_due(mid))
         self.assertIn('本条是合成文字补充。', self.current(mid).read_text())

@@ -21,6 +21,7 @@ from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity, logical_track_duration
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.transcript_reading_archive import (
+    IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
     StageBusy, TranscriptReadingArchive, archive_slot, prepare_file, public_reading, reading_source_signature,
 )
 from live.store import LiveError, WB_MEETING_SUMMARY_ACTIVE_WHERE, database_files_signature, encode, match_if_none_match, require, uid
@@ -503,6 +504,65 @@ def runtime_identity(*, include_backend=False):
     return identity
 
 
+_END_GRANT_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _write_end_grant(meeting, value):
+    reading = meeting.get("transcript_reading")
+    if isinstance(reading, dict):
+        meeting.pop("end_grant", None)
+        reading["end_grant"] = value
+    else:
+        meeting["end_grant"] = value
+
+
+def _inspect_end_grant(meeting):
+    reading = meeting.get("transcript_reading")
+    has_top = "end_grant" in meeting
+    has_nested = isinstance(reading, dict) and "end_grant" in reading
+    if has_top and has_nested:
+        return "invalid", "both", None
+    if not has_top and not has_nested:
+        return "missing", None, None
+    loc = "reading" if has_nested else "top"
+    val = reading["end_grant"] if has_nested else meeting["end_grant"]
+    if val is None:
+        return "none", loc, None
+    if isinstance(val, str) and _END_GRANT_HEX.fullmatch(val):
+        return "present", loc, val
+    return "invalid", loc, None
+
+
+def _has_valid_end_grant(meeting):
+    state, _, val = _inspect_end_grant(meeting)
+    return state == "present" and val == _grant_version(meeting)
+
+
+def _consume_end_grant(meeting):
+    reading = meeting.get("transcript_reading")
+    if "end_grant" in meeting:
+        meeting["end_grant"] = None
+    if isinstance(reading, dict) and "end_grant" in reading:
+        reading["end_grant"] = None
+
+
+def _revoke_unconsumed_end_grant(meeting):
+    reading = meeting.get("transcript_reading")
+    if "end_grant" in meeting and meeting["end_grant"] is not None:
+        meeting["end_grant"] = None
+    if isinstance(reading, dict) and "end_grant" in reading and reading["end_grant"] is not None:
+        reading["end_grant"] = None
+
+
+def _has_existing_archive_footprint(meeting):
+    reading = meeting.get("transcript_reading")
+    return bool(
+        meeting.get("base_files")
+        or meeting.get("index_path")
+        or (isinstance(reading, dict) and (reading.get("original_basis") or reading.get("last_saved")))
+    )
+
+
 def _grant_version(meeting):
     permissions = meeting.get("permissions", {})
     fields = [meeting["id"], meeting["project_id"], meeting["data_scope"],
@@ -664,6 +724,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         if slot_key == "summary" and "draft_grant" in slot:
             from live.minutes_scope import current
             return current(self, db, meeting, claimed)
+        if self._is_meeting_local_only_active(meeting) or self._has_unapproved_local_only_segments(meeting):
+            return False
+        if claimed is not None and (
+            self._is_meeting_local_only_active(claimed) or self._has_unapproved_local_only_segments(claimed)
+        ):
+            return False
         return self._summary_allowed(db, meeting, claimed)
 
     def _end_attempt(self, db, meeting, state, error=None, details=None):
@@ -1217,15 +1283,35 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         except (OSError, LiveError):
             return False
 
-    def _stop_pending_summary(self, db, meeting):
+    def _stop_pending_summary(self, db, meeting, *, defer_file=False):
+        _revoke_unconsumed_end_grant(meeting)
         summary = meeting.get("summary") or {}
         if summary.get("state") not in {"pending", "running"}:
             return
         self._end_attempt(db, meeting, "permission_revoked", "permission_revoked")
-        if not (summary.get("result") or summary.get("has_result")):
+        from live.minutes_document import document_revision
+        if not (
+            summary.get("result")
+            or summary.get("has_result")
+            or document_revision(db, meeting)
+            or self._legacy_correction_in_use(db, meeting)
+        ):
             summary["result"] = None
-            status = render_summary(meeting, final_segments(self, db, meeting), status=summary["state"])
-            self._archive_file(db, meeting, "summary", status, "03-会议纪要-状态")
+            base_sum = (meeting.get("base_files") or {}).get("summary")
+            if isinstance(base_sum, dict):
+                base_sum["state"] = "stale"
+            if defer_file:
+                meeting["transcript_archive_pending"] = True
+                meeting["transcript_archive_reading_refresh"] = False
+                reading = meeting.get("transcript_reading")
+                if meeting.get("state") == "ended" and isinstance(reading, dict) and reading.get("state") != "pending":
+                    reading["state"] = "pending"
+            else:
+                status = render_summary(meeting, final_segments(self, db, meeting), status=summary["state"])
+                rec = self._archive_file(db, meeting, "summary", status, "03-会议纪要-状态")
+                if rec.get("state") != "saved":
+                    meeting["transcript_archive_pending"] = True
+                    meeting["transcript_archive_reading_refresh"] = False
 
     def _summary_allowed(self, db, meeting, claimed=None):
         # Synthetic summaries also require the original explicit permission.
@@ -1241,11 +1327,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         if row and eligible(m := json.loads(row[0])):
             return self._hydrate_meeting_summary(db, m)
 
-    def _archive_status(self, db, m, segments, fingerprint, *, on_end=False, transcript_segments=None):
+    def _archive_status(self, db, m, segments, fingerprint, *, transcript_segments=None):
         """Return (status file to write, existing draft revision to retain, automatic grant).
 
         A previous attempt keeps its own failure receipt, separate from the
-        draft. Only an unattempted End can use the automatic generation grant.
+        draft. Only an unattempted End with a persisted end_grant can use the
+        automatic generation grant.
         """
         from live.minutes_document import document_revision
         old = m.get("summary", {})
@@ -1260,10 +1347,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             return (state if needs_status else None), None, None
         if revision := document_revision(db, m):
             return None, revision, None
-        reading = m.get("transcript_reading") or {}
-        end_granted = (on_end and "end_grant" not in reading) or (
-            "end_grant" in reading and reading["end_grant"] == _grant_version(m)
-        )
+        end_granted = _has_valid_end_grant(m)
         if "post_minutes" in m:
             # Only the initial End can spend this permission. A passive
             # archive, sync, edit or upgrade must never re-send old text.
@@ -1273,9 +1357,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if grant := automatic_grant(self, db, m):
                     return "pending", None, grant
         else:
-            if (m["state"] == "ended" and segments and self._auto_summary_enabled(m)
-                    and ("end_grant" not in reading or reading["end_grant"] == _grant_version(m))
-                    and self._summary_allowed(db, m)):
+            if (
+                end_granted
+                and m["state"] == "ended"
+                and segments
+                and not (self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m))
+                and self._auto_summary_enabled(m)
+                and self._summary_allowed(db, m)
+            ):
                 return "pending", None, None
         if old.get("fingerprint") != fingerprint or not self._saved_file_exists(m, summary):
             return "local_only", None, None
@@ -1331,7 +1420,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         files[kind] = record, None
                 yield db, m, files, plan if files is not None else None, folder.identity() if folder else None
 
-    def archive_meeting(self, mid, *, on_end=False, trigger_claim_audit=False, reading_refresh=False, pending=None):
+    def archive_meeting(self, mid, *, reading_refresh=False, pending=None):
         if reading_refresh:
             # A reading-only refresh stays local. An interrupted End may
             # instead still have a full import archive to complete.
@@ -1343,11 +1432,17 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if not m:
                 return None
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
+            grant_state, _, _ = _inspect_end_grant(m)
+            end_granted = _has_valid_end_grant(m)
+            if grant_state == "invalid":
+                self._event(db, m, "summary.end_grant_invalid", {})
             # A deferred import edits an existing archive. Check its ownership
             # again inside the writing transaction, including on startup retry.
             # The first archive may still create the meeting folder.
             deferred_import = self._deferred_import_archive(m)
-            if deferred_import and not self._reading_folder_ready(db, m):
+            if deferred_import and _has_existing_archive_footprint(m) and not self._reading_folder_ready(db, m):
+                if grant_state == "invalid" or (grant_state == "present" and not end_granted):
+                    _consume_end_grant(m)
                 m["transcript_reading"].update(state="save_failed", failure="original")
                 self._save(db, m)
                 return m
@@ -1358,17 +1453,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             old = m.get("summary", {})
             transcript = m.get("base_files", {}).get("transcript", {})
             status, revision, grant = plan or self._archive_status(
-                db, m, segments, fingerprint, on_end=on_end, transcript_segments=transcript_segments)
+                db, m, segments, fingerprint, transcript_segments=transcript_segments)
             reading = m.get("transcript_reading")
-            end_granted = on_end and (not reading or "end_grant" not in reading)
-            if reading and "end_grant" in reading:
-                end_granted = reading["end_grant"] == _grant_version(m)
-                trigger_claim_audit = end_granted and (
-                    "post_minutes" not in m or (self._auto_summary_enabled(m) and self._summary_allowed(db, m))
-                )
-                # Keep the consumed marker. A later passive refresh must not
-                # reinterpret permission granted after End as a new request.
-                reading["end_grant"] = None
+            allow_auto_claim_audit = (
+                end_granted
+                and not (self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m))
+                and ("post_minutes" not in m or (self._auto_summary_enabled(m) and self._summary_allowed(db, m)))
+            )
             reading_source = reading_source_signature(transcript_segments) if reading else None
             normal_archive_write = (refresh or old.get("latest_fingerprint", old.get("fingerprint")) != fingerprint
                                     or not self._saved_file_exists(m, transcript))
@@ -1377,10 +1468,16 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if normal_archive_write or (reading_basis_needed and self._reading_folder_ready(db, m)):
                 original = self._write_original_transcript(
                     db, m, transcript_segments, reading_source=reading_source, prepared=files)
-                if deferred_import and original.get("state") != "saved":
-                    # The last file may still exist at this path. Keep the
-                    # pending flag until we can prove the new text was saved.
-                    reading.update(state="save_failed", failure="original")
+                if original.get("state") != "saved" and (deferred_import or m["state"] == "ended"):
+                    # Keep the pending flag (and valid end_grant) until we can
+                    # prove the new original was saved; consume stale/invalid grants.
+                    if grant_state == "invalid" or (grant_state == "present" and not end_granted):
+                        _consume_end_grant(m)
+                    if reading:
+                        reading.update(state="save_failed", failure="original")
+                    m["transcript_archive_pending"] = True
+                    if m["state"] == "ended":
+                        m["transcript_archive_reading_refresh"] = False
                     self._save(db, m)
                     return m
 
@@ -1413,6 +1510,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if status:
                 content = None if files is not None else render_summary(m, segments, status=status)
                 self._archive_file(db, m, "summary", content, "03-会议纪要-状态", prepared=files)
+            if m["state"] == "ended":
+                if allow_auto_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
+                    self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint)
+            if grant_state in {"present", "invalid"}:
+                # Consume after persisting the queue decisions (or confirming no
+                # task should run), in the same transaction. Keep the marker key
+                # so later passive refreshes or permission toggles never re-fire.
+                _consume_end_grant(m)
             if refresh:
                 transcript = m["base_files"]["transcript"]
                 # A late audio receipt may already have indexed this sequence
@@ -1422,11 +1527,27 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
                 if job := m.get("audio_import"):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
-                index_due = files is not None and directory_id is not None and transcript["state"] == "saved"
-                if not index_due or reading:
+                transcript_saved = transcript["state"] == "saved"
+                status_saved = (not status) or (
+                    (m.get("base_files", {}).get("summary") or {}).get("state") == "saved"
+                )
+                index_due = files is not None and directory_id is not None and transcript_saved
+                if transcript_saved and not status_saved:
+                    # Original succeeded but 03-会议纪要-状态 failed. Preserve
+                    # recovery responsibility with backoff so online workers
+                    # retry without re-queuing models or starving other meetings.
+                    m["transcript_archive_pending"] = True
+                    m["transcript_archive_reading_refresh"] = False
+                    if reading:
+                        reading["state"] = "pending"
+                        reading["not_before"] = max(
+                            float(reading.get("not_before") or 0.0),
+                            time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
+                        )
+                elif transcript_saved and status_saved and (not index_due or reading):
                     m.pop("transcript_archive_pending", None)
                     m.pop("transcript_archive_reading_refresh", None)
-                if index_due and reading:
+                if index_due and reading and status_saved:
                     # The reading stays pending until its local index has a receipt.
                     # A restart must not need to replay the End or queue a model.
                     reading["index_directory"] = directory_id
@@ -1436,9 +1557,6 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 # the index receipt commits against this exact saved snapshot.
                 pause_snapshot = self.store._get(db, "wb_meeting", mid)
             if m["state"] == "ended":
-                if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
-                    if self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint):
-                        self._save(db, m)
                 if self.store.sync_dirty_segment_fts(db):
                     self.store.optimize_segment_fts(db, incremental=True)
                 self.business_memory.schedule(db, m)
@@ -2049,7 +2167,11 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             require(reading["state"] == "save_failed" and reading.get("failure") == "original",
                     "本场原始转写无需从此入口重试", 409)
             require(self._reading_folder_ready(db, meeting), "无法核对本场会议文件夹", 409)
-            pending_tail = meeting["state"] == "ended" and self._deferred_import_archive(meeting)
+            pending_tail = meeting["state"] == "ended" and (
+                self._deferred_import_archive(meeting)
+                or (bool(meeting.get("transcript_archive_pending"))
+                    and meeting.get("transcript_archive_reading_refresh") is False)
+            )
             if not pending_tail:
                 saved = self._save_original_for_reading_only(db, meeting)
         if pending_tail:
@@ -2268,6 +2390,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     require(attempt < 2, "会议文件正在按最新转写更新", 409)
                     continue
                 record = m.get("base_files", {}).get(kind)
+                if (
+                    kind == "summary"
+                    and isinstance(record, dict)
+                    and record.get("state") == "stale"
+                    and self._deferred_transcript_archive(m)
+                ):
+                    require(attempt < 2, "会议文件正在按最新转写更新", 409)
+                    continue
                 if kind == "summary" and getattr(self.store,"_minutes_restore_fence",None):
                     from live.minutes_service import head, make_projection, render, draft_file
                     if self.store._acl(db, principal, m["project_id"])["role"] == "owner":

@@ -2342,37 +2342,6 @@ class SpeechWorkbench:
 
             cls.retry_detection_task = _guarded_retry_detection_task
 
-        orig_control = cls.__dict__.get('control')
-        if callable(orig_control):
-            @functools.wraps(orig_control)
-            def _guarded_control(self, principal, mid, action, *args, **kwargs):
-                res = orig_control(self, principal, mid, action, *args, **kwargs)
-                if action == 'end':
-                    reprojected = None
-                    with self.store.transaction() as db:
-                        m = self._meeting(db, principal, mid, True)
-                        actor = self.store._acl(db, principal, m['project_id'], {'owner', 'member', 'agent'})
-                        if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
-                            dirty = False
-                            summary = m.get('summary') or {}
-                            if (summary.get('state') in {'pending', 'running'}
-                                    and not (summary.get('draft_grant') and self._grant_current(db, m))):
-                                self._stop_pending_summary(db, m)
-                                dirty = True
-                            if (m.get('claim_audit') or {}).get('state') in {'pending', 'running'}:
-                                self._stop_pending_claim_audit(db, m)
-                                dirty = True
-                            if hasattr(self, 'business_memory'):
-                                self.business_memory._cancel(db, m['project_id'], mid)
-                            if dirty:
-                                self._save(db, m)
-                                reprojected = self._prepare_meeting_for_snapshot(db, m, actor)
-                    if reprojected is not None and isinstance(res, dict) and 'id' in res:
-                        res = reprojected
-                return res
-
-            cls.control = _guarded_control
-
         orig_summary_work = getattr(cls, 'summary_work', None)
         if callable(orig_summary_work):
             @functools.wraps(orig_summary_work)

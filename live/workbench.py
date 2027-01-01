@@ -35,7 +35,12 @@ from live.claim_audit import (
     route_to_evidence_need,
     slice_listen_delegation_segments,
 )
-from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _grant_version, _summary_refs_current, distinct_utterances, final_segments, transcript_fingerprint
+from live.meeting_archive import (
+    MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD,
+    _bounded_term_diff_pair, _grant_version, _revoke_unconsumed_end_grant,
+    _summary_refs_current, _write_end_grant, distinct_utterances, final_segments,
+    transcript_fingerprint,
+)
 from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
 from live.recording_archive import same_persisted_dir_inode, transcript_playback
@@ -715,6 +720,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         row.pop("transcript_reading", None)
         row.pop("audio_archive_pending", None)
         row.pop("transcript_archive_reading_refresh", None)
+        row.pop("end_grant", None)
         if any("verified_track_archive" in track or "legacy_verified_identity" in track for track in row.get("recordings", ())):
             row["recordings"] = [{k: v for k, v in track.items()
                                   if k not in {"verified_track_archive", "legacy_verified_identity"}}
@@ -779,7 +785,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         "seq", "semantic_seq", "coordinator_cursor", "pending_since",
     })
     _HOME_IGNORED_SIG_KEYS = _HOME_INTERNAL_MEETING_KEYS | frozenset({
-        "audio_archive_pending", "transcript_reading", "transcript_archive_reading_refresh",
+        "audio_archive_pending", "transcript_reading", "transcript_archive_reading_refresh", "end_grant",
     })
 
     @classmethod
@@ -3342,6 +3348,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
             if changed:
+                _revoke_unconsumed_end_grant(m)
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
                     db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?",(m["project_id"],mid))
                 self._stop_pending_summary(db, m)
@@ -4604,27 +4611,46 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 ended_at = time.time()
                 m.update(state="ended", ended_at=ended_at, capture={"status": "stopped"})
                 self.store.notify_after_commit(db, lambda: self._retire_ephemeral_interims_on_end(mid, ended_at))
+                restricted = self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m)
+                cancelled_in_end = False
+                if restricted:
+                    summary = m.get("summary") or {}
+                    if (summary.get("state") in {"pending", "running"}
+                            and not (summary.get("draft_grant") and self._grant_current(db, m))):
+                        self._stop_pending_summary(db, m, defer_file=True)
+                        cancelled_in_end = True
+                    if (m.get("claim_audit") or {}).get("state") in {"pending", "running"}:
+                        self._stop_pending_claim_audit(db, m)
+                        cancelled_in_end = True
+                    if hasattr(self, "business_memory"):
+                        self.business_memory._cancel(db, m["project_id"], mid)
+                        self.business_memory._cancel_fact_job(db, m["project_id"], mid)
                 enroll_reading(m, "live")
-                deferred = self.background_archives and m.get("input_kind", "live") == "live"
+                deferred = bool(self.background_archives) and m.get("input_kind", "live") == "live"
                 if deferred:
                     self._defer_transcript_archive(m)
-                    # End freezes the maximum authority. Publication also checks
-                    # current permissions and the current recipient under lock.
-                    if "post_minutes" in m:
-                        from live.minutes_scope import automatic_grant
-                        post_ready = bool(automatic_grant(self, db, m))
-                        post_waiting = (
-                            not post_ready and m["post_minutes"].get("enabled")
-                            and not m.get("display_shared")
-                            and (m.get("local_only") or {}).get("state") == "stopping_external"
-                        )
-                        m["transcript_reading"]["end_grant"] = (
-                            _grant_version(m) if (post_ready or post_waiting) else None
-                        )
-                    else:
-                        m["transcript_reading"]["end_grant"] = (
-                            _grant_version(m) if self._auto_summary_enabled(m) and self._summary_allowed(db, m) else None
-                        )
+                else:
+                    m["transcript_archive_pending"] = True
+                    m["transcript_archive_reading_refresh"] = False
+                # Freeze the maximum authority for all three End paths in the
+                # same commit. Publication rechecks current permissions and
+                # recipient under lock.
+                if "post_minutes" in m:
+                    from live.minutes_scope import automatic_grant
+                    post_ready = bool(automatic_grant(self, db, m))
+                    post_waiting = (
+                        not post_ready and m["post_minutes"].get("enabled")
+                        and not m.get("display_shared")
+                        and (m.get("local_only") or {}).get("state") == "stopping_external"
+                    )
+                    grant_val = _grant_version(m) if (post_ready or post_waiting) else None
+                else:
+                    grant_val = (
+                        _grant_version(m)
+                        if (not restricted and self._auto_summary_enabled(m) and self._summary_allowed(db, m))
+                        else None
+                    )
+                _write_end_grant(m, grant_val)
                 self._schedule_merged_audio_if_needed(m)
             else:
                 paused = action == "pause_research"
@@ -4659,11 +4685,30 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     self.store._put(db, "wb_question", q["id"], q)
             self._event(db, m, "meeting." + action, {})
             self._save(db, m)
+            if action == "end":
+                committed_resp = (
+                    self._prepare_meeting_for_snapshot(db, m, actor)
+                    if cancelled_in_end
+                    else self._redact_meeting_for_role(m, actor["role"])
+                )
         if action == "end":
             if not deferred:
-                m = self.archive_meeting(mid, on_end=True, trigger_claim_audit=True)
+                try:
+                    archived = self.archive_meeting(mid)
+                except (sqlite3.OperationalError, OSError, LiveError, StageBusy):
+                    archived = None
+                if archived is not None:
+                    with self.store.read_transaction() as db:
+                        fresh = self._meeting(db, principal, mid)
+                        actor = self.store._acl(db, principal, fresh["project_id"], {"owner", "member", "agent"})
+                        committed_resp = (
+                            self._prepare_meeting_for_snapshot(db, fresh, actor)
+                            if cancelled_in_end
+                            else self._redact_meeting_for_role(fresh, actor["role"])
+                        )
             self._notify_work("audio", "reading", "learning")
-        elif action in {"resume_research", "retry_coordinator"}:
+            return committed_resp
+        if action in {"resume_research", "retry_coordinator"}:
             self._notify_work()
         return self._redact_meeting_for_role(m, actor["role"])
 
@@ -7077,6 +7122,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if m.get("data_scope") == "synthetic":
             return False
         if not distinct_utterances(segments):
+            return False
+        if self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m):
             return False
         if not (self._auto_summary_enabled(m) and self._summary_allowed(db, m)):
             return False
