@@ -191,24 +191,27 @@ def _discard_stage(writer, directory, filename):
         _discard_locked_stage(writer, directory, filename)
 
 
+def _clean_registered_stage(writer, directory, filename, expected_identity=None):
+    relative_directory = str(directory.path.relative_to(writer.root))
+    writer.clean_temporaries(relative_directory, only=relative_directory + "/" + filename,
+                             durable_unlink=True, directory_fd=directory.fd, expected_identity=expected_identity)
+
+
 def _discard_locked_stage(writer, directory, filename):
     require(type(filename) is str and _STAGED_FILENAME.fullmatch(filename), "阅读版暂存无效", 409)
-    relative_directory = str(directory.path.relative_to(writer.root))
     # Unlink only this recorded inode inside the same opened meeting directory.
     try:
         fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory.fd)
     except FileNotFoundError:
         # A crash may have removed the name before committing the registry cleanup.
-        writer.clean_temporaries(relative_directory, only=relative_directory + "/" + filename,
-                                 directory_fd=directory.fd, durable_unlink=True)
+        _clean_registered_stage(writer, directory, filename)
         return
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise StageBusy from exc
-        writer.clean_temporaries(relative_directory, only=relative_directory + "/" + filename,
-                                 durable_unlink=True, directory_fd=directory.fd)
+        _clean_registered_stage(writer, directory, filename)
     finally:
         os.close(fd)
 
@@ -269,31 +272,30 @@ def prepare_file(writer, directory, name, stage_name, content, wanted):
     if fd is None:
         yield PreparedFile(directory, name, None, _verified_version(directory, name, wanted), wanted)
         return
-    registered = False
-    temporary_id = None
-    try:
-        with os.fdopen(fd, "wb", closefd=False) as stream:
-            created = os.fstat(stream.fileno())
-            temporary_id = (created.st_dev, created.st_ino)
-            writer._register_temporary(directory.path / stage_name, stream.fileno())
-            registered = True
-            stream.write(content.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        version = _verified_version(directory, stage_name, wanted)
-        require(version[:2] == temporary_id, "暂存文件已变化", 409)
-        yield PreparedFile(directory, name, stage_name, version, wanted)
-    finally:
-        os.close(fd)
-        if registered:
-            _discard_stage(writer, directory, stage_name)
-        elif temporary_id is not None:
+    with os.fdopen(fd, "wb") as stream:
+        created = os.fstat(fd)
+        temporary_id = (created.st_dev, created.st_ino)
+        try:
+            writer._register_temporary(directory.path / stage_name, fd)
+        except BaseException:
             try:
                 current = os.stat(stage_name, dir_fd=directory.fd, follow_symlinks=False)
                 if (current.st_dev, current.st_ino) == temporary_id and stat.S_ISREG(current.st_mode):
                     os.unlink(stage_name, dir_fd=directory.fd)
             except FileNotFoundError:
                 pass
+            raise
+        try:
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(fd)
+            version = _verified_version(directory, stage_name, wanted)
+            require(version[:2] == temporary_id, "暂存文件已变化", 409)
+            yield PreparedFile(directory, name, stage_name, version, wanted)
+        finally:
+            # We still own the locked inode. Reacquiring the directory here
+            # could abort post-commit work just because another slot is busy.
+            _clean_registered_stage(writer, directory, stage_name, temporary_id)
 
 
 def _publish_no_clobber(writer, directory, name, stage_name, content, wanted):

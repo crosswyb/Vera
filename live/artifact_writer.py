@@ -108,7 +108,7 @@ class ArtifactWriter:
             db = self._conn()
             db.execute("INSERT INTO temporary_files VALUES(?,?,?)", (str(Path(path).relative_to(self.root)), stat.st_dev, stat.st_ino))
 
-    def _clean_bound_temporary(self, relative, directory_fd, durable):
+    def _clean_bound_temporary(self, relative, directory_fd, durable, expected_identity):
         # Keep the receipt until the unlink is durable, without preventing a
         # different meeting from registering its own file during directory sync.
         removed = 0
@@ -116,7 +116,7 @@ class ArtifactWriter:
             row = self._conn().execute(
                 "SELECT rowid,device,inode FROM temporary_files WHERE path=?", (relative,)
             ).fetchone()
-            if not row:
+            if not row or (expected_identity is not None and row[1:] != expected_identity):
                 return 0
             name = Path(relative).name
             try:
@@ -137,11 +137,13 @@ class ArtifactWriter:
                        (relative, *row))
         return removed
 
-    def clean_temporaries(self, directory, only=None, *, durable_unlink=False, directory_fd=None):
+    def clean_temporaries(self, directory, only=None, *, durable_unlink=False, directory_fd=None,
+                          expected_identity=None):
         if directory_fd is not None:
             require(only is not None and str(Path(only).parent) == directory,
                     "已核定的目录只接受确切暂存文件", 409)
-            return self._clean_bound_temporary(only, directory_fd, durable_unlink)
+            return self._clean_bound_temporary(only, directory_fd, durable_unlink, expected_identity)
+        require(expected_identity is None, "核对暂存文件需要已打开的目录", 409)
         removed = 0
         with self._registry_lock:
             if self._registry_db is None:

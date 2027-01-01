@@ -308,6 +308,69 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
                 first.result(timeout=5)
         self.assertIn('合成文字补充', self.current(mid).read_text())
 
+    def test_publisher_cleans_its_own_file_while_a_peer_probes_the_directory(self):
+        from live.transcript_reading_archive import _stage_slot, archive_slot, digest, prepare_file
+        mid = self.new()
+        with ExitStack() as stack:
+            with self.wb.store.read_transaction() as db:
+                meeting = self.wb.store._get(db, 'wb_meeting', mid)
+                writer = self.wb.writer_for(meeting)
+                folder = stack.enter_context(self.wb._bound_reading_directory(db, meeting, writer))
+                peer = stack.enter_context(self.wb._bound_reading_directory(db, meeting, writer))
+            slot = archive_slot(mid, 'transcript')
+            name = '02-全量转录.md'
+            content = '合成原件'
+            with prepare_file(writer, folder, name, slot, content, digest(content)) as staged:
+                staged.publish()
+                stack.enter_context(_stage_slot(peer))
+            self.assertFalse((folder.path / slot).exists())
+            self.assertEqual((folder.path / name).read_text(), content)
+
+    def test_old_publisher_cannot_remove_a_new_registration_at_the_same_name(self):
+        from live.transcript_reading_archive import archive_slot, digest, prepare_file
+        mid = self.new()
+        with ExitStack() as stack:
+            with self.wb.store.read_transaction() as db:
+                meeting = self.wb.store._get(db, 'wb_meeting', mid)
+                writer = self.wb.writer_for(meeting)
+                folder = stack.enter_context(self.wb._bound_reading_directory(db, meeting, writer))
+            slot = archive_slot(mid, 'transcript')
+            name = '02-全量转录.md'
+            with prepare_file(writer, folder, name, slot, '旧稿', digest('旧稿')):
+                (folder.path / slot).unlink()
+                newer = stack.enter_context(prepare_file(writer, folder, name, slot, '新稿', digest('新稿')))
+            newer.publish()
+            self.assertEqual((folder.path / name).read_text(), '新稿')
+        self.assertFalse((folder.path / slot).exists())
+
+    def test_open_during_original_sync_keeps_the_pending_archive(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        path = self.base(mid) + '/files/transcript'
+        with self.stall_archive_file(mid, 1):
+            self.get(path, expected=409)
+            self.assertTrue(self.meeting(mid).get('transcript_archive_pending'))
+        self.assertIn('合成文字补充', self.get(path)['content'])
+        self.assertFalse(self.make_due(mid))
+
+    def test_reading_refresh_cannot_consume_an_inflight_end_grant(self):
+        self.wb.background_archives = True
+        mid = self.new()
+        self.manual(mid)
+        with patch.object(self.wb, '_auto_summary_enabled', return_value=True), \
+                patch.object(self.wb, '_summary_allowed', return_value=True), \
+                patch.object(self.wb, '_queue_summary', wraps=self.wb._queue_summary) as summary:
+            self.end(mid)
+            with self.stall_archive_file(mid, 1):
+                self.wb.archive_meeting(mid, reading_refresh=True)
+                self.assertTrue(self.meeting(mid).get('transcript_archive_pending'))
+                summary.assert_not_called()
+            summary.assert_called_once()
+            self.assertFalse(self.make_due(mid))
+        self.assertIn('合成文字补充', self.current(mid).read_text())
+
     def test_staged_archive_cannot_restore_old_title_or_overwrite_manual_file(self):
         self.wb.background_archives = True
         mid = self.new()
@@ -542,7 +605,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertEqual(self.meeting(mid)['index_state'], 'save_failed')
 
     def test_restart_reclaims_a_registered_slot_after_the_archive_commit(self):
-        from live.transcript_reading_archive import archive_slot, _discard_stage
+        from live.transcript_reading_archive import archive_slot, _clean_registered_stage
         self.wb.background_archives = True
         mid = self.new()
         self.manual(mid)
@@ -550,12 +613,12 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         folder = self.folder(mid)
         slot = folder / archive_slot(mid, 'index')
 
-        def interrupt(writer, directory, name):
+        def interrupt(writer, directory, name, expected_identity=None):
             if name == slot.name and slot.is_file():
                 raise InterruptedPublication
-            return _discard_stage(writer, directory, name)
+            return _clean_registered_stage(writer, directory, name, expected_identity)
 
-        with patch('live.transcript_reading_archive._discard_stage', side_effect=interrupt):
+        with patch('live.transcript_reading_archive._clean_registered_stage', side_effect=interrupt):
             with self.assertRaises(InterruptedPublication):
                 self.make_due(mid)
         index, = folder.glob('index-*.md')
@@ -930,19 +993,19 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertEqual(self.current(mid).stat().st_ino, original_inode)
 
     def test_interruption_before_cleanup_recovers_only_the_registered_temporary(self):
-        from live.transcript_reading_archive import _discard_stage
+        from live.transcript_reading_archive import _clean_registered_stage
         mid = self.new()
         self.manual(mid)
         self.end(mid)
         folder = self.folder(mid)
 
-        def fail_if_written(writer, directory, name):
+        def fail_if_written(writer, directory, name, expected_identity=None):
             temp = directory.path / name
             if temp.is_file() and temp.stat().st_size:
                 raise InterruptedPublication
-            return _discard_stage(writer, directory, name)
+            return _clean_registered_stage(writer, directory, name, expected_identity)
 
-        with patch('live.transcript_reading_archive._discard_stage', side_effect=fail_if_written):
+        with patch('live.transcript_reading_archive._clean_registered_stage', side_effect=fail_if_written):
             with self.assertRaises(InterruptedPublication):
                 self.make_due(mid)
         owned, = folder.glob('.zsjh-reading-*.tmp')

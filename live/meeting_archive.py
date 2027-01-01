@@ -21,7 +21,7 @@ from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity, logical_track_duration
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.transcript_reading_archive import (
-    TranscriptReadingArchive, archive_slot, prepare_file, public_reading, reading_source_signature,
+    StageBusy, TranscriptReadingArchive, archive_slot, prepare_file, public_reading, reading_source_signature,
 )
 from live.store import LiveError, WB_MEETING_SUMMARY_ACTIVE_WHERE, database_files_signature, encode, match_if_none_match, require, uid
 from live import summary_revision_export as rev_export
@@ -1952,6 +1952,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             meeting = self._read_reading_meeting(db, mid)
             if not meeting:
                 return None
+            # The full End job owns this pending marker and its original
+            # grants. A reading-only save would clear it without finishing End.
+            if self._background_live_archive(meeting):
+                return meeting
             # End may commit while an active import's debounce marker is
             # still set. Recovery must finish the outstanding full archive.
             pending_tail = meeting["state"] == "ended" and self._deferred_import_archive(meeting)
@@ -2101,7 +2105,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 # End or recovery may already have saved the original.
                 self._save(db, meeting)
         if deferred and not reading_refresh:
-            self.archive_meeting(mid, pending="reading")  # The live HTML tail fence stays in force.
+            try:
+                self.archive_meeting(mid, pending="reading")  # The live HTML tail fence stays in force.
+            except StageBusy:
+                # File requests re-read the receipt and report "updating"
+                # while the current publisher owns the persisted job.
+                return False
         elif deferred:
             self._publish_original_reading_refresh(mid, original_saved=saved)
             return saved
