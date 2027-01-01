@@ -656,67 +656,6 @@ class SpeechWorkbench:
         return False
 
     @staticmethod
-    def _has_unapproved_local_only_segments(meeting) -> bool:
-        if not isinstance(meeting, dict):
-            return False
-        info = meeting.get('local_only')
-        if not isinstance(info, dict):
-            return False
-        if info.get('allow_post_meeting_restricted_segments') is True:
-            return False
-        return bool(
-            info.get('restricted_segment_ids')
-            or info.get('restricted_seq_ranges')
-            or info.get('has_resumed_from_local_only')
-        )
-
-    @staticmethod
-    def _is_local_only_restricted_segment(meeting, segment) -> bool:
-        if not isinstance(segment, dict):
-            return False
-        if segment.get('local_only_restricted') is True:
-            if isinstance(meeting, dict) and (meeting.get('local_only') or {}).get('allow_post_meeting_restricted_segments') is True:
-                return False
-            return True
-        if not isinstance(meeting, dict):
-            return False
-        info = meeting.get('local_only')
-        if not isinstance(info, dict) or info.get('allow_post_meeting_restricted_segments') is True:
-            return False
-        sid = segment.get('segment_id') or segment.get('id')
-        if sid and sid in set(info.get('restricted_segment_ids') or ()):
-            return True
-        seq = segment.get('event_seq')
-        if type(seq) is int:
-            for item in info.get('restricted_seq_ranges') or ():
-                if isinstance(item, (list, tuple)) and len(item) == 2:
-                    lo, hi = item
-                    if type(lo) is int and seq >= lo and (hi is None or (type(hi) is int and seq <= hi)):
-                        return True
-        # Codex R4-M1 + M33: Once a meeting has resumed from local_only, strictly isolate
-        # both pre-resume/local_only segments and segments from earlier resume generations
-        # or non-text single-channel resumes. Only segments created in the currently active
-        # text_model_resume_gen with allowed_for_text_model=True are sendable.
-        if info.get('has_resumed_from_local_only') is True:
-            active_text_gen = int(info.get('text_model_resume_gen') or 0)
-            if active_text_gen <= 0:
-                return True
-            allowed_sids = set(info.get('text_model_sendable_segment_ids') or ())
-            if 'created_after_resume' in segment or 'resume_gen' in segment or 'allowed_for_text_model' in segment:
-                if not (
-                    segment.get('created_after_resume') is True
-                    and int(segment.get('resume_gen') or 0) == active_text_gen
-                    and segment.get('allowed_for_text_model') is True
-                ):
-                    return True
-            elif sid:
-                if sid not in allowed_sids:
-                    return True
-            else:
-                return True
-        return False
-
-    @staticmethod
     def _active_native_capture_epoch(meeting) -> str | None:
         if not isinstance(meeting, dict):
             return None
@@ -1736,38 +1675,6 @@ class SpeechWorkbench:
         if getattr(cls, '_local_only_fences_installed', False):
             return
         cls._local_only_fences_installed = True
-
-        if 'meeting_model_allowed' in cls.__dict__:
-            orig_model_allowed = cls.__dict__['meeting_model_allowed']
-
-            @functools.wraps(orig_model_allowed)
-            def _guarded_model_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
-                if self._is_meeting_local_only_active(meeting):
-                    return False
-                if claimed is not None:
-                    if self._is_meeting_local_only_active(claimed):
-                        return False
-                    if int(meeting.get('authorization_generation', 0)) != int(claimed.get('authorization_generation', 0)):
-                        return False
-                return orig_model_allowed(self, db, meeting, claimed, _recipient_cache=_recipient_cache)
-
-            cls.meeting_model_allowed = _guarded_model_allowed
-
-        if 'meeting_search_allowed' in cls.__dict__:
-            orig_search_allowed = cls.__dict__['meeting_search_allowed']
-
-            @functools.wraps(orig_search_allowed)
-            def _guarded_search_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
-                if self._is_meeting_local_only_active(meeting):
-                    return False
-                if claimed is not None:
-                    if self._is_meeting_local_only_active(claimed):
-                        return False
-                    if int(meeting.get('authorization_generation', 0)) != int(claimed.get('authorization_generation', 0)):
-                        return False
-                return orig_search_allowed(self, db, meeting, claimed, _recipient_cache=_recipient_cache)
-
-            cls.meeting_search_allowed = _guarded_search_allowed
 
         if 'blocked_reason' in cls.__dict__:
             orig_blocked_reason = cls.__dict__['blocked_reason']

@@ -3227,8 +3227,33 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # This marker is server-only. Old clients preselected both services.
             meeting["permissions"]["example_consent_version"] = 1
 
+    @staticmethod
+    def _parse_authorization_generation(record) -> int | None:
+        if not isinstance(record, dict):
+            return None
+        if "authorization_generation" not in record:
+            return 0
+        raw = record["authorization_generation"]
+        if type(raw) is int and raw >= 0:
+            return raw
+        return None
+
+    def _local_only_allows_external_grant(self, meeting, claimed=None) -> bool:
+        if self._is_meeting_local_only_active(meeting):
+            return False
+        if claimed is not None:
+            if not isinstance(claimed, dict) or self._is_meeting_local_only_active(claimed):
+                return False
+            live_gen = self._parse_authorization_generation(meeting)
+            claimed_gen = self._parse_authorization_generation(claimed)
+            if live_gen is None or claimed_gen is None or live_gen != claimed_gen:
+                return False
+        return True
+
     def meeting_model_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
         """Check within the caller's existing transaction. Never mint a grant on read."""
+        if not self._local_only_allows_external_grant(meeting, claimed):
+            return False
         if not self.capabilities.get("model_enabled") or not has_consent_receipt(meeting):
             return False
         ask = getattr(self, "meeting_ask", None)
@@ -3267,6 +3292,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         meeting["permissions"].update(search_recipient=recipient["recipient_id"], search_grant_id=uid("search-grant"))
 
     def meeting_search_allowed(self, db, meeting, claimed=None, *, _recipient_cache=None):
+        if not self._local_only_allows_external_grant(meeting, claimed):
+            return False
         if not self.capabilities.get("search_enabled") or not has_consent_receipt(meeting):
             return False
         ask = getattr(self, "meeting_ask", None)
