@@ -208,8 +208,7 @@ _RELATION_EQUIV = {
     "不高于": "≤", "不超过": "≤", "至多": "≤", "小于等于": "≤", "<=": "≤", "≤": "≤",
     "等于": "=", "=": "=", "==": "=",
 }
-_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+from live.memory_evolution import _CN_DIGITS, _CN_UNITS, _parse_cn_int
 _CN_NUMERAL = re.compile(r"[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?")
 _COMPARISON_EXPR = re.compile(
     r"(大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|[<>≤≥=]{1,2})"
@@ -222,39 +221,6 @@ _CONCENTRATION_UNIT_SPELLINGS = {
 }
 _MemoryKind = Literal["term", "rule", "verification"]
 _Alias = Annotated[str, Field(min_length=2, max_length=80)]
-
-
-def _parse_cn_int(token):
-    if not token:
-        return None
-    if all(ch in _CN_DIGITS for ch in token):
-        if len(token) == 1:
-            return _CN_DIGITS[token]
-        return int("".join(str(_CN_DIGITS[ch]) for ch in token))
-    total = 0
-    section = 0
-    number = 0
-    has_digit = False
-    for ch in token:
-        if ch in _CN_DIGITS:
-            number = _CN_DIGITS[ch]
-            has_digit = True
-        elif ch in _CN_UNITS:
-            unit = _CN_UNITS[ch]
-            if not has_digit and unit == 10:
-                number = 1
-            section += number * unit
-            number = 0
-            has_digit = False
-        elif ch == "万":
-            section = (section + number) * 10000
-            total += section
-            section = 0
-            number = 0
-            has_digit = False
-        else:
-            return None
-    return total + section + number
 
 
 def _parse_cn_numeral(token):
@@ -1862,6 +1828,29 @@ class BusinessMemory:
             "enabled": False, "recipient_id": "", "epoch": "", "enabled_since": 0,
             "realtime": False, "history": False, "memory_revision": "", "learning_paused": False,
         }
+
+    def new_query_memo(self):
+        return self._new_memo()
+
+    def owner_snapshot_config(self, db, project, actor, *, include_display_shared=False):
+        if actor["role"] != "owner":
+            return None
+        if include_display_shared or self._memory_evolution_enabled():
+            return self._config(db, project)
+        return None
+
+    def snapshot_epoch_token(self, db, project, actor, *, config=None) -> str:
+        if db is None or actor["role"] != "owner":
+            return ""
+        if not self.should_attach_snapshot_continuity(db, project, config=config):
+            return ""
+        return self._hotwords_epoch(db) or ""
+
+    def retract_display_shared_reminders(self, db, project, meeting) -> list[str]:
+        return self._retract_meeting_reminders_in(db, project, meeting, reason="display_shared")
+
+    def bump_epoch(self, db) -> None:
+        self._bump_bm_epoch(db)
 
     def index_status(self, db, project):
         """Bounded local evidence only. Never reindex or refresh a recipient grant here."""

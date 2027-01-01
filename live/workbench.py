@@ -1718,15 +1718,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _build_delta_cursor(self, mid, m, actor, *, max_durable_seq, db_visible_count, retracted_count,
                             max_event_seq=None, extra_caps_sig="", db=None, bm_config=None, display_shared=False):
         caps_sig = digest(encode(self._public_capabilities(actor)))[:16]
-        bm_suffix = ""
-        if (
-            db is not None
-            and actor["role"] == "owner"
-            and self.business_memory.should_attach_snapshot_continuity(db, m["project_id"], config=bm_config)
-        ):
-            bm_ep = self.business_memory._hotwords_epoch(db) or ""
-            if bm_ep:
-                bm_suffix = f".{bm_ep[:12]}"
+        bm_ep = self.business_memory.snapshot_epoch_token(db, m["project_id"], actor, config=bm_config)
+        bm_suffix = f".{bm_ep[:12]}" if bm_ep else ""
         ds_suffix = ".ds1" if (display_shared or m.get("display_shared")) else ""
         with self._ephemeral_lock:
             q_ver = f"{self._q_version}:{self._ephemeral_q_seq.get(mid, 0)}"
@@ -1833,12 +1826,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["display_shared"] = next_val
             retracted_ids = []
             if next_val:
-                retracted_ids = self.business_memory._retract_meeting_reminders_in(
-                    db, m["project_id"], m, reason="display_shared",
+                retracted_ids = self.business_memory.retract_display_shared_reminders(
+                    db, m["project_id"], m,
                 )
             if changed or retracted_ids:
                 self._save(db, m)
-                self.business_memory._bump_bm_epoch(db)
+                self.business_memory.bump_epoch(db)
                 with self._ephemeral_lock:
                     self._q_version += 1
                     self._ephemeral_q_seq[mid] = self._ephemeral_q_seq.get(mid, 0) + 1
@@ -1907,17 +1900,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             lvl = self._ephemeral_levels.get(m["id"])
         if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
-        prep_cfg = (
-            self.business_memory._config(db, m["project_id"])
-            if actor["role"] == "owner" and self.business_memory._memory_evolution_enabled()
-            else None
-        )
+        prep_cfg = self.business_memory.owner_snapshot_config(db, m["project_id"], actor)
         self._project_snapshot_access(
             db, m, actor,
             display_shared=bool(raw_meeting.get("display_shared")),
             bm_config=prep_cfg,
         )
-        return self._redact_meeting_for_role(m, actor["role"])
+        projected = self._redact_meeting_for_role(m, actor["role"])
+        if isinstance(raw_meeting.get("local_only"), dict):
+            projected["local_only"] = self._public_local_only_status(raw_meeting, actor["role"])
+        if "authorization_generation" in raw_meeting:
+            projected["authorization_generation"] = int(raw_meeting["authorization_generation"])
+        return projected
 
     def _apply_snapshot_display_shared(self, db, prepared_m, raw_meeting, actor, *, bm_config=None):
         prepared_m["title"] = "当前会议（共享展示）"
@@ -2000,11 +1994,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         max_durable_seq = int(db_stats[1] or 0)
         legacy_db_interims = int(db_stats[2] or 0)
         eff_display_shared = bool(display_shared or raw_meeting.get("display_shared"))
-        bm_config = (
-            self.business_memory._config(db, raw_meeting["project_id"])
-            if actor["role"] == "owner" and self.business_memory._memory_evolution_enabled()
-            else None
-        )
+        bm_config = self.business_memory.owner_snapshot_config(db, raw_meeting["project_id"], actor)
         current_cursor = self._build_delta_cursor(
             mid, raw_meeting, actor,
             max_durable_seq=max_durable_seq,
@@ -2148,7 +2138,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     selection = question["memory_used"]
                     if actor["role"] == "owner" and not eff_display_shared:
                         if bm_memo is None:
-                            bm_memo = self.business_memory._new_memo()
+                            bm_memo = self.business_memory.new_query_memo()
                         if bm_config is None:
                             bm_config = self.business_memory._config(db, raw_meeting["project_id"])
                         question["memory_used"] = self.business_memory.public_entries(
@@ -2359,7 +2349,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 selection = question["memory_used"]
                 if actor["role"] == "owner" and not eff_display_shared:
                     if bm_memo is None:
-                        bm_memo = self.business_memory._new_memo()
+                        bm_memo = self.business_memory.new_query_memo()
                         bm_config = self.business_memory._config(db, m["project_id"])
                     question["memory_used"] = self.business_memory.public_entries(
                         db, m["project_id"], selection, config=bm_config, memo=bm_memo
@@ -2392,12 +2382,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             (mid,),
         ).fetchall()
         retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
-        if (
-            bm_config is None
-            and actor["role"] == "owner"
-            and (eff_display_shared or self.business_memory._memory_evolution_enabled())
-        ):
-            bm_config = self.business_memory._config(db, m["project_id"])
+        if bm_config is None:
+            bm_config = self.business_memory.owner_snapshot_config(
+                db, m["project_id"], actor, include_display_shared=eff_display_shared,
+            )
         if cursor_out is not None:
             max_ev_seq = int(activity[-1]["seq"]) if activity and isinstance(activity[-1].get("seq"), int) else None
             cursor_out.update(self._build_delta_cursor(
@@ -3333,91 +3321,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and not self.blocked_reason(meeting, q, db=db),
                     "搜索接收方或本场授权已变更，请重新确认", 403)
 
-    def permissions(self, principal, mid, value, *, require_recipient=False, audio_digest=None):
-        ask = getattr(self, 'meeting_ask', None)
-        with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
-            m = self._meeting(db, principal, mid, True)
-            self.store._acl(db, principal, m["project_id"], {"owner"})
-            require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
-            if audio_digest:
-                self._check_audio_import(db, m["project_id"], audio_digest, target=m)
-            require(m.get("mode") != "demo" or not (value.model or value.search or value.auto_search or value.auto_summary),
-                    "内置演示不启用联网服务，请新建会议使用查证", 409)
-            self._validate_permissions(value)
-            previous = m.get("permissions") or {}
-            valid_previous_format = has_consent_receipt(m)
-            dumped = value.model_dump()
-            if dumped.get("auto_summary") is None:
-                dumped["auto_summary"] = bool(value.model)
-            prev_auto_summary = (
-                bool(previous.get("model"))
-                if previous.get("auto_summary") is None
-                else bool(previous.get("auto_summary"))
-            )
-            m["permissions"] = {**dumped, "updated_at": time.time(), "actor_id": principal["id"]}
-            self._bind_model(db, m, value, require_recipient)
-            self._bind_search(db, m, value, require_recipient)
-            new_search = m["permissions"].get("search_recipient")
-            changed_search = bool(previous.get("search_recipient") != new_search or previous.get("search") != value.search
-                                  or (new_search and not previous.get("search_grant_id")))
-            if new_search and not changed_search and previous.get("search_grant_id"):
-                m["permissions"]["search_grant_id"] = previous["search_grant_id"]
-            changed = previous.get("model") and (
-                not valid_previous_format or not value.model
-                or previous.get("model_recipient") != m["permissions"].get("model_recipient"))
-            if previous.get("model") and previous.get("updated_at") and not changed:
-                if (
-                    not changed_search
-                    and prev_auto_summary == dumped["auto_summary"]
-                    and all(previous.get(key) == flag for key, flag in dumped.items() if key != "auto_summary")
-                ):
-                    m["permissions"] = previous
-                    return m
-                m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
-            if not dumped.get("auto_summary"):
-                _revoke_unconsumed_end_grant(m)
-            if changed:
-                _revoke_unconsumed_end_grant(m)
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
-                    db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?",(m["project_id"],mid))
-                self._stop_pending_summary(db, m)
-                self._stop_pending_claim_audit(db, m)
-            if changed:
-                for task in self._detection_tasks(db, mid):
-                    if task["state"] in {"pending", "running"}:
-                        task.update(state="needs_review", lease=None, updated_at=time.time())
-                        self.store._put(db, "wb_detection_task", task["id"], task)
-            for q in self._items(db, "wb_question", mid):
-                automatic_query_revoked = not value.auto_search and q.get("public_query_origin") == "model"
-                if automatic_query_revoked:
-                    q.update(public_query="", public_query_origin="")
-                if ((q["state"] == "running" and (not value.model or automatic_query_revoked
-                        or ((not value.search or changed_search) and (q.get("web_search_requested")
-                             or not (needs_internal_records(q) or is_grounded_explanation(q))))))
-                        or (changed and q["state"] in {"running", "queued", "backlog", "candidate", "waiting_dependency"})):
-                    self._apply_ephemeral_question(q)
-                    self._clear_ephemeral_question(q["id"], mid)
-                    q.update(state="paused", generation=q["generation"] + 1,
-                             stage="本场联网授权已变更，请确认后重试", updated_at=time.time())
-                self.store._put(db, "wb_question", q["id"], q)
-            m.update(generation=m["generation"] + 1, coordinator_error=None, coordinator_continuations=0)
-            m["coordinator_state"] = "pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle"
-            from live.meeting_archive import runtime_identity
-            perm_event = value.model_dump(exclude_none=True)
-            if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") != "1":
-                perm_event["phase"] = "permissions_updated"
-                perm_event["runtime"] = runtime_identity(include_backend=True)
-            self._event(db, m, "meeting.permissions", perm_event)
-            old_model = (previous.get("model"), previous.get("model_recipient"))
-            new_model = (m["permissions"].get("model"), m["permissions"].get("model_recipient"))
-            if old_model == new_model and previous.get("updated_at") is not None:
-                m["permissions"]["memory_source_version"] = previous.get("memory_source_version", previous["updated_at"])
-            self._save(db, m)
-            if old_model != new_model:
-                self.business_memory.invalidate_source(db, m)
-        self._notify_work("learning")
-        return m
-
     @staticmethod
     def _require_interactive(meeting):
         require(meeting.get("mode") != "demo", "内置演示只供回看，请新建会议加入讨论", 409,
@@ -3551,6 +3454,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 return
 
     def _audio_item_in_tx(self, db, principal, mid, value, *, m, pending_interims, manual=False, event_id=""):
+        return self._guard_and_stamp_audio_item_in_tx(
+            self._audio_item_core_in_tx,
+            db,
+            principal,
+            mid,
+            value,
+            m=m,
+            pending_interims=pending_interims,
+            manual=manual,
+            event_id=event_id,
+        )
+
+    def _audio_item_core_in_tx(self, db, principal, mid, value, *, m, pending_interims, manual=False, event_id=""):
         require(value.meeting_id == mid, "音频会议 ID 不匹配", 400)
         data = value.model_dump(exclude_none=True)
         effects = {
@@ -4334,7 +4250,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             target = self.store._get(db, "wb_segment", mid + ":" + sid)
             for seg in _window_segments_for_ref(db, mid, target, include_disputed=False):
                 by_id[seg["id"]] = seg
-        return sorted(by_id.values(), key=lambda seg: (*_segment_sort_key(seg), seg["id"]))
+        ordered = sorted(by_id.values(), key=lambda seg: (*_segment_sort_key(seg), seg["id"]))
+        if not self._has_unapproved_local_only_segments(m):
+            return ordered
+        return [s for s in ordered if not self._is_local_only_restricted_segment(m, s)]
 
     def _related_utterances(self, question, segments, context):
         terms = relevance_terms(question['title'] + ' ' + (question.get('grounding_quote') or ''))
@@ -5034,12 +4953,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     for ref in context + related
                 ]
                 self.store._put(db, "wb_question", q["id"], q)
-                return {"meeting": m, "question": {**q, "discussion_context": context or (related[:3] if local else []),
-                                                    "related_context": related if context else related[3:],
+                disc_ctx = context or (related[:3] if local else [])
+                rel_ctx = related if context else related[3:]
+                if self._has_unapproved_local_only_segments(m):
+                    disc_ctx = [ref for ref in disc_ctx if not self._is_local_only_restricted_segment(m, ref)]
+                    rel_ctx = [ref for ref in rel_ctx if not self._is_local_only_restricted_segment(m, ref)]
+                return {"meeting": m, "question": {**q, "discussion_context": disc_ctx,
+                                                    "related_context": rel_ctx,
                                                     "restricted_context": restricted}}
             return None
 
     def blocked_reason(self, meeting, question=None, *, db=None, _recipient_cache=None):
+        if self._is_meeting_local_only_active(meeting):
+            return "本场已切换为仅本机，外部模型与联网搜索已停用"
+        if question and self._has_unapproved_local_only_segments(meeting):
+            if any(self._is_local_only_restricted_segment(meeting, ref) for ref in (question.get("source_refs") or ())):
+                return "该问题引用了仅本机期间的受限片段，须另行明确选择外发范围"
         if meeting["mode"] == "demo" and meeting["data_scope"] == "synthetic":
             return ""
         caps = self.capabilities
@@ -6312,12 +6241,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     or (len(_DENSE_DISCUSSION_RE.findall(batch_text)) >= 2 and len(batch_text) >= 80)
                 )
                 action_limit = 12 if (importing or len(batch) > live_batch_cap or (dual_pass_live and len(batch) > COORDINATOR_BATCH_SEGMENTS and len(batch_text) >= 260)) else (8 if dense_discussion else 4)
-                return {"meeting": m, "cursor": cursor, "segments": work_segments,
+                return self._filter_coordinator_work_for_local_only(
+                    principal,
+                    {
+                        "meeting": m,
+                        "cursor": cursor,
+                        "segments": work_segments,
                         "lane": coordinator_lane(m),
                         "action_limit": action_limit,
                         "needs_scene_gate": needs_scene_gate,
                         "listen_delegation_only": listen_delegation_only,
-                        "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"])}
+                        "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"]),
+                    },
+                )
         return None
 
     def refiner_work(self, principal):
@@ -6470,13 +6406,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 max_seq = max(s["event_seq"] for s in batch)
                 m["last_refiner_at"] = time.time()
                 self._save(db, m)
-                return {
-                    "meeting": m,
-                    "cursor": max_seq,
-                    "context": context,
-                    "segments": batch,
-                    "glossary": glossary,
-                }
+                return self._filter_refiner_work_for_local_only(
+                    principal,
+                    {
+                        "meeting": m,
+                        "cursor": max_seq,
+                        "context": context,
+                        "segments": batch,
+                        "glossary": glossary,
+                    },
+                )
         return None
 
     def apply_transcript_refinements(self, principal, work, edits):
@@ -7309,6 +7248,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def run_claim_audit(self, principal, mid, *, confirm_replace=False):
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
+            require(not self._is_meeting_local_only_active(m), "本场处于仅本机模式，无法发起外部核查", 409)
+            require(not self._has_unapproved_local_only_segments(m),
+                    "本场包含仅本机期间的受限片段，外发核查须另行明确选择范围", 409)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] != "expired", "会议已过期", 409)
             require(m["state"] == "ended", "请先结束会议后再运行会后风险审校", 409)

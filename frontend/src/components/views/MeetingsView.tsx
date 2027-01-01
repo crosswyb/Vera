@@ -38,6 +38,8 @@ export interface MeetingsViewProps {
   onRetryRefresh: () => void
   onOpenMeeting: (meetingId: string) => void
   onOpenNewMeeting: () => void
+  onCustomizeNewMeeting?: () => void
+  directStartSummary?: string | null
   onOpenImportAudio: () => void
   onTryDemo: () => void
   onOpenFirstSetup: () => void
@@ -105,6 +107,8 @@ export const MeetingsView = memo(function MeetingsView({
   onRetryRefresh,
   onOpenMeeting,
   onOpenNewMeeting,
+  onCustomizeNewMeeting,
+  directStartSummary = null,
   onOpenImportAudio,
   onTryDemo,
   onOpenFirstSetup,
@@ -353,6 +357,15 @@ export const MeetingsView = memo(function MeetingsView({
             >
               首次设置
             </button>
+            {directStartSummary && onCustomizeNewMeeting && (
+              <button
+                type="button"
+                onClick={onCustomizeNewMeeting}
+                className="mac-btn-secondary"
+              >
+                开录前调整
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenNewMeeting}

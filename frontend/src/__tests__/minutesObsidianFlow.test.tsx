@@ -610,13 +610,14 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
     )
   })
 
-  it.each(['clean', 'unchanged', 'edited', 'legacy-marker', 'partial'])(
-    'previews only authorized files and requires separate confirmation for %s',
+  it.each(['clean', 'clean-preview', 'unchanged', 'edited', 'legacy-marker', 'partial'])(
+    'writes 1-click to unique clean private vault and requires separate confirmation for %s',
     async scenario => {
       vi.useFakeTimers()
       try {
+        const isClean = scenario === 'clean' || scenario === 'clean-preview'
         const vault = {
-          ...v, folders: { minutes: '专用目录' }, document_transcript: scenario === 'clean',
+          ...v, folders: { minutes: '专用目录' }, document_transcript: isClean,
           outputs: ['minutes', 'transcript', 'note', 'audio'],
         }
         let published = false
@@ -634,7 +635,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
           const state = publishing ? 'written' : scenario === 'unchanged' ? 'unchanged' : 'preview'
           const item = {
             kind: 'minutes', state, path: '专用目录/合成纪要.md', source_revision: 9,
-            content: scenario === 'clean'
+            content: isClean
               ? '---\nvera_id: "synthetic"\n---\n\n# 合成周会 · 会议纪要\n\n> 本页记录发布时的内容与分工。\n> 本机修订稿。\n> 转写或录音存在缺口，仅涵盖已保存的发言。\n\n进度 &#60; 50%，改期需确认。\n'
               : scenario === 'legacy-marker' ? '# 纪要\n> 上版有库内编辑，保留在原页，未自动合入。\n正文' : '修订后的纪要',
             ...(scenario === 'edited' ? { edited: true, previous_path: '专用目录/原稿.md' } : {}),
@@ -652,8 +653,23 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
           render(<MinutesWorkspace meetingId="m" api={api as VaultApi} native onLocate={vi.fn()} />)
         })
         expect(posts).toHaveLength(0)
-        await act(async () => { fireEvent.click(button('存入 Obsidian')) })
         const body = { vault_id: v.id, draft_revision: 9, kinds: vault.document_transcript ? ['minutes', 'transcript'] : ['minutes'] }
+        if (scenario === 'clean' || scenario === 'partial') {
+          await act(async () => { fireEvent.click(button('存入 Obsidian')) })
+          expect(screen.queryByRole('dialog')).toBeNull()
+          expect(posts).toEqual([{ ...body, mode: 'preview' }, { ...body, mode: 'publish', receipt: 'frozen' }])
+          if (scenario === 'partial') {
+            expect(screen.getByText('目标卷空间不足')).toBeVisible()
+            expect(screen.queryByRole('button', { name: '在 Obsidian 打开' })).toBeNull()
+          } else {
+            expect(button('在 Obsidian 打开')).toBeVisible()
+            expect(screen.getByText(/合成库 \/ 专用目录 · 已写入当前版/)).toBeVisible()
+          }
+          return
+        }
+        await act(async () => {
+          fireEvent.click(button(scenario === 'clean-preview' ? '预览内容与目标' : '存入 Obsidian'))
+        })
         expect(posts).toEqual([{ ...body, mode: 'preview' }])
         if (scenario === 'unchanged') {
           // A historical receipt cannot stand in for a fresh current document status.
@@ -663,7 +679,7 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
         }
         const sheet = within(screen.getByRole('dialog'))
         expect(sheet.getByText(/合成库 \/ 专用目录/)).toBeVisible()
-        if (scenario === 'clean') {
+        if (scenario === 'clean-preview') {
           expect(sheet.getByText('合成转写')).toBeVisible()
           expect(sheet.getByText(/包含完整定稿转写/)).toBeVisible()
           expect(sheet.getByRole('article', { name: '将存入的纪要正文' })).toHaveTextContent('进度 < 50%，改期需确认。')
@@ -677,13 +693,8 @@ describe('本机纪要和笔记库：显式操作边界与 WP-4 整合契约', (
         const publish = button(edited ? '另存新版' : '确认存入')
         await act(async () => { fireEvent.click(publish); fireEvent.click(publish) })
         expect(posts).toEqual([{ ...body, mode: 'preview' }, { ...body, mode: 'publish', receipt: 'frozen' }])
-        if (scenario === 'partial') {
-          expect(screen.getByText('目标卷空间不足')).toBeVisible()
-          expect(screen.queryByRole('button', { name: '在 Obsidian 打开' })).toBeNull()
-        } else {
-          expect(button('在 Obsidian 打开')).toBeVisible()
-          expect(screen.getByText(/合成库 \/ 专用目录 · 已写入当前版/)).toBeVisible()
-        }
+        expect(button('在 Obsidian 打开')).toBeVisible()
+        expect(screen.getByText(/合成库 \/ 专用目录 · 已写入当前版/)).toBeVisible()
       } finally {
         vi.useRealTimers()
       }

@@ -11,6 +11,7 @@ import {
   Plus,
   Radio,
   Settings,
+  SlidersHorizontal,
 } from 'lucide-react'
 import type { MeetingRecord, NativeState, RouteKind } from '../../lib/types'
 import { formatDurationCompactZh, meetingClock, meetingDurationInfo } from '../../lib/format'
@@ -30,6 +31,9 @@ export interface SidebarProps {
   nowMs?: number
   onNavigate: (route: RouteKind, meetingId?: string) => void
   onOpenNewMeeting: () => void
+  onCustomizeNewMeeting?: () => void
+  directStartSummary?: string | null
+  directStartBusy?: boolean
   onOpenImportAudio: () => void
   displayShared?: boolean
 }
@@ -153,6 +157,9 @@ export const Sidebar = memo(function Sidebar({
   nowMs,
   onNavigate,
   onOpenNewMeeting,
+  onCustomizeNewMeeting,
+  directStartSummary = null,
+  directStartBusy = false,
   onOpenImportAudio,
   displayShared = false,
 }: SidebarProps) {
@@ -256,18 +263,38 @@ export const Sidebar = memo(function Sidebar({
 
       {/* Primary action (40px Tier M) + quick entries (32px Tier S) */}
       <div className="px-3 pb-2 space-y-1 shrink-0">
-        <div className={collapsed ? 'flex justify-center pb-1.5' : 'pb-1.5'}>
-          <button
-            type="button"
-            aria-label="开始会议"
-            onClick={onOpenNewMeeting}
-            className={`mac-btn-primary mac-btn-lg ${
-              collapsed ? 'w-10 !px-0' : 'w-full'
-            }`}
-          >
-            <Plus className="w-4 h-4 shrink-0" strokeWidth={1.9} />
-            {!collapsed && <span>开始会议</span>}
-          </button>
+        <div className={collapsed ? 'flex justify-center pb-1.5' : 'space-y-1 pb-1.5'}>
+          <div className={collapsed ? 'flex justify-center' : 'flex items-center gap-1.5'}>
+            <button
+              type="button"
+              aria-label="开始会议"
+              disabled={directStartBusy}
+              onClick={onOpenNewMeeting}
+              className={`mac-btn-primary mac-btn-lg ${
+                collapsed ? 'w-10 !px-0' : 'flex-1 min-w-0'
+              }`}
+            >
+              <Plus className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+              {!collapsed && <span>{directStartBusy ? '创建中…' : '开始会议'}</span>}
+            </button>
+            {!collapsed && directStartSummary && onCustomizeNewMeeting && (
+              <button
+                type="button"
+                aria-label="开录前调整"
+                title="开录前调整会议名称、音源或本场模式"
+                disabled={directStartBusy}
+                onClick={onCustomizeNewMeeting}
+                className="mac-btn-secondary !h-10 !w-10 !p-0 shrink-0 flex items-center justify-center"
+              >
+                <SlidersHorizontal className="w-4 h-4" strokeWidth={1.7} />
+              </button>
+            )}
+          </div>
+          {!collapsed && directStartSummary && (
+            <p className="px-1 text-[11.5px] leading-snug text-[var(--muted)] truncate" title={directStartSummary}>
+              {directStartSummary}
+            </p>
+          )}
         </div>
 
         <NavRow

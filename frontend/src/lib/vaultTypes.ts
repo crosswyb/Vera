@@ -53,8 +53,9 @@ export interface VaultDocument {
 }
 export interface VaultTemplate {id:string;label:string;sections:string[]}
 export interface VaultIndex {vaults:Vault[];templates:VaultTemplate[]}
-export const btn='rounded-md border border-[var(--line)] px-2.5 py-1.5 text-[13px] text-[var(--text)] disabled:opacity-50 hover:border-[var(--accent)]'
-export const input='min-w-0 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-[13px]'
+export const btn='mac-btn-secondary !h-[28px] !px-3 !text-[12px]'
+export const input='vera-field !h-[30px] !px-2.5 !text-[12.5px] min-w-0'
+export const select='mac-select !h-[30px] !pl-2.5 !pr-7 !text-[12.5px] !bg-[position:right_7px_center] min-w-0'
 export function lineList(value:string){return [...new Set(value.split('\n').map(x=>x.trim()).filter(Boolean))]}
 export function toggle(list:string[],value:string){return list.includes(value)?list.filter(x=>x!==value):[...list,value]}
 export function message(e:unknown){return e instanceof Error?e.message:'读取失败，请重试。'}

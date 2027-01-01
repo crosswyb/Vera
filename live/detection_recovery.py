@@ -893,6 +893,15 @@ class DetectionRecovery:
     def retry_detection_task(self, principal, mid, tid):
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
+            require(not self._is_meeting_local_only_active(m), '本场处于仅本机模式，无法发起外部补充识别', 409)
+            has_restricted = self._has_unapproved_local_only_segments(m)
+            if has_restricted:
+                early_task = self.store._get(db, 'wb_detection_task', tid)
+                require(
+                    not any(self._is_local_only_restricted_segment(m, ref) for ref in (early_task.get('source_refs') or ())),
+                    '该识别项包含仅本机或历史代次受限片段，须另行明确选择外发范围',
+                    409,
+                )
             require(m['state'] in {'active', 'ended'}, '会议数据已清理，无法补充识别', 409)
             require(not m['research_paused'] and not self.blocked_reason(m, db=db), '请先恢复本场自动查证并检查授权', 409)
             task = self.store._get(db, 'wb_detection_task', tid)
@@ -915,7 +924,10 @@ class DetectionRecovery:
             positions = [i for i, s in enumerate(current) if (s['id'], s['revision']) in target_refs]
             require(positions, '原发言已更正或撤回，请在转写中查看最新版本', 409)
             context = {j for i in positions for j in range(max(0, i - 6), min(len(current), i + 7))}
-            task['context_refs'] = refs_of([current[j] for j in sorted(context)])
+            ctx_refs = refs_of([current[j] for j in sorted(context)])
+            if has_restricted:
+                ctx_refs = [r for r in ctx_refs if not self._is_local_only_restricted_segment(m, r)]
+            task['context_refs'] = ctx_refs
             task.update(state='pending', max_attempts=task['attempts'] + 1, next_at=0, updated_at=time.time())
             self.store._put(db, 'wb_detection_task', tid, task)
             self.clear_detection_service_error(m)

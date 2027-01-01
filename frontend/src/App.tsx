@@ -94,7 +94,14 @@ import {
   matchesAuthorizedSpeechScope,
   type SpeechUploadScope,
 } from './lib/speechConsent'
-import { formatTime, isWorkingQuestion, meetingModelActionAllowed, hasStandaloneMinutes } from './lib/format'
+import {
+  formatTime,
+  isWorkingQuestion,
+  meetingModelActionAllowed,
+  hasStandaloneMinutes,
+  SPEECH_PROVIDER_LABELS,
+  SPEECH_SOURCE_LABELS,
+} from './lib/format'
 import {
   isActiveCaptureState,
   resolveBackgroundLiveMeeting,
@@ -943,6 +950,9 @@ export function App() {
   }>({ open: false, scope: null, pendingAction: null })
   const [permissionTarget, setPermissionTarget] = useState<string | null>(null)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
+  const [directStartBusy, setDirectStartBusy] = useState(false)
+  const directStartBusyRef = useRef(false)
+  const directEndBusyRef = useRef(false)
   const [switchPendingId, setSwitchPendingId] = useState<string | null>(null)
   const [switchPendingVaultSource, setSwitchPendingVaultSource] = useState<{
     meetingId: string
@@ -2747,9 +2757,11 @@ export function App() {
     time_trusted?: boolean
   }) => {
     const attempt: typeof newMeetingAttempt.current = newMeetingOpen ? newMeetingAttempt.current : {}
+    const directStartGeneration = liveStartGeneration.current
+    const expectedGeneration = newMeetingOpen ? newMeetingGeneration : directStartGeneration
     const sources = opts.audioSource === 'both' ? ['system', 'microphone'] : [opts.audioSource]
     const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
-    const active = () => liveStartGeneration.current === newMeetingGeneration && authGenRef.current === authGeneration
+    const active = () => liveStartGeneration.current === expectedGeneration && authGenRef.current === authGeneration
     const isCurrent = () => {
       if (!active()) return false
       if (opts.dataScope === 'real' && nativeAvailable) checkSpeechSettings(scope)
@@ -4062,7 +4074,39 @@ export function App() {
     openPermissionsDialog: () => setPermissionTarget(activeMeetingId),
     openMeetingInfoDialog: () => setMeetingInfoOpen(true),
     openActivityDialog: () => setActivityOpen(true),
-    openEndMeetingDialog: () => setEndDialogOpen(true),
+    openEndMeetingDialog: () => {
+      const snapMeeting = activeSnapshot?.meeting
+      const localOnlyHasRestricted = Boolean(
+        viewedMeetingLocalOnlyActive ||
+          snapMeeting?.local_only?.has_resumed_from_local_only ||
+          (snapMeeting?.local_only?.restricted_segment_ids?.length ?? 0) > 0,
+      )
+      const isCompletedAudioImport =
+        snapMeeting?.state === 'active' &&
+        snapMeeting.input_kind === 'audio_file' &&
+        snapMeeting.audio_import?.state === 'completed'
+      const captureBusyForThis = Boolean(
+        nativeStateRef.current?.meetingId === activeMeetingId &&
+          isActiveCaptureState(nativeStateRef.current?.captureState),
+      )
+      if (
+        isCompletedAudioImport &&
+        !captureBusyForThis &&
+        !(snapMeeting?.post_minutes_enabled && localOnlyHasRestricted)
+      ) {
+        if (directEndBusyRef.current) return
+        directEndBusyRef.current = true
+        void executeConfirmEndMeeting()
+          .catch((err) => {
+            notify(err instanceof Error ? err.message : '结束会议失败')
+          })
+          .finally(() => {
+            directEndBusyRef.current = false
+          })
+        return
+      }
+      setEndDialogOpen(true)
+    },
     openSummaryRevisionDialog: () =>
       setSummaryRevState({ open: true, meetingId: activeMeetingId }),
     openSummaryFeedbackDialog: () =>
@@ -4486,6 +4530,281 @@ export function App() {
     publicQueryTarget && canActOnQuestion(activeMeetingId || '', publicQueryTarget),
   )
 
+  const homeCaps = home?.capabilities
+  const settingsCaps = serviceSettings?.capabilities
+  const settingsRev =
+    typeof serviceSettings?.revision === 'number'
+      ? serviceSettings.revision
+      : typeof settingsCaps?.settings_revision === 'number'
+        ? settingsCaps.settings_revision
+        : -1
+  const homeRev = typeof homeCaps?.settings_revision === 'number' ? homeCaps.settings_revision : null
+  const useSettingsCaps = Boolean(settingsCaps && homeRev !== null && settingsRev > homeRev)
+  const effectiveModelEnabled = useSettingsCaps ? settingsCaps?.model_enabled : homeCaps?.model_enabled
+  const effectiveSearchEnabled = useSettingsCaps ? settingsCaps?.search_enabled : homeCaps?.search_enabled
+  const effectiveRecipient = effectiveModelEnabled
+    ? useSettingsCaps && settingsCaps?.model_consent !== undefined
+      ? settingsCaps.model_consent
+      : homeCaps?.model_consent
+    : undefined
+  const effectiveSearchRecipient = effectiveSearchEnabled
+    ? useSettingsCaps && settingsCaps?.search_consent !== undefined
+      ? settingsCaps.search_consent
+      : homeCaps?.search_consent
+    : undefined
+  const homeDefaults = homeCaps?.meeting_defaults
+  const settingsDefaults = serviceSettings?.meeting_defaults
+  const settingsUpdatedAt = settingsDefaults?.updated_at ?? 0
+  const homeUpdatedAt = homeDefaults?.updated_at ?? 0
+  const homeNewerByRev = homeRev !== null && settingsRev >= 0 && homeRev > settingsRev
+  const sameTimestampSettingsChanged =
+    Boolean(homeDefaults && settingsDefaults) &&
+    !homeNewerByRev &&
+    settingsUpdatedAt === homeUpdatedAt &&
+    (Boolean(settingsDefaults?.model_recipient_changed) !== Boolean(homeDefaults?.model_recipient_changed) ||
+      Boolean(settingsDefaults?.search_recipient_changed) !== Boolean(homeDefaults?.search_recipient_changed) ||
+      Boolean(settingsDefaults?.model) !== Boolean(homeDefaults?.model) ||
+      Boolean(settingsDefaults?.search) !== Boolean(homeDefaults?.search))
+  const latestMode =
+    homeDefaults && settingsDefaults
+      ? settingsUpdatedAt > homeUpdatedAt ||
+        (settingsDefaults.configured && !homeDefaults.configured) ||
+        sameTimestampSettingsChanged
+        ? settingsDefaults
+        : homeDefaults
+      : settingsDefaults ?? homeDefaults ?? null
+  const homePost = homeDefaults?.post_minutes
+  const settingsPost = settingsDefaults?.post_minutes
+  // Before the first save the suggestion belongs to the effective meeting mode.
+  const latestPost =
+    homePost && settingsPost && !homePost.configured && !settingsPost.configured
+      ? latestMode?.post_minutes
+      : homeNewerByRev || !settingsPost || (homePost?.updated_at ?? 0) > (settingsPost.updated_at ?? 0)
+        ? homePost
+        : settingsPost
+  const latestMeetingDefaults =
+    latestMode && latestPost ? { ...latestMode, post_minutes: latestPost } : latestMode
+
+  const directStartPlan = (() => {
+    if (
+      !authed ||
+      !isOwner ||
+      displayShared ||
+      homeRefreshFailed ||
+      !home ||
+      !serviceSettings ||
+      handoff ||
+      wizard ||
+      newMeetingOpen
+    ) {
+      return null
+    }
+    if (knownMeetings.some((m) => m.state === 'active' && m.input_kind !== 'audio_file')) {
+      return null
+    }
+    if (
+      nativeState &&
+      (isActiveCaptureState(nativeState.captureState) ||
+        nativeState.captureState === 'stopping' ||
+        isOccupied(nativeState))
+    ) {
+      return null
+    }
+    if (
+      !latestMeetingDefaults?.configured ||
+      latestMeetingDefaults.model_recipient_changed ||
+      latestMeetingDefaults.search_recipient_changed
+    ) {
+      return null
+    }
+    const modelOk = Boolean(
+      latestMeetingDefaults.model &&
+        effectiveRecipient?.recipient_id &&
+        latestMeetingDefaults.model_recipient === effectiveRecipient.recipient_id,
+    )
+    if (latestMeetingDefaults.model && !modelOk) return null
+    const searchOk = Boolean(
+      modelOk &&
+        latestMeetingDefaults.search &&
+        effectiveSearchRecipient?.recipient_id &&
+        latestMeetingDefaults.search_recipient === effectiveSearchRecipient.recipient_id,
+    )
+    if (latestMeetingDefaults.search && !searchOk) return null
+    const post = latestMeetingDefaults.post_minutes
+    const firstPost = Boolean(post?.recipient && (!post.configured || post.changed))
+    if (firstPost) return null
+    const postEnabled = Boolean(post?.recipient && (post.enabled || post.suggested))
+    const audioSource: AudioSourceKind =
+      latestMeetingDefaults.audio_source || nativeState?.audioSource || 'system'
+    const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
+    const speechScope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    if (speechScope.requiresConsent || cloudSettingsMissing(serviceSettings, speechScope)) {
+      return null
+    }
+    if (
+      nativeAvailable &&
+      ((speechScope.provider === 'qwen_local' &&
+        nativeState?.qwenModel?.status &&
+        nativeState.qwenModel.status !== 'installed') ||
+        (speechScope.provider !== 'qwen_local' && nativeState?.modelState === 'downloadable'))
+    ) {
+      return null
+    }
+    if (prepareAction(audioSource) !== null) return null
+    const useAutoSummary = !post && modelOk && (latestMeetingDefaults.auto_summary ?? true)
+    const summaryLabel = SPEECH_SOURCE_LABELS[audioSource] || audioSource
+    const providerLabel = SPEECH_PROVIDER_LABELS[speechScope.provider] || '本机识别'
+    const modeSuffix = modelOk
+      ? useAutoSummary || postEnabled
+        ? ' · 会后纪要'
+        : ' · 智能辅助'
+      : postEnabled
+        ? ' · 会中仅本机'
+        : ' · 仅本机'
+    return {
+      audioSource,
+      allowResearch: modelOk,
+      modelRecipient: modelOk ? effectiveRecipient?.recipient_id : undefined,
+      allowSearch: searchOk,
+      searchRecipient: searchOk ? effectiveSearchRecipient?.recipient_id : undefined,
+      autoSummary: useAutoSummary,
+      postMinutes: post?.recipient
+        ? {
+            version: post.version,
+            enabled: postEnabled,
+            recipient: postEnabled ? post.recipient : null,
+          }
+        : undefined,
+      summary: `${summaryLabel} · ${providerLabel}${modeSuffix}`,
+    }
+  })()
+
+  const handlePrimaryStartMeeting = async () => {
+    if (!directStartPlan) {
+      handleOpenNewMeeting()
+      return
+    }
+    if (directStartBusyRef.current) return
+    directStartBusyRef.current = true
+    setDirectStartBusy(true)
+    liveStartGeneration.current += 1
+    newMeetingAttempt.current = {}
+    setMeetingCreated(false)
+    const now = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const defaultTitle = `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`
+    try {
+      await handleStartMeeting({
+        title: defaultTitle,
+        dataScope: 'real',
+        audioSource: directStartPlan.audioSource,
+        allowResearch: directStartPlan.allowResearch,
+        modelRecipient: directStartPlan.modelRecipient,
+        allowSearch: directStartPlan.allowSearch,
+        searchRecipient: directStartPlan.searchRecipient,
+        autoSummary: directStartPlan.autoSummary,
+        ...(directStartPlan.postMinutes ? { postMinutes: directStartPlan.postMinutes } : {}),
+        saveAsDefault: false,
+        speechScope: null,
+      })
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '一键开始会议失败，请核对本场设置')
+      handleOpenNewMeeting()
+    } finally {
+      directStartBusyRef.current = false
+      setDirectStartBusy(false)
+    }
+  }
+
+  async function executeConfirmEndMeeting() {
+    if (!activeMeetingId) return
+    const targetMid = activeMeetingId
+    const hasSelection =
+      typeof window !== 'undefined' && Boolean(window.getSelection?.()?.toString().trim())
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+    const isEditingField = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'INPUT' ||
+          activeEl.isContentEditable),
+    )
+    const snapMeeting = activeSnapshot?.meeting
+    const summaryCapable = Boolean(
+      snapMeeting?.post_minutes_enabled ||
+        (snapMeeting?.permissions?.model && snapMeeting?.permissions?.auto_summary !== false) ||
+        (snapMeeting && hasStandaloneMinutes(snapMeeting)),
+    )
+    const shouldAutoShowMinutes = Boolean(
+      routeRef.current === 'meeting' &&
+        activeMeetingIdRef.current === targetMid &&
+        meetingTab === 'transcript' &&
+        followLatest &&
+        !showingOlderPage &&
+        !focusedSegmentId &&
+        !fullSearchOpen &&
+        !searchQuery.trim() &&
+        !hasSelection &&
+        !isEditingField &&
+        summaryCapable,
+    )
+
+    const current = nativeStateRef.current
+    const endEpoch =
+      current?.meetingId === targetMid && current.inputKind === 'live'
+        ? current.captureEpoch ?? undefined
+        : undefined
+    await stopNativeCaptureAndWait(targetMid, endEpoch)
+    let endedMeeting: Partial<MeetingRecord> | null = null
+    try {
+      endedMeeting = await api<MeetingRecord>(
+        `/live/v2/meetings/${encodeURIComponent(targetMid)}/controls`,
+        {
+          method: 'POST',
+          body: { action: 'end', capture_epoch: endEpoch },
+        },
+      )
+    } catch (err) {
+      const unknownOutcome =
+        !(err instanceof ApiError) || err.status === 0 || err.status === 408
+      if (!unknownOutcome) throw err
+      let verifiedEnded: Partial<MeetingRecord> | null = null
+      try {
+        const snap = await api<{ meeting?: Partial<MeetingRecord> }>(
+          `/live/v2/meetings/${encodeURIComponent(targetMid)}/snapshot`,
+          { fresh: true },
+        )
+        if (snap?.meeting?.state === 'ended') verifiedEnded = snap.meeting
+      } catch {
+        throw err
+      }
+      if (!verifiedEnded) throw err
+      endedMeeting = verifiedEnded
+    }
+    const archiveFailed =
+      endedMeeting?.base_files?.transcript?.state === 'save_failed' ||
+      endedMeeting?.base_files?.summary?.state === 'save_failed'
+    if (
+      shouldAutoShowMinutes &&
+      routeRef.current === 'meeting' &&
+      activeMeetingIdRef.current === targetMid
+    ) {
+      navigateTo('meeting', targetMid, { meetingTab: 'summary' })
+    }
+    notify(
+      archiveFailed
+        ? '会议已结束，本地归档文件待补写'
+        : nativeStateRef.current?.captureFinish === 'pending_review' &&
+            nativeStateRef.current.captureFinishMeetingId === targetMid
+          ? '会议已结束，部分录音待核验'
+          : '会议已结束并开始整理归档',
+    )
+    try {
+      await Promise.all([loadHome(), loadSnapshot(targetMid, false)])
+    } catch {
+      notify('会议已结束；列表刷新稍后自动恢复')
+    }
+  }
+
   return (
     <div
       id="workspace"
@@ -4507,7 +4826,10 @@ export function App() {
         nativeState={nativeState}
         serverOffsetMs={serverOffsetMs}
         onNavigate={navigateTo}
-        onOpenNewMeeting={handleOpenNewMeeting}
+        onOpenNewMeeting={() => void handlePrimaryStartMeeting()}
+        onCustomizeNewMeeting={handleOpenNewMeeting}
+        directStartSummary={directStartPlan?.summary ?? null}
+        directStartBusy={directStartBusy}
         onOpenImportAudio={openFreshImportDialog}
         displayShared={displayShared}
       />
@@ -4635,7 +4957,9 @@ export function App() {
               serverOffsetMs={serverOffsetMs}
               onRetryRefresh={handleRetryHomeRefresh}
               onOpenMeeting={handleOpenMeeting}
-              onOpenNewMeeting={handleOpenNewMeeting}
+              onOpenNewMeeting={() => void handlePrimaryStartMeeting()}
+              onCustomizeNewMeeting={handleOpenNewMeeting}
+              directStartSummary={directStartPlan?.summary ?? null}
               onOpenImportAudio={openFreshImportDialog}
               onTryDemo={demo}
               onOpenFirstSetup={wizard ? () => openGuide(setup.progress.step) : handleOpenFirstSetup}
@@ -4900,61 +5224,6 @@ export function App() {
       </div>
 
       {/* All 15 Dialogs — mounted only when open to avoid idle root-render overhead */}
-      {(() => {
-        const homeCaps = home?.capabilities
-        const settingsCaps = serviceSettings?.capabilities
-        const settingsRev =
-          typeof serviceSettings?.revision === 'number'
-            ? serviceSettings.revision
-            : typeof settingsCaps?.settings_revision === 'number'
-              ? settingsCaps.settings_revision
-              : -1
-        const homeRev = typeof homeCaps?.settings_revision === 'number' ? homeCaps.settings_revision : null
-        const useSettingsCaps = Boolean(settingsCaps && homeRev !== null && settingsRev > homeRev)
-        const effectiveModelEnabled = useSettingsCaps ? settingsCaps?.model_enabled : homeCaps?.model_enabled
-        const effectiveSearchEnabled = useSettingsCaps ? settingsCaps?.search_enabled : homeCaps?.search_enabled
-        const effectiveRecipient = effectiveModelEnabled
-          ? useSettingsCaps && settingsCaps?.model_consent !== undefined
-            ? settingsCaps.model_consent
-            : homeCaps?.model_consent
-          : undefined
-        const effectiveSearchRecipient = effectiveSearchEnabled
-          ? useSettingsCaps && settingsCaps?.search_consent !== undefined
-            ? settingsCaps.search_consent
-            : homeCaps?.search_consent
-          : undefined
-        const homeDefaults = homeCaps?.meeting_defaults
-        const settingsDefaults = serviceSettings?.meeting_defaults
-        const settingsUpdatedAt = settingsDefaults?.updated_at ?? 0
-        const homeUpdatedAt = homeDefaults?.updated_at ?? 0
-        const homeNewerByRev = homeRev !== null && settingsRev >= 0 && homeRev > settingsRev
-        const sameTimestampSettingsChanged =
-          Boolean(homeDefaults && settingsDefaults) &&
-          !homeNewerByRev &&
-          settingsUpdatedAt === homeUpdatedAt &&
-          (Boolean(settingsDefaults?.model_recipient_changed) !== Boolean(homeDefaults?.model_recipient_changed) ||
-            Boolean(settingsDefaults?.search_recipient_changed) !== Boolean(homeDefaults?.search_recipient_changed) ||
-            Boolean(settingsDefaults?.model) !== Boolean(homeDefaults?.model) ||
-            Boolean(settingsDefaults?.search) !== Boolean(homeDefaults?.search))
-        const latestMode =
-          homeDefaults && settingsDefaults
-            ? settingsUpdatedAt > homeUpdatedAt ||
-              (settingsDefaults.configured && !homeDefaults.configured) ||
-              sameTimestampSettingsChanged
-              ? settingsDefaults
-              : homeDefaults
-            : settingsDefaults ?? homeDefaults ?? null
-        const homePost = homeDefaults?.post_minutes
-        const settingsPost = settingsDefaults?.post_minutes
-        // Before the first save the suggestion belongs to the effective meeting mode.
-        const latestPost = homePost && settingsPost && !homePost.configured && !settingsPost.configured
-          ? latestMode?.post_minutes
-          : homeNewerByRev || !settingsPost ||
-          (homePost?.updated_at ?? 0) > (settingsPost.updated_at ?? 0)
-            ? homePost : settingsPost
-        const latestMeetingDefaults = latestMode && latestPost ? { ...latestMode, post_minutes: latestPost } : latestMode
-        return (
-          <>
       {newMeetingOpen && (
         <StartMeetingDialog
           readinessAction={prepareAction}
@@ -5018,9 +5287,6 @@ export function App() {
           onImport={handleImportAudio}
         />
       )}
-          </>
-        )
-      })()}
 
       {preparation && setup && nativeState && <Suspense fallback={<div role="status">正在读取准备状态…</div>}>
         <ReadinessDialog key={authGeneration} entry={preparation} api={api} data={setup}
@@ -5100,55 +5366,7 @@ export function App() {
           effectiveTheme={effectiveTheme}
           onOpenChange={setEndDialogOpen}
           meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
-          onConfirmEnd={async () => {
-            if (!activeMeetingId) return
-            const current = nativeStateRef.current
-            const endEpoch = current?.meetingId === activeMeetingId && current.inputKind === 'live'
-              ? current.captureEpoch ?? undefined : undefined
-            await stopNativeCaptureAndWait(activeMeetingId, endEpoch)
-            let endedMeeting: Partial<MeetingRecord> | null = null
-            try {
-              endedMeeting = await api<MeetingRecord>(
-                `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`,
-                {
-                  method: 'POST',
-                  body: { action: 'end', capture_epoch: endEpoch },
-                },
-              )
-            } catch (err) {
-              const unknownOutcome =
-                !(err instanceof ApiError) || err.status === 0 || err.status === 408
-              if (!unknownOutcome) throw err
-              let verifiedEnded: Partial<MeetingRecord> | null = null
-              try {
-                const snap = await api<{ meeting?: Partial<MeetingRecord> }>(
-                  `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/snapshot`,
-                  { fresh: true },
-                )
-                if (snap?.meeting?.state === 'ended') verifiedEnded = snap.meeting
-              } catch {
-                throw err
-              }
-              if (!verifiedEnded) throw err
-              endedMeeting = verifiedEnded
-            }
-            const archiveFailed =
-              endedMeeting?.base_files?.transcript?.state === 'save_failed' ||
-              endedMeeting?.base_files?.summary?.state === 'save_failed'
-            notify(
-              archiveFailed
-                ? '会议已结束，本地归档文件待补写'
-                : nativeStateRef.current?.captureFinish === 'pending_review' &&
-                    nativeStateRef.current.captureFinishMeetingId === activeMeetingId
-                  ? '会议已结束，部分录音待核验'
-                  : '会议已结束并开始整理归档',
-            )
-            try {
-              await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
-            } catch {
-              notify('会议已结束；列表刷新稍后自动恢复')
-            }
-          }}
+          onConfirmEnd={executeConfirmEndMeeting}
         />
       )}
 

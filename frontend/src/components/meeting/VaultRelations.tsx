@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
-import { btn, input, message, type Vault, type VaultApi } from '../../lib/vaultTypes'
+import { btn, input, message, select, type Vault, type VaultApi } from '../../lib/vaultTypes'
 
 interface Choice {candidate:string;name:string;path:string;match:string;organization?:string;type?:string}
 interface Binding {id:string;path:string;entity:string;scope:'meeting'|'reusable';can_rebind?:boolean;active?:boolean;relation?:string}
@@ -54,7 +54,7 @@ const VaultBindingList = memo(function VaultBindingList({
       <div
         key={x.id}
         ref={virtual.isVirtualized ? virtual.getItemRef(x.id) : undefined}
-        className="mt-2 space-y-1 border-l-2 border-[var(--line)] pl-2"
+        className="mt-2 space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2.5 text-[12.5px]"
       >
         <p>
           {x.entity || '已确认关系'} ·{' '}
@@ -276,23 +276,27 @@ export function VaultRelations({api,v,mid}:{api:VaultApi;v:Vault;mid:string}){
   function findHistory(){if(term.trim())void run(()=>api<{candidates:Hist[];epoch:number}>(root+'/history?'+new URLSearchParams({query:term.trim()}),{fresh:true}),d=>{setHistory(d.candidates);setHistEpoch(d.epoch);setHist(null);setRelation('')})}
   function bindHistory(){if(!hist||!relation)return;void run(async()=>{await api(root+'/history',{method:'POST',body:{candidate:hist.candidate,relation,expected_epoch:histEpoch}});return reread()},d=>{setBound(d);setHistory(null);setHist(null);setRelation('');setMsg('已关联所选历史会议与关系类型；未修改历史页。')})}
   const canRebindFolders = !!v.match_folders.length
-  return <details className="space-y-2"><summary>关联客户、人物、项目或主题</summary>
-    {!v.match_folders.length?<p>未授权目录匹配。写入许可不等于读取许可。</p>:<>
-      {repair&&<p>正在核对原文件：{repair.path}。可以用原文件的别名或新名称查找；即使同名也不会自动改绑。 <button className={btn} disabled={busy} onClick={()=>{invalidate();setRepair(null);setSelected(null);setFound(null)}}>取消改绑</button></p>}
-      <label>要关联的名称 <input className={input} value={name} disabled={busy} maxLength={160} onChange={e=>{invalidate();setName(e.target.value);setFound(null);setSelected(null)}}/></label>{' '}
-      <button className={btn} disabled={!name.trim()||busy} onClick={find}>查找获准目录</button>
+  return <details className="space-y-2.5 text-[13px] text-[var(--body-ink)]"><summary className="cursor-pointer font-medium text-[var(--body-ink)] hover:text-[var(--text)]">关联客户、人物、项目或主题</summary>
+    {!v.match_folders.length?<p className="text-[12px] text-[var(--muted)]">未授权目录匹配。写入许可不等于读取许可。</p>:<>
+      {repair&&<p className="text-[12.5px]">正在核对原文件：{repair.path}。可以用原文件的别名或新名称查找；即使同名也不会自动改绑。 <button className={btn} disabled={busy} onClick={()=>{invalidate();setRepair(null);setSelected(null);setFound(null)}}>取消改绑</button></p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="inline-flex items-center gap-1.5 text-[12.5px]">要关联的名称 <input className={input} value={name} disabled={busy} maxLength={160} onChange={e=>{invalidate();setName(e.target.value);setFound(null);setSelected(null)}}/></label>
+        <button className={btn} disabled={!name.trim()||busy} onClick={find}>查找获准目录</button>
+      </div>
       {found&&<VaultChoiceList found={found} selectedCandidate={selected?.candidate??null} busy={busy} onSelect={selectChoice}/>}
-      {selected&&<div className="space-y-1">{!repair&&<label>应用范围 <select className={input} value={scope} disabled={busy} onChange={e=>setScope(e.target.value as typeof scope)}><option value="meeting">仅本场（默认）</option><option value="reusable">保存为可在其他会议复用的关系</option></select></label>}
-        <p>已选：{selected.path}。{repair?'请确认这就是之前绑定的文件。':'不会修改这个页面。'}</p><button className={btn} disabled={busy} onClick={bind}>{repair?'确认是原文件并重新绑定':scope==='meeting'?'仅本场关联此页':'确认保存可复用关系'}</button></div>}
+      {selected&&<div className="space-y-1.5">{!repair&&<label className="inline-flex items-center gap-1.5 text-[12.5px]">应用范围 <select className={select} value={scope} disabled={busy} onChange={e=>setScope(e.target.value as typeof scope)}><option value="meeting">仅本场（默认）</option><option value="reusable">保存为可在其他会议复用的关系</option></select></label>}
+        <p className="text-[12px] text-[var(--muted)]">已选：{selected.path}。{repair?'请确认这就是之前绑定的文件。':'不会修改这个页面。'}</p><button className={btn} disabled={busy} onClick={bind}>{repair?'确认是原文件并重新绑定':scope==='meeting'?'仅本场关联此页':'确认保存可复用关系'}</button></div>}
     </>}
     <button className={btn} disabled={busy} onClick={()=>void run(reread,d=>{setBound(d);setRemove(null)})}>查看本场及可复用关联</button>
-    {bound&&<><h5>本场正在使用或已暂停的关联</h5><VaultBindingList items={bound.items} canRebindFolders={canRebindFolders} busy={busy} removeId={remove?.id??null} onApply={apply} onChooseRepair={chooseRepair} onRequestRemove={requestRemove} onConfirmRemove={drop} onCancelRemove={cancelRemove}/>{!bound.items.length&&<p>目前没有本场关联。</p>}{!!bound.reusable?.length&&<><h5>可在本场选用的既有关系</h5><VaultBindingList items={bound.reusable} reusable canRebindFolders={canRebindFolders} busy={busy} removeId={remove?.id??null} onApply={apply} onChooseRepair={chooseRepair} onRequestRemove={requestRemove} onConfirmRemove={drop} onCancelRemove={cancelRemove}/></>}</>}
-    <details><summary>关联一场可见的历史会议</summary><p>只在已获写出与目录匹配授权的库中，查有权查看的历史会议；不打开会议正文或按相似标题自动绑定。</p>
-      <label>历史会议关键词 <input className={input} value={term} disabled={busy} maxLength={100} onChange={e=>{invalidate();setTerm(e.target.value);setHistory(null);setHist(null);setRelation('')}}/></label>{' '}
-      <button className={btn} disabled={!v.enabled||!v.match_folders.length||!term.trim()||busy} onClick={findHistory}>查找历史会议</button>
+    {bound&&<><h5 className="text-[12.5px] font-semibold text-[var(--text)] pt-1">本场正在使用或已暂停的关联</h5><VaultBindingList items={bound.items} canRebindFolders={canRebindFolders} busy={busy} removeId={remove?.id??null} onApply={apply} onChooseRepair={chooseRepair} onRequestRemove={requestRemove} onConfirmRemove={drop} onCancelRemove={cancelRemove}/>{!bound.items.length&&<p className="text-[12px] text-[var(--muted)]">目前没有本场关联。</p>}{!!bound.reusable?.length&&<><h5 className="text-[12.5px] font-semibold text-[var(--text)] pt-1">可在本场选用的既有关系</h5><VaultBindingList items={bound.reusable} reusable canRebindFolders={canRebindFolders} busy={busy} removeId={remove?.id??null} onApply={apply} onChooseRepair={chooseRepair} onRequestRemove={requestRemove} onConfirmRemove={drop} onCancelRemove={cancelRemove}/></>}</>}
+    <details className="space-y-2 pt-1"><summary className="cursor-pointer text-[12.5px] font-medium text-[var(--body-ink)] hover:text-[var(--text)]">关联一场可见的历史会议</summary><p className="text-[12px] text-[var(--muted)]">只在已获写出与目录匹配授权的库中，查有权查看的历史会议；不打开会议正文或按相似标题自动绑定。</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="inline-flex items-center gap-1.5 text-[12.5px]">历史会议关键词 <input className={input} value={term} disabled={busy} maxLength={100} onChange={e=>{invalidate();setTerm(e.target.value);setHistory(null);setHist(null);setRelation('')}}/></label>
+        <button className={btn} disabled={!v.enabled||!v.match_folders.length||!term.trim()||busy} onClick={findHistory}>查找历史会议</button>
+      </div>
       {history&&<VaultHistoryChoiceList history={history} selectedCandidate={hist?.candidate??null} busy={busy} onSelect={selectHist}/>}
-      {hist&&<div><label>与本场的关系 <select className={input} value={relation} disabled={busy} onChange={e=>setRelation(e.target.value as typeof relation)}><option value="">选择关系</option>{Object.entries(relations).map(([k,n])=><option value={k} key={k}>{n}</option>)}</select></label> <button className={btn} disabled={busy||!relation} onClick={bindHistory}>确认关联历史会议</button></div>}
+      {hist&&<div className="flex flex-wrap items-center gap-2"><label className="inline-flex items-center gap-1.5 text-[12.5px]">与本场的关系 <select className={select} value={relation} disabled={busy} onChange={e=>setRelation(e.target.value as typeof relation)}><option value="">选择关系</option>{Object.entries(relations).map(([k,n])=><option value={k} key={k}>{n}</option>)}</select></label> <button className={btn} disabled={busy||!relation} onClick={bindHistory}>确认关联历史会议</button></div>}
     </details>
-    {msg&&<p role="status">{msg}</p>}
+    {msg&&<p role="status" className="text-[12px] text-[var(--muted)]">{msg}</p>}
   </details>
 }

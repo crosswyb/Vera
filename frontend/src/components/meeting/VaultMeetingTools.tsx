@@ -109,7 +109,7 @@ const VaultExportHistoryList = memo(function VaultExportHistoryList({
   })
 
   if (!history.length) {
-    return <div>此库还没有本场的写入记录。</div>
+    return <div className="text-[12px] text-[var(--muted)]">此库还没有本场的写入记录。</div>
   }
 
   const visible = virtual.isVirtualized
@@ -123,7 +123,7 @@ const VaultExportHistoryList = memo(function VaultExportHistoryList({
       <div
         key={key}
         ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
-        className="py-1 break-all"
+        className="py-2 px-3 mb-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] text-[12.5px] text-[var(--text)] break-all space-y-1"
       >
         {x.path} · 第 {x.rev} 版 · {x.versionLabel ?? states[x.state] ?? '待核对'}
         {x.kind !== 'audio' && x.id && x.state === 'written' && (
@@ -353,16 +353,16 @@ function MeetingVaultScope({ api, meetingId, onSettings, hasTranscript = true, h
           onClick={() => void exportFiles('transcript')}>{shared ? '预览后写入' : '存入 Obsidian'}</button> : settings}
       </div>
       {busy && <p className={hint} role="status">正在处理…</p>}
-      {items.map((i, n) => <div key={i.id ?? n} className="space-y-1.5 min-w-0 break-words">
-        <p role="status"><strong className="font-medium">{i.kind === 'transcript' ? '完整转写' : outputNames[i.kind] ?? '文件'}</strong>
-          {' · '}{states[i.state] ?? '待核对'}{i.rev && ' · 第 ' + i.rev + ' 版'}</p>
+      {items.map((i, n) => <div key={i.id ?? n} className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 space-y-1.5 min-w-0 break-words">
+        <p role="status" className="text-[12.5px]"><strong className="font-medium text-[var(--text)]">{i.kind === 'transcript' ? '完整转写' : outputNames[i.kind] ?? '文件'}</strong>
+          {' · '}<span className="text-[var(--body-ink)]">{states[i.state] ?? '待核对'}{i.rev && ' · 第 ' + i.rev + ' 版'}</span></p>
         {i.path && <p className={hint}>{i.path}{i.bytes !== undefined && ' · ' + formatBytes(i.bytes)}</p>}
-        {i.message && <p>{i.message}</p>}
+        {i.message && <p className="text-[12.5px] text-[var(--warning)]">{i.message}</p>}
         {i.kind === 'audio' && <p className={hint}>仅复制已封存原轨，不启动播放器。{i.track}{typeof i.duration_ms === 'number' && ' · ' + (i.duration_ms / 1000).toFixed(1) + ' 秒'}
           {i.sha256 && <span className="block break-all">文件校验值：{i.sha256}</span>}</p>}
-        {i.edited && <p className={hint}>{i.state === 'preview' ? '原文件有修改，继续将另存新版。' + (i.previous_path ?? '') : '已保留库内编辑。'}</p>}
-        {i.kind !== 'audio' && i.content && <details><summary className={summary}>查看将写入的 Markdown</summary>
-          <pre className="whitespace-pre-wrap break-words max-h-64 overflow-auto vera-scroll text-[12px]">{i.content}</pre></details>}
+        {i.edited && <p className="text-[12px] text-[var(--warning)]">{i.state === 'preview' ? '原文件有修改，继续将另存新版。' + (i.previous_path ? ' 原文件：' + i.previous_path : '') : '已保留库内编辑。'}</p>}
+        {i.kind !== 'audio' && i.content && <details className="space-y-1.5"><summary className={summary}>查看将写入的 Markdown</summary>
+          <pre className="whitespace-pre-wrap break-words max-h-64 overflow-auto vera-scroll rounded-xl border border-[var(--line)] bg-[var(--panel)] p-3 font-sans text-[12.5px] leading-relaxed text-[var(--body-ink)]">{i.content}</pre></details>}
         {i.kind !== 'audio' && i.id && ['written', 'unchanged'].includes(i.state) &&
           <button className={button} onClick={() => postNative({ action: 'openObsidianArtifact', vaultId: vid, fileId: i.id })}>用 Obsidian 打开这份文件</button>}
       </div>)}
@@ -372,9 +372,9 @@ function MeetingVaultScope({ api, meetingId, onSettings, hasTranscript = true, h
       </div>}
       {vault.enabled && eligible.some(k => k !== 'transcript') && <details key={vid + ':outputs'} className="space-y-2.5">
         <summary className={summary}>选择其他内容</summary>
-        <fieldset disabled={busy || !!excluded} className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {eligible.map(k => <label key={k} className="inline-flex items-center gap-1.5">
-            <input type="checkbox" checked={kinds.includes(k)} onChange={() => {
+        <fieldset disabled={busy || !!excluded} className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 text-[12.5px] text-[var(--body-ink)]">
+          {eligible.map(k => <label key={k} className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input type="checkbox" className="mac-checkbox" checked={kinds.includes(k)} onChange={() => {
               clearResult()
               setKinds(toggle(kinds, k))
             }} />{k === 'transcript' ? '完整转写' : outputNames[k]}

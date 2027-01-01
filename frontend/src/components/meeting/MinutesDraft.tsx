@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { audioTime } from '../../lib/format'
-import { message } from '../../lib/vaultTypes'
+import { message, type Vault } from '../../lib/vaultTypes'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { MinutesExport } from './MinutesExport'
 import { MinutesSheet } from './MinutesSheet'
@@ -40,11 +40,43 @@ function exactSources(facts: MinuteItem[]) {
   return matches
 }
 
-function Body({ value, facts, onLocate }: { value: string; facts?: MinuteItem[]; onLocate?: Locate }) {
+function lineCharOffset(markdown: string, lineIndex: number): number {
+  const lines = markdown.split('\n')
+  let offset = 0
+  const bound = Math.max(0, Math.min(lineIndex, lines.length - 1))
+  for (let i = 0; i < bound; i++) {
+    offset += lines[i].length + 1
+  }
+  offset += lines[bound]?.length ?? 0
+  return offset
+}
+
+function Body({
+  value,
+  facts,
+  onLocate,
+  onStartAtLine,
+}: {
+  value: string
+  facts?: MinuteItem[]
+  onLocate?: Locate
+  onStartAtLine?: (lineIndex: number) => void
+}) {
   const [open, setOpen] = useState<number | null>(null)
   const sources = useMemo(() => exactSources(facts ?? []), [facts])
   const blocks: ReactNode[] = []
   let list: ReactNode[] = []
+  function handleBlockClick(e: MouseEvent, lineIndex: number) {
+    if (!onStartAtLine) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, a, summary, details, input, textarea, select')) return
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null
+    if (selection && selection.toString().length > 0) return
+    onStartAtLine(lineIndex)
+  }
+  const editableCls = onStartAtLine
+    ? ' cursor-text rounded-md transition-colors hover:bg-[var(--nav-hover)] -mx-1.5 px-1.5'
+    : ''
   function finishList() {
     if (list.length) blocks.push(<ul key={'list-' + blocks.length} className="list-disc pl-[1.32em] space-y-1 marker:text-[var(--muted)]">{list}</ul>)
     list = []
@@ -55,7 +87,16 @@ function Body({ value, facts, onLocate }: { value: string; facts?: MinuteItem[];
     const point = /^[-*]\s+/.test(line)
     if (!point) finishList()
     if (/^#+\s+/.test(line)) {
-      blocks.push(<h3 key={index} className="mt-[23px] mb-1.5 text-[17px] font-semibold leading-[1.55] text-[var(--text)]">{line.replace(/^#+\s+/, '')}</h3>)
+      blocks.push(
+        <h3
+          key={index}
+          title={onStartAtLine ? '单击此处直接编辑' : undefined}
+          onClick={onStartAtLine ? e => handleBlockClick(e, index) : undefined}
+          className={`mt-[23px] mb-1.5 text-[17px] font-semibold leading-[1.55] text-[var(--text)]${editableCls}`}
+        >
+          {line.replace(/^#+\s+/, '')}
+        </h3>,
+      )
       continue
     }
     const text = line.replace(/^[-*]\s+/, '')
@@ -68,8 +109,29 @@ function Body({ value, facts, onLocate }: { value: string; facts?: MinuteItem[];
         {ref.quote} <button type="button" className={link} onClick={() => onLocate(ref.segment_id, ref.revision)}>定位原话</button>
       </span>}
     </>}</>
-    if (point) list.push(<li key={index}>{content}</li>)
-    else blocks.push(<p key={index} className="mb-2">{content}</p>)
+    if (point) {
+      list.push(
+        <li
+          key={index}
+          title={onStartAtLine ? '单击此处直接编辑' : undefined}
+          onClick={onStartAtLine ? e => handleBlockClick(e, index) : undefined}
+          className={onStartAtLine ? 'cursor-text rounded-md transition-colors hover:bg-[var(--nav-hover)] px-1' : undefined}
+        >
+          {content}
+        </li>,
+      )
+    } else {
+      blocks.push(
+        <p
+          key={index}
+          title={onStartAtLine ? '单击此处直接编辑' : undefined}
+          onClick={onStartAtLine ? e => handleBlockClick(e, index) : undefined}
+          className={`mb-2${editableCls}`}
+        >
+          {content}
+        </p>,
+      )
+    }
   }
   finishList()
   return <div className="text-[15px] leading-[1.9] text-[var(--body-ink)] [overflow-wrap:anywhere]">{blocks}</div>
@@ -113,12 +175,32 @@ export function MinutesDraft({
   const [error, setError] = useState('')
   const [hint, setHint] = useState('')
   const [busy, setBusy] = useState(false)
+  const [solePrivateVault, setSolePrivateVault] = useState<Vault | null>(null)
+  const [autoWriteReq, setAutoWriteReq] = useState<{ seq: number; revision: number; vaultId: string } | null>(null)
+  const [pendingVaultRetry, setPendingVaultRetry] = useState<{
+    revision: number
+    vaultId: string
+    vaultName: string
+    error: string
+  } | null>(null)
+  const autoWriteSeq = useRef(0)
+  const pendingCaretOffset = useRef<number | null>(null)
   const active = useRef<AbortController | null>(null)
   const editing = !!edit
   const editor = useRef<HTMLTextAreaElement>(null)
   useLayoutEffect(() => {
     const field = editor.current
     if (!field) return
+    if (pendingCaretOffset.current !== null) {
+      const pos = Math.min(pendingCaretOffset.current, field.value.length)
+      pendingCaretOffset.current = null
+      try {
+        field.focus()
+        field.setSelectionRange(pos, pos)
+      } catch {
+        // ignore selection errors in non-interactive test environments
+      }
+    }
     // Use the document's scroll area, including while the window changes width.
     let width = field.clientWidth
     function fit(el: HTMLTextAreaElement) {
@@ -148,15 +230,37 @@ export function MinutesDraft({
       active.current = null
     }
   }, [base, draft?.revision, readOnly])
+  useEffect(() => {
+    setSolePrivateVault(null)
+    setAutoWriteReq(null)
+    setPendingVaultRetry(null)
+  }, [base])
 
-  function start(value: string, fromSuggestion = false) {
+  function start(value: string, fromSuggestion = false, caretOffset?: number) {
     if (!draft || readOnly || busy) return
     setSuggestion(null)
     setError('')
+    pendingCaretOffset.current = typeof caretOffset === 'number' ? caretOffset : null
     setEdit({ value, revision: draft.revision, fromSuggestion })
   }
 
-  async function save(update: Edit | 'dismiss') {
+  const handleAutoWriteResult = useCallback(
+    (outcome: { ok: boolean; vaultName: string; vaultId: string; error?: string; needsConfirm?: boolean }) => {
+      if (outcome.ok) {
+        setPendingVaultRetry(null)
+      } else {
+        setPendingVaultRetry({
+          revision,
+          vaultId: outcome.vaultId,
+          vaultName: outcome.vaultName,
+          error: outcome.error || '未能写入笔记库',
+        })
+      }
+    },
+    [revision],
+  )
+
+  async function save(update: Edit | 'dismiss', targetVault?: Vault | null) {
     if (!draft || readOnly || active.current) return
     if (update !== 'dismiss' && (update.revision !== draft.revision ||
         (update.fromSuggestion && !draft.suggestion))) return
@@ -176,6 +280,7 @@ export function MinutesDraft({
       if (result.revision !== draft.revision + 1) throw Error('未确认保存，请保留修改并刷新。')
       setEdit(null)
       setSuggestion(null)
+      setPendingVaultRetry(null)
       const clearSuggestion = update === 'dismiss' || update.fromSuggestion
         || (!!draft.suggestion && (draft.suggestion === update.value || draft.suggestion === update.value.trim()))
       onChange({
@@ -183,6 +288,14 @@ export function MinutesDraft({
         suggestion: clearSuggestion ? undefined : draft.suggestion,
         ...(update === 'dismiss' ? {} : { markdown: update.value.trim(), manual: true, stale: false }),
       }, result.file_state)
+      if (targetVault && update !== 'dismiss') {
+        autoWriteSeq.current += 1
+        setAutoWriteReq({
+          seq: autoWriteSeq.current,
+          revision: result.revision,
+          vaultId: targetVault.id,
+        })
+      }
     } catch (e) {
       if (!ctrl.signal.aborted) setError(message(e))
     } finally {
@@ -196,6 +309,15 @@ export function MinutesDraft({
   const changeBlocked = edit && (edit.revision !== draft?.revision ||
     (edit.fromSuggestion && !draft?.suggestion))
   const showSuggestion = !!draft?.suggestion && suggestion === draft.revision && !readOnly
+  const canComboSave = Boolean(
+    edit && !edit.fromSuggestion && native && !readOnly && !exportDisabled && solePrivateVault,
+  )
+  const saveDisabled = Boolean(
+    busy || readOnly || changeBlocked || !edit || !edit.value.trim() ||
+    (!edit.fromSuggestion && edit.value.trim() === draft?.markdown.trim()),
+  )
+  const activeVaultRetry =
+    pendingVaultRetry && pendingVaultRetry.revision === revision && !editing ? pendingVaultRetry : null
   return <>
     <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-translucent)] backdrop-blur-xl py-3 px-1">
       <div className="flex flex-wrap gap-x-2.5 items-baseline">
@@ -205,14 +327,27 @@ export function MinutesDraft({
       <div className="flex flex-wrap items-center gap-2">
         {edit ? <>
           <button className={button} disabled={busy} onClick={() => { setEdit(null); setError('') }}>取消</button>
-          <button className="mac-btn-primary !h-8 !px-3 !text-[13px]"
-            disabled={busy || readOnly || !!changeBlocked || !edit.value.trim() || (!edit.fromSuggestion && edit.value.trim() === draft?.markdown.trim())}
+          <button className={canComboSave ? button : 'mac-btn-primary !h-8 !px-3 !text-[13px]'}
+            disabled={saveDisabled}
             onClick={() => void save(edit)}>{busy ? '保存中…' : '保存'}</button>
+          {canComboSave && solePrivateVault && (
+            <button
+              type="button"
+              className="mac-btn-primary !h-8 !px-3 !text-[13px]"
+              disabled={saveDisabled}
+              onClick={() => void save(edit, solePrivateVault)}
+            >
+              {busy ? '保存中…' : `保存并存入 ${solePrivateVault.name}`}
+            </button>
+          )}
         </> : <>
           {draft && !readOnly && <button className={button} disabled={busy} onClick={() => start(draft.markdown)}>编辑</button>}
           {native && !readOnly && <MinutesExport key={JSON.stringify([base, !!draft, revision])} api={api} base={base}
             revision={revision} draft={!!draft} disabled={busy || exportDisabled || !!draft?.stale}
-            renderBody={value => <Body value={value} />} onHint={setHint} />}
+            renderBody={value => <Body value={value} />} onHint={setHint}
+            onSolePrivateVaultChange={setSolePrivateVault}
+            autoWriteRequest={autoWriteReq}
+            onAutoWriteResult={handleAutoWriteResult} />}
           {menu}
         </>}
       </div>
@@ -221,9 +356,35 @@ export function MinutesDraft({
       {title && <h2 className="pt-6 mb-1 text-[23px] md:text-[26px] font-semibold leading-[1.42] text-[var(--text)]">{title}</h2>}
       {time && <p className="text-[13px] leading-[1.45] text-[var(--muted)]">{time}</p>}
       {notice}
+      {activeVaultRetry && (
+        <div role="alert" className="mt-3 rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+          <span className="text-[var(--warning)]">
+            已保存到本机，尚未存入「{activeVaultRetry.vaultName}」：{activeVaultRetry.error}
+          </span>
+          <button
+            type="button"
+            disabled={busy || exportDisabled}
+            className="mac-btn-primary !h-[28px] !px-3 !text-[12px] shrink-0"
+            onClick={() => {
+              autoWriteSeq.current += 1
+              setAutoWriteReq({
+                seq: autoWriteSeq.current,
+                revision,
+                vaultId: activeVaultRetry.vaultId,
+              })
+            }}
+          >
+            仅补写笔记库
+          </button>
+        </div>
+      )}
       {error && !showSuggestion && <p role="alert" className="mt-3 text-[13px] text-[var(--warning)]">{error}</p>}
       {edit ? <>
-        <p id="minutes-save-scope" className="mt-4 text-[13px] text-[var(--muted)]">保存到 Vera 和本机会议文件夹。更新笔记需单独操作。</p>
+        <p id="minutes-save-scope" className="mt-4 text-[13px] text-[var(--muted)]">
+          {canComboSave && solePrivateVault
+            ? `「保存」仅写入本机会议文件夹；「保存并存入 ${solePrivateVault.name}」将同步写入 ${solePrivateVault.name} / ${solePrivateVault.folders?.minutes ?? solePrivateVault.folder}（仅含当前纪要${solePrivateVault.document_transcript ? '与完整转写' : ''}）。`
+            : '保存到 Vera 和本机会议文件夹。更新笔记需单独操作。'}
+        </p>
         <textarea ref={editor} autoFocus aria-describedby="minutes-save-scope" aria-label="编辑纪要正文" value={edit.value} readOnly={busy || readOnly}
           onChange={e => setEdit({ ...edit, value: e.target.value })}
           className="mt-2 w-full min-h-[45vh] p-4 resize-none overflow-y-hidden text-[15px] leading-[1.85] border rounded-xl bg-[var(--surface)] text-[var(--text)] border-[var(--line)]" />
@@ -245,7 +406,15 @@ export function MinutesDraft({
           <button className={link} disabled={busy} onClick={() => { setError(''); setSuggestion(draft.revision) }}>查看新稿</button>
         </div>}
         <div className="mt-5">
-          {draft ? <Body key={draft.revision} value={draft.markdown} facts={draft.stale ? undefined : facts} onLocate={onLocate} /> : children}
+          {draft ? (
+            <Body
+              key={draft.revision}
+              value={draft.markdown}
+              facts={draft.stale ? undefined : facts}
+              onLocate={onLocate}
+              onStartAtLine={!readOnly && !busy ? idx => start(draft.markdown, false, lineCharOffset(draft.markdown, idx)) : undefined}
+            />
+          ) : children}
         </div>
         <div className="mt-8 pt-3.5 border-t border-[var(--line)] flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[var(--muted)]">
           {(hint || draft?.stale) && <span>{hint || '已保留上次保存的内容'}</span>}

@@ -1830,6 +1830,18 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._stop_pending_summary(db, m)
                     self._save(db, m)
                     continue
+                draft_only_v2 = bool(
+                    self.capabilities.get("minutes_v2")
+                    and (summary.get("minutes_v2_requested") or summary.get("attempt", {}).get("trigger") == "automatic")
+                    and summary.get("minutes_mode") == "draft"
+                    and summary.get("draft_grant")
+                )
+                if not draft_only_v2 and (
+                    self._is_meeting_local_only_active(m) or self._has_unapproved_local_only_segments(m)
+                ):
+                    self._stop_pending_summary(db, m)
+                    self._save(db, m)
+                    continue
                 from live.minutes_service import head as minutes_head
                 if not self.capabilities.get("minutes_v2") and (summary.get("minutes_v2_requested") or minutes_head(db,m)):
                     self._end_attempt(db,m,"failed","generation_paused")
@@ -2039,6 +2051,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                       scope=None, scope_version=None):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
+            if not (scope and draft_only and v2):
+                require(not self._is_meeting_local_only_active(m), "本场处于仅本机模式，已停止向外部模型发送纪要请求", 409)
+                require(not self._has_unapproved_local_only_segments(m),
+                        "本场含仅本机期间的发言，请在会议纪要页生成本场纪要", 409)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
             from live.minutes_service import head as minutes_head

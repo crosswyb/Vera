@@ -31,6 +31,15 @@ interface Props {
   disabled: boolean
   renderBody: (markdown: string) => ReactNode
   onHint: (text: string) => void
+  onSolePrivateVaultChange?: (vault: Vault | null) => void
+  autoWriteRequest?: { seq: number; revision: number; vaultId: string } | null
+  onAutoWriteResult?: (outcome: {
+    ok: boolean
+    vaultName: string
+    vaultId: string
+    error?: string
+    needsConfirm?: boolean
+  }) => void
 }
 
 function canOpen(doc: VaultDocument | undefined, revision: number, draft: boolean) {
@@ -47,6 +56,17 @@ function destination(vault: Vault) {
   return vault.name + ' / ' + (vault.folders?.minutes ?? vault.folder) + (shared(vault) ? ' · 共享或同步库' : '')
 }
 
+function isDocBlocked(doc: VaultDocument | undefined) {
+  if (!doc) return true
+  const blocked = ['stale', 'blocked', 'excluded', 'missing', 'pending']
+  return blocked.includes(doc.state) || Boolean(doc.transcript_state && blocked.includes(doc.transcript_state))
+}
+
+function hasEditedConflict(items: ExportItem[]) {
+  return items.some(item => item.state === 'preview' &&
+    (item.edited || item.content?.includes('\n> 上版有库内编辑，保留在原页，未自动合入。\n')))
+}
+
 function targetHint(target: Target | undefined, revision: number, draft: boolean) {
   const doc = target?.document
   if (!doc || !target) return ''
@@ -55,6 +75,9 @@ function targetHint(target: Target | undefined, revision: number, draft: boolean
   if (doc.state === 'excluded') return '已排除本场写入，可在会议文件中管理。'
   if (doc.state === 'current' && doc.transcript_state && doc.transcript_state !== 'current') return '定稿转写尚未确认存入。'
   if (doc.state === 'outdated' || doc.state === 'current') return '正文已修改，尚未更新笔记'
+  if (!shared(target.vault) && doc.state === 'not_saved') {
+    return destination(target.vault) + (draft && target.vault.document_transcript ? ' · 含完整转写' : ' · 仅含当前纪要')
+  }
   return ''
 }
 
@@ -93,7 +116,18 @@ function filePreview(item: ExportItem, renderBody?: Props['renderBody']) {
 
 // Only the authenticated document status can establish that a note is current.
 // The history may include older or separately authorized files from this meeting.
-export function MinutesExport({ api, base, revision, draft, disabled, renderBody, onHint }: Props) {
+export function MinutesExport({
+  api,
+  base,
+  revision,
+  draft,
+  disabled,
+  renderBody,
+  onHint,
+  onSolePrivateVaultChange,
+  autoWriteRequest,
+  onAutoWriteResult,
+}: Props) {
   const [targets, setTargets] = useState<Target[]>([])
   const [selected, setSelected] = useState('')
   const [sheet, setSheet] = useState<'connect' | 'choose' | 'preview' | null>(null)
@@ -102,16 +136,30 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
   const [shareConfirmed, setShareConfirmed] = useState(false)
   const [error, setError] = useState('')
   const active = useRef<AbortController | null>(null)
+  const handledAutoSeq = useRef(0)
   const url = base + '/exports'
   const sole = targets.length === 1 ? targets[0] : undefined
   const current = canOpen(sole?.document, revision, draft)
   const updating = !!sole?.document?.id || sole?.document?.state === 'outdated'
+  const canOneClickPrivate = Boolean(
+    sole && !shared(sole.vault) && !current && !updating && !isDocBlocked(sole.document),
+  )
 
   function close() {
     setSheet(null)
     setPreview(null)
     setSelected('')
     setError('')
+  }
+
+  function reportSolePrivate(list: Target[]) {
+    if (!onSolePrivateVaultChange) return
+    const only = list.length === 1 ? list[0] : undefined
+    if (only && !shared(only.vault) && !isDocBlocked(only.document)) {
+      onSolePrivateVaultChange(only.vault)
+    } else {
+      onSolePrivateVaultChange(null)
+    }
   }
 
   async function readTargets(signal: AbortSignal) {
@@ -124,11 +172,15 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
       .filter(v => v.enabled && !v.paused && (!draft || !shared(v)) && v.outputs.includes('minutes'))
       .map(vault => ({ vault, document: history.documents?.find(row => row.vault_id === vault.id) }))
     setTargets(list)
+    reportSolePrivate(list)
     onHint(list.length > 1 ? '可选择目标笔记库' : targetHint(list[0], revision, draft))
     return list
   }
 
-  async function act(work: (signal: AbortSignal) => Promise<void>) {
+  async function act(
+    work: (signal: AbortSignal) => Promise<void>,
+    onFailed?: (errMessage: string) => void,
+  ) {
     if (active.current || disabled) return
     const ctrl = new AbortController()
     active.current = ctrl
@@ -138,11 +190,14 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
       await work(ctrl.signal)
     } catch (e) {
       if (!ctrl.signal.aborted) {
+        const errText = message(e)
         setTargets([])
+        reportSolePrivate([])
         setPreview(null)
         setSheet(null)
-        setError(message(e))
+        setError(errText)
         onHint('')
+        onFailed?.(errText)
       }
     } finally {
       if (active.current === ctrl) {
@@ -151,30 +206,6 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
       }
     }
   }
-
-  useLayoutEffect(() => {
-    const reset = () => {
-      active.current?.abort()
-      active.current = null
-      setBusy(false)
-      setPreview(null)
-      setShareConfirmed(false)
-      setSelected('')
-      setSheet(previous => previous === 'connect' && !disabled ? previous : null)
-      setTargets([])
-      setError('')
-      onHint('')
-      if (!disabled) void act(async signal => { await readTargets(signal) })
-    }
-    reset()
-    window.addEventListener('vera-vaults-changed', reset)
-    return () => {
-      window.removeEventListener('vera-vaults-changed', reset)
-      active.current?.abort()
-      active.current = null
-      onHint('')
-    }
-  }, [api, base, revision, draft, disabled, onHint])
 
   function request(vault: Vault, kinds: Kind[], signal: AbortSignal, receipt?: string) {
     return api<Result>(url, {
@@ -202,75 +233,160 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
     }
   }
 
-  function begin(vaultId?: string) {
-    void act(async signal => {
-      const list = await readTargets(signal)
-      if (signal.aborted) return
-      if (list.length === 0 && !vaultId) {
-        setSheet('connect')
-        return
-      }
-      if (!vaultId && (list.length > 1 || (shared(list[0].vault) && !canOpen(list[0].document, revision, draft)))) {
-        setSheet('choose')
-        return
-      }
-      const target = vaultId ? list.find(t => t.vault.id === vaultId) : list[0]
-      if (!target) throw Error('所选笔记库已不可用，请重新选择。')
-      const { vault, document: doc } = target
-      if (!doc || (doc.draft !== undefined && doc.draft !== draft) || (shared(vault) && doc.draft !== false)) {
-        throw Error('未能确认当前稿件和目标笔记库，请刷新后重试。')
-      }
-      if (canOpen(doc, revision, draft)) {
-        close()
-        if (!postNative({ action: 'openObsidianArtifact', vaultId: vault.id, fileId: doc!.id! })) {
-          setError('未能打开 Obsidian，请检查应用后再试。')
+  async function publishInAct(value: Preview, signal: AbortSignal) {
+    const { vault } = value.target
+    if (shared(vault) && (draft || !shareConfirmed)) return
+    // Never reuse a publish receipt after an ambiguous response.
+    const result = await request(vault, value.kinds, signal, value.receipt)
+    if (signal.aborted) return
+    check(result, vault, value.kinds, true)
+    close()
+    const list = await readTargets(signal)
+    if (signal.aborted) return
+    const written = list.find(t => t.vault.id === vault.id)
+    if (canOpen(written?.document, revision, draft)) onHint(targetHint(written, revision, draft))
+    else throw Error('已提交写入，尚未确认当前版本。请先查看会议文件中的记录。')
+  }
+
+  function begin(vaultId?: string, forcePreview = false, fromAutoCombo = false) {
+    let resolvedVaultName = targets.find(t => t.vault.id === vaultId)?.vault.name || ''
+    void act(
+      async signal => {
+        const list = await readTargets(signal)
+        if (signal.aborted) return
+        if (vaultId) {
+          resolvedVaultName = list.find(t => t.vault.id === vaultId)?.vault.name || resolvedVaultName
         }
-        return
-      }
-      const blocked = ['stale', 'blocked', 'excluded', 'missing', 'pending']
-      if (blocked.includes(doc.state) || (doc.transcript_state && blocked.includes(doc.transcript_state))) {
-        throw Error(doc.message || '无法确认当前笔记，请先在会议文件中核对写入记录和授权。')
-      }
-      const kinds: Kind[] = draft && vault.document_transcript ? ['minutes', 'transcript'] : ['minutes']
-      const result = await request(vault, kinds, signal)
-      if (signal.aborted) return
-      check(result, vault, kinds, false)
-      if (result.items.every(item => item.state === 'unchanged')) {
-        close()
-        await readTargets(signal)
-        return
-      }
-      if (!result.receipt || result.items.some(item => item.state === 'preview' && (!item.content || !item.path))) {
-        throw Error('预览不完整，未写入。请重新预览。')
-      }
-      setShareConfirmed(false)
-      setPreview({ target, items: result.items, receipt: result.receipt, kinds })
-      setSheet('preview')
-    })
+        if (list.length === 0 && !vaultId) {
+          setSheet('connect')
+          return
+        }
+        if (!vaultId && (list.length > 1 || (shared(list[0].vault) && !canOpen(list[0].document, revision, draft)))) {
+          setSheet('choose')
+          return
+        }
+        const target = vaultId ? list.find(t => t.vault.id === vaultId) : list[0]
+        if (!target) throw Error('所选笔记库已不可用，请重新选择。')
+        const { vault, document: doc } = target
+        resolvedVaultName = vault.name
+        if (!doc || (doc.draft !== undefined && doc.draft !== draft) || (shared(vault) && doc.draft !== false)) {
+          throw Error('未能确认当前稿件和目标笔记库，请刷新后重试。')
+        }
+        if (canOpen(doc, revision, draft)) {
+          close()
+          if (fromAutoCombo) {
+            onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+            return
+          }
+          if (!postNative({ action: 'openObsidianArtifact', vaultId: vault.id, fileId: doc!.id! })) {
+            setError('未能打开 Obsidian，请检查应用后再试。')
+          }
+          return
+        }
+        if (isDocBlocked(doc)) {
+          throw Error(doc.message || '无法确认当前笔记，请先在会议文件中核对写入记录和授权。')
+        }
+        const kinds: Kind[] = draft && vault.document_transcript ? ['minutes', 'transcript'] : ['minutes']
+        const result = await request(vault, kinds, signal)
+        if (signal.aborted) return
+        check(result, vault, kinds, false)
+        if (result.items.every(item => item.state === 'unchanged')) {
+          close()
+          await readTargets(signal)
+          if (fromAutoCombo) onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+          return
+        }
+        if (!result.receipt || result.items.some(item => item.state === 'preview' && (!item.content || !item.path))) {
+          throw Error('预览不完整，未写入。请重新预览。')
+        }
+        const nextPreview: Preview = { target, items: result.items, receipt: result.receipt, kinds }
+        const editedConflict = hasEditedConflict(result.items)
+        const existingPathUpdate = Boolean(doc.id) || doc.state === 'outdated' ||
+          result.items.some(item => Boolean(item.previous_path))
+        const requiresSeparateConfirm =
+          forcePreview || list.length > 1 || shared(vault) || editedConflict || (!fromAutoCombo && existingPathUpdate)
+        if (!requiresSeparateConfirm) {
+          await publishInAct(nextPreview, signal)
+          if (!signal.aborted && fromAutoCombo) {
+            onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id })
+          }
+          return
+        }
+        setShareConfirmed(false)
+        setPreview(nextPreview)
+        setSheet('preview')
+        if (fromAutoCombo) {
+          onAutoWriteResult?.({ ok: true, vaultName: vault.name, vaultId: vault.id, needsConfirm: true })
+        }
+      },
+      fromAutoCombo && vaultId
+        ? errText => {
+            onAutoWriteResult?.({
+              ok: false,
+              vaultName: resolvedVaultName || 'Obsidian',
+              vaultId,
+              error: errText,
+            })
+          }
+        : undefined,
+    )
   }
 
   function publish(value: Preview) {
     void act(async signal => {
-      const { vault } = value.target
-      if (shared(vault) && (draft || !shareConfirmed)) return
-      // Never reuse a publish receipt after an ambiguous response.
-      const result = await request(vault, value.kinds, signal, value.receipt)
-      if (signal.aborted) return
-      check(result, vault, value.kinds, true)
-      close()
-      const list = await readTargets(signal)
-      if (signal.aborted) return
-      const written = list.find(t => t.vault.id === vault.id)
-      if (canOpen(written?.document, revision, draft)) onHint(targetHint(written, revision, draft))
-      else throw Error('已提交写入，尚未确认当前版本。请先查看会议文件中的记录。')
+      await publishInAct(value, signal)
     })
   }
 
-  const edited = preview?.items.some(item => item.state === 'preview' &&
-    (item.edited || item.content?.includes('\n> 上版有库内编辑，保留在原页，未自动合入。\n')))
+  useLayoutEffect(() => {
+    const reset = () => {
+      active.current?.abort()
+      active.current = null
+      setBusy(false)
+      setPreview(null)
+      setShareConfirmed(false)
+      setSelected('')
+      setSheet(previous => previous === 'connect' && !disabled ? previous : null)
+      setTargets([])
+      setError('')
+      onHint('')
+      if (!disabled) {
+        if (autoWriteRequest && autoWriteRequest.revision === revision &&
+            handledAutoSeq.current !== autoWriteRequest.seq) {
+          handledAutoSeq.current = autoWriteRequest.seq
+          begin(autoWriteRequest.vaultId, false, true)
+        } else {
+          void act(async signal => { await readTargets(signal) })
+        }
+      }
+    }
+    reset()
+    window.addEventListener('vera-vaults-changed', reset)
+    return () => {
+      window.removeEventListener('vera-vaults-changed', reset)
+      active.current?.abort()
+      active.current = null
+      onHint('')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, base, revision, draft, disabled, onHint, autoWriteRequest])
+
+  const edited = preview ? hasEditedConflict(preview.items) : false
   const update = preview?.items.some(item => item.previous_path)
   const confirmShare = preview && shared(preview.target.vault)
   return <>
+    {canOneClickPrivate && (
+      <button
+        type="button"
+        disabled={disabled || busy}
+        aria-label="预览内容与目标"
+        title="先预览将写入的目录和正文"
+        className="mac-btn-secondary !h-8 !px-2.5 !text-[12.5px]"
+        onClick={() => begin(undefined, true)}
+      >
+        预览
+      </button>
+    )}
     <button type="button" disabled={disabled || busy} className="mac-btn-primary !h-8 !px-3 !text-[13px]"
       onClick={() => begin()}>
       {current ? '在 Obsidian 打开' : updating ? '更新笔记' : '存入 Obsidian'}
@@ -281,7 +397,7 @@ export function MinutesExport({ api, base, revision, draft, disabled, renderBody
         active.current?.abort()
         active.current = null
         close()
-        begin(id)
+        begin(id, true)
       }} />
     </MinutesSheet>}
     {sheet === 'choose' && <MinutesSheet title={draft ? '选择私人笔记库' : '选择笔记库'} onClose={close} busy={busy} actions={<>

@@ -85,22 +85,23 @@ export function VaultRelocation({ api, v, mid, aid, onChanged, draftStore }: {
 
   return (
     <details
-      className="mt-1"
+      className="mt-1 space-y-1.5 text-[12.5px]"
       open={open}
       onToggle={(e) => {
         if (e.currentTarget.open !== draft.read().open) draft.update({ open: e.currentTarget.open })
       }}
     >
-      <summary onClick={(e) => { e.preventDefault(); draft.update({ open: !open }) }}>已发布的页移动了？</summary>
-      <p>只在允许匹配的目录查找。若出现副本或无法核对原件，不会按同名重连。</p>
+      <summary className="cursor-pointer text-[var(--accent-ink)] hover:underline" onClick={(e) => { e.preventDefault(); draft.update({ open: !open }) }}>已发布的页移动了？</summary>
+      <p className="text-[12px] text-[var(--muted)]">只在允许匹配的目录查找。若出现副本或无法核对原件，不会按同名重连。</p>
       <button className={btn} disabled={busy} onClick={() => void go(false)}>查找此版本的新位置</button>
       {res && <>
-        <p>原位置：{res.original_path}</p>
+        <p className="text-[12px] text-[var(--muted)]">原位置：{res.original_path}</p>
         {res.candidates.map(c => (
           <p key={c.candidate}>
-            {only ? <label>
+            {only ? <label className="inline-flex items-center gap-1.5">
               <input
                 type="checkbox"
+                className="mac-checkbox"
                 disabled={busy}
                 checked={chosen === c.candidate}
                 onChange={e => draft.update({ chosen: e.target.checked ? c.candidate : '', agree: false })}
@@ -108,18 +109,19 @@ export function VaultRelocation({ api, v, mid, aid, onChanged, draftStore }: {
             </label> : c.path}
           </p>
         ))}
-        {!only && <p>未能唯一确认原件；保持原记录，不写入。</p>}
+        {!only && <p className="text-[12px] text-[var(--muted)]">未能唯一确认原件；保持原记录，不写入。</p>}
       </>}
-      {edited && <label className="block">
+      {edited && <label className="flex items-center gap-1.5">
         <input
           type="checkbox"
+          className="mac-checkbox"
           disabled={busy}
           checked={agree}
           onChange={e => draft.update({ agree: e.target.checked })}
         /> 已核对文件中有我保留的编辑，仅更新定位，不覆盖正文。
       </label>}
       {only && <button className={btn} disabled={busy || !canWrite} onClick={() => void go(true)}>更新此版本的位置</button>}
-      {msg && <p role="status">{msg}</p>}
+      {msg && <p role="status" className="text-[12px] text-[var(--muted)]">{msg}</p>}
     </details>
   )
 }

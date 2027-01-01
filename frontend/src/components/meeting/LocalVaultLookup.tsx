@@ -1,7 +1,7 @@
 import {VaultModelConsent,type VaultSnippet} from './VaultModelConsent'
 import {memo,useCallback,useEffect,useRef,useState,type RefObject} from 'react'
 import {useVirtualWindow} from '../../hooks/useVirtualWindow'
-import {btn,input,message,purposeNames,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
+import {btn,input,message,purposeNames,select,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
 
 type Purpose='ask'|'verify'|'understand'|'organize'
 type Hit=VaultSnippet
@@ -44,10 +44,10 @@ const LookupResultsList = memo(function LookupResultsList({
       <blockquote
         key={key}
         ref={virtual.isVirtualized ? virtual.getItemRef(key) : undefined}
-        className="my-2 pl-2 border-l-2 border-[var(--line)]"
+        className="my-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 space-y-1 text-[12.5px]"
       >
-        <small>{r.source} · {r.path} · 第 {r.line} 行</small>
-        <p className="whitespace-pre-wrap">{r.text}</p>
+        <div className="text-[11.5px] text-[var(--muted)] tabular">{r.source} · {r.path} · 第 {r.line} 行</div>
+        <p className="whitespace-pre-wrap text-[var(--body-ink)] leading-relaxed">{r.text}</p>
       </blockquote>
     )
   })
@@ -115,12 +115,12 @@ export function LocalVaultLookup({api,purpose,meetingId,initialQuery,getInitialQ
     }catch(e){if(n===seq.current){setResult(null);setMsg(message(e))}}finally{if(n===seq.current)setBusy(false)}
   }
   function invalidate(){++seq.current;setResult(null);setBusy(false);setMsg('');if(scrollRef.current)scrollRef.current.scrollTop=0}
-  return <section className="text-sm px-3 py-1.5 space-y-2"><button className="underline text-[var(--accent)]" type="button" aria-expanded={open} onClick={()=>void show()}>{open?'收起本机笔记':'查我的笔记'} · {purposeNames[purpose]}</button>
-    {open&&<div ref={scrollRef} className="space-y-2 max-h-56 overflow-y-auto vera-scroll pr-1"><p className="text-xs text-[var(--muted)]">只查你为此用途授权的本机目录。本次检索不会发送给模型。笔记不等于本场原话或独立查证。</p>
-      {!!vaults.length&&<><label>笔记库 <select className={input} value={vid} onChange={e=>{invalidate();setVid(e.target.value)}}>{vaults.map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>{' '}
-      <label>笔记关键词 <input className={input} maxLength={128} value={q} onChange={e=>{invalidate();setQ(e.target.value)}}/></label>{' '}
-      <button className={btn} disabled={busy||!q.trim()} onClick={()=>void search()}>仅本次检索</button></>}
-      {result&&<div><p>{result.source} · {typeof result.total==='number'?'去重后匹配 '+result.total+' 项':'已取得 '+result.results.length+' 个匹配片段'}{result.ignored?' · 跳过 '+result.ignored+' 份无法读取的资料':''}</p><LookupResultsList results={result.results} scrollRef={scrollRef} resetKey={`${vid}:${q}`}/>
-      {result.next_cursor!=null&&<button className={btn} disabled={busy} onClick={()=>void search(true)}>继续查看匹配</button>}{meetingId&&<VaultModelConsent key={vid+':'+q+':'+result.results.length} api={api} mid={meetingId} vid={vid} purpose={purpose} rows={result.results} lookup={q}/>}</div>}{msg&&<p role="status">{msg}</p>}
+  return <section className="text-[13px] py-1 space-y-2"><button className="text-[12.5px] font-medium text-[var(--accent-ink)] hover:underline" type="button" aria-expanded={open} onClick={()=>void show()}>{open?'收起本机笔记':'查我的笔记'} · {purposeNames[purpose]}</button>
+    {open&&<div ref={scrollRef} className="space-y-2.5 max-h-56 overflow-y-auto vera-scroll pr-1 rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3"><p className="text-[12px] text-[var(--muted)] leading-relaxed">只查你为此用途授权的本机目录。本次检索不会发送给模型。笔记不等于本场原话或独立查证。</p>
+      {!!vaults.length&&<div className="flex flex-wrap items-center gap-2"><label className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--body-ink)]">笔记库 <select className={select} value={vid} onChange={e=>{invalidate();setVid(e.target.value)}}>{vaults.map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>
+      <label className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--body-ink)]">笔记关键词 <input className={input} maxLength={128} value={q} onChange={e=>{invalidate();setQ(e.target.value)}}/></label>
+      <button className={btn} disabled={busy||!q.trim()} onClick={()=>void search()}>仅本次检索</button></div>}
+      {result&&<div className="space-y-2"><p className="text-[12px] text-[var(--muted)]">{result.source} · {typeof result.total==='number'?'去重后匹配 '+result.total+' 项':'已取得 '+result.results.length+' 个匹配片段'}{result.ignored?' · 跳过 '+result.ignored+' 份无法读取的资料':''}</p><LookupResultsList results={result.results} scrollRef={scrollRef} resetKey={`${vid}:${q}`}/>
+      {result.next_cursor!=null&&<button className={btn} disabled={busy} onClick={()=>void search(true)}>继续查看匹配</button>}{meetingId&&<VaultModelConsent key={vid+':'+q+':'+result.results.length} api={api} mid={meetingId} vid={vid} purpose={purpose} rows={result.results} lookup={q}/>}</div>}{msg&&<p role="status" className="text-[12px] text-[var(--muted)]">{msg}</p>}
     </div>}</section>
 }

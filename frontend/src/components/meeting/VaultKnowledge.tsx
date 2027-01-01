@@ -3,7 +3,7 @@ import {memo,useCallback,useEffect,useMemo,useRef,useState,useSyncExternalStore}
 import {createDraft} from '../../lib/viewDraft'
 import {LazyDetails} from '../common/LazyDetails'
 import {useVirtualWindow} from '../../hooks/useVirtualWindow'
-import {btn,input,message,type Vault,type VaultApi} from '../../lib/vaultTypes'
+import {btn,input,message,select,type Vault,type VaultApi} from '../../lib/vaultTypes'
 
 type Decision='accept'|'reject'|'parallel'|'keep'|'restrict'|'replace'
 interface Prior {id?:string;meeting_id?:string;title:string;scope:string;body:string;relation?:string;source_title?:string;differences?:{field:string;old:string;new:string}[]}
@@ -44,19 +44,19 @@ const KnowledgeReview=memo(function KnowledgeReview({draftKey,c,v,busy,decide,ge
   const replacePossible=allReviewed&&affected.every(p=>p.relation==='conflict')
   let choices:Decision[]=conflicts.length?['keep','restrict','parallel',...(replacePossible?['replace' as const]:[])]:[]
   choices=choices.filter(a=>a==='keep'||mayWrite)
-  return <article className="space-y-2 my-2 border-l-2 border-[var(--line)] pl-3"><h5 className="font-semibold"><span>{c.title}</span> · {kinds[c.type]??'知识'}</h5><p className="whitespace-pre-wrap">{c.body}</p>
-    <p>本次适用范围：{c.scope||'待确认'}。理由：{c.reason||'会上未说明'} · 原话依据 {c.evidence_count??0} 条。</p>
+  return <article className="space-y-2 my-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 text-[12.5px]"><h5 className="font-semibold text-[13px] text-[var(--text)]"><span>{c.title}</span> · {kinds[c.type]??'知识'}</h5><p className="whitespace-pre-wrap text-[var(--body-ink)]">{c.body}</p>
+    <p className="text-[12px] text-[var(--muted)]">本次适用范围：{c.scope||'待确认'}。理由：{c.reason||'会上未说明'} · 原话依据 {c.evidence_count??0} 条。</p>
     {c.reason_label&&<p>{c.reason_label}</p>}{(c.condition||c.exclusion||c.steps||c.limitation)&&<p>{[c.condition&&'前提：'+c.condition,c.steps&&'步骤：'+c.steps,c.exclusion&&'不适用：'+c.exclusion,c.limitation&&'局限：'+c.limitation].filter(Boolean).join('；')}</p>}
-    {!!c.source_refs?.length&&<details><summary>查看本场依据</summary>{c.source_refs.map((r,i)=><blockquote key={i} className="whitespace-pre-wrap">{r.quote}</blockquote>)}</details>}
-    {!!c.external_sources?.length&&<details><summary>查看独立来源和日期</summary>{c.external_sources.map((r,i)=><p key={i} className="break-all">{r.url} · {r.accessed_at}</p>)}</details>}
-    {previous.length>0&&<div className="space-y-1"><h6>逐项对照现有说法</h6>{previous.map((p,i)=><div key={p.id??i} className="border-l-2 pl-2">
-      {p.id&&p.relation!=='same'&&<label><input type="checkbox" checked={targets.includes(p.id)} disabled={busy} onChange={e=>commitDraft(prev=>({...prev,targets:e.target.checked?(prev.targets.includes(p.id!)?prev.targets:[...prev.targets,p.id!]):prev.targets.filter(t=>t!==p.id),action:''}))}/> 选定对照 {i+1} </label>}
+    {!!c.source_refs?.length&&<details><summary className="cursor-pointer text-[var(--accent-ink)]">查看本场依据</summary>{c.source_refs.map((r,i)=><blockquote key={i} className="whitespace-pre-wrap mt-1 rounded-lg bg-[var(--panel)] px-2.5 py-1.5">{r.quote}</blockquote>)}</details>}
+    {!!c.external_sources?.length&&<details><summary className="cursor-pointer text-[var(--accent-ink)]">查看独立来源和日期</summary>{c.external_sources.map((r,i)=><p key={i} className="break-all mt-1">{r.url} · {r.accessed_at}</p>)}</details>}
+    {previous.length>0&&<div className="space-y-1.5"><h6 className="font-medium text-[var(--text)]">逐项对照现有说法</h6>{previous.map((p,i)=><div key={p.id??i} className="rounded-lg border border-[var(--line)] bg-[var(--panel)]/60 p-2.5 space-y-1">
+      {p.id&&p.relation!=='same'&&<label className="inline-flex items-center gap-1.5 mr-2"><input type="checkbox" className="mac-checkbox" checked={targets.includes(p.id)} disabled={busy} onChange={e=>commitDraft(prev=>({...prev,targets:e.target.checked?(prev.targets.includes(p.id!)?prev.targets:[...prev.targets,p.id!]):prev.targets.filter(t=>t!==p.id),action:''}))}/> 选定对照 {i+1} </label>}
       <strong>{p.title}</strong> · {relations[p.relation??'']??'差异待核'}<p>原范围：{p.scope||'未记录'}；本次：{c.scope||'待核'}。</p>
       <p className="whitespace-pre-wrap">原结论：{p.body}</p>
-      {!!p.differences?.length&&<dl className="my-2 space-y-1">{p.differences.map((d,j)=><div key={d.field+':'+j}><dt className="font-medium">{changeLabels[d.field]??'字段'}有变化</dt><dd className="whitespace-pre-wrap">之前：{d.old||'未记录'}</dd><dd className="whitespace-pre-wrap">本次：{d.new||'未记录'}</dd></div>)}</dl>}{p.meeting_id&&<a className="underline" href={meetingLink(p.meeting_id)}>查看来源会议{p.source_title?'：'+p.source_title:''}</a>}</div>)}</div>}
-    {!resolved.has(c.state)&&c.mode!=='off'&&<>{!eligible&&<p>依据不齐，仅可核对或不采纳，不能发布为独立知识。</p>}
-      {conflicts.length>0?<div><p>不同口径不自动覆盖。请逐项勾选已经核对过的每个不同口径，再明确如何处理。</p>
-        <label>处理分歧 <select className={input} disabled={!allReviewed||busy||!c.decision_token} value={action} onChange={e=>commitDraft(prev=>({...prev,action:e.target.value as Decision|''}))}><option value="">请选择</option>{choices.map(a=><option key={a} value={a}>{values[a]}</option>)}</select></label>
+      {!!p.differences?.length&&<dl className="my-2 space-y-1">{p.differences.map((d,j)=><div key={d.field+':'+j}><dt className="font-medium">{changeLabels[d.field]??'字段'}有变化</dt><dd className="whitespace-pre-wrap">之前：{d.old||'未记录'}</dd><dd className="whitespace-pre-wrap">本次：{d.new||'未记录'}</dd></div>)}</dl>}{p.meeting_id&&<a className="text-[var(--accent-ink)] hover:underline" href={meetingLink(p.meeting_id)}>查看来源会议{p.source_title?'：'+p.source_title:''}</a>}</div>)}</div>}
+    {!resolved.has(c.state)&&c.mode!=='off'&&<>{!eligible&&<p className="text-[12px] text-[var(--muted)]">依据不齐，仅可核对或不采纳，不能发布为独立知识。</p>}
+      {conflicts.length>0?<div className="space-y-2"><p className="text-[12px] text-[var(--muted)]">不同口径不自动覆盖。请逐项勾选已经核对过的每个不同口径，再明确如何处理。</p>
+        <label className="inline-flex items-center gap-1.5">处理分歧 <select className={select} disabled={!allReviewed||busy||!c.decision_token} value={action} onChange={e=>commitDraft(prev=>({...prev,action:e.target.value as Decision|''}))}><option value="">请选择</option>{choices.map(a=><option key={a} value={a}>{values[a]}</option>)}</select></label>
         {action==='restrict'&&<label className="block">限定后的具体范围 <input className={input} maxLength={160} value={scope} onChange={e=>commitDraft(prev=>({...prev,scope:e.target.value}))}/></label>}
         <button className={btn} disabled={busy||!v.enabled||!v.outputs.includes('knowledge')||!c.decision_token||!allReviewed||!action||(action==='restrict'&&!scope.trim())||(action!=='keep'&&!mayWrite)} onClick={()=>action&&decide(c,action,targets,action==='restrict'?scope.trim():undefined)}>确认所选处理</button>
       </div>:<button className={btn} disabled={!mayWrite} onClick={()=>decide(c,'accept',[])}>{values.accept}</button>}
@@ -181,12 +181,12 @@ export function VaultKnowledge({api,v,mid}:{api:VaultApi;v:Vault;mid:string}){
   const loadRef=useRef(load);loadRef.current=load
   const decide=useCallback((item:Candidate,a:Decision,t:string[],s?:string)=>{void loadRef.current(item,a,t,s)},[])
   const pending=useMemo(()=>data?.items.filter(c=>!resolved.has(c.state)&&c.mode!=='off')??[],[data?.items])
-  return <details><summary>从会议留下可复用的知识</summary><p>原说法与新说法分开。接受建议另建 Vera 页，不覆盖历史或手写页。</p>
+  return <details className="space-y-2 text-[13px] text-[var(--body-ink)]"><summary className="cursor-pointer font-medium text-[var(--body-ink)] hover:text-[var(--text)]">从会议留下可复用的知识</summary><p className="text-[12px] text-[var(--muted)]">原说法与新说法分开。接受建议另建 Vera 页，不覆盖历史或手写页。</p>
     <button className={btn} disabled={busy} onClick={()=>void load()}>读取本场知识候选</button>
-    {data&&!pending.length&&<p>没有需要处理的新知识建议。</p>}
+    {data&&!pending.length&&<p className="text-[12px] text-[var(--muted)]">没有需要处理的新知识建议。</p>}
     <VaultKnowledgePendingList pending={pending} revision={data?.revision} v={v} busy={busy} decide={decide} getDraft={getReviewDraft} onDraftChange={setReviewDraft}/>
-    {!!data?.groups?.length&&<LazyDetails summary={`已留存知识与多场出处 · ${data.groups.length} 组`}>{()=><VaultKnowledgeGroupsList groups={data.groups!}/>}</LazyDetails>}
-    {msg&&<p role="status">{msg}</p>}</details>
+    {!!data?.groups?.length&&<LazyDetails summary={`已留存知识与多场出处 · ${data.groups.length} 组`} summaryClassName="cursor-pointer text-[12.5px] font-medium text-[var(--body-ink)]">{()=><VaultKnowledgeGroupsList groups={data.groups!}/>}</LazyDetails>}
+    {msg&&<p role="status" className="text-[12px] text-[var(--muted)]">{msg}</p>}</details>
 }
 
 export const ArtifactNavigation = memo(function ArtifactNavigation({api,v,artifact,draftStore}:{
@@ -210,15 +210,15 @@ export const ArtifactNavigation = memo(function ArtifactNavigation({api,v,artifa
       window.dispatchEvent(new Event('vera-vaults-changed'))
     }catch(e){draft.update({msg:message(e)})}finally{draft.update({busy:false})}
   }
-  return <div className="space-y-1"><button className={btn} onClick={()=>call()}>打开此版本</button>{artifact.blocks?.map(b=><button className={btn} key={b} onClick={()=>call(b)}>定位块 {b}</button>)}
-    <details open={open} onToggle={e=>{if(e.currentTarget.open!==draft.read().open)draft.update({open:e.currentTarget.open})}}>
-      <summary onClick={e=>{e.preventDefault();draft.update({open:!open})}}>核对此页的 Obsidian 库标识</summary>
-      {open?<>
-        <p>在 Obsidian 打开上方列出的文件，复制它的 Obsidian URI。仅库名不能区分同名库，不会据此定位块。</p>
-        <label>此文件的 URI <input className={inputStyle} value={uri} disabled={busy} onChange={e=>draft.update({uri:e.target.value,agree:false})}/></label>
-        <label className="block"><input type="checkbox" checked={agree} disabled={busy} onChange={e=>draft.update({agree:e.target.checked})}/> 已核对是同一库中的「{artifact.path}」</label>
+  return <div className="space-y-1.5 pt-1"><div className="flex flex-wrap gap-1.5"><button className={btn} onClick={()=>call()}>打开此版本</button>{artifact.blocks?.map(b=><button className={btn} key={b} onClick={()=>call(b)}>定位块 {b}</button>)}</div>
+    <details className="space-y-1.5 text-[12.5px]" open={open} onToggle={e=>{if(e.currentTarget.open!==draft.read().open)draft.update({open:e.currentTarget.open})}}>
+      <summary className="cursor-pointer text-[var(--accent-ink)] hover:underline" onClick={e=>{e.preventDefault();draft.update({open:!open})}}>核对此页的 Obsidian 库标识</summary>
+      {open?<div className="space-y-2 rounded-lg border border-[var(--line)] bg-[var(--panel)]/55 p-2.5">
+        <p className="text-[12px] text-[var(--muted)]">在 Obsidian 打开上方列出的文件，复制它的 Obsidian URI。仅库名不能区分同名库，不会据此定位块。</p>
+        <label className="inline-flex items-center gap-1.5">此文件的 URI <input className={inputStyle} value={uri} disabled={busy} onChange={e=>draft.update({uri:e.target.value,agree:false})}/></label>
+        <label className="flex items-center gap-1.5"><input type="checkbox" className="mac-checkbox" checked={agree} disabled={busy} onChange={e=>draft.update({agree:e.target.checked})}/> 已核对是同一库中的「{artifact.path}」</label>
         <button className={btn} disabled={busy||!agree||!uri.trim()} onClick={()=>void bind()}>核对并绑定库 ID</button>
-      </>:null}
-    </details>{msg&&<p role="status">{msg}</p>}</div>
+      </div>:null}
+    </details>{msg&&<p role="status" className="text-[12px] text-[var(--muted)]">{msg}</p>}</div>
 })
-const inputStyle='rounded-md border border-[var(--line)] p-1.5'
+const inputStyle=input
