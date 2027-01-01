@@ -1319,3 +1319,38 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
             }
             self.wb._recover_reading_stages(db, m)
         self.assertFalse(stage_path.exists())
+
+    def test_summary_file_flushes_deferred_end_archive_and_handles_concurrent_reads(self):
+        self.wb.background_archives = object()
+        # 1. Standalone GET /files/summary immediately after deferred End must flush and return 200 (never 404).
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        summary = self.get(self.base(mid) + "/files/summary")
+        self.assertEqual(summary["filename"], "03-会议纪要-状态.md")
+        self.assertTrue(summary["content"].strip())
+
+        # 2. Concurrent GET /files/transcript + GET /files/summary immediately after deferred End both succeed.
+        mid2 = self.new()
+        self.manual(mid2)
+        self.end(mid2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_tr = pool.submit(self.get, self.base(mid2) + "/files/transcript")
+            f_sum = pool.submit(self.get, self.base(mid2) + "/files/summary")
+            tr_res = f_tr.result()
+            sum_res = f_sum.result()
+        self.assertEqual(tr_res["filename"], "02-全量转录.md")
+        self.assertEqual(sum_res["filename"], "03-会议纪要-状态.md")
+
+        # 3. Persistent StageBusy during deferred End returns 409 updating, never a false 404.
+        mid3 = self.new()
+        self.manual(mid3)
+        self.end(mid3)
+        owner_principal = self.wb.store.authenticate(self.owner["Authorization"].split()[-1])
+        with patch.object(self.wb, "_flush_pending_transcript_archive", return_value=False), \
+                patch("live.meeting_archive.time.sleep"):
+            busy = self.get(self.base(mid3) + "/files/summary", expected=409)
+            self.assertIn("更新", busy.get("error", ""))
+            with self.assertRaises(LiveError) as ctx:
+                self.wb.meeting_file(owner_principal, mid3, "summary")
+            self.assertEqual(ctx.exception.status, 409)
