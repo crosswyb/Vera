@@ -1312,6 +1312,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if rec.get("state") != "saved":
                     meeting["transcript_archive_pending"] = True
                     meeting["transcript_archive_reading_refresh"] = False
+                    reading = meeting.get("transcript_reading")
+                    if meeting.get("state") == "ended" and isinstance(reading, dict):
+                        if reading.get("state") != "pending":
+                            reading["state"] = "pending"
+                        reading["not_before"] = max(
+                            float(reading.get("not_before") or 0.0),
+                            time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
+                        )
 
     def _summary_allowed(self, db, meeting, claimed=None):
         # Synthetic summaries also require the original explicit permission.

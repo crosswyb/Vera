@@ -59,7 +59,10 @@ def _scan_rows(db_path: Path) -> dict[str, list[str]]:
     finally:
         conn.close()
 
+    from live.workbench import Workbench
+
     top_ids: list[str] = []
+    pending_archive_ids: list[str] = []
     pending_non_reading: list[str] = []
     unconsumed_top: list[str] = []
     risky_auto_summary: list[str] = []
@@ -68,21 +71,26 @@ def _scan_rows(db_path: Path) -> dict[str, list[str]]:
         if "end_grant" not in m:
             continue
         top_ids.append(mid)
-        has_reading = isinstance(m.get("transcript_reading"), dict)
-        if m.get("transcript_archive_pending") and not has_reading:
-            pending_non_reading.append(mid)
+        reading = m.get("transcript_reading")
+        has_reading = isinstance(reading, dict)
+        reading_lacks_end_grant = not (has_reading and "end_grant" in reading)
+        if m.get("transcript_archive_pending"):
+            pending_archive_ids.append(mid)
+            if not has_reading:
+                pending_non_reading.append(mid)
         if m.get("end_grant") is not None:
             unconsumed_top.append(mid)
         summary_state = (m.get("summary") or {}).get("state")
         if (
-            not has_reading
+            reading_lacks_end_grant
             and m.get("state") == "ended"
             and summary_state in {None, "local_only"}
-            and (m.get("permissions") or {}).get("auto_summary")
+            and Workbench._auto_summary_enabled(m)
         ):
             risky_auto_summary.append(mid)
     return {
         "top_level_end_grant_ids": top_ids,
+        "pending_archive_ids": pending_archive_ids,
         "pending_non_reading_archive_ids": pending_non_reading,
         "unconsumed_top_level_end_grant_ids": unconsumed_top,
         "risky_auto_summary_ids": risky_auto_summary,
@@ -135,8 +143,8 @@ def run_prepare(
     # Step 2: Fail-closed verification — never drop unconsumed grants or pending archives.
     after_drain = _scan_rows(resolved_db)
     blockers: list[str] = []
-    if after_drain["pending_non_reading_archive_ids"]:
-        blockers.append("pending_non_reading_archive_ids")
+    if after_drain["pending_archive_ids"]:
+        blockers.append("pending_archive_ids")
     if after_drain["unconsumed_top_level_end_grant_ids"]:
         blockers.append("unconsumed_top_level_end_grant_ids")
     if blockers:
@@ -150,43 +158,65 @@ def run_prepare(
         }
 
     # Step 3: Atomically neutralize pre-V2.1 auto_summary fallback and pop drained top-level key.
+    from live.workbench import Workbench
+
     prepared_ids: list[str] = []
     disabled_auto_summary_ids: list[str] = []
-    with wb.store.transaction() as db:
-        rows = db.execute("SELECT id, data FROM records WHERE kind='wb_meeting' ORDER BY id").fetchall()
-        for mid, raw in rows:
-            m = json.loads(raw)
-            if "end_grant" not in m:
-                continue
-            if m.get("transcript_archive_pending") or m.get("end_grant") is not None:
-                # Concurrent mutation raced between drain scan and transaction.
-                raise RuntimeError(f"Meeting {mid} changed during rollback preparation")
-            has_reading = isinstance(m.get("transcript_reading"), dict)
-            summary_state = (m.get("summary") or {}).get("state")
-            disabled = False
-            if (
-                not has_reading
-                and m.get("state") == "ended"
-                and summary_state in {None, "local_only"}
-                and isinstance(m.get("permissions"), dict)
-                and m["permissions"].get("auto_summary")
-            ):
-                m["permissions"]["auto_summary"] = False
-                disabled = True
-                disabled_auto_summary_ids.append(mid)
-            m.pop("end_grant", None)
-            wb._event(
-                db,
-                m,
-                "meeting.rollback_prepared",
-                {
-                    "from": "v2.1_top_end_grant",
-                    "disabled_auto_summary": disabled,
-                    "had_reading": has_reading,
-                },
-            )
-            wb._save(db, m)
-            prepared_ids.append(mid)
+    backfilled_reading_none_ids: list[str] = []
+    try:
+        with wb.store.transaction() as db:
+            rows = db.execute("SELECT id, data FROM records WHERE kind='wb_meeting' ORDER BY id").fetchall()
+            for mid, raw in rows:
+                m = json.loads(raw)
+                if "end_grant" not in m:
+                    continue
+                if m.get("transcript_archive_pending") or m.get("end_grant") is not None:
+                    # Concurrent mutation raced between drain scan and transaction.
+                    raise RuntimeError(f"Meeting {mid} changed during rollback preparation")
+                reading = m.get("transcript_reading")
+                has_reading = isinstance(reading, dict)
+                reading_lacks_end_grant = not (has_reading and "end_grant" in reading)
+                backfilled_none = False
+                if has_reading and "end_grant" not in reading:
+                    reading["end_grant"] = None
+                    backfilled_none = True
+                    backfilled_reading_none_ids.append(mid)
+                summary_state = (m.get("summary") or {}).get("state")
+                disabled = False
+                if (
+                    reading_lacks_end_grant
+                    and m.get("state") == "ended"
+                    and summary_state in {None, "local_only"}
+                    and isinstance(m.get("permissions"), dict)
+                    and Workbench._auto_summary_enabled(m)
+                ):
+                    m["permissions"]["auto_summary"] = False
+                    disabled = True
+                    disabled_auto_summary_ids.append(mid)
+                m.pop("end_grant", None)
+                wb._event(
+                    db,
+                    m,
+                    "meeting.rollback_prepared",
+                    {
+                        "from": "v2.1_top_end_grant",
+                        "disabled_auto_summary": disabled,
+                        "backfilled_reading_end_grant_none": backfilled_none,
+                        "had_reading": has_reading,
+                    },
+                )
+                wb._save(db, m)
+                prepared_ids.append(mid)
+    except RuntimeError as exc:
+        fresh_scan = _scan_rows(resolved_db)
+        return {
+            "ok": False,
+            "mode": "apply",
+            "compatible_for_direct_rollback": False,
+            "error": str(exc),
+            "blockers": ["concurrent_mutation"],
+            **fresh_scan,
+        }
 
     final_scan = _scan_rows(resolved_db)
     return {
@@ -195,6 +225,7 @@ def run_prepare(
         "compatible_for_direct_rollback": len(final_scan["top_level_end_grant_ids"]) == 0,
         "prepared_meeting_ids": prepared_ids,
         "disabled_auto_summary_ids": disabled_auto_summary_ids,
+        "backfilled_reading_none_ids": backfilled_reading_none_ids,
         **final_scan,
     }
 

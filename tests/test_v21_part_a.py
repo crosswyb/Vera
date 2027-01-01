@@ -436,6 +436,107 @@ class V21PartARegressionTest(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(ev_count, 2)
 
+    def test_interrogate_regressions_rollback_edges_and_non_end_revoke_backfill(self):
+        import time as _time
+        from tools.prepare_v21_rollback import run_prepare
+
+        # Blocker 1: missing auto_summary key with model=True behaves as enabled under Workbench._auto_summary_enabled.
+        mid_missing_flag = self._new_real_meeting(kind="audio_file", auto_summary=True, model=True)
+        with self.wb.store.transaction() as db:
+            m1 = self.wb._meeting(db, self.owner, mid_missing_flag, True)
+            m1.pop("transcript_reading", None)
+            m1["permissions"].pop("auto_summary", None)
+            m1.update(
+                state="ended",
+                ended_at=1000.0,
+                summary={"state": "local_only", "fingerprint": "", "generation": 1},
+                transcript_archive_pending=False,
+                transcript_archive_reading_refresh=False,
+            )
+            _write_end_grant(m1, None)
+            self.wb._save(db, m1)
+
+        # Blocker 2: top-level end_grant=None coexisting with transcript_reading lacking end_grant.
+        mid_coexist = self._new_real_meeting(kind="audio_file", auto_summary=True, model=True)
+        with self.wb.store.transaction() as db:
+            m2 = self.wb._meeting(db, self.owner, mid_coexist, True)
+            m2.update(
+                state="ended",
+                ended_at=1000.0,
+                summary={"state": "local_only", "fingerprint": "", "generation": 1},
+                transcript_reading={"state": "ready", "generation": 1, "not_before": 0.0},
+                end_grant=None,
+                transcript_archive_pending=False,
+                transcript_archive_reading_refresh=False,
+            )
+            self.wb._save(db, m2)
+
+        preview = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=False)
+        self.assertEqual(set(preview["risky_auto_summary_ids"]), {mid_missing_flag, mid_coexist})
+
+        applied = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=True, wb_override=self.wb)
+        self.assertTrue(applied["ok"])
+        self.assertEqual(set(applied["disabled_auto_summary_ids"]), {mid_missing_flag, mid_coexist})
+        self.assertEqual(applied["backfilled_reading_none_ids"], [mid_coexist])
+        raw1 = self._raw_meeting(mid_missing_flag)
+        raw2 = self._raw_meeting(mid_coexist)
+        self.assertNotIn("end_grant", raw1)
+        self.assertFalse(self.wb._auto_summary_enabled(raw1))
+        self.assertNotIn("end_grant", raw2)
+        self.assertIn("end_grant", raw2["transcript_reading"])
+        self.assertIsNone(raw2["transcript_reading"]["end_grant"])
+        self.assertFalse(raw2["permissions"]["auto_summary"])
+
+        # Blocker 3: has_reading=True + transcript_archive_pending=True (ineligible reading) must fail-closed as JSON, not crash.
+        mid_pending_reading = self._new_real_meeting(kind="audio_file", auto_summary=True, model=True)
+        with self.wb.store.transaction() as db:
+            m3 = self.wb._meeting(db, self.owner, mid_pending_reading, True)
+            m3.update(
+                state="ended",
+                ended_at=1000.0,
+                transcript_reading={"state": "pending", "generation": 1, "not_before": _time.time() + 9999},
+                end_grant=None,
+                transcript_archive_pending=True,
+                transcript_archive_reading_refresh=True,
+            )
+            self.wb._save(db, m3)
+        blocked = run_prepare(self.root, db_path=self.root / "state.sqlite3", apply=True, wb_override=self.wb)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("pending_archive_ids", blocked["blockers"])
+        self.assertIn(mid_pending_reading, blocked["pending_archive_ids"])
+
+        # Blocker 4: non-End revoke with defer_file=False and disk write failure must re-arm reading.state='pending' for online backfill.
+        self.wb.background_archives = True
+        mid_rev_live = self._new_real_meeting(auto_summary=True, model=True)
+        self.wb.utterance(self.owner, mid_rev_live, Utterance(segment_id="u-rev-live", text="非结束撤权在线补写合成句。"))
+        self.wb.control(self.owner, mid_rev_live, "end")
+        due_init = self._raw_meeting(mid_rev_live)["transcript_reading"]["not_before"] + 1
+        with patch("live.transcript_reading_archive.time.time", return_value=due_init):
+            self.wb.publish_due_transcript_readings()
+        raw_ready = self._raw_meeting(mid_rev_live)
+        self.assertEqual(raw_ready["transcript_reading"]["state"], "ready")
+        self.assertEqual((raw_ready.get("summary") or {}).get("state"), "pending")
+
+        with patch.object(self.wb.writer, "write", side_effect=OSError("disk full")):
+            resp = self.client.post(
+                f"/live/v2/meetings/{mid_rev_live}/permissions",
+                json={"model": False, "search": False, "auto_search": False, "auto_summary": False},
+                headers=self.owner_h,
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        raw_after_fail = self._raw_meeting(mid_rev_live)
+        self.assertTrue(raw_after_fail.get("transcript_archive_pending"))
+        self.assertEqual(raw_after_fail["transcript_reading"]["state"], "pending")
+        self.assertEqual(raw_after_fail["base_files"]["summary"]["state"], "save_failed")
+
+        # Once disk recovers and backoff elapses, online publisher drains it without restart.
+        with patch("live.transcript_reading_archive.time.time", return_value=raw_after_fail["transcript_reading"]["not_before"] + 1):
+            self.wb.publish_due_transcript_readings()
+        raw_recovered = self._raw_meeting(mid_rev_live)
+        self.assertFalse(raw_recovered.get("transcript_archive_pending"))
+        self.assertEqual(raw_recovered["base_files"]["summary"]["state"], "saved")
+        self.assertIn("授权已关闭", self.wb.meeting_file(self.owner, mid_rev_live, "summary")["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
