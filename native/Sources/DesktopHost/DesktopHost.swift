@@ -6687,9 +6687,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func boundManifest(in directory: URL) -> CaptureEventOutbox.Manifest? {
-        guard !privateStateRejected, let epoch = activeEpoch, directory.lastPathComponent == epoch,
+        guard !privateStateRejected,
+              let meeting = activeMeeting, !meeting.isEmpty,
+              let epoch = activeEpoch, !epoch.isEmpty,
+              directory.lastPathComponent == epoch,
               let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
-              manifest.epoch == epoch, manifest.meetingID == activeMeeting else { return nil }
+              manifest.meetingID == meeting, manifest.epoch == epoch else { return nil }
         return manifest
     }
 
@@ -7253,17 +7256,81 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         return .terminateLater
     }
 
+    private struct CaptureQuitSnapshot {
+        let manifest: CaptureEventOutbox.Manifest?
+        let sealFileExists: Bool
+        let decodedSeal: CaptureEventOutbox.Seal?
+        let endRequestMatchesEpoch: Bool
+        let release: String?
+        let confirmedFailure: Bool
+
+        func hasDurableEndHandoff(inputsStopped: Bool) -> Bool {
+            guard !confirmedFailure, inputsStopped, manifest != nil, endRequestMatchesEpoch else {
+                return false
+            }
+            return release != nil || decodedSeal != nil
+        }
+
+        func replayableRecordings(in directory: URL?) -> CaptureEventOutbox.Seal.LocalRecordingResult? {
+            guard let directory, let manifest, let decodedSeal else { return nil }
+            return decodedSeal.replayableRecordings(for: manifest, in: directory)
+        }
+    }
+
+    var testOnQuitSnapshotEvaluated: ((Int) -> Void)?
+    private var quitSnapshotEvalCount = 0
+
+    private func readActiveCaptureQuitSnapshot() -> CaptureQuitSnapshot {
+        let liveActive = activeInput == "live" && activeMeeting != nil
+        let directory = activeOutbox
+        let manifest = directory.flatMap { boundManifest(in: $0) }
+        var sealFileExists = false
+        var decodedSeal: CaptureEventOutbox.Seal?
+        var endRequestMatchesEpoch = false
+        var release: String?
+        if let directory, let manifest {
+            let sealURL = directory.appendingPathComponent("seal.json")
+            sealFileExists = (try? FileManager.default.attributesOfItem(atPath: sealURL.path)) != nil
+            if sealFileExists {
+                decodedSeal = try? CaptureEventOutbox.Seal.read(from: directory)
+            }
+            endRequestMatchesEpoch =
+                (try? Data(contentsOf: directory.appendingPathComponent("end.request"))) == Data(manifest.epoch.utf8)
+            release = releaseEvidence(manifest, in: directory)
+        }
+        var confirmedFailure = false
+        if liveActive {
+            if activeRecordingFailed || activeCaptureFinishRejected {
+                confirmedFailure = true
+            } else if captureProblemCode == "outbox_seal_failed", captureFinish == "failed" {
+                confirmedFailure = true
+            } else if sealFileExists && decodedSeal == nil {
+                confirmedFailure = true
+            } else if let manifest, let decodedSeal, decodedSeal.reportsRecordingFailure(for: manifest) {
+                confirmedFailure = true
+            }
+        }
+        if let hook = testOnQuitSnapshotEvaluated {
+            quitSnapshotEvalCount += 1
+            hook(quitSnapshotEvalCount)
+        }
+        return CaptureQuitSnapshot(
+            manifest: manifest,
+            sealFileExists: sealFileExists,
+            decodedSeal: decodedSeal,
+            endRequestMatchesEpoch: endRequestMatchesEpoch,
+            release: release,
+            confirmedFailure: confirmedFailure
+        )
+    }
+
     private var hasDurableEndHandoff: Bool {
-        guard !activeCaptureHasConfirmedFailure, captureInputsStopped,
-              let directory = activeOutbox, let manifest = boundManifest(in: directory),
-              (try? Data(contentsOf: directory.appendingPathComponent("end.request"))) == Data(manifest.epoch.utf8)
-              else { return false }
-        return releaseEvidence(manifest, in: directory) != nil || activeCaptureJournal != nil
+        readActiveCaptureQuitSnapshot().hasDurableEndHandoff(inputsStopped: captureInputsStopped)
     }
 
     private func finishRequestedQuit(meeting: String?, deadline: ContinuousClock.Instant) async -> Bool {
         while (activeMeeting != nil || beginningCapture) && ContinuousClock.now < deadline {
-            if activeCaptureHasConfirmedFailure { break }
+            if readActiveCaptureQuitSnapshot().confirmedFailure { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
         if beginningCapture || fileTask != nil || (activeMeeting != nil && activeInput == "audio_file") {
@@ -7271,8 +7338,22 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
             return false
         }
         if activeInput == "live", activeMeeting != nil {
-            if hasDurableEndHandoff { return true }
-            guard !activeCaptureHasConfirmedFailure, let result = replayableActiveRecordings else {
+            let finalSnapshot = readActiveCaptureQuitSnapshot()
+            if finalSnapshot.confirmedFailure {
+                cancelUnconfirmedQuit()
+                return false
+            }
+            if finalSnapshot.hasDurableEndHandoff(inputsStopped: captureInputsStopped) {
+                if finalSnapshot.decodedSeal == nil, helper?.isRunning == true {
+                    let recheck = readActiveCaptureQuitSnapshot()
+                    if recheck.confirmedFailure || !recheck.hasDurableEndHandoff(inputsStopped: captureInputsStopped) {
+                        cancelUnconfirmedQuit()
+                        return false
+                    }
+                }
+                return true
+            }
+            guard let result = finalSnapshot.replayableRecordings(in: activeRecordingDirectory) else {
                 cancelUnconfirmedQuit()
                 return false
             }
@@ -7324,26 +7405,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, NSWindow
         publishNativeState()
     }
 
-    private var activeCaptureJournal: (CaptureEventOutbox.Manifest, CaptureEventOutbox.Seal)? {
-        guard !privateStateRejected, let meeting = activeMeeting, let epoch = activeEpoch, let directory = activeOutbox,
-              directory.lastPathComponent == epoch,
-              let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
-              manifest.meetingID == meeting, manifest.epoch == epoch,
-              let seal = try? CaptureEventOutbox.Seal.read(from: directory) else { return nil }
-        return (manifest, seal)
-    }
-
     private var activeCaptureHasConfirmedFailure: Bool {
-        guard activeInput == "live", activeMeeting != nil else { return false }
-        if activeRecordingFailed || activeCaptureFinishRejected { return true }
-        if captureProblemCode == "outbox_seal_failed", captureFinish == "failed" { return true }
-        guard let (manifest, seal) = activeCaptureJournal else { return false }
-        return seal.reportsRecordingFailure(for: manifest)
+        readActiveCaptureQuitSnapshot().confirmedFailure
     }
 
     private var replayableActiveRecordings: CaptureEventOutbox.Seal.LocalRecordingResult? {
-        guard let directory = activeRecordingDirectory, let (manifest, seal) = activeCaptureJournal else { return nil }
-        return seal.replayableRecordings(for: manifest, in: directory)
+        readActiveCaptureQuitSnapshot().replayableRecordings(in: activeRecordingDirectory)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

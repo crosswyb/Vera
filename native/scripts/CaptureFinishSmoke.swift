@@ -854,7 +854,73 @@ extension DesktopController {
                      !host.activeCaptureFinishRejected && !FileManager.default.fileExists(atPath: directory.path))
         let idle = await quitIsAllowed()
         precondition(idle)
-        print("Quit boundary passed: queue-only, missing/failed, unavailable file, stale epoch and explicit rejection denied; two closed tracks replayable without final ACK; accepted retry clears refusal; idle quits.")
+
+        // V2.1 Part D: single-snapshot quit verification (late failing seal,
+        // failure + release coexistence, corrupted seal/manifest, empty IDs,
+        // and late succeeding seal).
+        let (lateFailManifest, lateFailDir, lateFailJournal) = try begin()
+        _ = try readyTrack(.system, for: lateFailManifest, to: lateFailJournal)
+        host.captureInputsStopped = true
+        try Data(lateFailManifest.epoch.utf8).write(to: lateFailDir.appendingPathComponent("end.request"))
+        var injectedLateFail = false
+        host.testOnQuitSnapshotEvaluated = { _ in
+            if !injectedLateFail {
+                injectedLateFail = true
+                var bad = AudioEvent(meetingID: lateFailManifest.meetingID, captureEpoch: lateFailManifest.epoch,
+                                     streamID: "microphone", seq: 1, type: "audio.recording", source: .microphone)
+                bad.state = "failed"; bad.code = "recording_failed"
+                lateFailJournal.submit(bad)
+                lateFailJournal.seal()
+                let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while !FileManager.default.fileExists(atPath: lateFailDir.appendingPathComponent("seal.json").path)
+                        && ContinuousClock.now < deadline {
+                    usleep(2000)
+                }
+            }
+        }
+        let firstLateCheck = await quitIsAllowed(deadline: .now.advanced(by: .milliseconds(250)))
+        let secondLateCheck = await quitIsAllowed()
+        host.testOnQuitSnapshotEvaluated = nil
+        precondition(injectedLateFail && !firstLateCheck && !secondLateCheck && !host.quitting)
+
+        // Failure seal + valid release marker must still refuse quit (failure-first).
+        try Data("\(lateFailManifest.epoch) inputs_stopped".utf8).write(
+            to: lateFailDir.appendingPathComponent("released"), options: .atomic)
+        precondition(!host.hasDurableEndHandoff)
+        let failureWithRelease = await quitIsAllowed()
+        precondition(!failureWithRelease && !host.quitting)
+
+        // Corrupted seal.json must refuse quit.
+        let (corruptManifest, corruptDir, _) = try begin()
+        host.captureInputsStopped = true
+        try Data(corruptManifest.epoch.utf8).write(to: corruptDir.appendingPathComponent("end.request"))
+        try Data("\(corruptManifest.epoch) inputs_stopped".utf8).write(
+            to: corruptDir.appendingPathComponent("released"), options: .atomic)
+        try Data("{corrupt-json".utf8).write(to: corruptDir.appendingPathComponent("seal.json"), options: .atomic)
+        precondition(host.activeCaptureHasConfirmedFailure && !host.hasDurableEndHandoff)
+        let corruptQuit = await quitIsAllowed()
+        precondition(!corruptQuit && !host.quitting)
+
+        // Empty activeMeeting / activeEpoch must be refused by boundManifest.
+        let savedMeeting = host.activeMeeting
+        let savedEpoch = host.activeEpoch
+        host.activeMeeting = ""
+        precondition(host.replayableActiveRecordings == nil && !host.hasDurableEndHandoff)
+        host.activeMeeting = savedMeeting
+        host.activeEpoch = ""
+        precondition(host.replayableActiveRecordings == nil && !host.hasDurableEndHandoff)
+        host.activeEpoch = savedEpoch
+
+        // Late succeeding seal allows quit cleanly.
+        let (lateOkManifest, lateOkDir, lateOkJournal) = try begin()
+        _ = try readyTrack(.system, for: lateOkManifest, to: lateOkJournal)
+        _ = try readyTrack(.microphone, for: lateOkManifest, to: lateOkJournal)
+        host.captureInputsStopped = true
+        try Data(lateOkManifest.epoch.utf8).write(to: lateOkDir.appendingPathComponent("end.request"))
+        lateOkJournal.seal(); try await lateOkJournal.flush()
+        let lateOkQuit = await quitIsAllowed()
+        precondition(lateOkQuit)
+        print("Quit boundary passed: queue-only, missing/failed, unavailable file, stale epoch and explicit rejection denied; two closed tracks replayable without final ACK; accepted retry clears refusal; idle quits; V2.1 Part D late-failure/corrupt/empty-id/release-coexistence verified.")
     }
 
     @MainActor static func verifyLateHelperExit() async throws {
