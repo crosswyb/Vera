@@ -15,6 +15,7 @@ Covers all 9 optimizations and all 4 harsh conditions:
 from __future__ import annotations
 
 import http.server
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import json
 import os
 import secrets
@@ -882,7 +883,7 @@ class Test50WHR6WriteLockBootTransport(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        class _CountingTLSServer(http.server.ThreadingHTTPServer):
+        class _CountingTLSServer(LoopbackThreadingHTTPServer):
             allow_reuse_address = True
 
             def get_request(self):

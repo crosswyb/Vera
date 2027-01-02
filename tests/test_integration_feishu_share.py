@@ -1,6 +1,7 @@
 """Synthetic integration checks for the shared transcript window and vault send gate."""
 
 import http.server
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import json
 import threading
 import unittest
@@ -70,7 +71,7 @@ class FeishuShareIntegrationTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()

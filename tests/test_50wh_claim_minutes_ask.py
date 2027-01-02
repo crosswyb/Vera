@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import http.server
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import io
 import json
 import os
@@ -690,7 +691,7 @@ class MeetingAskAndEvidence50WHTests(unittest.TestCase):
     def test_pooled_model_sessions_slow_wan_and_midflight_disconnect_recovery(self):
         state = {"accepts": 0, "requests": 0, "rtt_ms": 0, "drop_next": False}
 
-        class KeepAliveServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        class KeepAliveServer(LoopbackThreadingHTTPServer):
             daemon_threads = True
             allow_reuse_address = True
 

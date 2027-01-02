@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import http.server
+from tests.loopback_http import LoopbackThreadingHTTPServer
 import json
 import os
 import socket
@@ -587,7 +588,7 @@ class Network50WHTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowKeepAliveHandler)
+        server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), _SlowKeepAliveHandler)
         srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
         srv_thread.start()
         self.addCleanup(server.server_close)

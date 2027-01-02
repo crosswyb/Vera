@@ -9,6 +9,8 @@ import socketserver
 class LoopbackHTTPServer(HTTPServer):
     """HTTPServer bound to loopback without calling socket.getfqdn()."""
 
+    request_queue_size = 128
+
     def server_bind(self):
         # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
         socketserver.TCPServer.server_bind(self)
@@ -21,6 +23,8 @@ class LoopbackHTTPServer(HTTPServer):
 
 class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer bound to loopback without calling socket.getfqdn()."""
+
+    request_queue_size = 128
 
     def server_bind(self):
         # Avoid macOS reverse-DNS stalls on 1.0.0.127.in-addr.arpa inside HTTPServer.server_bind().
